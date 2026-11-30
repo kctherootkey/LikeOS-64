@@ -1,0 +1,377 @@
+Be the lock screen when shown over the session it locks.
+
+On a seat without VTs LightDM locks a session by running the greeter on
+that session's own display server (lightdm patch 0006), and says so with
+LIGHTDM_GREETER_ON_SESSION_DISPLAY=1.  The session's windows and its window
+manager share the screen with the greeter then, and a normal top-level
+window would be managed, stacked and focused by that window manager like
+any other -- the session could be brought back over the lock screen.
+
+So in that case the greeter:
+
+  - uses a window the window manager does not manage (override-redirect),
+    as large as the whole screen: the page on the primary monitor, black
+    around it on the others -- fitted again whenever the screen or its
+    monitors change;
+  - puts it back on top whenever another window is put above it (and every
+    two seconds regardless);
+  - marks its window _LIKEOS_LOCK_SCREEN, which makes the display server
+    give it the keyboard and the pointer even when another program holds
+    them -- a virtual machine's window that captured them, an open menu
+    (xorg-server patch 0014) -- and holds them; should a grab still not be
+    granted it tries again shortly, and the page shows only while they are
+    held, so no password is ever typed into another program;
+  - takes the input focus, which the window manager does not give such a
+    window, and takes it back when a new window gets it, so the page knows
+    it is the one being typed into; when it is done, the focus goes back to
+    the session's window that had it;
+  - leaves the session's settings alone: the root window's cursor and the
+    screen saver (the lock hint no longer blanks the screen and sets the
+    screen saver timeout on the session's display server).
+
+When it is told to go, its timers stop and nothing of the lock screen
+runs once the window is gone.
+
+The same greeter is the lock screen of desktops the graphical login did not
+start (likeos-lock runs it there, speaking the greeter protocol itself).
+
+A greeter on its own display server is unchanged.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/src/greeter.c
++++ b/src/greeter.c
+@@ -71,6 +71,212 @@
+ 
+ static gboolean debug_mode;
+ 
++/* Shown over the session it locks: LightDM runs the greeter on that
++ * session's own display server when it cannot switch to another one, and
++ * says so with LIGHTDM_GREETER_ON_SESSION_DISPLAY=1.  The session's windows
++ * and its window manager are on the same screen, so the greeter covers the
++ * whole screen with a window the window manager does not manage, keeps it
++ * above every other window, holds the keyboard and the pointer, and keeps
++ * the input focus: nothing of the session can be seen or used until it is
++ * unlocked.  The session's own settings -- the root window's cursor, the
++ * screen saver -- are left as they are. */
++static gboolean on_session_display;
++static gboolean holding_input;
++static guint grab_source;
++static guint focus_source;
++static guint raise_source;
++static gboolean quitting;	/* the window is being destroyed */
++static Window session_focus;	/* the session's window that had the focus */
++static gboolean session_focus_saved;
++static GtkWidget *lock_fixed;	/* holds the page where the primary monitor is */
++
++
++/* The page shows only while the greeter holds the keyboard and the pointer:
++ * a password typed while another program holds them would go to that
++ * program, so there is nothing to type it into until then -- just black. */
++static void
++lock_show_page(gboolean show) {
++	gtk_widget_set_opacity(web_view, show ? 1.0 : 0.0);
++}
++
++
++/* The whole screen, every monitor, and the page on the primary one: at
++ * start, and again whenever the screen or its monitors change. */
++static void
++lock_fit_screen(void) {
++	GdkWindow *root_window = gdk_get_default_root_window();
++	GdkMonitor *monitor = gdk_display_get_primary_monitor(default_display);
++	GdkRectangle geometry;
++	gint root_x, root_y, root_width, root_height;
++
++	if (NULL == monitor)
++		monitor = gdk_display_get_monitor(default_display, 0);
++	gdk_window_get_geometry(root_window, &root_x, &root_y, &root_width, &root_height);
++	if (NULL != monitor)
++		gdk_monitor_get_geometry(monitor, &geometry);
++	else
++		geometry = (GdkRectangle) { 0, 0, root_width, root_height };
++
++	gtk_widget_set_size_request(window, root_width, root_height);
++	gtk_window_resize(GTK_WINDOW(window), root_width, root_height);
++	gtk_window_move(GTK_WINDOW(window), 0, 0);
++	gtk_widget_set_size_request(web_view, geometry.width, geometry.height);
++	gtk_fixed_move(GTK_FIXED(lock_fixed), web_view, geometry.x, geometry.y);
++}
++
++
++static void
++lock_screen_changed_cb(GdkScreen *screen, gpointer data) {
++	lock_fit_screen();
++}
++
++
++static gboolean lock_retry_grab_cb(gpointer data);
++
++
++/* Hold the keyboard and the pointer.  Another program may hold them for a
++ * moment (an open menu): then try again shortly, for as long as it takes. */
++static void
++lock_take_input(void) {
++	GdkWindow *gdk_window = window ? gtk_widget_get_window(window) : NULL;
++
++	if (holding_input || NULL == gdk_window || ! gdk_window_is_viewable(gdk_window))
++		return;
++
++	if (GDK_GRAB_SUCCESS == gdk_seat_grab(gdk_display_get_default_seat(default_display),
++										  gdk_window, GDK_SEAT_CAPABILITY_ALL, TRUE,
++										  NULL, NULL, NULL, NULL)) {
++		holding_input = TRUE;
++		lock_show_page(TRUE);
++		return;
++	}
++
++	if (0 == grab_source)
++		grab_source = g_timeout_add(100, lock_retry_grab_cb, NULL);
++}
++
++
++static gboolean
++lock_retry_grab_cb(gpointer data) {
++	grab_source = 0;
++	lock_take_input();
++	return G_SOURCE_REMOVE;
++}
++
++
++/* The window manager does not give the focus to a window it does not
++ * manage, so the greeter takes it: the page then knows it is the one being
++ * typed into (the caret shows, the field takes the keys). */
++static void
++lock_take_focus(void) {
++	GdkWindow *gdk_window = window ? gtk_widget_get_window(window) : NULL;
++
++	if (NULL == gdk_window || ! gdk_window_is_viewable(gdk_window))
++		return;
++
++	gdk_x11_display_error_trap_push(default_display);
++	if (! session_focus_saved) {
++		int revert_to;
++
++		XGetInputFocus(GDK_WINDOW_XDISPLAY(gdk_window), &session_focus, &revert_to);
++		session_focus_saved = TRUE;
++	}
++	XSetInputFocus(GDK_WINDOW_XDISPLAY(gdk_window), GDK_WINDOW_XID(gdk_window),
++				   RevertToParent, CurrentTime);
++	gdk_x11_display_error_trap_pop_ignored(default_display);
++}
++
++
++static gboolean
++lock_refocus_cb(gpointer data) {
++	focus_source = 0;
++	lock_take_focus();
++	return G_SOURCE_REMOVE;
++}
++
++
++/* Lost the focus (the window manager gave it to a window that appeared):
++ * take it back, a moment later, so as not to fight anyone in a tight loop. */
++static gboolean
++lock_focus_out_cb(GtkWidget *widget, GdkEvent *event, gpointer data) {
++	if (quitting)
++		return FALSE;
++	if (0 == focus_source)
++		focus_source = g_timeout_add(200, lock_refocus_cb, NULL);
++	return FALSE;
++}
++
++
++static gboolean
++lock_grab_broken_cb(GtkWidget *widget, GdkEvent *event, gpointer data) {
++	if (quitting)
++		return FALSE;
++	holding_input = FALSE;
++	lock_show_page(FALSE);
++	if (0 == grab_source)
++		grab_source = g_timeout_add(100, lock_retry_grab_cb, NULL);
++	return FALSE;
++}
++
++
++static void
++lock_raise(void) {
++	GdkWindow *gdk_window = window ? gtk_widget_get_window(window) : NULL;
++
++	if (NULL != gdk_window)
++		gdk_window_raise(gdk_window);
++}
++
++
++/* Another window was put above the greeter's: put the greeter's back on
++ * top.  The greeter has one window, so raising it never covers another of
++ * its own. */
++static gboolean
++lock_visibility_cb(GtkWidget *widget, GdkEventVisibility *event, gpointer data) {
++	if (quitting)
++		return FALSE;
++	if (GDK_VISIBILITY_UNOBSCURED != event->state)
++		lock_raise();
++	return FALSE;
++}
++
++
++/* And now and then regardless, for a window put above it that the greeter
++ * was not told about. */
++static gboolean
++lock_raise_cb(gpointer data) {
++	lock_raise();
++	return G_SOURCE_CONTINUE;
++}
++
++
++/* Mark the window as the lock screen: the display server then gives it the
++ * keyboard and the pointer even when another program holds them -- a
++ * virtual machine's window that has captured them, an open menu (xorg-server
++ * patch 0014).  Set before the first grab is asked for; requests on one
++ * connection are handled in order. */
++static void
++lock_mark_window(void) {
++	GdkWindow *gdk_window = window ? gtk_widget_get_window(window) : NULL;
++	long one = 1;
++
++	if (NULL == gdk_window)
++		return;
++	gdk_property_change(gdk_window, gdk_atom_intern_static_string("_LIKEOS_LOCK_SCREEN"),
++						gdk_atom_intern_static_string("CARDINAL"), 32,
++						GDK_PROP_MODE_REPLACE, (const guchar *) &one, 1);
++}
++
++
++static gboolean
++lock_map_cb(GtkWidget *widget, GdkEvent *event, gpointer data) {
++	lock_mark_window();
++	lock_raise();
++	lock_take_focus();
++	lock_take_input();
++	return FALSE;
++}
++
+ 
+ static void
+ initialize_web_extensions_cb(WebKitWebContext *context, gpointer user_data) {
+@@ -292,7 +498,10 @@
+ 		show_theme_recovery_modal();
+ 
+ 	} else if (0 == g_strcmp0(message_str, "LockHint")) {
+-		lock_hint_enabled_handler();
++		/* Over the session the greeter is the lock screen itself; the
++		 * session's screen saver settings stay the session's. */
++		if (! on_session_display)
++			lock_hint_enabled_handler();
+ 
+ 	} else {
+ 		printf("UI PROCESS - message_received_cb(): no match!");
+@@ -302,9 +511,40 @@
+ }
+ 
+ 
++/* Unlocked: the focus goes back to the session's window that had it, which
++ * would otherwise be left with nobody (the greeter's window had it). */
++static void
++lock_return_focus(void) {
++	Display *display;
++
++	if (! on_session_display || ! session_focus_saved || None == session_focus ||
++		PointerRoot == session_focus)
++		return;
++
++	display = gdk_x11_display_get_xdisplay(default_display);
++	gdk_x11_display_error_trap_push(default_display);
++	XSetInputFocus(display, session_focus, RevertToPointerRoot, CurrentTime);
++	XSync(display, False);
++	gdk_x11_display_error_trap_pop_ignored(default_display);
++}
++
++
+ static void
+ quit_cb(void) {
+-	gtk_widget_destroy(window);
++	/* Nothing of the lock screen's may run once its window is gone. */
++	quitting = TRUE;
++	if (grab_source)
++		g_source_remove(grab_source);
++	if (focus_source)
++		g_source_remove(focus_source);
++	if (raise_source)
++		g_source_remove(raise_source);
++	grab_source = focus_source = raise_source = 0;
++	if (window) {
++		gtk_widget_destroy(window);
++		window = NULL;
++	}
++	lock_return_focus();
+ 	gtk_main_quit();
+ }
+ 
+@@ -480,27 +720,43 @@
+ 	}
+ 	/* END Greeter Config File */
+ 
++	on_session_display = NULL != g_getenv("LIGHTDM_GREETER_ON_SESSION_DISPLAY");
++
+ 	/* Set default cursor */
+ 	root_window = gdk_get_default_root_window();
+ 	default_display = gdk_display_get_default();
+ 
+-	gdk_window_set_cursor(root_window, gdk_cursor_new_for_display(default_display, GDK_LEFT_PTR));
++	if (! on_session_display)
++		gdk_window_set_cursor(root_window, gdk_cursor_new_for_display(default_display, GDK_LEFT_PTR));
+ 
+ 	/* Setup the main window */
+-	window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
++	window = gtk_window_new(on_session_display ? GTK_WINDOW_POPUP : GTK_WINDOW_TOPLEVEL);
+ 	screen = gtk_window_get_screen(GTK_WINDOW(window));
+ 
+ 	gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
+ 
+ 	#ifdef HAS_GTK_3_22
+ 		GdkMonitor *monitor = gdk_display_get_primary_monitor(default_display);
++		if (NULL == monitor)
++			monitor = gdk_display_get_monitor(default_display, 0);
+ 		gdk_monitor_get_geometry(monitor, &geometry);
+ 	#else
+ 		gdk_screen_get_monitor_geometry(screen, gdk_screen_get_primary_monitor(screen), &geometry);
+ 	#endif
+ 
+-	gtk_window_set_default_size(GTK_WINDOW(window), geometry.width, geometry.height);
+-	gtk_window_move(GTK_WINDOW(window), geometry.x, geometry.y);
++	if (on_session_display) {
++		/* The whole screen, every monitor: the page on the primary one,
++		 * black around it (lock_fit_screen(), once the page is made). */
++		gtk_widget_add_events(window, GDK_VISIBILITY_NOTIFY_MASK | GDK_FOCUS_CHANGE_MASK);
++		g_signal_connect(window, "map-event", G_CALLBACK(lock_map_cb), NULL);
++		g_signal_connect(window, "visibility-notify-event", G_CALLBACK(lock_visibility_cb), NULL);
++		g_signal_connect(window, "focus-out-event", G_CALLBACK(lock_focus_out_cb), NULL);
++		g_signal_connect(window, "grab-broken-event", G_CALLBACK(lock_grab_broken_cb), NULL);
++		raise_source = g_timeout_add_seconds(2, lock_raise_cb, NULL);
++	} else {
++		gtk_window_set_default_size(GTK_WINDOW(window), geometry.width, geometry.height);
++		gtk_window_move(GTK_WINDOW(window), geometry.x, geometry.y);
++	}
+ 
+ 	/* Setup CSS provider. We use CSS to set the window background to black instead
+ 	 * of default white so the screen doesnt flash during startup.
+@@ -560,7 +816,17 @@
+ 	g_timeout_add_seconds(10, (GSourceFunc) maybe_show_theme_fallback_dialog, NULL);
+ 
+ 	/* There's no turning back now, let's go! */
+-	gtk_container_add(GTK_CONTAINER(window), web_view);
++	if (on_session_display) {
++		lock_fixed = gtk_fixed_new();
++		gtk_fixed_put(GTK_FIXED(lock_fixed), web_view, 0, 0);
++		gtk_container_add(GTK_CONTAINER(window), lock_fixed);
++		lock_show_page(FALSE);
++		lock_fit_screen();
++		g_signal_connect(screen, "size-changed", G_CALLBACK(lock_screen_changed_cb), NULL);
++		g_signal_connect(screen, "monitors-changed", G_CALLBACK(lock_screen_changed_cb), NULL);
++	} else {
++		gtk_container_add(GTK_CONTAINER(window), web_view);
++	}
+ 	webkit_web_view_load_uri(WEBKIT_WEB_VIEW(web_view),
+ 							 g_strdup_printf("file://%s/%s/index.html", THEME_DIR, theme));
+ 

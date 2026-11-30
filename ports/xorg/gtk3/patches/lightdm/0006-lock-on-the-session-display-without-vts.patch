@@ -1,0 +1,504 @@
+Lock a session on its own display server on seats without VTs.
+
+LightDM locks a session by starting a greeter on a second display server
+and switching VTs to it; unlocking switches back.  A seat without virtual
+terminals has one display server at a time (patch 0001), so seat_lock()
+refused, and with it "dm-tool lock" and the session's Lock call.
+
+On such a seat the greeter is now run on the locked session's own display
+server instead, over the session, which keeps running underneath -- the way
+the greeter already shares a display server with the session it starts:
+
+  - the greeter gets the "lock-screen" and "select-user" hints, and
+    LIGHTDM_GREETER_ON_SESSION_DISPLAY=1 in its environment, which tells
+    the greeter to cover and hold the screen over the session's windows,
+    and the session process not to take the console from the session it
+    locks (patch 0003): that session stays the console's login;
+
+  - signing in as the locked user returns to the session, as it does on a
+    seat with VTs; another user's session cannot be started there (there is
+    no second display server to start it on), and is refused;
+
+  - a lock greeter that ends without returning to the session (it failed
+    to start or was killed) is replaced by a new one -- at once a few
+    times, then every few seconds, up to a minute apart; the session is
+    never unlocked without its user signing in, and its display server is
+    never stopped for a failed greeter.  A lock that cannot start its
+    greeter at all is reported to the caller as failed.  A new greeter
+    still due when the session is unlocked or ends is not started;
+
+  - a locked session that ends takes its lock greeter with it: the display
+    server then stops and a normal greeter starts on a new one, as after
+    signing out.  It is that session, not any session of its user: signing
+    in on the lock greeter runs short-lived sessions of the same user, and
+    a wrong password ends one of them;
+
+  - when the greeter's display server is shared, a session that already
+    runs on it (the one a lock greeter returned to) is not started again.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/src/seat.h
++++ b/src/seat.h
+@@ -84,6 +84,8 @@
+ 
+ void seat_set_share_display_server (Seat *seat, gboolean share_display_server);
+ 
++void seat_set_lock_on_session_display (Seat *seat, gboolean lock_on_session_display);
++
+ gboolean seat_start (Seat *seat);
+ 
+ GList *seat_get_sessions (Seat *seat);
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -42,6 +42,19 @@
+     /* TRUE if display server can be shared for sessions */
+     gboolean share_display_server;
+ 
++    /* TRUE if locking shows the greeter on the locked session's display
++       server (seats that cannot switch between display servers) */
++    gboolean lock_on_session_display;
++
++    /* Lock greeters that ended without unlocking, in a row, and when the
++       last of them started: after a few, new ones are started less often */
++    guint lock_restarts;
++    gint64 lock_greeter_started;
++
++    /* Pending start of a new lock greeter, and the session it locks */
++    guint relock_source;
++    Session *relock_session;
++
+     /* The display servers on this seat */
+     GList *display_servers;
+ 
+@@ -207,6 +220,96 @@
+     priv->share_display_server = share_display_server;
+ }
+ 
++void
++seat_set_lock_on_session_display (Seat *seat, gboolean lock_on_session_display)
++{
++    SeatPrivate *priv = seat_get_instance_private (seat);
++    g_return_if_fail (seat != NULL);
++    priv->lock_on_session_display = lock_on_session_display;
++}
++
++/* The user whose session a greeter locks while shown on that session's
++   display server, or NULL for any other greeter */
++#define LOCKED_USER_KEY "lightdm-locked-user"
++
++/* The session a lock greeter locks (a reference).  It is that session,
++   and not any session of the same user, whose end ends the lock: signing
++   in on the lock greeter runs short-lived sessions of the same user too. */
++#define LOCKED_SESSION_KEY "lightdm-locked-session"
++
++/* Set on a lock greeter once it has returned to the session it locked */
++#define LOCK_RETURNED_KEY "lightdm-lock-returned"
++
++static const gchar *
++get_locked_user (Session *session)
++{
++    return g_object_get_data (G_OBJECT (session), LOCKED_USER_KEY);
++}
++
++static gboolean lock_session_on_its_display (Seat *seat, Session *session);
++static void schedule_relock (Seat *seat, Session *locked);
++
++/* No new lock greeter is due any more (the session was unlocked, or ended) */
++static void
++cancel_relock (Seat *seat)
++{
++    SeatPrivate *priv = seat_get_instance_private (seat);
++
++    if (priv->relock_source)
++        g_source_remove (priv->relock_source);
++    priv->relock_source = 0;
++    g_clear_object (&priv->relock_session);
++}
++
++/* Whether `session' is still on the seat and running its command */
++static gboolean
++session_still_runs (Seat *seat, Session *session)
++{
++    SeatPrivate *priv = seat_get_instance_private (seat);
++
++    return session && g_list_find (priv->sessions, session) &&
++           !session_get_is_stopping (session) && session_get_is_run (session);
++}
++
++/* The running user session of `username' on `display_server', if any */
++static Session *
++find_running_session_on (Seat *seat, const gchar *username, DisplayServer *display_server)
++{
++    SeatPrivate *priv = seat_get_instance_private (seat);
++
++    for (GList *link = priv->sessions; link; link = link->next)
++    {
++        Session *session = link->data;
++
++        if (IS_GREETER_SESSION (session) || session_get_is_stopping (session) ||
++            !session_get_is_run (session) ||
++            session_get_display_server (session) != display_server)
++            continue;
++        if (!username || g_strcmp0 (session_get_username (session), username) == 0)
++            return session;
++    }
++
++    return NULL;
++}
++
++/* A running user session on any of the seat's display servers */
++static Session *
++find_running_user_session (Seat *seat)
++{
++    SeatPrivate *priv = seat_get_instance_private (seat);
++
++    for (GList *link = priv->sessions; link; link = link->next)
++    {
++        Session *session = link->data;
++
++        if (!IS_GREETER_SESSION (session) && !session_get_is_stopping (session) &&
++            session_get_is_run (session) && session_get_display_server (session))
++            return session;
++    }
++
++    return NULL;
++}
++
+ gboolean
+ seat_start (Seat *seat)
+ {
+@@ -634,6 +737,15 @@
+     if (session_start (session))
+         return;
+ 
++    if (IS_GREETER_SESSION (session) && get_locked_user (session))
++    {
++        /* The display server is the locked session's: it stays, and so does
++           the session, unlocked */
++        l_debug (seat, "Failed to start lock greeter");
++        session_stop (session);
++        return;
++    }
++
+     if (IS_GREETER_SESSION (session))
+     {
+         l_debug (seat, "Failed to start greeter");
+@@ -754,6 +866,39 @@
+     }
+ }
+ 
++/* Stop the lock greeters shown over `session' on `display_server';
++   whether there were any */
++static gboolean
++stop_lock_greeters_of (Seat *seat, Session *session, DisplayServer *display_server)
++{
++    SeatPrivate *priv = seat_get_instance_private (seat);
++    gboolean found = FALSE;
++
++    if (session == priv->relock_session)
++        cancel_relock (seat);
++
++    if (!display_server)
++        return FALSE;
++
++    GList *list = g_list_copy_deep (priv->sessions, (GCopyFunc) g_object_ref, NULL);
++    for (GList *link = list; link; link = link->next)
++    {
++        Session *s = link->data;
++
++        if (IS_GREETER_SESSION (s) &&
++            g_object_get_data (G_OBJECT (s), LOCKED_SESSION_KEY) == session &&
++            session_get_display_server (s) == display_server)
++        {
++            found = TRUE;
++            if (!session_get_is_stopping (s))
++                session_stop (s);
++        }
++    }
++    g_list_free_full (list, g_object_unref);
++
++    return found;
++}
++
+ static void
+ session_stopped_cb (Session *session, Seat *seat)
+ {
+@@ -811,6 +956,29 @@
+ 
+         g_object_unref (replacement_greeter);
+     }
++    /* A lock greeter that ended without returning to the session it was
++       shown over (it failed, or was killed): lock again with a new one.  The
++       session is never unlocked without its user signing in; greeters that
++       keep failing are only restarted less often. */
++    else if (IS_GREETER_SESSION (session) && get_locked_user (session) &&
++             !g_object_get_data (G_OBJECT (session), LOCK_RETURNED_KEY))
++    {
++        Session *locked = g_object_get_data (G_OBJECT (session), LOCKED_SESSION_KEY);
++        if (!session_still_runs (seat, locked))
++            locked = NULL;
++
++        /* Also when it ended before it was shown (it failed to start or
++           to sign its own user in): the lock asked for has not happened */
++        if (locked && (!priv->active_session || priv->active_session == locked))
++        {
++            if (g_get_monotonic_time () - priv->lock_greeter_started > 60 * G_USEC_PER_SEC)
++                priv->lock_restarts = 0;
++            priv->lock_restarts++;
++            l_debug (seat, "Lock greeter stopped, locking again");
++            if (priv->lock_restarts > 3 || !lock_session_on_its_display (seat, locked))
++                schedule_relock (seat, locked);
++        }
++    }
+     /* If this is the greeter session then re-use this display server */
+     else if (IS_GREETER_SESSION (session) &&
+         can_share_display_server (seat, display_server) &&
+@@ -820,8 +988,11 @@
+         {
+             Session *s = link->data;
+ 
+-            /* Skip this session and sessions on other display servers */
+-            if (s == session || session_get_display_server (s) != display_server || session_get_is_stopping (s))
++            /* Skip this session and sessions on other display servers, and
++               a session that already runs there (one a lock greeter returned
++               to) */
++            if (s == session || session_get_display_server (s) != display_server || session_get_is_stopping (s) ||
++                session_get_is_run (s))
+                 continue;
+ 
+             if (session_get_is_authenticated (s))
+@@ -846,6 +1017,13 @@
+         l_debug (seat, "Stopping; failed to start a greeter");
+         seat_stop (seat);
+     }
++    /* A locked session that ended: its lock greeter goes too.  With
++       nothing left on it the display server stops, and a new greeter starts
++       on a new one, as after signing out. */
++    else if (!IS_GREETER_SESSION (session) && stop_lock_greeters_of (seat, session, display_server))
++    {
++        l_debug (seat, "Locked session stopped, stopping its lock greeter");
++    }
+     /* If we were the active session, switch to a greeter */
+     else if (!IS_GREETER_SESSION (session) && session == seat_get_active_session (seat))
+     {
+@@ -1177,6 +1355,27 @@
+         session_set_argv (session, argv);
+     }
+ 
++    /* A lock greeter shown over a running session cannot start another
++       user's session: there is no second display server to start it on */
++    Session *lock_greeter = NULL;
++    for (GList *link = priv->sessions; link; link = link->next)
++    {
++        Session *s = link->data;
++        if (IS_GREETER_SESSION (s) && greeter_session_get_greeter (GREETER_SESSION (s)) == greeter)
++            lock_greeter = s;
++    }
++    if (lock_greeter && get_locked_user (lock_greeter) &&
++        (greeter_get_guest_authenticated (greeter) ||
++         g_strcmp0 (session_get_username (session), get_locked_user (lock_greeter)) != 0) &&
++        find_running_session_on (seat, NULL, session_get_display_server (lock_greeter)))
++    {
++        l_debug (seat, "Not starting a session for %s on the display of %s's locked session",
++                 session_get_username (session), get_locked_user (lock_greeter));
++        session_stop (session);
++        g_object_unref (session);
++        return FALSE;
++    }
++
+     /* Switch to this session when it is ready */
+     g_clear_object (&priv->session_to_activate);
+     priv->session_to_activate = session;
+@@ -1187,6 +1386,10 @@
+     if (existing_session && session != existing_session)
+     {
+         l_debug (seat, "Returning to existing user session %s", username);
++        if (lock_greeter && get_locked_user (lock_greeter))
++            g_object_set_data (G_OBJECT (lock_greeter), LOCK_RETURNED_KEY, GINT_TO_POINTER (TRUE));
++        cancel_relock (seat);
++        priv->lock_restarts = 0;
+         session_stop (session);
+         session_unlock (existing_session);
+         seat_set_active_session (seat, existing_session);
+@@ -1571,6 +1774,124 @@
+     return start_display_server (seat, display_server);
+ }
+ 
++/* Lock a running user session on a seat that cannot switch between
++   display servers: run a greeter on the session's own display server, over
++   the session, which keeps running.  The greeter returns to the session when
++   its user signs in again (see greeter_start_session_cb). */
++static gboolean
++lock_session_on_its_display (Seat *seat, Session *session)
++{
++    SeatPrivate *priv = seat_get_instance_private (seat);
++
++    DisplayServer *display_server = session_get_display_server (session);
++    if (!display_server || display_server_get_is_stopping (display_server) ||
++        session_get_is_stopping (session) || !session_get_is_run (session))
++        return FALSE;
++
++    /* One is already shown or starting */
++    GreeterSession *existing = find_greeter_session (seat);
++    if (existing && session_get_display_server (SESSION (existing)) == display_server)
++        return TRUE;
++
++    const gchar *username = session_get_username (session);
++    l_debug (seat, "Locking session of %s on its display server", username);
++
++    GreeterSession *greeter_session = create_greeter_session (seat);
++    if (!greeter_session)
++        return FALSE;
++    g_object_set_data_full (G_OBJECT (greeter_session), LOCKED_USER_KEY, g_strdup (username), g_free);
++    g_object_set_data_full (G_OBJECT (greeter_session), LOCKED_SESSION_KEY, g_object_ref (session), g_object_unref);
++
++    Greeter *greeter = greeter_session_get_greeter (greeter_session);
++    greeter_set_hint (greeter, "lock-screen", "true");
++    greeter_set_hint (greeter, "select-user", username);
++    session_set_env (SESSION (greeter_session), "LIGHTDM_GREETER_ON_SESSION_DISPLAY", "1");
++    session_set_display_server (SESSION (greeter_session), display_server);
++
++    g_clear_object (&priv->session_to_activate);
++    priv->session_to_activate = g_object_ref (SESSION (greeter_session));
++    priv->lock_greeter_started = g_get_monotonic_time ();
++
++    /* A greeter that cannot be started is stopped at once */
++    Session *started = g_object_ref (SESSION (greeter_session));
++    start_session (seat, started);
++    gboolean result = !session_get_is_stopping (started);
++    g_object_unref (started);
++
++    /* Stopped at once: the lock is still under way if stopping it started
++       another greeter, or arranged for one later */
++    if (!result)
++    {
++        GreeterSession *other = find_greeter_session (seat);
++        result = (other && session_get_display_server (SESSION (other)) == display_server) ||
++                 priv->relock_source != 0;
++    }
++
++    return result;
++}
++
++static gboolean
++relock_cb (gpointer data)
++{
++    Seat *seat = data;
++    SeatPrivate *priv = seat_get_instance_private (seat);
++
++    priv->relock_source = 0;
++    g_autoptr(Session) locked = g_steal_pointer (&priv->relock_session);
++    if (priv->stopping || find_greeter_session (seat))
++        return G_SOURCE_REMOVE;
++
++    /* Still the session that was locked, still running */
++    if (!session_still_runs (seat, locked))
++        return G_SOURCE_REMOVE;
++    if (!lock_session_on_its_display (seat, locked))
++        schedule_relock (seat, locked);
++
++    return G_SOURCE_REMOVE;
++}
++
++/* Lock greeters keep failing: try again later, longer the more failed */
++static void
++schedule_relock (Seat *seat, Session *locked)
++{
++    SeatPrivate *priv = seat_get_instance_private (seat);
++
++    if (priv->relock_source || priv->stopping)
++        return;
++    g_clear_object (&priv->relock_session);
++    priv->relock_session = g_object_ref (locked);
++
++    guint delay = priv->lock_restarts > 3 ? 5 * (priv->lock_restarts - 3) : 5;
++    if (delay > 60)
++        delay = 60;
++    l_warning (seat, "Lock greeter failed, starting another in %u s", delay);
++    priv->relock_source = g_timeout_add_seconds (delay, relock_cb, seat);
++}
++
++/* seat_lock() on such a seat: the session shown is the one to lock */
++static gboolean
++lock_on_session_display (Seat *seat, const gchar *username)
++{
++    SeatPrivate *priv = seat_get_instance_private (seat);
++
++    Session *session = priv->active_session;
++    /* None active: a lock greeter failed and another is due -- the running
++       session is still the one to lock */
++    if (!session)
++        session = find_running_user_session (seat);
++    if (!session || session_get_is_stopping (session))
++        return FALSE;
++
++    /* A greeter is shown: nothing more to hide */
++    if (IS_GREETER_SESSION (session))
++        return TRUE;
++
++    if (username && g_strcmp0 (username, session_get_username (session)) != 0)
++        return FALSE;
++
++    return lock_session_on_its_display (seat, session);
++}
++
+ gboolean
+ seat_lock (Seat *seat, const gchar *username)
+ {
+@@ -1578,6 +1899,9 @@
+ 
+     g_return_val_if_fail (seat != NULL, FALSE);
+ 
++    if (priv->lock_on_session_display && !seat_get_can_switch (seat))
++        return lock_on_session_display (seat, username);
++
+     if (!seat_get_can_switch (seat))
+         return FALSE;
+ 
+@@ -1905,6 +2229,9 @@
+     Seat *self = SEAT (object);
+     SeatPrivate *priv = seat_get_instance_private (SEAT (self));
+ 
++    if (priv->relock_source)
++        g_source_remove (priv->relock_source);
++    g_clear_object (&priv->relock_session);
+     g_free (priv->name);
+     g_hash_table_unref (priv->properties);
+     for (GList *link = priv->display_servers; link; link = link->next)
+--- a/src/seat-local.c
++++ b/src/seat-local.c
+@@ -34,6 +34,9 @@
+     /* Without VTs there is one display server on the seat at a time, so
+        no second session can be started beside the running one. */
+     seat_set_supports_multi_session (seat, vt_supported ());
++    /* ...and locking shows the greeter on the locked session's own display
++       server, over the session, instead of switching to a second one. */
++    seat_set_lock_on_session_display (seat, !vt_supported ());
+     seat_set_share_display_server (seat, seat_get_boolean_property (seat, "xserver-share"));
+     SEAT_CLASS (seat_local_parent_class)->setup (seat);
+ }
+--- a/src/session-child.c
++++ b/src/session-child.c
+@@ -710,6 +710,12 @@
+     uid_t uid = user_get_uid (user);
+     gid_t gid = user_get_gid (user);
+     const gchar *home_directory = user_get_home_directory (user);
++#ifdef __LIKEOS__
++    /* A greeter locking a session is shown on that session's display: the
++       session stays the console's login, so the greeter does not take the
++       console from it. */
++    gboolean console_login = pam_getenv (pam_handle, "LIGHTDM_GREETER_ON_SESSION_DISPLAY") == NULL;
++#endif
+     child_pid = fork ();
+     if (child_pid == 0)
+     {
+@@ -719,7 +725,7 @@
+ 
+ #ifdef __LIKEOS__
+         /* A session on the local display is the console's login */
+-        if (getuid () == 0 && xdisplay && !remote_host_name)
++        if (getuid () == 0 && xdisplay && !remote_host_name && console_login)
+             take_console (uid);
+ #endif
+ 

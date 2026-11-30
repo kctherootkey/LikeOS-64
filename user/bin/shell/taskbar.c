@@ -1755,6 +1755,7 @@ enum glyph {
 	GL_STAR,	/* the launcher's favourites */
 	GL_ACTIVITY,	/* a pulse: the system monitor */
 	GL_CONSOLE,	/* a text screen with a prompt: leave for the console */
+	GL_LOCK,	/* a padlock: lock the screen */
 };
 
 /* The network: a node at the top joined by a stem and a crossbar to two
@@ -2017,6 +2018,18 @@ static void glyph_draw(cairo_t *cr, enum glyph g, double x, double y,
 		cairo_line_to(cr, 4.5, 10.5);
 		cairo_move_to(cr, 8.25, 10.5);
 		cairo_line_to(cr, 11.5, 10.5);
+		cairo_stroke(cr);
+		break;
+	case GL_LOCK:
+		/* A padlock: the shackle, an arch, over a rounded body with
+		 * the keyhole in it. */
+		cairo_move_to(cr, 4.75, 7.25);
+		cairo_line_to(cr, 4.75, 5.25);
+		cairo_arc(cr, 8, 5.25, 3.25, M_PI, 2 * M_PI);
+		cairo_line_to(cr, 11.25, 7.25);
+		panel_round_rect(cr, 2.75, 7.25, 10.5, 7, 1.5);
+		cairo_move_to(cr, 8, 9.75);
+		cairo_line_to(cr, 8, 11.75);
 		cairo_stroke(cr);
 		break;
 	}
@@ -2938,6 +2951,71 @@ static void on_console_exit(GPid pid, gint status, gpointer data)
 	 * shortly.  A refusal comes back as an exit status. */
 	if (!g_spawn_check_wait_status(status, NULL))
 		console_failed();
+}
+
+/* "Lock screen": the graphical login's lock screen over this session, which
+ * keeps running underneath until its user signs in again.  In a desktop the
+ * graphical login started, LightDM locks it (dm-tool asks it over the
+ * system bus, for the seat XDG_SEAT_PATH names); in one started with startx
+ * -- from a console login, or after "Switch to console" -- likeos-lock
+ * does, with the same lock screen, and runs until the screen is unlocked. */
+#define DM_TOOL "/usr/bin/dm-tool"
+#define LOCK_CMD "/usr/libexec/likeos-lock"
+
+static gboolean lock_by_lightdm(void)
+{
+	return session_is_lightdm() && g_getenv("XDG_SEAT_PATH") &&
+	       g_file_test(DM_TOOL, G_FILE_TEST_IS_EXECUTABLE);
+}
+
+static gboolean lock_offered(void)
+{
+	return lock_by_lightdm() ||
+	       g_file_test(LOCK_CMD, G_FILE_TEST_IS_EXECUTABLE);
+}
+
+static void lock_failed(void)
+{
+	GtkWidget *d = gtk_message_dialog_new(
+		NULL, GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
+		"The screen could not be locked.");
+
+	gtk_message_dialog_format_secondary_text(
+		GTK_MESSAGE_DIALOG(d),
+		lock_by_lightdm() ?
+			"The display manager (LightDM) did not lock this session." :
+			"The lock screen could not be started.");
+	gtk_dialog_run(GTK_DIALOG(d));
+	gtk_widget_destroy(d);
+}
+
+static void on_lock_exit(GPid pid, gint status, gpointer data)
+{
+	(void)data;
+	g_spawn_close_pid(pid);
+	/* dm-tool returns once LightDM has the request; likeos-lock once the
+	 * screen is unlocked again.  Either way a failure is an exit status. */
+	if (!g_spawn_check_wait_status(status, NULL))
+		lock_failed();
+}
+
+static void screen_lock(void)
+{
+	char *by_lightdm[] = { (char *)DM_TOOL, (char *)"lock", NULL };
+	char *by_helper[] = { (char *)LOCK_CMD, NULL };
+	char **argv = lock_by_lightdm() ? by_lightdm : by_helper;
+	GError *err = NULL;
+	GPid pid;
+
+	if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_DO_NOT_REAP_CHILD, NULL,
+			   NULL, &pid, &err)) {
+		g_warning("cannot start %s: %s", argv[0],
+			  err ? err->message : "?");
+		g_clear_error(&err);
+		lock_failed();
+		return;
+	}
+	g_child_watch_add(pid, on_lock_exit, NULL);
 }
 
 static void console_switch(void)
@@ -6666,6 +6744,15 @@ static void act_console(const char *arg)
 	confirm_open(CONFIRM_CONSOLE);
 }
 
+/* No confirmation: locking closes nothing, and signing in again returns to
+ * everything as it was. */
+static void act_lock(const char *arg)
+{
+	(void)arg;
+	launcher_close();
+	screen_lock();
+}
+
 static void act_restart_desktop(const char *arg)
 {
 	(void)arg;
@@ -7687,24 +7774,37 @@ static void on_user_clicked(GtkButton *b, gpointer d)
 	card_show(card, x, y + 4, FALSE, FALSE);
 }
 
-/* A square button with a glyph and a tooltip that calls `fn'. */
-static GtkWidget *icon_button(enum glyph g, const char *tip, card_fn fn,
-			      const char *arg)
+/* The power button's menu, under the button and aligned to its right edge:
+ * everything that ends or leaves the session, one click away and in one
+ * place -- the console, signing out, locking, restarting and shutting down.
+ * Each item that closes programs asks first (confirm_open()). */
+static void on_power_clicked(GtkButton *b, gpointer d)
 {
-	GtkWidget *b = gtk_button_new();
+	GtkWidget *card = card_new();
+	GtkAllocation a;
+	int x = 0, y = 0;
 
-	gtk_container_add(GTK_CONTAINER(b), glyph_image(g, 16, PANEL_TEXT));
-	gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
-	add_class(b, "launcher-icon-button");
-	gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
-	gtk_widget_set_tooltip_text(b, tip);
-	g_object_set_data_full(G_OBJECT(b), "arg", g_strdup(arg), g_free);
-	g_signal_connect(b, "clicked", G_CALLBACK(on_card_item), (gpointer)fn);
-	return b;
+	(void)d;
+	if (console_offered())
+		card_add(card, glyph_image(GL_CONSOLE, 16, PANEL_TEXT),
+			 "Switch to console", act_console, NULL);
+	card_add(card, glyph_image(GL_SIGNOUT, 16, PANEL_TEXT), "Sign out",
+		 act_sign_out, NULL);
+	if (lock_offered())
+		card_add(card, glyph_image(GL_LOCK, 16, PANEL_TEXT),
+			 "Lock screen", act_lock, NULL);
+	card_add(card, glyph_image(GL_RESTART, 16, PANEL_TEXT), "Restart",
+		 act_restart, NULL);
+	card_add(card, glyph_image(GL_POWER, 16, PANEL_TEXT), "Shut down",
+		 act_power_off, NULL);
+	gtk_widget_get_allocation(GTK_WIDGET(b), &a);
+	gtk_widget_translate_coordinates(GTK_WIDGET(b), S.overlay, a.width,
+					 a.height, &x, &y);
+	card_show(card, x, y + 4, FALSE, TRUE);
 }
 
 /* The header: the user at the left -- picture, name, and the machine under
- * it -- and the session's buttons at the right. */
+ * it -- and the power button at the right, whose menu holds the rest. */
 static GtkWidget *header(void)
 {
 	GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -7712,6 +7812,7 @@ static GtkWidget *header(void)
 	GtkWidget *ubox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
 	GtkWidget *text = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
 	GtkWidget *avatar = gtk_drawing_area_new();
+	GtkWidget *power;
 	char *name = user_display_name();
 	const char *host = g_get_host_name();
 
@@ -7739,22 +7840,15 @@ static GtkWidget *header(void)
 	g_signal_connect(user, "clicked", G_CALLBACK(on_user_clicked), NULL);
 	gtk_box_pack_start(GTK_BOX(bar), user, FALSE, FALSE, 0);
 
-	/* Packed from the right: shut down at the very end. */
-	gtk_box_pack_end(GTK_BOX(bar),
-			 icon_button(GL_POWER, "Shut down", act_power_off, NULL),
-			 FALSE, FALSE, 0);
-	gtk_box_pack_end(GTK_BOX(bar),
-			 icon_button(GL_RESTART, "Restart", act_restart, NULL),
-			 FALSE, FALSE, 0);
-	gtk_box_pack_end(GTK_BOX(bar),
-			 icon_button(GL_SIGNOUT, "Sign out", act_sign_out, NULL),
-			 FALSE, FALSE, 0);
-	/* Beside Sign out. */
-	if (console_offered())
-		gtk_box_pack_end(GTK_BOX(bar),
-				 icon_button(GL_CONSOLE, "Console", act_console,
-					     NULL),
-				 FALSE, FALSE, 0);
+	power = gtk_button_new();
+	gtk_container_add(GTK_CONTAINER(power),
+			  glyph_image(GL_POWER, 16, PANEL_TEXT));
+	gtk_button_set_relief(GTK_BUTTON(power), GTK_RELIEF_NONE);
+	add_class(power, "launcher-icon-button");
+	gtk_widget_set_valign(power, GTK_ALIGN_CENTER);
+	gtk_widget_set_tooltip_text(power, "Power");
+	g_signal_connect(power, "clicked", G_CALLBACK(on_power_clicked), NULL);
+	gtk_box_pack_end(GTK_BOX(bar), power, FALSE, FALSE, 0);
 	return bar;
 }
 

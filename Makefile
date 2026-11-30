@@ -932,7 +932,8 @@ USR_BIN_DEVICE_PROGS = devctl
 USR_SBIN_PROGS = audiod devd smartctl smartd partx addpart delpart resizepart nvme \
 	likeos-input-devices likeos-dm
 # Helpers -> /usr/libexec/<name>
-USR_LIBEXEC_PROGS = likeos-display-save likeos-keyboard-save likeos-session-switch
+USR_LIBEXEC_PROGS = likeos-display-save likeos-keyboard-save likeos-session-switch \
+	likeos-lock
 ROOT_USRLOCAL_BINS = user_test.elf test_libc hello progerr testmem memstat teststress \
 	netstress openssltest usbtest ext4test permbench fbtest pmap ttydump \
 	cxxprobe forkstress oncetest shmtest dirtest tlstest souptest snifftest \
@@ -1954,6 +1955,13 @@ $(BUILD_DIR)/likeos-dm: userland-libc userland-rtld | $(BUILD_DIR)
 $(BUILD_DIR)/likeos-session-switch: userland-libc userland-rtld | $(BUILD_DIR)
 	$(MAKE) -C user/sbin/likeos-dm likeos-session-switch
 	cp user/sbin/likeos-dm/likeos-session-switch $@
+	$(USER_STRIP) --strip-unneeded $@
+
+# The lock for desktops started with startx (the taskbar's Lock screen there):
+# setuid root to check the password, the greeter runs as the user.
+$(BUILD_DIR)/likeos-lock: userland-libc userland-rtld userland-libpam | $(BUILD_DIR)
+	$(MAKE) -C user/sbin/likeos-dm likeos-lock
+	cp user/sbin/likeos-dm/likeos-lock $@
 	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/libpam.so: userland-libpam | $(BUILD_DIR)
@@ -3473,6 +3481,10 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# /usr/sbin) to switch the console between the graphical login and a
 	# console login, for the user logged in at the console only.
 	chmod 4755 $(EXT4_STAGING)/usr/libexec/likeos-session-switch
+	# likeos-lock: setuid root, locks a desktop started with startx with
+	# the login screen's greeter and checks the password of the user who
+	# runs it (only that user's).
+	chmod 4755 $(EXT4_STAGING)/usr/libexec/likeos-lock
 	mkdir -p $(EXT4_STAGING)/etc/likeos
 	# Keyboard: the setting (/etc/likeos/keyboard.conf, US until Settings
 	# or loadkeys changes it), its setuid-root helper, the layout

@@ -18,27 +18,33 @@ through the cmake option, which is a global compile definition: the
 string is used in that file alone, and the option would recompile the
 whole tree for it.
 
+The system's own name follows the brand as one more token, ahead of the
+kernel name: servers still find the brand and the kernel name they look
+for, and the system is named as well.
+
 --- a/Source/WebCore/platform/glib/UserAgentGLib.cpp
 +++ b/Source/WebCore/platform/glib/UserAgentGLib.cpp
-@@ -39,6 +39,17 @@
+@@ -39,6 +39,19 @@
  #include <sys/utsname.h>
  #endif
  
 +#if OS(LIKEOS) && !defined(USER_AGENT_BRANDING)
 +// This port presents itself as Ubuntu's build of this engine: that string
 +// is on every server's list, and this system's own name is on none, which
-+// reads as an unknown browser.  The brand goes in the slot the build
++// reads as an unknown browser.  "LikeOS" follows the brand as a further
++// token, ahead of the kernel name, so servers still find the brand and
++// the kernel name they look for.  The brand goes in the slot the build
 +// system's USER_AGENT_BRANDING option fills; it is defined here rather than
 +// through that option because the option is a global compile definition
 +// that every object in the tree would be rebuilt for, and the string is
 +// used in this file alone.  The kernel name is substituted below.
-+#define USER_AGENT_BRANDING "Ubuntu"
++#define USER_AGENT_BRANDING "Ubuntu; LikeOS"
 +#endif
 +
  // WARNING! WARNING! WARNING!
  //
  // The user agent is ludicrously fragile. The most innocent change can
-@@ -66,7 +77,14 @@
+@@ -66,7 +79,14 @@
  
      struct utsname name;
      uname(&name);

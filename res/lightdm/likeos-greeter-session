@@ -3,6 +3,8 @@
 # likeos-greeter-session - starts the login screen (greeter-wrapper in
 # /etc/lightdm/lightdm.conf): runs the greeter ("$@") as the `lightdm'
 # account, with the environment a desktop session gives its programs.
+# likeos-lock runs it too, as the session's user, to lock a desktop started
+# with startx.
 #
 # The greeter is a WebKit page, and WebKit renders the way the desktop's
 # browser does, so it has to be told the same things xinitrc tells a
@@ -52,7 +54,12 @@ XCURSOR_THEME=LikeOS
 XCURSOR_SIZE=32
 export XCURSOR_THEME XCURSOR_SIZE
 
-# The root window's default pattern and pointer until the page is drawn.
-xsetroot -solid "#000000" -cursor_name left_ptr 2>/dev/null
+# The root window's default pattern and pointer until the page is drawn --
+# not when the greeter locks a session and is shown over it, on that
+# session's display server (LightDM says so in the environment): the root
+# window is the session's then, and stays as the session left it.
+if [ -z "$LIGHTDM_GREETER_ON_SESSION_DISPLAY" ]; then
+	xsetroot -solid "#000000" -cursor_name left_ptr 2>/dev/null
+fi
 
 exec "$@"

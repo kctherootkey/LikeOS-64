@@ -5,7 +5,7 @@
  *   authenticate(user), respond(text), cancel_authentication(),
  *   start_session(key), shutdown(), restart(), and the properties users,
  *   select_user_hint, default_session, sessions, can_shutdown, can_restart,
- *   in_authentication, is_authenticated, hostname, layout.
+ *   in_authentication, is_authenticated, hostname, layout, lock_hint.
  * The greeter calls back window.show_prompt(text, type), window.show_message
  * (2.2.5 delivers messages through show_prompt with type "error"/"info"),
  * window.authentication_complete() and window.autologin_timer_expired().
@@ -79,6 +79,13 @@
 	 * the greeter's web extension puts on the page and which offers the
 	 * same calls -- so the page works from either. */
 	function ld() { return window.lightdm || window.__LightDMGreeter || null; }
+
+	/* Locking a running session (LightDM's lock-screen hint): only that
+	 * session's user can sign in -- the session is waiting under the
+	 * screen -- and the machine is not powered off from here. */
+	function locked() {
+		try { return !!(ld() && ld().lock_hint); } catch (e) { return false; }
+	}
 
 	function safe(fn) {
 		return function () {
@@ -164,6 +171,9 @@
 		try { hint = l && l.select_user_hint; } catch (e) { hint = null; }
 		var u = findUser(hint);
 		if (u) return u;
+		/* A locked session's user who is not in the list (system accounts
+		 * such as root are left out of it): that user still, by name. */
+		if (hint && locked()) return { username: String(hint), display_name: String(hint) };
 		try { u = findUser(window.localStorage.getItem(LAST_USER_KEY)); } catch (e) { u = null; }
 		if (u) return u;
 		var list = users();
@@ -188,7 +198,7 @@
 		el.subtitle.textContent = displayName(u) === u.username ? '' : u.username;
 		el.username.hidden = true;
 		el.username.value = u.username;
-		el.sw.hidden = false;
+		el.sw.hidden = locked();
 		el.swLabel.textContent = T.otherUser;
 		el.swGlyph.firstElementChild.setAttribute('href', '#g-swap');
 	}
@@ -437,8 +447,8 @@
 	}
 
 	function setupPower() {
-		el.restart.hidden = !can('can_restart');
-		el.shutdown.hidden = !can('can_shutdown');
+		el.restart.hidden = locked() || !can('can_restart');
+		el.shutdown.hidden = locked() || !can('can_shutdown');
 		el.power.hidden = el.restart.hidden && el.shutdown.hidden;
 	}
 
@@ -571,7 +581,7 @@
 	}));
 
 	el.sw.addEventListener('click', safe(function () {
-		if (S.busy) return;
+		if (S.busy || locked()) return;
 		cancelAuth();
 		setStatus('');
 		el.password.value = '';

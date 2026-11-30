@@ -1,0 +1,96 @@
+The lock screen gets the keyboard and the pointer, whoever holds them.
+
+A screen locker has to hold the keyboard and the pointer: until its user
+signs in again it is the only thing that may see them.  The grab rules hand
+them to whichever client grabbed them first, so a locker that starts while
+another client holds a grab -- a virtual machine's window that has captured
+the keyboard and the pointer, an open menu, a drag -- does not get them,
+and the keys typed at the lock screen would go to that client instead.
+
+So the lock screen comes first.  A grab requested on a top-level,
+override-redirect window carrying the _LIKEOS_LOCK_SCREEN property (the
+login screen's greeter sets it when it locks a session: web-greeter patch
+0007) first ends the grabs other clients hold, on every device, and is then
+granted like any other.  Those clients get the usual notice that their grab
+ended (focus and crossing events with mode NotifyUngrab); a virtual
+machine's window simply no longer has the input captured when the session
+is unlocked.
+
+This gives no client anything it could not do already: any client of the
+display can end another one (KillClient), which ends its grabs too.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/dix/events.c
++++ b/dix/events.c
+@@ -5225,6 +5225,59 @@
+  *
+  * @returns Success or BadValue or BadAlloc.
+  */
++/*
++ * The lock screen.
++ *
++ * A screen locker has to hold the keyboard and the pointer: it is the only
++ * thing that may see them until its user signs in again.  The core grab
++ * rules hand them to whichever client grabbed them first, so a locker that
++ * starts while another client holds a grab -- a virtual machine's window
++ * that has captured the keyboard and the pointer, an open menu, a drag --
++ * would not get them, and the keys typed at the lock screen would go to
++ * that client instead.
++ *
++ * So the lock screen comes first: a grab requested on a top-level,
++ * override-redirect window that carries the _LIKEOS_LOCK_SCREEN property
++ * (the login screen's greeter sets it when it locks a session) first ends
++ * the grabs other clients hold, on every device, and is then granted like
++ * any other.  Those clients get the usual notice that their grab ended
++ * (focus and crossing events with mode NotifyUngrab), as when it ends any
++ * other way; a virtual machine's window simply no longer has the input
++ * captured when the session is unlocked.
++ *
++ * This gives no client anything it could not do already: any client of
++ * the display can end another one (KillClient), which ends its grabs too.
++ */
++#define LOCK_SCREEN_PROPERTY "_LIKEOS_LOCK_SCREEN"
++
++static Bool
++IsLockScreenWindow(WindowPtr pWin)
++{
++    PropertyPtr prop;
++    Atom name;
++
++    if (!pWin->overrideRedirect || !pWin->parent || pWin->parent->parent)
++        return FALSE;
++    name = MakeAtom(LOCK_SCREEN_PROPERTY, strlen(LOCK_SCREEN_PROPERTY), FALSE);
++    if (name == None)
++        return FALSE;
++    return dixLookupProperty(&prop, pWin, name, serverClient,
++                             DixReadAccess) == Success;
++}
++
++static void
++EndOtherClientsGrabs(ClientPtr client)
++{
++    DeviceIntPtr dev;
++
++    for (dev = inputInfo.devices; dev; dev = dev->next) {
++        GrabPtr grab = dev->deviceGrab.grab;
++
++        if (grab && !SameClient(grab, client))
++            (*dev->deviceGrab.DeactivateGrab) (dev);
++    }
++}
++
+ int
+ GrabDevice(ClientPtr client, DeviceIntPtr dev,
+            unsigned pointer_mode, unsigned keyboard_mode, Window grabWindow,
+@@ -5284,6 +5337,10 @@
+     if (rc != Success)
+         return rc;
+ 
++    /* The lock screen gets the devices, whoever holds them (see above) */
++    if (pWin->realized && IsLockScreenWindow(pWin))
++        EndOtherClientsGrabs(client);
++
+     time = ClientTimeToServerTime(ctime);
+     grab = grabInfo->grab;
+     if (grab && grab->grabtype != grabtype)
