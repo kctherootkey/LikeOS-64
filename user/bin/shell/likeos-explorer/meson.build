@@ -85,6 +85,7 @@ backend = static_library('explorer-backend',
     'src/backend/ex-monitor.c',
     'src/backend/ex-recent.c',
     'src/backend/ex-search.c',
+    'src/backend/ex-subfolders.c',
     'src/backend/ex-thumbs.c',
     'src/backend/ex-trash.c',
     'src/backend/ex-util.c',
@@ -112,7 +113,6 @@ services_dep = declare_dependency(link_with : services,
   dependencies : [backend_dep, gtk_dep])
 
 ui_sources = files(
-  'src/main.c',
   'src/ui/ex-actions.c',
   'src/ui/ex-commandbar.c',
   'src/ui/ex-conflict-dialog.c',
@@ -141,7 +141,7 @@ ui_sources = files(
   'src/ui/widgets/lx-split-button.c',
 )
 
-executable('likeos-explorer', ui_sources,
+executable('likeos-explorer', [files('src/main.c'), ui_sources],
   dependencies : [services_dep],
   install : true)
 
@@ -159,4 +159,10 @@ if get_option('tests')
     dependencies : [backend_dep],
     install : true)
   test('devd-protocol', devd_test)
+  # The navigation pane's folder tree; needs a display, so it is run by
+  # hand (DISPLAY set), not by `meson test'.
+  executable('explorer-sidebar-test',
+    [files('tests/test-sidebar.c'), ui_sources],
+    dependencies : [services_dep],
+    install : false)
 endif

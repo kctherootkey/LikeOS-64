@@ -2,9 +2,15 @@
 //
 // Three groups under small headings: Favorites -- Home, Gallery, the
 // personal folders and the folders pinned (the shared GTK bookmarks), each
-// with its pin, and the Trash, full or empty; Devices -- Computer and its
-// drives; Network, only when some backend provides network places.  Each
-// row is a location id, not a path, so a row follows its place.
+// with its pin, and the Trash, full or empty; Devices -- Computer, open at
+// the start, with its drives below it; Network, only when some backend
+// provides network places.  Each row is a location id, not a path, so a row
+// follows its place.
+//
+// A drive (and a network place) is a tree: its expander opens the folders
+// inside it, and theirs the folders inside them -- folders only, read when
+// opened and kept up to date while open.  Clicking a folder shows it, as
+// any row does; a double click or Right / Left open and close it.
 //
 // Signals:
 //   "open"   (ExLocation *loc, gboolean new_tab)

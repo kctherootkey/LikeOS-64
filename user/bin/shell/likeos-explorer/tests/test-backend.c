@@ -22,6 +22,7 @@
 #include "backend/ex-location.h"
 #include "backend/ex-monitor.h"
 #include "backend/ex-search.h"
+#include "backend/ex-subfolders.h"
 #include "backend/ex-thumbs.h"
 #include "backend/ex-trash.h"
 #include "backend/ex-util.h"
@@ -424,6 +425,221 @@ static void test_monitor(void)
 	g_object_unref(m);
 	g_object_unref(d);
 	g_free(dir);
+}
+
+typedef struct {
+	gboolean done;
+	GPtrArray *res;
+	GError *err;
+} SubWait;
+
+static void sub_done(GObject *src, GAsyncResult *r, gpointer data)
+{
+	SubWait *w = data;
+
+	w->res = ex_subfolders_finish(r, &w->err);
+	w->done = TRUE;
+}
+
+static GPtrArray *sub_wait(GFile *d, gboolean hidden, GCancellable *c,
+			   GError **err)
+{
+	SubWait w = { 0 };
+
+	ex_subfolders_async(d, hidden, c, sub_done, &w);
+	while (!w.done)
+		g_main_context_iteration(NULL, TRUE);
+	if (err)
+		*err = w.err;
+	else
+		g_clear_error(&w.err);
+	return w.res;
+}
+
+static const ExSubfolder *sub_named(GPtrArray *a, const char *name)
+{
+	for (guint i = 0; a && i < a->len; i++) {
+		ExSubfolder *f = g_ptr_array_index(a, i);
+
+		if (!strcmp(f->name, name))
+			return f;
+	}
+	return NULL;
+}
+
+/* In the order the file view sorts names (the locale's, numbers by value),
+ * and exactly the names in `want' (comma-separated, any order). */
+static gboolean sub_sorted_as(GPtrArray *a, const char *want)
+{
+	char **w = g_strsplit(want, ",", -1);
+	gboolean ok = a && a->len == g_strv_length(w);
+
+	for (guint i = 0; ok && w[i]; i++)
+		ok = sub_named(a, w[i]) != NULL;
+	for (guint i = 1; ok && i < a->len; i++) {
+		char *k0 = ex_collate_key(((ExSubfolder *)g_ptr_array_index(a, i - 1))->name);
+		char *k1 = ex_collate_key(((ExSubfolder *)g_ptr_array_index(a, i))->name);
+
+		ok = strcmp(k0, k1) <= 0;
+		g_free(k0);
+		g_free(k1);
+	}
+	g_strfreev(w);
+	return ok;
+}
+
+static guint sub_index(GPtrArray *a, const char *name)
+{
+	for (guint i = 0; a && i < a->len; i++)
+		if (!strcmp(((ExSubfolder *)g_ptr_array_index(a, i))->name, name))
+			return i;
+	return G_MAXUINT;
+}
+
+static char *sub_names(GPtrArray *a)
+{
+	GString *s = g_string_new(NULL);
+
+	for (guint i = 0; a && i < a->len; i++)
+		g_string_append_printf(s, "%s%s", i ? "," : "",
+				       ((ExSubfolder *)g_ptr_array_index(a, i))->name);
+	return g_string_free(s, FALSE);
+}
+
+static void test_subfolders(void)
+{
+	printf("\n[folders of a folder (the navigation tree)]\n");
+	const char *dirs[] = { "tree/alpha/inner", "tree/Beta", "tree/Gamma9",
+			       "tree/Gamma10/x", "tree/.hid/y", "tree/backup~",
+			       "tree/onlyhidden/.x", "tree/locked/z", NULL };
+	for (int i = 0; dirs[i]; i++) {
+		char *p = P(dirs[i]);
+		g_mkdir_with_parents(p, 0755);
+		g_free(p);
+	}
+	write_file("tree/file.txt", "x");
+	write_file("tree/Beta/only-a-file.txt", "x");
+	char *t = P("tree"), *la = P("tree/link-to-alpha"),
+	     *ld = P("tree/dangling"), *lf = P("tree/link-to-file"),
+	     *lk = P("tree/locked");
+	CHECK("link to a folder made", symlink("alpha", la) == 0);
+	CHECK("dangling link made", symlink("nowhere", ld) == 0);
+	CHECK("link to a file made", symlink("file.txt", lf) == 0);
+	GFile *d = g_file_new_for_path(t);
+	GError *err = NULL;
+
+	GPtrArray *a = ex_subfolders_read(d, FALSE, NULL, &err);
+	char *names = sub_names(a);
+	printf("      %s\n", names);
+	CHECK("folders only, hidden ones left out, sorted by name as the view sorts",
+	      sub_sorted_as(a, "alpha,Beta,Gamma9,Gamma10,link-to-alpha,locked,"
+			       "onlyhidden"));
+	CHECK("numbers in names sort by value (Gamma9 before Gamma10)",
+	      sub_index(a, "Gamma9") < sub_index(a, "Gamma10"));
+	g_free(names);
+	CHECK("a folder holding a folder has an expander",
+	      sub_named(a, "alpha") && sub_named(a, "alpha")->has_subfolders);
+	CHECK("a folder holding only files has none",
+	      sub_named(a, "Beta") && !sub_named(a, "Beta")->has_subfolders);
+	CHECK("an empty folder has none",
+	      sub_named(a, "Gamma9") && !sub_named(a, "Gamma9")->has_subfolders);
+	CHECK("a link to a folder is a folder, opening onto it",
+	      sub_named(a, "link-to-alpha") &&
+		      sub_named(a, "link-to-alpha")->has_subfolders);
+	CHECK("a folder holding only hidden folders has none while they are hidden",
+	      sub_named(a, "onlyhidden") &&
+		      !sub_named(a, "onlyhidden")->has_subfolders);
+	{
+		const ExSubfolder *al = sub_named(a, "alpha");
+		char *path = al ? g_file_get_path(al->file) : NULL;
+		char *want = P("tree/alpha");
+
+		CHECK("each folder's file is its own", path && !strcmp(path, want));
+		g_free(path);
+		g_free(want);
+	}
+	if (a)
+		g_ptr_array_unref(a);
+
+	a = ex_subfolders_read(d, TRUE, NULL, NULL);
+	names = sub_names(a);
+	CHECK("with hidden items shown, the hidden folders are listed too",
+	      sub_sorted_as(a, ".hid,alpha,backup~,Beta,Gamma9,Gamma10,"
+			       "link-to-alpha,locked,onlyhidden"));
+	printf("      %s\n", names);
+	g_free(names);
+	CHECK("... and a folder holding a hidden folder then has an expander",
+	      sub_named(a, "onlyhidden") &&
+		      sub_named(a, "onlyhidden")->has_subfolders);
+	if (a)
+		g_ptr_array_unref(a);
+
+	/* A folder that cannot be read has nothing to open below it. */
+	if (geteuid() != 0) {
+		chmod(lk, 0);
+		a = ex_subfolders_read(d, FALSE, NULL, NULL);
+		CHECK("a folder that cannot be read has no expander",
+		      sub_named(a, "locked") &&
+			      !sub_named(a, "locked")->has_subfolders);
+		if (a)
+			g_ptr_array_unref(a);
+		GFile *lkf = g_file_new_for_path(lk);
+		err = NULL;
+		a = ex_subfolders_read(lkf, FALSE, NULL, &err);
+		CHECK("reading it fails with an error", !a && err);
+		g_clear_error(&err);
+		g_object_unref(lkf);
+		chmod(lk, 0755);
+	}
+
+	/* In the background, as the pane reads. */
+	a = sub_wait(d, FALSE, NULL, &err);
+	CHECK("read in the background: the same folders", a && a->len == 7 && !err);
+	if (a)
+		g_ptr_array_unref(a);
+	g_clear_error(&err);
+
+	GCancellable *c = g_cancellable_new();
+	g_cancellable_cancel(c);
+	a = sub_wait(d, FALSE, c, &err);
+	CHECK("a cancelled reading ends with no list and the cancel",
+	      !a && g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED));
+	g_clear_error(&err);
+	g_object_unref(c);
+
+	char *gone = P("tree/not-there");
+	GFile *gf = g_file_new_for_path(gone);
+	a = sub_wait(gf, FALSE, NULL, &err);
+	CHECK("a folder that is not there: no list, an error", !a && err);
+	g_clear_error(&err);
+	g_object_unref(gf);
+	g_free(gone);
+
+	/* More names than are looked at: taken to hold folders. */
+	char *big = P("tree/Beta/many");
+	g_mkdir_with_parents(big, 0755);
+	for (int i = 0; i < EX_SUBFOLDERS_PEEK_LIMIT + 10; i++) {
+		char *f = g_strdup_printf("%s/f%05d", big, i);
+		g_file_set_contents(f, "", 0, NULL);
+		g_free(f);
+	}
+	char *bp = P("tree/Beta");
+	GFile *bf = g_file_new_for_path(bp);
+	g_free(bp);
+	a = ex_subfolders_read(bf, FALSE, NULL, NULL);
+	CHECK("a folder too large to look through is offered an expander",
+	      sub_named(a, "many") && sub_named(a, "many")->has_subfolders);
+	if (a)
+		g_ptr_array_unref(a);
+	g_object_unref(bf);
+	g_free(big);
+
+	g_object_unref(d);
+	g_free(t);
+	g_free(la);
+	g_free(ld);
+	g_free(lf);
+	g_free(lk);
 }
 
 static void test_copy_move(void)
@@ -1451,6 +1667,7 @@ int main(int argc, char **argv)
 	test_locations();
 	test_loader(big);
 	test_monitor();
+	test_subfolders();
 	test_copy_move();
 	test_pause();
 	test_create_rename_delete();

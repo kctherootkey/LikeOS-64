@@ -494,11 +494,30 @@ static void show_message(ExTab *t, const char *text)
 	show_note(t, "dialog-warning", text, NULL, FALSE);
 }
 
+/* The widget of the navigation pane that has the keyboard, or NULL. */
+static GtkWidget *sidebar_focus(ExTab *t)
+{
+	GtkWidget *top = gtk_widget_get_toplevel(t->root);
+	GtkWidget *f = GTK_IS_WINDOW(top) ? gtk_window_get_focus(GTK_WINDOW(top)) :
+					    NULL;
+
+	if (f && gtk_widget_get_visible(t->sidebar) &&
+	    (f == t->sidebar || gtk_widget_is_ancestor(f, t->sidebar)))
+		return f;
+	return NULL;
+}
+
 static void reselect(ExTab *t)
 {
 	if (t->reselect) {
+		/* Reached from the navigation pane: the keyboard stays
+		 * there (see load_location). */
+		GtkWidget *keep = sidebar_focus(t);
+
 		ex_file_view_select_files(EX_FILE_VIEW(t->view), t->reselect);
 		g_clear_pointer(&t->reselect, g_ptr_array_unref);
+		if (keep)
+			gtk_widget_grab_focus(keep);
 	}
 }
 
@@ -1277,9 +1296,11 @@ static void load_location(ExTab *t)
 	if (k != EX_LOC_GALLERY)
 		ex_gallery_page_clear(EX_GALLERY_PAGE(t->gallery));
 	actions_changed(t);
+	/* Opened from the navigation pane, the keyboard stays there: the
+	 * arrows walk on through its tree. */
 	if (k != EX_LOC_HOME && k != EX_LOC_COMPUTER && is_current(t) &&
 	    !lx_breadcrumb_is_editing(LX_BREADCRUMB(t->crumb)) &&
-	    !gtk_widget_has_focus(t->search_entry))
+	    !gtk_widget_has_focus(t->search_entry) && !sidebar_focus(t))
 		ex_tab_focus_view(t);
 }
 
