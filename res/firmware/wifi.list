@@ -1,0 +1,351 @@
+# Firmware the wireless drivers ask for, one file per line, as paths under
+# /lib/firmware.  The image build copies each one from WIFI_FIRMWARE_SRC
+# (the build host's firmware package, plain or zstd-compressed; default
+# /lib/firmware), or from res/firmware/<path> when the tree bundles it;
+# a file that is in neither place is reported, never an error.
+# Licences: res/firmware/LICENCE.* -> /usr/share/doc/firmware.
+#
+# Intel wireless (iwlwifi, licence LICENCE.iwlwifi_firmware): for every
+# firmware name the driver can build (fixed per device up to the 22000
+# series, <mac>-<step>-<rf>-<step> from 9000 on), the newest version in
+# the driver's API range (iwl_get_ucode_api_versions(); "c<N>" = core N),
+# and the PNVM (platform NVM) files of the AX210 and newer parts.
+# 1000/100, 2000/2030/105/135, 5000/5150, 6000/6050/6000g2a/6000g2b (dvm):
+iwlwifi-100-5.ucode
+iwlwifi-1000-5.ucode
+iwlwifi-105-6.ucode
+iwlwifi-135-6.ucode
+iwlwifi-2000-6.ucode
+iwlwifi-2030-6.ucode
+iwlwifi-5000-5.ucode
+iwlwifi-5150-2.ucode
+iwlwifi-6000-4.ucode
+iwlwifi-6000g2a-6.ucode
+iwlwifi-6000g2b-6.ucode
+iwlwifi-6050-5.ucode
+# 7260/3160/7265/7265D/3168, 8000C (8260)/8265, 9000/9260 (mvm):
+iwlwifi-3160-17.ucode
+iwlwifi-3168-29.ucode
+iwlwifi-7260-17.ucode
+iwlwifi-7265-17.ucode
+iwlwifi-7265D-29.ucode
+iwlwifi-8000C-36.ucode
+iwlwifi-8265-36.ucode
+iwlwifi-9000-pu-b0-jf-b0-46.ucode
+iwlwifi-9260-th-b0-jf-b0-46.ucode
+# 22000 series (cc, Qu, QuZ: AX200/AX201/9560 class), mvm:
+iwlwifi-Qu-b0-hr-b0-77.ucode
+iwlwifi-Qu-b0-jf-b0-77.ucode
+iwlwifi-Qu-c0-hr-b0-77.ucode
+iwlwifi-Qu-c0-jf-b0-77.ucode
+iwlwifi-QuZ-a0-hr-b0-77.ucode
+iwlwifi-QuZ-a0-jf-b0-77.ucode
+iwlwifi-cc-a0-77.ucode
+# AX210/AX211/AX411 class (so, ty, ma), mvm:
+iwlwifi-ma-b0-gf-a0-89.ucode
+iwlwifi-ma-b0-gf4-a0-89.ucode
+iwlwifi-ma-b0-hr-b0-89.ucode
+iwlwifi-so-a0-gf-a0-89.ucode
+iwlwifi-so-a0-gf4-a0-89.ucode
+iwlwifi-so-a0-hr-b0-89.ucode
+iwlwifi-so-a0-jf-b0-77.ucode
+iwlwifi-ty-a0-gf-a0-89.ucode
+# Bz/Gl/Sc/Sc2 (AX211 on newer platforms, BE200/BE201/BE211 and newer),
+# mvm (gf/hr RF) and mld (fm/wh RF).  The c107 files (core 107, the
+# newest the driver takes) are bundled in res/firmware: fetched from the
+# public firmware repository, tag 20261124 (intel/iwlwifi/, git blob ids
+# checked against the tag's tree; WHENCE: "Redistributable. See
+# LICENCE.iwlwifi_firmware", identical to ours).  sha256:
+#   75117e1bc7139e1aae3aff8af24a1118ad3f286e9473b547bedfde29868044d1 bz-b0-fm-c0
+#   f3492aa5ceab8d5e5ebfcfcce318ce26c7cd77b66c3ed710f35b48f543f1015f bz-b0-wh-b0
+#   cb33a383c65f3bc3bb19db319f50eedcae07c2ea2e53bfb4c88173d0b51144ed gl-c0-fm-c0
+#   57ba546820b2ebb7f9ab2e6949855b42fddad9ae002bed38192c6651de1013a6 sc-a0-fm-c0
+#   c698043b387d08614bbc0c8c7ecd311f92c517e1fd9c14e5afaadff2537b686a sc-a0-wh-b0
+#   767dbeee1e53d6b3f6f6ad5e9afc93703bdcd4b52421bc868029d5dbfd3e949d sc2-a0-wh-b0
+# No firmware is published for the dr and br MACs (their devices are
+# not supported by any released firmware yet).
+iwlwifi-bz-b0-fm-c0-c107.ucode
+iwlwifi-bz-b0-gf-a0-100.ucode
+iwlwifi-bz-b0-hr-b0-100.ucode
+iwlwifi-bz-b0-wh-b0-c107.ucode
+iwlwifi-gl-c0-fm-c0-c107.ucode
+iwlwifi-sc-a0-fm-c0-c107.ucode
+iwlwifi-sc-a0-gf-a0-100.ucode
+iwlwifi-sc-a0-wh-b0-c107.ucode
+iwlwifi-sc2-a0-wh-b0-c107.ucode
+# PNVM files:
+iwlwifi-bz-b0-fm-c0.pnvm
+iwlwifi-bz-b0-gf-a0.pnvm
+iwlwifi-bz-b0-hr-b0.pnvm
+iwlwifi-gl-c0-fm-c0.pnvm
+iwlwifi-ma-b0-gf-a0.pnvm
+iwlwifi-ma-b0-gf4-a0.pnvm
+iwlwifi-so-a0-gf-a0.pnvm
+iwlwifi-so-a0-gf4-a0.pnvm
+iwlwifi-ty-a0-gf-a0.pnvm
+#
+# Broadcom full-MAC PCIe (brcmfmac; licences LICENCE.broadcom_bcm43xx for
+# the Broadcom files, LICENCE.cypress for 4356, 43570 and 54591, which the
+# package takes from its cypress/ directory): the firmware of every chip in
+# the driver's PCIe table the build host has, plus the regulatory (CLM)
+# blobs; the driver asks for brcm/brcmfmac<chip>-pcie.bin, an NVRAM file
+# brcm/brcmfmac<chip>-pcie[.<board>].txt (board = "<vendor>-<product>" of
+# the SMBIOS) unless the chip carries its own, and the optional .clm_blob /
+# .txcap_blob.  No generic NVRAM files are published.
+brcm/brcmfmac43602-pcie.bin
+brcm/brcmfmac4350-pcie.bin
+brcm/brcmfmac4350c2-pcie.bin
+brcm/brcmfmac4356-pcie.bin
+brcm/brcmfmac4356-pcie.clm_blob
+# Board NVRAM (GPL-2+, LICENCE.brcmfmac-nvram) of the x86 devices with this
+# chip: GPD Win/Pocket (by the driver's DMI quirk name and by the SMBIOS
+# name of its board) and Xiaomi Mi Pad 2.  Names contain spaces: one per line.
+brcm/brcmfmac4356-pcie.gpd-win-pocket.txt
+brcm/brcmfmac4356-pcie.Intel Corporation-CHERRYVIEW D1 PLATFORM.txt
+brcm/brcmfmac4356-pcie.Xiaomi Inc-Mipad2.txt
+brcm/brcmfmac43570-pcie.bin
+brcm/brcmfmac43570-pcie.clm_blob
+brcm/brcmfmac4358-pcie.bin
+brcm/brcmfmac4366b-pcie.bin
+brcm/brcmfmac4366c-pcie.bin
+brcm/brcmfmac4371-pcie.bin
+brcm/brcmfmac54591-pcie.bin
+brcm/brcmfmac54591-pcie.clm_blob
+#
+# MediaTek PCIe (mt76: mt76x0e, mt76x2e, mt7915e, mt7921e, mt7925e).
+# Licence LICENCE.mediatek, except mt7662.bin and mt7662_rom_patch.bin:
+# LICENCE.ralink_a_mediatek_company_firmware (WHENCE of the public firmware
+# repository).  Every file the drivers' PCI tables can ask for (names as
+# the drivers request them; mt7662*.bin sit at the top level of the repository
+# links them to mediatek/).  The MT7902 and MT7927 files are not in the
+# build host's package: bundled in res/firmware/mediatek, fetched from the
+# public firmware repository, tag 20261124 (git blob ids checked against
+# the tag's tree).  sha256:
+#   d73ba9e982f781221a2b9f10c42031f20a9dce046929fc0d55c791a417efe30a WIFI_MT7902_patch_mcu_1_1_hdr.bin
+#   b5958ac72c71fb8405e080f52d378d02b484812b9f1010c8843727056bbfc998 WIFI_RAM_CODE_MT7902_1.bin
+#   7a5aacf68ed8526c1d94ba962f84046496b3909562decf8bb690cfbd8de5b65e mt7927/WIFI_MT6639_PATCH_MCU_2_1_hdr.bin
+#   e841f5ed4fe547ff2f15275a2f330bb19a253db92e3e59cbdfd8581d72b2582d mt7927/WIFI_RAM_CODE_MT6639_2_1.bin
+# MT7928 (0x7928/0x7935) has no released firmware: not listed.
+# mt76x0e (MT7610E/MT7630E, MT7650E):
+mediatek/mt7610e.bin
+mediatek/mt7650e.bin
+# mt76x2e (MT7612E/MT7602E/MT7662E):
+mt7662.bin
+mt7662_rom_patch.bin
+# mt7915e (MT7915, MT7916; the default EEPROM images are read when the
+# chip's efuse is empty):
+mediatek/mt7915_wa.bin
+mediatek/mt7915_wm.bin
+mediatek/mt7915_rom_patch.bin
+mediatek/mt7915_eeprom.bin
+mediatek/mt7915_eeprom_dbdc.bin
+mediatek/mt7916_wa.bin
+mediatek/mt7916_wm.bin
+mediatek/mt7916_rom_patch.bin
+mediatek/mt7916_eeprom.bin
+# mt7921e (MT7921, MT7920, MT7922, MT7902):
+mediatek/WIFI_RAM_CODE_MT7961_1.bin
+mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin
+mediatek/WIFI_RAM_CODE_MT7961_1a.bin
+mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin
+mediatek/WIFI_RAM_CODE_MT7922_1.bin
+mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin
+mediatek/WIFI_RAM_CODE_MT7902_1.bin
+mediatek/WIFI_MT7902_patch_mcu_1_1_hdr.bin
+# mt7925e (MT7925, MT7927):
+mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin
+mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin
+mediatek/mt7927/WIFI_RAM_CODE_MT6639_2_1.bin
+mediatek/mt7927/WIFI_MT6639_PATCH_MCU_2_1_hdr.bin
+# Realtek PCIe (rtw88: RTL8822BE/8822CE/8821CE/8723DE/8814AE; rtw89:
+# RTL8851BE/8852AE/8852BE/8852BE-VT/8852CE/8922AE/8922DE).  Licence
+# LICENCE.rtlwifi_firmware.txt (WHENCE of the public firmware repository:
+# "Redistributable", binary form without modification, with the notice).
+# rtw89 asks for <chip>_fw-<N>.bin from the newest format it supports
+# down to <chip>_fw.bin: only the newest is listed.  The rtw88 WoWLAN
+# image (rtw8822c_wow_fw.bin) is not asked for (no system sleep).  Files
+# the build host lacks or has in an older version are bundled in
+# res/firmware/rtw88 and res/firmware/rtw89, fetched from the public
+# firmware repository, tag 20261124 (git blob ids checked against the
+# tag's tree).  sha256:
+#   a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418 rtw88/rtw8822b_fw.bin
+#   1c4ccb5fa06bf5649146025e95993db66876a1fbc0bd766ec05686587f69c1b7 rtw89/rtw8851b_fw-1.bin
+#   fdb5513cf7372440d7980a61aa4b753b192b056734a978458ae4a4ef7f4b2c1e rtw89/rtw8852a_fw-1.bin
+#   0b8b054e2e4ac0a5643bb13ad4618d0f1f369a02720602afb9ff0c8ec987aaba rtw89/rtw8852b_fw-2.bin
+#   74aa34f569c809f0ad5be5121f34feba21ebefd7e9c1ae1e38d90fa0f044a331 rtw89/rtw8852bt_fw.bin
+#   b370e235c09816cde0ef466729a2c7b89fd8056a2a3fad8d1c1261026a57425f rtw89/rtw8852c_fw-2.bin
+#   d11927f593c82879bd0437435475d7915a60932374747984b3dc906a23009dea rtw89/rtw8922a_fw-4.bin
+#   c27985a4fff0634ece10bb8732ca9d73f14d549b214a0e5c93307f2be58aafae rtw89/rtw8922d_fw.bin
+#   7a325f7e75fb7e4e6f91a6c398a1fe6a7a9275e9000884a2d862096e62611f8d rtw89/rtw8922ds_fw.bin
+# rtw88:
+rtw88/rtw8822b_fw.bin
+rtw88/rtw8822c_fw.bin
+rtw88/rtw8821c_fw.bin
+rtw88/rtw8723d_fw.bin
+rtw88/rtw8814a_fw.bin
+# rtw89:
+rtw89/rtw8851b_fw-1.bin
+rtw89/rtw8852a_fw-1.bin
+rtw89/rtw8852b_fw-2.bin
+rtw89/rtw8852bt_fw.bin
+rtw89/rtw8852c_fw-2.bin
+rtw89/rtw8922a_fw-4.bin
+rtw89/rtw8922d_fw.bin
+rtw89/rtw8922ds_fw.bin
+#
+# Qualcomm Atheros ath10k (PCIe: QCA988X, QCA9887, QCA6174, QCA9377,
+# QCA99X0, QCA9984, QCA9888; licence LICENSE.QualcommAtheros_ath10k from
+# the public firmware repository, tag 20261124 -- WHENCE: "Redistributable.
+# See LICENSE.QualcommAtheros_ath10k": binary form without modification, for
+# use with Qualcomm Atheros chipsets, with the notice).  The driver asks for
+# firmware-<N>.bin from API 6 down to 2 and boots the first it finds: only
+# the newest of each chip is listed, with its notice file (the firmware's
+# third-party notices, kept next to it as the repository does).  Board data:
+# board-2.bin (all boards in one file, picked by bus/PCI ids and the SMBIOS
+# variant) first, else board.bin.  ath5k and ath9k need no firmware.
+ath10k/QCA988X/hw2.0/firmware-5.bin
+ath10k/QCA988X/hw2.0/board.bin
+ath10k/QCA988X/hw2.0/notice_ath10k_firmware-5.txt
+ath10k/QCA9887/hw1.0/firmware-5.bin
+ath10k/QCA9887/hw1.0/board.bin
+ath10k/QCA9887/hw1.0/notice_ath10k_firmware-5.txt
+ath10k/QCA6174/hw2.1/firmware-5.bin
+ath10k/QCA6174/hw2.1/board-2.bin
+ath10k/QCA6174/hw2.1/board.bin
+ath10k/QCA6174/hw2.1/notice_ath10k_firmware-5.txt
+ath10k/QCA6174/hw3.0/firmware-6.bin
+ath10k/QCA6174/hw3.0/board-2.bin
+ath10k/QCA6174/hw3.0/board.bin
+ath10k/QCA6174/hw3.0/notice_ath10k_firmware-6.txt
+ath10k/QCA9377/hw1.0/firmware-6.bin
+ath10k/QCA9377/hw1.0/board-2.bin
+ath10k/QCA9377/hw1.0/board.bin
+ath10k/QCA9377/hw1.0/notice_ath10k_firmware-6.txt
+ath10k/QCA99X0/hw2.0/firmware-5.bin
+ath10k/QCA99X0/hw2.0/board-2.bin
+ath10k/QCA99X0/hw2.0/notice_ath10k_firmware-5.txt
+ath10k/QCA9984/hw1.0/firmware-5.bin
+ath10k/QCA9984/hw1.0/board-2.bin
+ath10k/QCA9984/hw1.0/notice_ath10k_firmware-5.txt
+ath10k/QCA9888/hw2.0/firmware-5.bin
+ath10k/QCA9888/hw2.0/board-2.bin
+ath10k/QCA9888/hw2.0/notice_ath10k_firmware-5.txt
+#
+# Qualcomm ath11k (PCIe: QCA6390, WCN6855 hw2.0/2.1 "QCNFA765", QCN9074,
+# QCA2066, QCA6698AQ) and ath12k (PCIe: WCN7850 "QCNCM865", QCN9274 hw2.0,
+# QCC2072); licence LICENSE.QualcommAtheros_ath10k (WHENCE of the public
+# firmware repository, tag 20261124, for both drivers: "Redistributable.
+# See LICENSE.QualcommAtheros_ath10k": binary form without modification,
+# for use with Qualcomm chipsets, with the notice).  ath11k boots the
+# firmware in amss.bin with m3.bin over MHI; ath12k WCN7850 the same,
+# QCN9274/QCC2072 one firmware-2.bin (amss + m3 inside).  firmware-2.bin
+# is optional for the others (not published).  Board data:
+# board-2.bin (picked by bus/PCI ids, chip/board id from the firmware and
+# the SMBIOS/ACPI variant).  WCN6855 also loads regdb.bin.  Notice.txt is
+# the firmware's third-party notices.  The nfa765/nfa725/ncm865 variant
+# directories are chosen by device tree boards only (not on x86): not
+# listed.  QCN9274 hw1.0 has no released firmware.  Files the build host
+# lacks or has in an older version are bundled in res/firmware/ath11k and
+# res/firmware/ath12k, fetched from the tag (git.kernel.org, compared
+# byte for byte; WCN6855 hw2.1 names are links to hw2.0 there as
+# in the repository).  sha256:
+#   4aa9f0fe15e9e2b6f9bb13b7187ed8ce035d9d46fb65fac5d5eba2c4e7edc091 ath11k/QCA6390/hw2.0/board-2.bin
+#   e12b23ddc4b8d2d2a10a651a5d6fdcd00f60fcae884d2cf5dad17627211fcdfd ath11k/WCN6855/hw2.0/amss.bin
+#   0c590881870d0e6e98fc7d393ce05690e09287933b1b535e935bf5d98b77713f ath11k/WCN6855/hw2.0/m3.bin
+#   3a92de58509ee13d417241a6b17be446fa3b0fa938c4cbd8492b1be25ae0f4a7 ath11k/WCN6855/hw2.0/board-2.bin
+#   063b6adbc9fc66143a828d03b92ac16c2619d02507a945e663ce331cc1128608 ath11k/QCN9074/hw1.0/amss.bin
+#   3cf2cff8b014986edfd45c595f9702096157e8148d36b51f9a8f71e6c5fb37ba ath11k/QCN9074/hw1.0/m3.bin
+#   6be9c2264898c0190fb39befa5f42d07413014db772daaedd56031415d9880ae ath11k/QCA2066/hw2.1/amss.bin
+#   f383056574d8f3a7733baf642887750fb49949f2f48c8ce918daaa961c2c9fca ath11k/QCA2066/hw2.1/board-2.bin
+#   8cb5e63877c7cfdc5002a7d28bc5d7f7d20368183e6f93b12c977bfd0351c7b7 ath11k/QCA6698AQ/hw2.1/amss.bin
+#   d20460e104b85a7be9cdb5199c4d8b94a9787912e3f920acd845694d4d71f730 ath11k/QCA6698AQ/hw2.1/m3.bin
+#   fd4c6bafe17b459a44ca0d666121ae0faf245bfe3936975d48c116bf889a5015 ath11k/QCA6698AQ/hw2.1/board-2.bin
+#   43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68 ath12k/WCN7850/hw2.0/amss.bin
+#   0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055 ath12k/WCN7850/hw2.0/m3.bin
+#   6a98237c743d864773a547e81e23f0c6dc721dcd7331926bee7381e2152e00fd ath12k/WCN7850/hw2.0/board-2.bin
+#   5115c1c1e91278f0c50dcf2bbdacf9ba666cd5e99d225005c4d462d234deebfc ath12k/QCN9274/hw2.0/firmware-2.bin
+#   dd555916722b633c22b1a458e8f2ba3010c5db658f7be55551a2df2206a4ff18 ath12k/QCN9274/hw2.0/board-2.bin
+#   4c6a1be1f5bfad76319755ff76904abb21c4c7ece5293cc5f33a20b1f4c35254 ath12k/QCC2072/hw1.0/firmware-2.bin
+#   6880d8e6d51292f6bb5f855965b4c2d1bca3fa0d8a70e68bd693d1e73ff43bf1 ath12k/QCC2072/hw1.0/board-2.bin
+#   515bf4c9d620a87458e4447fe01a0e9bc384d1c3e0037cc4c3d2037b1ff25525 ath12k/QCC2072/hw1.0/Notice.txt
+ath11k/QCA6390/hw2.0/amss.bin
+ath11k/QCA6390/hw2.0/m3.bin
+ath11k/QCA6390/hw2.0/board-2.bin
+ath11k/QCA6390/hw2.0/Notice.txt
+ath11k/WCN6855/hw2.0/amss.bin
+ath11k/WCN6855/hw2.0/m3.bin
+ath11k/WCN6855/hw2.0/board-2.bin
+ath11k/WCN6855/hw2.0/regdb.bin
+ath11k/WCN6855/hw2.0/Notice.txt
+ath11k/WCN6855/hw2.1/amss.bin
+ath11k/WCN6855/hw2.1/m3.bin
+ath11k/WCN6855/hw2.1/board-2.bin
+ath11k/WCN6855/hw2.1/regdb.bin
+ath11k/QCN9074/hw1.0/amss.bin
+ath11k/QCN9074/hw1.0/m3.bin
+ath11k/QCN9074/hw1.0/board-2.bin
+ath11k/QCN9074/hw1.0/Notice.txt
+ath11k/QCA2066/hw2.1/amss.bin
+ath11k/QCA2066/hw2.1/m3.bin
+ath11k/QCA2066/hw2.1/board-2.bin
+ath11k/QCA2066/hw2.1/Notice.txt
+ath11k/QCA6698AQ/hw2.1/amss.bin
+ath11k/QCA6698AQ/hw2.1/m3.bin
+ath11k/QCA6698AQ/hw2.1/board-2.bin
+ath11k/QCA6698AQ/hw2.1/Notice.txt
+ath12k/WCN7850/hw2.0/amss.bin
+ath12k/WCN7850/hw2.0/m3.bin
+ath12k/WCN7850/hw2.0/board-2.bin
+ath12k/WCN7850/hw2.0/Notice.txt
+ath12k/QCN9274/hw2.0/firmware-2.bin
+ath12k/QCN9274/hw2.0/board-2.bin
+ath12k/QCN9274/hw2.0/Notice.txt
+ath12k/QCC2072/hw1.0/firmware-2.bin
+ath12k/QCC2072/hw1.0/board-2.bin
+ath12k/QCC2072/hw1.0/Notice.txt
+#
+# Realtek PCI/PCIe, rtlwifi family (RTL8192CE/8188CE, RTL8192SE, RTL8192DE,
+# RTL8723AE, RTL8723BE, RTL8188EE, RTL8192EE, RTL8821AE/8812AE; licence
+# LICENCE.rtlwifi_firmware.txt, WHENCE of the public firmware repository
+# tag 20261124: "Redistributable").  Every name the drivers can ask for:
+# the RTL8192CE file depends on the chip version, RTL8723AE on its cut,
+# RTL8723BE/RTL8821AE try an older image when the first is missing, and
+# RTL8821AE/RTL8812AE always load their WoWLAN image as well.
+# rtl8192eefw.bin is a link to rtl8192eu_nic.bin in the repository (staged as the
+# file).  The build host's files are identical to the tag's (compared byte
+# for byte): nothing bundled.
+rtlwifi/rtl8192cfw.bin
+rtlwifi/rtl8192cfwU.bin
+rtlwifi/rtl8192cfwU_B.bin
+rtlwifi/rtl8192sefw.bin
+rtlwifi/rtl8192defw.bin
+rtlwifi/rtl8723fw.bin
+rtlwifi/rtl8723fw_B.bin
+rtlwifi/rtl8723befw_36.bin
+rtlwifi/rtl8723befw.bin
+rtlwifi/rtl8188efw.bin
+rtlwifi/rtl8192eefw.bin
+rtlwifi/rtl8821aefw_29.bin
+rtlwifi/rtl8821aefw.bin
+rtlwifi/rtl8821aefw_wowlan.bin
+rtlwifi/rtl8812aefw.bin
+rtlwifi/rtl8812aefw_wowlan.bin
+#
+# Ralink PCI/PCIe, rt2x00 family (licence LICENCE.ralink-firmware.txt from
+# the public firmware repository tag 20261124, WHENCE: "Redistributable":
+# binary form without modification, with the notice; build host files
+# identical to the tag's).  rt2800pci: rt2860.bin (RT2860..RT5592),
+# rt3290.bin (RT3290); rt61pci: rt2561.bin (RT2561), rt2561s.bin (RT2561S),
+# rt2661.bin (RT2661).  rt2400pci and rt2500pci need no firmware.
+rt2860.bin
+rt3290.bin
+rt2561.bin
+rt2561s.bin
+rt2661.bin
+#
+# Broadcom b43 (BCM4306..BCM4331 and the other SoftMAC 43xx cards on the
+# ssb/bcma buses): NOT shipped.  Its firmware is not in the public
+# firmware repository (it is cut out of Broadcom's proprietary driver with
+# b43-fwcutter and may not be redistributed); the driver says where the
+# files go ("/lib/firmware/b43/") when they are missing and leaves the card
+# unregistered.

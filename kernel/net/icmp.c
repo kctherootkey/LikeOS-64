@@ -373,7 +373,11 @@ void icmp_send(sk_buff_t *skb_in, uint8_t type, uint8_t code, uint32_t info)
 	uint32_t ihl, avail, tot, qlen, saddr, daddr;
 	uint64_t now, f;
 	int limited = (ICMP_RATEMASK >> type) & 1;
+	int nh;
 	uint8_t tos;
+	/* The quoted datagram, gathered from wherever its bytes are (the
+	 * header is linear; the payload may be in page fragments). */
+	uint8_t quote[ICMP_ERR_MAX_LEN - IP_HDR_MIN - 8];
 
 	if (!skb_in || skb_in->network_header == SKB_HDR_UNSET)
 		return;
@@ -381,9 +385,25 @@ void icmp_send(sk_buff_t *skb_in, uint8_t type, uint8_t code, uint32_t info)
 	if (iph < skb_in->head || iph + IP_HDR_MIN > skb_in->tail)
 		return;
 	ihl = (uint32_t)(iph[0] & 0x0F) * 4;
-	avail = (uint32_t)(skb_in->tail - iph);
-	if (ihl < IP_HDR_MIN || ihl > avail)
+	nh = (int)(iph - skb_in->data); // the header's offset from data
+	if ((int64_t)skb_in->len - nh < IP_HDR_MIN)
 		return;
+	avail = (uint32_t)((int64_t)skb_in->len - nh);
+	if (ihl < IP_HDR_MIN || ihl > avail || iph + ihl > skb_in->tail)
+		return;
+	tot = rd16(iph + 2);
+	if (tot < ihl)
+		tot = ihl;
+	qlen = tot < avail ? tot : avail;
+	if (qlen > sizeof(quote))
+		qlen = sizeof(quote);
+	if (nh < 0) {
+		mm_memcpy(quote, iph, (size_t)-nh);
+		if (skb_copy_bits(skb_in, 0, quote - nh, qlen + (uint32_t)nh))
+			return;
+	} else if (skb_copy_bits(skb_in, (uint32_t)nh, quote, qlen)) {
+		return;
+	}
 	cb = IPCB(skb_in);
 	// only about a datagram to one of our addresses, from one host
 	if (cb->rt_type != RTN_LOCAL || skb_in->pkt_type == PACKET_BROADCAST ||
@@ -397,7 +417,7 @@ void icmp_send(sk_buff_t *skb_in, uint8_t type, uint8_t code, uint32_t info)
 		return;
 	if (icmp_type_is_error(type) && iph[9] == IP_PROTO_ICMP) {
 		// never an error about an error (nor about unknown types)
-		if (avail < ihl + 1 || icmp_type_is_error(iph[ihl]))
+		if (qlen < ihl + 1 || icmp_type_is_error(quote[ihl]))
 			return;
 	}
 	now = icmp_now_ms();
@@ -436,15 +456,9 @@ void icmp_send(sk_buff_t *skb_in, uint8_t type, uint8_t code, uint32_t info)
 			return;
 		}
 	}
-	tot = rd16(iph + 2);
-	if (tot < ihl)
-		tot = ihl;
-	qlen = tot < avail ? tot : avail;
-	if (qlen > ICMP_ERR_MAX_LEN - IP_HDR_MIN - 8)
-		qlen = ICMP_ERR_MAX_LEN - IP_HDR_MIN - 8;
 	tos = icmp_type_is_error(type) ? (uint8_t)((iph[1] & 0x1E) | 0xC0) :
 					 iph[1];
-	icmp_xmit(saddr, daddr, type, code, info, iph, qlen, tos, 0, &rt);
+	icmp_xmit(saddr, daddr, type, code, info, quote, qlen, tos, 0, &rt);
 	ip_route_put(&rt);
 }
 
@@ -456,8 +470,8 @@ int icmp_send_echo(net_device_t *dev, uint32_t dst_ip, uint16_t id,
 	struct ip_route rt;
 	int rc;
 
-	if (!dev)
-		return -1;
+	/* `dev' NULL: out of the device the table routes dst_ip through,
+	 * as any unbound socket's datagram. */
 	if ((uint32_t)payload_len + 8 > NET_MTU_DEFAULT)
 		return -1;
 	if (ip_route_out(dst_ip, 0, dev, &rt) < 0)
@@ -692,6 +706,10 @@ int icmp_rcv(sk_buff_t *skb)
 	__atomic_fetch_add(&st_in, 1, __ATOMIC_RELAXED);
 	if (skb->len < 8)
 		goto error;
+	/* The handlers below parse the message as one buffer (ICMP messages
+	 * are small and rare): linear first. */
+	if (skb_linearize(skb))
+		goto drop;
 	// always verified: receive offload vouches for TCP and UDP only
 	if (csum_fold(skb_checksum(skb, 0, skb->len, 0)) != 0) {
 		NET_STATS_INC(NET_MIB_ICMP_INCSUMERRORS);

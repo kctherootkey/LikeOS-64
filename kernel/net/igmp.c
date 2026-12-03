@@ -57,6 +57,36 @@ static spinlock_t igmp_lock = SPINLOCK_INIT("igmp");
 
 static void igmp_report_timer(net_timer_t *t);
 
+/* A device leaves the registry: its memberships end with it (the
+ * sockets holding them forget the device, socket.c). */
+static void igmp_netdev_event(struct netdev_notifier *nb, unsigned long ev,
+			      net_device_t *dev)
+{
+	uint64_t flags;
+
+	(void)nb;
+	if (ev != NETDEV_UNREGISTER)
+		return;
+	for (int i = 0; i < IGMP_MAX_GROUPS; i++) {
+		int gone = 0;
+
+		spin_lock_irqsave(&igmp_lock, &flags);
+		if (igmp_table[i].active && igmp_table[i].dev == dev) {
+			igmp_table[i].active = 0;
+			igmp_table[i].refs = 0;
+			igmp_table[i].dev = NULL;
+			gone = 1;
+		}
+		spin_unlock_irqrestore(&igmp_lock, flags);
+		if (gone)
+			net_timer_del_sync(&igmp_table[i].report);
+	}
+}
+
+static struct netdev_notifier igmp_notifier = {
+	.fn = igmp_netdev_event,
+};
+
 void igmp_init(void)
 {
 	for (int i = 0; i < IGMP_MAX_GROUPS; i++) {
@@ -64,6 +94,7 @@ void igmp_init(void)
 		igmp_table[i].refs = 0;
 		net_timer_setup(&igmp_table[i].report, igmp_report_timer);
 	}
+	register_netdevice_notifier(&igmp_notifier);
 }
 
 int igmp_is_member(net_device_t *dev, uint32_t group)

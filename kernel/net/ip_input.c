@@ -157,6 +157,8 @@ static int ip_dhcp_reply_unconfigured(const sk_buff_t *skb)
 {
 	const uint8_t *iph = skb->data;
 	uint32_t ihl = (uint32_t)(iph[0] & 0x0F) * 4;
+	uint8_t buf[2];
+	const uint8_t *dport;
 
 	if (skb->pkt_type != PACKET_HOST || iph[9] != IP_PROTO_UDP)
 		return 0;
@@ -164,7 +166,8 @@ static int ip_dhcp_reply_unconfigured(const sk_buff_t *skb)
 		return 0; // a later fragment: no UDP header to look at
 	if (rd16(iph + 2) < ihl + 8 || skb->len < ihl + 8)
 		return 0;
-	return rd16(iph + ihl + 2) == DHCP_CLIENT_PORT;
+	dport = skb_header_pointer(skb, (int)(ihl + 2), 2, buf);
+	return dport && rd16(dport) == DHCP_CLIENT_PORT;
 }
 
 /* What the datagram is to us: RTN_LOCAL, RTN_BROADCAST or RTN_MULTICAST;
@@ -232,12 +235,16 @@ int ip_rcv(sk_buff_t *skb)
 	if (skb->pkt_type == PACKET_OTHERHOST)
 		goto drop;
 	NET_STATS_INC(NET_MIB_IP_INRECEIVES);
-	if (skb->len < IP_HDR_MIN)
+	/* The header (with its options) linear before it is read. */
+	if (!pskb_may_pull(skb, IP_HDR_MIN))
 		goto hdr_error;
 	iph = skb->data;
 	ihl = (uint32_t)(iph[0] & 0x0F) * 4;
-	if ((iph[0] >> 4) != 4 || ihl < IP_HDR_MIN || ihl > skb->len)
+	if ((iph[0] >> 4) != 4 || ihl < IP_HDR_MIN)
 		goto hdr_error;
+	if (!pskb_may_pull(skb, ihl))
+		goto hdr_error;
+	iph = skb->data; // the pull may have moved the linear part
 	if (ipv4_checksum(iph, (uint16_t)ihl) != 0) {
 		NET_STATS_INC(NET_MIB_IP_INCSUMERRORS);
 		goto hdr_error;
@@ -250,7 +257,10 @@ int ip_rcv(sk_buff_t *skb)
 	if (tot < ihl)
 		goto hdr_error;
 	if (skb->len > tot) {
-		skb_trim(skb, tot); // link-layer padding
+		// link-layer padding
+		if (pskb_trim(skb, tot))
+			goto drop;
+		iph = skb->data;
 		if (skb->ip_summed == CHECKSUM_COMPLETE)
 			skb->ip_summed = CHECKSUM_NONE;
 	}
@@ -374,7 +384,9 @@ static void ip_tcp_err(const struct icmp_err *e)
 
 static int ip_igmp_rcv(sk_buff_t *skb)
 {
-	if (skb->len <= 0xFFFFu)
+	/* igmp_rx() parses one buffer: IGMP messages are small, the whole
+	 * message linear first. */
+	if (skb->len <= 0xFFFFu && !skb_linearize(skb))
 		igmp_rx(skb->dev, IPCB(skb)->saddr, skb->data,
 			(uint16_t)skb->len);
 	skb_put(skb);

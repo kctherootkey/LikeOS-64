@@ -2432,13 +2432,40 @@ exit:
  * was interrupted, and only then the return work -- signal delivery and
  * preemption -- so a task the softirq woke is seen by that preemption
  * check. */
+/* Hard-interrupt marker (percpu_t.interrupt_nesting, what in_hardirq()-style
+ * checks and the stack guard read): raised around the handler body only, so
+ * the softirq tail and the return work below -- which may switch this CPU to
+ * another task -- run outside it.  Before the per-CPU areas exist GS is not
+ * usable, and nothing reads the marker yet. */
+static inline percpu_t *hardirq_enter(void)
+{
+	percpu_t *c = this_cpu_early();
+
+	if (c) {
+		c->interrupt_nesting++;
+		__asm__ volatile("" ::: "memory");
+	}
+	return c;
+}
+
+static inline void hardirq_exit(percpu_t *c)
+{
+	if (c) {
+		__asm__ volatile("" ::: "memory");
+		c->interrupt_nesting--;
+	}
+}
+
 void irq_handler(uint64_t *regs)
 {
+	percpu_t *c;
 	int ret;
 
+	c = hardirq_enter();
 	blk_hardirq_enter();
 	ret = irq_handler_body(regs);
 	blk_hardirq_exit();
+	hardirq_exit(c);
 	blk_softirq_irq_tail();
 	if (ret)
 		irqentry_exit(regs, 1);
@@ -2508,9 +2535,12 @@ static void ipi_handler_body(uint64_t *regs)
 
 void ipi_handler(uint64_t *regs)
 {
+	percpu_t *c = hardirq_enter();
+
 	blk_hardirq_enter();
 	ipi_handler_body(regs);
 	blk_hardirq_exit();
+	hardirq_exit(c);
 	/* The block softirq, before the return work below so a task it woke
 	 * is seen by the preemption check (see irq_handler()). */
 	blk_softirq_irq_tail();

@@ -1,0 +1,19 @@
+[Desktop Entry]
+# Desktop entry for the Network settings window (likeos-network-settings,
+# user/bin/shell/network-settings.c).  Opened from the Settings window's
+# Network card and from the Control Center's Wi-Fi page, so it is kept out of
+# the menus, where Settings stands for it; the taskbar uses it to give the
+# window its icon.
+#
+# Copyright (C) 2026 The LikeOS Project
+Type=Application
+Version=1.0
+Name=Network settings
+Comment=Wi-Fi, Ethernet, saved networks and airplane mode
+Exec=likeos-network-settings
+Icon=network
+Terminal=false
+StartupNotify=false
+NoDisplay=true
+Categories=Settings;HardwareSettings;
+Keywords=network;wifi;wi-fi;wireless;wlan;ethernet;internet;airplane;

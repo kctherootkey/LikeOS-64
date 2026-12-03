@@ -479,6 +479,40 @@ void dns_rx(const uint8_t *data, uint16_t len)
 		sched_wake_channel((void *)&hit->ready);
 }
 
+/* The resolver to ask and the device the query leaves through.  The server
+ * is the one of the primary connection -- the device the preferred default
+ * route uses (fib.c: a wired link before a wireless one while it has
+ * carrier) -- else the first one any device knows (set_dns_server() sets
+ * them all; the boot DHCP client sets its own).  The query then follows the
+ * routing table to that server, never a fixed device. */
+static int dns_pick_server(uint32_t *server, net_device_t **dev_out)
+{
+	net_device_t *d;
+	uint32_t nh, srv = 0;
+
+	d = route_lookup(0, &nh);
+	if (d)
+		srv = d->dns_server;
+	for (int i = 0; !srv && i < net_device_count(); i++) {
+		d = net_get_device(i);
+		if (d)
+			srv = d->dns_server;
+	}
+	if (!srv) {
+		d = net_get_loopback();
+		if (d)
+			srv = d->dns_server;
+	}
+	if (!srv)
+		return -ENETUNREACH;
+	d = route_lookup(srv, &nh);
+	if (!d)
+		return -ENETUNREACH;
+	*server = srv;
+	*dev_out = d;
+	return 0;
+}
+
 // ============================================================================
 // dns_resolve - Resolve a hostname to an IPv4 address
 // ============================================================================
@@ -541,12 +575,11 @@ int dns_resolve(const char *hostname, uint32_t *ip_out)
 	}
 
 	// Get DNS server
-	net_device_t *dev = net_get_default_device();
-	if (!dev)
-		return -ENETDOWN;
-	uint32_t dns_server = dev->dns_server;
-	if (dns_server == 0)
-		return -ENETUNREACH;
+	net_device_t *dev;
+	uint32_t dns_server;
+	int pick = dns_pick_server(&dns_server, &dev);
+	if (pick < 0)
+		return pick;
 
 	// Build query
 	uint8_t query_buf[DNS_MAX_PACKET];
@@ -698,12 +731,11 @@ int dns_query_raw(const char *name, uint16_t qtype, uint8_t *response,
 	if (!name || !response || max_len < (int)sizeof(dns_header_t))
 		return -EINVAL;
 
-	net_device_t *dev = net_get_default_device();
-	if (!dev)
-		return -ENETDOWN;
-	uint32_t dns_server = dev->dns_server;
-	if (dns_server == 0)
-		return -ENETUNREACH;
+	net_device_t *dev;
+	uint32_t dns_server;
+	int pick = dns_pick_server(&dns_server, &dev);
+	if (pick < 0)
+		return pick;
 
 	uint8_t query_buf[DNS_MAX_PACKET];
 	uint16_t query_id = (uint16_t)random_u32();

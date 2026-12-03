@@ -1115,6 +1115,7 @@ void eepro100_init(void)
 		d->net_dev.get_stats64 = eepro100_get_stats64;
 		d->link_poll_tick = timer_ticks();
 
+		d->net_dev.pci_parent = d->pci_dev;
 		net_register(&d->net_dev);
 
 		// Hand the RX RFD ring to the chip and unmask SCB interrupts

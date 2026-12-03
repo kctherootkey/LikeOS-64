@@ -11,8 +11,8 @@
  * injection, a seeded random generator, the timer API on the simulated
  * clock at a configurable frequency, the softirq table with a
  * deterministic pump in place of ksoftirqd, one task whose sleeps run the
- * simulation until it is woken, and the few entry points of other
- * subsystems the network code calls.
+ * simulation until it is woken, read-copy-update for one CPU (below), and
+ * the few entry points of other subsystems the network code calls.
  *
  * Copyright (C) 2026 The LikeOS Project */
 #include <kernel/net/net.h>
@@ -25,6 +25,8 @@
 #include <kernel/ke/syscall.h>
 #include <kernel/ke/waitq.h>
 #include <kernel/ke/uaccess.h>
+#include <kernel/ke/mutex.h>
+#include <kernel/ke/rcu.h>
 #include <kernel/dev/nic/e1000.h>
 #include <kernel/dev/nic/e1000e.h>
 #include <kernel/dev/nic/rtl8139.h>
@@ -295,6 +297,14 @@ static void slab_context_check(const char *what)
 	test_slab_irqoff++;
 	if (test_slab_strict)
 		test_fatalf("%s with interrupts disabled", what);
+}
+
+/* Free memory the boot-time limits are sized from (tcp_init_mem,
+ * skb_pool_init): 512 MB gives TCP 24/32/48 MB, as the suite assumes. */
+uint64_t kstub_free_pages = 131072;
+uint64_t mm_get_free_pages(void)
+{
+	return kstub_free_pages;
 }
 
 void *slab_alloc(size_t size)
@@ -663,14 +673,93 @@ int signal_pending(struct task *task)
 	return 0;
 }
 
+/* The test task is root unless a test says otherwise (permission
+ * checks: test_not_capable). */
+int test_not_capable;
+
 uint32_t current_euid(void)
 {
-	return 0;
+	return test_not_capable ? 1000 : 0;
+}
+
+uint32_t current_uid(void)
+{
+	return test_not_capable ? 1000 : 0;
+}
+
+uint32_t current_gid(void)
+{
+	return test_not_capable ? 1000 : 0;
 }
 
 int capable(void)
 {
+	return !test_not_capable;
+}
+
+/* ------------------------------------------------------------------ */
+/* sleeping mutexes: one task per instance, so a mutex is free or held  */
+/* by it; taking a held one again would never return on the target     */
+/* ------------------------------------------------------------------ */
+
+void mutex_init(struct mutex *m, const char *name)
+{
+	hs_memset(m, 0, sizeof(*m));
+	m->owner = MUTEX_NO_OWNER;
+	m->name = name;
+}
+
+void mutex_lock(struct mutex *m)
+{
+	if (test_spins_held)
+		test_fatalf("mutex %s taken with %d spinlock(s) held", m->name,
+			    test_spins_held);
+	if (!test_irq_flag)
+		test_fatal("mutex taken with interrupts off", m->name);
+	if (m->locked)
+		test_fatal("mutex taken twice (deadlock)", m->name);
+	m->locked = 1;
+	m->owner = 100 + (uint64_t)g_inst;
+}
+
+int mutex_lock_interruptible(struct mutex *m)
+{
+	mutex_lock(m);
+	return 0;
+}
+
+int mutex_lock_killable(struct mutex *m)
+{
+	mutex_lock(m);
+	return 0;
+}
+
+int mutex_trylock(struct mutex *m)
+{
+	if (m->locked)
+		return 0;
+	m->locked = 1;
+	m->owner = 100 + (uint64_t)g_inst;
 	return 1;
+}
+
+void mutex_unlock(struct mutex *m)
+{
+	if (!m->locked)
+		test_fatal("mutex released while free", m->name);
+	m->locked = 0;
+	m->owner = MUTEX_NO_OWNER;
+}
+
+int mutex_held(const struct mutex *m)
+{
+	return m->locked != 0;
+}
+
+void mutex_destroy(struct mutex *m)
+{
+	if (m->locked)
+		test_fatal("mutex destroyed while held", m->name);
 }
 
 static int task_still_blocked(void)
@@ -683,6 +772,8 @@ void sched_schedule(void)
 	task_t *t = test_task;
 	uint64_t deadline = 0;
 
+	if (test_preempt_depth)
+		test_fatal("schedule inside an RCU read-side section", "sched");
 	if (test_spins_held)
 		test_fatalf("schedule with %d spinlock(s) held",
 			    test_spins_held);
@@ -815,10 +906,13 @@ void softirq_raise_on(uint32_t cpu, uint32_t nr)
 /* Run every pending vector, lowest first, until none is pending, with
  * "interrupts" on -- what ksoftirqd does.  Not re-entered: a raise from a
  * handler is picked up by the loop. */
+static void test_rcu_run_callbacks(void);
+
 void softirq_drain(void)
 {
 	if (test_in_softirq)
 		return;
+	/* (queued RCU callbacks run after the pump, below) */
 	if (test_spins_held)
 		test_fatalf("softirq run with %d spinlock(s) held",
 			    test_spins_held);
@@ -841,9 +935,115 @@ void softirq_drain(void)
 					    "%d spinlock(s) held, irq %s",
 					    i, test_spins_held,
 					    test_irq_flag ? "on" : "off");
+			if (test_preempt_depth)
+				test_fatalf("softirq vector %u returned inside "
+					    "an RCU read-side section", i);
 		}
 	}
 	test_in_softirq = 0;
+	test_rcu_run_callbacks();
+}
+
+/* ------------------------------------------------------------------ */
+/* read-copy-update (kernel/ke/rcu.h) for the one CPU of an instance:  */
+/* a reader is a raised gate (test_preempt_depth, prelude.h); with one */
+/* thread nobody else can be inside a section while the instance runs */
+/* writer code, so a grace period is "no reader on this CPU".  Sleeping */
+/* or waiting for a grace period inside a section is fatal (a deadlock */
+/* in the kernel).  Callbacks run oldest first after the next softirq  */
+/* pump (and at rcu_barrier), never inside a section.                  */
+/* ------------------------------------------------------------------ */
+int test_preempt_depth;
+uint64_t test_rcu_gp; /* grace periods (synchronize_rcu calls) */
+uint64_t test_rcu_cb_run; /* callbacks run */
+static struct rcu_head *rcu_cb_head, **rcu_cb_tail = &rcu_cb_head;
+
+int rcu_init(void)
+{
+	return 0;
+}
+
+void synchronize_rcu(void)
+{
+	if (test_preempt_depth)
+		test_fatal("synchronize_rcu inside an RCU read-side section "
+			   "(waits for itself)",
+			   "synchronize_rcu");
+	might_sleep();
+	test_rcu_gp++;
+}
+
+static void rcu_queue(struct rcu_head *head)
+{
+	head->next = NULL;
+	*rcu_cb_tail = head;
+	rcu_cb_tail = &head->next;
+}
+
+void call_rcu(struct rcu_head *head, rcu_callback_t func)
+{
+	if (!head || (uintptr_t)func < 4096)
+		test_fatal("call_rcu without a callback", "call_rcu");
+	head->func = func;
+	rcu_queue(head);
+}
+
+void kfree_rcu_offset(struct rcu_head *head, size_t offset)
+{
+	if (!head || offset >= 4096)
+		test_fatal("kfree_rcu with a bad offset", "kfree_rcu_offset");
+	head->func = (rcu_callback_t)(uintptr_t)offset;
+	rcu_queue(head);
+}
+
+static void test_rcu_run_callbacks(void)
+{
+	if (test_preempt_depth || test_spins_held || !rcu_cb_head)
+		return;
+	while (rcu_cb_head) {
+		struct rcu_head *h = rcu_cb_head;
+		uintptr_t f = (uintptr_t)h->func;
+
+		rcu_cb_head = h->next;
+		if (!rcu_cb_head)
+			rcu_cb_tail = &rcu_cb_head;
+		test_rcu_cb_run++;
+		if (f < 4096)
+			kfree((uint8_t *)h - f);
+		else
+			h->func(h);
+	}
+	test_rcu_gp++;
+}
+
+void rcu_barrier(void)
+{
+	if (test_preempt_depth)
+		test_fatal("rcu_barrier inside an RCU read-side section",
+			   "rcu_barrier");
+	might_sleep();
+	test_rcu_run_callbacks();
+}
+
+unsigned long rcu_gp_count(void)
+{
+	return (unsigned long)test_rcu_gp;
+}
+
+unsigned long get_state_synchronize_rcu(void)
+{
+	return (unsigned long)test_rcu_gp;
+}
+
+int poll_state_synchronize_rcu(unsigned long cookie)
+{
+	return test_rcu_gp > cookie;
+}
+
+void cond_synchronize_rcu(unsigned long cookie)
+{
+	if (!poll_state_synchronize_rcu(cookie))
+		synchronize_rcu();
 }
 
 uint32_t softirq_pending_get(uint32_t cpu)

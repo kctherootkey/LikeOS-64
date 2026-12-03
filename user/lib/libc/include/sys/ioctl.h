@@ -50,6 +50,10 @@ struct winsize {
 #define SIOCOUTQ    0x5411
 #define SIOCOUTQNSD 0x894B
 #define SIOCATMARK  0x8905
+/* The same two queue questions under their terminal-ioctl names (the
+ * established aliases: the requests share their numbers). */
+#define TIOCINQ     FIONREAD
+#define TIOCOUTQ    SIOCOUTQ
 #define FIONBIO    0x5421
 #define FIOCLEX    0x5451
 #define FIONCLEX   0x5450

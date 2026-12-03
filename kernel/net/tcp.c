@@ -1284,6 +1284,10 @@ static void tcp_queue_user_skb(tcp_conn_t *c, sk_buff_t *skb, uint32_t mss_now)
 	TCP_SKB_CB(skb)->tcp_flags = TCP_ACK;
 	c->write_seq += skb->len;
 	tcp_wmem_charge(c, skb);
+	/* From here on the queued skb uses its payload only: the clones
+	 * that go out push their headers into its headroom without a
+	 * copy (skb_header_release). */
+	__skb_header_release(skb);
 	__skb_queue_tail(&c->write_queue, skb);
 }
 
@@ -1510,8 +1514,9 @@ int tcp_recv_copy(tcp_conn_t *c, void *buf, size_t len, int peek)
 			break;
 		tcp_lock_release(&c->lock, f);
 		for (uint32_t i = 0; i < npin; i++) {
-			mm_memcpy((uint8_t *)buf + copied,
-				  pin[i].skb->data + pin[i].off, pin[i].n);
+			// linear part, page fragments, frag_list alike
+			(void)skb_copy_bits(pin[i].skb, pin[i].off,
+					    (uint8_t *)buf + copied, pin[i].n);
 			copied += pin[i].n;
 		}
 		tcp_lock_acquire(&c->lock, &f);
@@ -2136,8 +2141,35 @@ void tcp_dump_table(struct tty *tty)
 	tty_printf(tty, "=================\n");
 }
 
+uint64_t tcp_mem_low, tcp_mem_pressure, tcp_mem_high;
+uint32_t tcp_rmem_max, tcp_wmem_max;
+
+/* The memory limits from the free memory at boot: the whole of TCP may
+ * use a few percent of it, one connection 1/128 of it (capped), so a
+ * machine with more memory gets larger windows for fast, distant peers
+ * while one connection stays well below the global pressure mark. */
+void tcp_init_mem(void)
+{
+	uint64_t free_pages = mm_get_free_pages();
+	uint64_t limit = free_pages / 16; // pages
+	uint64_t share = free_pages * PAGE_SIZE / 128; // bytes
+
+	if (limit < 128)
+		limit = 128;
+	tcp_mem_low = (limit / 4 * 3) * PAGE_SIZE;
+	tcp_mem_pressure = limit * PAGE_SIZE;
+	tcp_mem_high = tcp_mem_low * 2;
+	tcp_rmem_max = (uint32_t)(share < (32u << 20) ? share : (32u << 20));
+	if (tcp_rmem_max < 131072)
+		tcp_rmem_max = 131072;
+	tcp_wmem_max = (uint32_t)(share < (4u << 20) ? share : (4u << 20));
+	if (tcp_wmem_max < 65536)
+		tcp_wmem_max = 65536;
+}
+
 void tcp_init(void)
 {
+	tcp_init_mem();
 	tcp_hash_init();
 	net_timer_setup(&g_tcp_reclaim_timer, tcp_mem_reclaim_timer_fn);
 	tcp_minisocks_init();

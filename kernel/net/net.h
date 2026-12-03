@@ -17,7 +17,10 @@
 // ============================================================================
 // Network Configuration
 // ============================================================================
-#define NET_MAX_DEVICES 4
+/* Slots of the device registry (dev.c).  A slot keeps its device for the
+ * device's whole registration, so a slot number names one device until it
+ * is unregistered; the loopback device is not in the registry. */
+#define NET_MAX_DEVICES 32
 #define NET_MTU_DEFAULT 1500
 #define ETH_ALEN 6 // Ethernet address length
 #define ETH_HLEN 14 // Ethernet header length
@@ -78,6 +81,7 @@ static inline uint32_t net_ntohl(uint32_t x)
 // Network Device Abstraction
 // ============================================================================
 typedef struct net_device net_device_t;
+struct wireless_dev;
 
 typedef int (*net_send_fn)(net_device_t *dev, const uint8_t *data,
 			   uint16_t len);
@@ -87,7 +91,10 @@ typedef void (*net_watchdog_fn)(net_device_t *dev);
 
 struct net_device {
 	const char *name;
-	uint8_t mac_addr[ETH_ALEN];
+	union {
+		uint8_t mac_addr[ETH_ALEN];
+		uint8_t dev_addr[ETH_ALEN]; // the conventional name (Wi-Fi API)
+	};
 	uint16_t mtu;
 	uint32_t ip_addr; // IPv4 address (host byte order)
 	uint32_t netmask; // Subnet mask (host byte order)
@@ -148,7 +155,91 @@ struct net_device {
 	uint64_t multicast;
 	uint64_t rx_backlog_drops;
 	uint64_t rx_bad_src; // frames from a group (multicast) source address
+
+	/* ---- registration and link state (dev.c, netdevice.h) ----
+	 * Zero is the default here too; register_netdevice() and
+	 * net_register() fill in what the driver left zero. */
+	char ifname[16]; // the name (IFNAMSIZ); `name' points here once registered
+	volatile int refcnt; // dev_hold()/dev_put(); the registry holds one
+	uint8_t reg_state; // NETREG_*
+	volatile uint8_t operstate; // IF_OPER_* (RFC 2863)
+	uint8_t link_mode; // IF_LINK_MODE_*
+	volatile uint8_t dormant; // netif_dormant_on/off
+	uint16_t type; // ARPHRD_*; 0 is taken as ARPHRD_ETHER
+	int16_t reg_slot; // registry slot while registered, -1 otherwise
+	/* The wireless core's per-interface state (struct wireless_dev,
+	 * kernel/net/wireless); non-NULL marks a wireless interface (the
+	 * kernel DHCP client leaves those alone). */
+	struct wireless_dev *ieee80211_ptr;
+	void *priv; // netdev_priv(): the alloc_netdev() private area
+	/* The PCI function the device sits on (NULL for a virtual device):
+	 * /sys/class/net/<name>/device leads there.  Set by the driver before
+	 * it registers the device. */
+	const struct pci_device *pci_parent;
+	uint8_t broadcast[6]; // link-layer broadcast address
+	uint8_t perm_addr[6]; // the address the hardware came with
+	uint16_t min_mtu, max_mtu; // 0: 68 / 65535
+	/* Room the device's own headers need in front of the Ethernet
+	 * header, and behind the frame, beyond what every frame has (a
+	 * wireless interface: the 802.11 header, LLC/SNAP, the IV, the
+	 * driver's descriptor; the MIC/ICV).  0 for Ethernet; see
+	 * LL_RESERVED_SPACE (netdevice.h). */
+	uint16_t needed_headroom, needed_tailroom;
+	uint32_t carrier_up_count, carrier_down_count;
+	uint32_t name_assign_type; // NET_NAME_*
+	int promiscuity; // dev_set_promiscuity() users (IFF_PROMISC while > 0)
+	int allmulti; // dev_set_allmulti() users (IFF_ALLMULTI while > 0)
+	// Unregistration ends with free_netdev() (after priv_destructor).
+	uint8_t needs_free_netdev;
+	// IFF_PROMISC / IFF_ALLMULTI as user space asked for them (rtnl)
+	uint8_t gflags; // DEV_GFLAG_*
+	uint8_t _reg_pad[6];
+	/* Optional: bring the device up / take it down (dev_change_flags,
+	 * process context, the rtnl lock held).  A device without them is
+	 * up from registration (the legacy drivers). */
+	int (*open)(net_device_t *dev);
+	int (*stop)(net_device_t *dev);
+	// Optional: change the link-layer address (only while down, unless
+	// IFF_LIVE_ADDR_CHANGE).  0 or -errno.
+	int (*set_mac_address)(net_device_t *dev, const uint8_t *addr);
+	// Optional: called by free_netdev() before the memory is retired.
+	void (*priv_destructor)(net_device_t *dev);
+	struct napi_struct *napi_list; // the device's NAPI contexts
+	net_device_t *todo_next; // unregistration in progress (dev.c)
+	void *alloc_base; // alloc_netdev(): the allocation, NULL: driver-owned
+	net_device_t *retired_next; // free_netdev(): retired devices
 };
+
+// ---- inline accessors declared in netdevice.h ----
+#define IFF_UP_BIT 0x0001 // IFF_UP (defined further down)
+static inline void *netdev_priv(const net_device_t *dev)
+{
+	return dev->priv;
+}
+
+static inline int netdev_is_wireless(const net_device_t *dev)
+{
+	return dev->ieee80211_ptr != NULL;
+}
+
+static inline int netif_dormant(const net_device_t *dev)
+{
+	return __atomic_load_n(&dev->dormant, __ATOMIC_ACQUIRE) != 0;
+}
+
+static inline int netif_oper_up(const net_device_t *dev)
+{
+	uint8_t s = __atomic_load_n(&dev->operstate, __ATOMIC_ACQUIRE);
+
+	return s == IF_OPER_UP || s == IF_OPER_UNKNOWN;
+}
+
+// netif_running(): administratively up.
+static inline int netif_running(const net_device_t *dev)
+{
+	return (__atomic_load_n(&dev->flags, __ATOMIC_ACQUIRE) & IFF_UP_BIT) != 0;
+}
+
 
 // ============================================================================
 // Ethernet Header
@@ -833,6 +924,17 @@ typedef struct __attribute__((packed)) {
 #define AF_UNIX 1
 #define AF_LOCAL AF_UNIX
 #define PF_UNIX AF_UNIX
+#define AF_NETLINK 16 // kernel/net/netlink
+#define AF_PACKET 17 // kernel/net/packet
+#define SOL_PACKET 263
+#define SOL_NETLINK 270
+#define SO_PASSCRED 16
+#define SO_ATTACH_FILTER 26
+#define SO_DETACH_FILTER 27
+#define SO_SNDBUFFORCE 32
+#define SO_RCVBUFFORCE 33
+#define SO_LOCK_FILTER 44
+#define SCM_CREDENTIALS 0x02
 
 #define SOL_SOCKET 1
 #define SOL_IP 0
@@ -1150,12 +1252,77 @@ typedef struct net_socket {
 	 * on this connection rather than to the number of tasks on the
 	 * machine.  See <kernel/ke/waitq.h> for what that replaced. */
 	struct wait_queue_head poll_wq;
+
+	/* The other socket families of this table (AF_NETLINK, AF_PACKET):
+	 * their operations and their own state.  NULL for AF_INET.  Set
+	 * once by sock_create(), before the descriptor exists. */
+	const struct net_proto_ops *pops;
+	void *proto_priv;
 } net_socket_t;
+
+/* ---------------------------------------------------------------------------
+ * Socket families beside AF_INET (kernel/net/netlink, kernel/net/packet).
+ *
+ * Such a socket is a slot of the same table, so descriptors, close, dup,
+ * fork, poll, epoll, fcntl and the interface ioctls work as for every
+ * socket.  Received messages go on s->rx_queue under s->lock with the
+ * datagram helpers' accounting (rx_mem against rcvbuf_size, udp_rx_ready,
+ * dgram_wake()); poll and FIONREAD are the datagram ones.  The socket
+ * layer hands these calls to the family:
+ *   create      sock_create(), the slot zeroed and initialised, before any
+ *               descriptor exists; -errno fails socket().
+ *   release     the last hold is gone; the slot is off every table of
+ *               the socket layer, `active' is 0 (nothing new is queued to
+ *               it).  Free the family state; the queues are purged after.
+ *   bind / connect
+ *               a kernel copy of the address (at most 128 bytes, zeroed
+ *               beyond what the caller gave) and its length.
+ *   getname     fill `addr' (128 bytes) and *len; peer: the connected one.
+ *   sendmsg / recvmsg
+ *               msg_iov is a kernel copy of the caller's iovec array whose
+ *               buffers were checked to be user memory; msg_name and
+ *               msg_control are checked user pointers (or NULL).  recvmsg
+ *               writes msg_namelen, msg_controllen, msg_flags back.
+ *   setsockopt / getsockopt
+ *               kernel copies of the option (at most 256 bytes); return
+ *               SOCK_OPT_GENERIC to let the socket layer handle an option
+ *               of SOL_SOCKET the family does not.
+ *   ioctl       optional; SOCK_OPT_GENERIC for the generic ones.
+ * Every call runs in process context with a hold on the socket.
+ * ------------------------------------------------------------------------ */
+#define SOCK_OPT_GENERIC 0x7FFF0001 // "not mine": the socket layer decides
+
+struct msghdr;
+
+struct net_proto_ops {
+	int family;
+	int (*create)(net_socket_t *s, int type, int protocol);
+	void (*release)(net_socket_t *s);
+	int (*bind)(net_socket_t *s, const void *addr, socklen_t len);
+	int (*connect)(net_socket_t *s, const void *addr, socklen_t len);
+	int (*getname)(net_socket_t *s, void *addr, socklen_t *len, int peer);
+	int (*sendmsg)(net_socket_t *s, const struct msghdr *msg, int flags);
+	int (*recvmsg)(net_socket_t *s, struct msghdr *msg, int flags);
+	int (*setsockopt)(net_socket_t *s, int level, int optname,
+			  const void *optval, socklen_t optlen);
+	int (*getsockopt)(net_socket_t *s, int level, int optname,
+			  void *optval, socklen_t *optlen);
+	int (*ioctl)(net_socket_t *s, unsigned long request, void *argp);
+};
+
+/* The families (kernel/net/netlink/af_netlink.c, packet/af_packet.c). */
+extern const struct net_proto_ops netlink_proto_ops;
+extern const struct net_proto_ops packet_proto_ops;
+/* A family socket by descriptor index, for the syscall layer: the socket
+ * (held by the caller's descriptor hold) or NULL for an inet socket. */
+net_socket_t *sock_family_get(int sockfd);
 
 // ============================================================================
 // Network Device Registry API
 // ============================================================================
 void net_init(void);
+// /sys/class/net (net_sysfs.c): after net_init and sysfs_init
+void net_sysfs_init(void);
 void net_start_dhcp(void);
 int net_register(net_device_t *dev);
 net_device_t *net_get_device(int index);
@@ -1266,6 +1433,7 @@ int udp_send(net_device_t *dev, uint32_t dst_ip, uint16_t src_port,
 // TCP API
 // ============================================================================
 void tcp_init(void);
+void tcp_init_mem(void); // the memory limits (tcp.h), from the free memory
 // A received segment: data at the TCP header, IPCB(skb) filled in by the IP
 // layer.  Always consumes the skb.  Softirq context.
 int tcp_v4_rcv(sk_buff_t *skb);
@@ -1380,6 +1548,8 @@ int dhcp_configured(void);
 // Socket API (kernel-side, called from syscall layer)
 // ============================================================================
 void socket_init(void);
+void netlink_init(void); // kernel/net/netlink: AF_NETLINK, genl, rtnetlink
+void packet_init(void); // kernel/net/packet: AF_PACKET
 int sock_create(int domain, int type, int protocol);
 int sock_bind(int sockfd, const struct sockaddr_in *addr);
 int sock_listen(int sockfd, int backlog);
@@ -1598,6 +1768,8 @@ struct epoll_event {
 #define SIOCDIFADDR 0x8936
 #define SIOCSIFHWBROADCAST 0x8937
 #define SIOCGIFCOUNT 0x8938
+#define SIOCGIFTXQLEN 0x8942
+#define SIOCSIFTXQLEN 0x8943
 
 // Routing / ARP / protocol ioctls
 #define SIOCADDRT 0x890B
@@ -1605,7 +1777,7 @@ struct epoll_event {
 #define SIOCRTMSG 0x890D
 #define SIOCGARP 0x8954
 #define SIOCSARP 0x8955
-#define SIOCDARP 0x8956
+#define SIOCDARP 0x8953
 #define SIOCGSTAMP 0x8906
 #define SIOCGSTAMPNS 0x8907
 #define SIOCINQ 0x541B /* = FIONREAD: bytes readable now */
@@ -1649,6 +1821,7 @@ struct ifreq {
 		int ifr_ifindex;
 		int ifr_metric;
 		int ifr_mtu;
+		int ifr_qlen;
 		char ifr_slave[IFNAMSIZ];
 		char ifr_newname[IFNAMSIZ];
 		char ifr_data[14];
@@ -1734,8 +1907,13 @@ int sock_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count);
 void route_init(void);
 int route_add(uint32_t dst_net, uint32_t netmask, uint32_t gateway,
 	      net_device_t *dev, uint32_t metric, uint16_t flags);
+// The same; exact 1: keyed by prefix and metric (SIOCADDRT, RTM_NEWROUTE).
+int route_add_ex(uint32_t dst_net, uint32_t netmask, uint32_t gateway,
+		 net_device_t *dev, uint32_t metric, uint16_t flags, int exact);
 int route_del(uint32_t dst_net, uint32_t netmask, uint32_t gateway);
 net_device_t *route_lookup(uint32_t dst_ip, uint32_t *next_hop_out);
+// The device the table routes `daddr' through, else the default device.
+net_device_t *ip_route_dev(uint32_t daddr);
 struct dst_entry;
 // A held output route for `daddr' (kernel/net/dst.h): 0, or a negative
 // errno (-ENETUNREACH, -EHOSTUNREACH, ...).  `oif' restricts the limited
@@ -1850,6 +2028,23 @@ typedef struct unix_socket {
 	 * the peer was still using quite happily. */
 	volatile int shut_rd;
 
+	/* Datagram sockets made by socket(AF_UNIX, SOCK_DGRAM) (`dgram' set;
+	 * a socketpair() datagram pair keeps the connected ring above).  Each
+	 * send is one datagram, queued whole on the receiver, oldest first,
+	 * under the receiver's lock; it holds its sender (a count on it), whose
+	 * send buffer it is charged to until it is read (dg_wmem, under the
+	 * sender's lock).  dg_peer is the default destination of connect(),
+	 * held, written under unix_table_lock and the socket's lock.  See
+	 * unix_socket.c, "Datagram sockets". */
+	int dgram;
+	struct unix_dgram *dg_head;
+	struct unix_dgram *dg_tail;
+	int dg_count;
+	uint32_t dg_wmem;
+	struct unix_socket *dg_peer;
+	/* shutdown(SHUT_WR) on a datagram socket: sends fail with EPIPE. */
+	volatile int shut_wr;
+
 	// Accept queue (for listening sockets)
 	struct unix_socket *accept_queue[16];
 	int accept_head;
@@ -1958,6 +2153,29 @@ int unix_getsockopt(unix_socket_t *us, int level, int optname, void *optval,
 		    socklen_t *optlen);
 
 int unix_poll(unix_socket_t *us, short events);
+
+/* Datagram sockets (us->dgram).  One datagram from the `iovcnt' USER
+ * buffers to `addr' (a kernel copy, NULL: the connected peer), with `nfds'
+ * in-band descriptor entries that the receiver owns on success (on any
+ * error they are still the caller's).  Returns the length or -errno. */
+int unix_dgram_send(unix_socket_t *us, const struct sockaddr_un *addr,
+		    socklen_t addrlen, const struct iovec *iov, int iovcnt,
+		    int flags, void **fds, int nfds);
+/* What a datagram receive hands back besides the bytes. */
+struct unix_dgram_rx {
+	struct sockaddr_un from; // the sender's name
+	socklen_t fromlen; // 0: the sender had none
+	int msg_flags; // MSG_TRUNC
+	int nfds; // descriptor entries, now the caller's
+	void *fds[UNIX_PENDING_FDS];
+};
+/* One datagram into the USER buffers; the length copied (the datagram's
+ * length with MSG_TRUNC in flags), 0 after SHUT_RD, or -errno. */
+int unix_dgram_recv(unix_socket_t *us, const struct iovec *iov, int iovcnt,
+		    int flags, struct unix_dgram_rx *rx);
+/* FIONREAD and TIOCOUTQ of a datagram socket: the next datagram's length,
+ * the bytes sent and not yet read (-ENOTTY: not a datagram socket). */
+int unix_dgram_ioctl(unix_socket_t *us, unsigned long req, int *val);
 /* Take one more DESCRIPTOR reference on an already-referenced socket: what
  * dup() and every fork() inheriting the table owe it.  Both counters move
  * together, under the socket's lock, so a close running at the same moment

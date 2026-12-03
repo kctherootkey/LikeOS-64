@@ -16,6 +16,7 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include <gtk/gtk.h>
+#include <netmgr/netmgr.h>
 #include <string.h>
 
 #include "keyboard-conf.h"
@@ -55,21 +56,87 @@ static char *keyboard_state(void)
 	return s;
 }
 
+/* The network's state comes from netmgrd, which may be slow to answer or
+ * not there at all: asked on a worker thread, and the card's label filled
+ * in when the answer is back. */
+static void network_state_thread(GTask *t, gpointer src, gpointer data,
+				 GCancellable *c)
+{
+	nm_client *nc = NULL;
+	struct nm_status st;
+	char *s = NULL;
+
+	(void)src;
+	(void)data;
+	(void)c;
+	if (nm_open(&nc) == 0) {
+		if (nm_status(nc, &st) == 0) {
+			const struct nm_iface *p = NULL;
+
+			for (size_t i = 0; i < st.n_ifaces && !p; i++)
+				if (st.ifaces[i].primary &&
+				    st.ifaces[i].state == NM_STATE_CONNECTED)
+					p = &st.ifaces[i];
+			if (p && p->kind == NM_KIND_WIFI) {
+				char name[NM_SSID_MAX * 4 + 1];
+
+				nm_ssid_display(&p->ssid, name, sizeof(name));
+				s = g_strdup_printf("Wi-Fi: %s", name);
+			} else if (p) {
+				s = g_strdup("Ethernet: connected");
+			} else if (st.airplane) {
+				s = g_strdup("Airplane mode");
+			} else {
+				s = g_strdup("Not connected");
+			}
+			nm_status_free(&st);
+		}
+		nm_close(nc);
+	}
+	g_task_return_pointer(t, s, g_free);
+}
+
+static void network_state_done(GObject *src, GAsyncResult *res, gpointer data)
+{
+	GtkWidget *label = data;
+	char *s = g_task_propagate_pointer(G_TASK(res), NULL);
+
+	(void)src;
+	gtk_label_set_text(GTK_LABEL(label), s ? s : "");
+	g_free(s);
+	g_object_unref(label);
+}
+
+static void network_state(GtkWidget *label)
+{
+	GTask *t = g_task_new(NULL, NULL, network_state_done,
+			      g_object_ref(label));
+
+	g_task_run_in_thread(t, network_state_thread);
+	g_object_unref(t);
+}
+
 static const struct area {
 	const char *group;	/* the heading it is listed under */
 	const char *icon, *title, *description;
 	const char *keywords;	/* more words the search finds it by */
 	const char *exec;	/* its window */
 	char *(*state)(void);	/* how it is set now, or NULL */
+	void (*state_async)(GtkWidget *label); /* ... when that takes time */
 } areas[] = {
 	{ "Devices", "preferences-desktop-display", "Display",
 	  "Resolution and layout of the screen",
 	  "screen monitor resolution size scale",
-	  "/usr/bin/likeos-display-settings", display_state },
+	  "/usr/bin/likeos-display-settings", display_state, NULL },
 	{ "Devices", "preferences-desktop-keyboard", "Keyboard",
 	  "Layouts and input languages",
 	  "keyboard layout language input typing keymap xkb console",
-	  "/usr/bin/likeos-keyboard-settings", keyboard_state },
+	  "/usr/bin/likeos-keyboard-settings", keyboard_state, NULL },
+	{ "Network", "network", "Network",
+	  "Wi-Fi, Ethernet and airplane mode",
+	  "network wifi wi-fi wireless wlan ethernet internet connection "
+	  "airplane saved networks password dns address",
+	  "/usr/bin/likeos-network-settings", NULL, network_state },
 };
 
 #define NAREAS G_N_ELEMENTS(areas)
@@ -106,6 +173,8 @@ static void refresh_states(void)
 	for (guint i = 0; i < NAREAS; i++) {
 		char *s;
 
+		if (areas[i].state_async)
+			areas[i].state_async(S.state[i]);
 		if (!areas[i].state)
 			continue;
 		s = areas[i].state();

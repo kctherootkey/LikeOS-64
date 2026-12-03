@@ -30,6 +30,57 @@ static void unix_report_dropped_fd(task_t *cur, int no_room_to_report)
 		no_room_to_report ? "control buffer too small" : "no free descriptor");
 }
 
+/* The descriptors that came with a datagram, into the receiver's table and
+ * one SCM_RIGHTS control message: as many as the control buffer can
+ * report, the rest released and MSG_CTRUNC said (as the record path below
+ * does).  The entries are the caller's to hand over or release. */
+static int unix_dgram_put_rights(struct msghdr *kmsg, void **entries, int n)
+{
+	task_t *cur = sched_current();
+	int newfds[UNIX_PENDING_FDS];
+	int nfds = 0, space_fds = 0;
+
+	kmsg->msg_controllen = kmsg->msg_control ? kmsg->msg_controllen : 0;
+	while (kmsg->msg_control && space_fds < UNIX_PENDING_FDS &&
+	       CMSG_SPACE(sizeof(int) * (size_t)(space_fds + 1)) <=
+		       kmsg->msg_controllen)
+		space_fds++;
+	for (int i = 0; i < n; i++) {
+		int nf = (nfds < space_fds && cur) ?
+				 fd_install_from(cur, (vfs_file_t *)entries[i],
+						 0) :
+				 -1;
+
+		if (nf < 0) {
+			fd_release_entry((vfs_file_t *)entries[i]);
+			kmsg->msg_flags |= MSG_CTRUNC;
+			unix_report_dropped_fd(cur, nfds >= space_fds);
+			continue;
+		}
+		newfds[nfds++] = nf;
+	}
+	if (!nfds) {
+		kmsg->msg_controllen = 0;
+		return 0;
+	}
+	{
+		unsigned char cbuf[CMSG_SPACE(sizeof(int) * UNIX_PENDING_FDS)];
+		struct cmsghdr *c = (struct cmsghdr *)cbuf;
+		size_t clen = CMSG_SPACE(sizeof(int) * (size_t)nfds);
+
+		mm_memset(cbuf, 0, sizeof(cbuf));
+		c->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfds);
+		c->cmsg_level = SOL_SOCKET;
+		c->cmsg_type = SCM_RIGHTS;
+		for (int i = 0; i < nfds; i++)
+			((int *)CMSG_DATA(c))[i] = newfds[i];
+		if (copy_to_user(kmsg->msg_control, cbuf, clen))
+			return -EFAULT;
+		kmsg->msg_controllen = clen;
+	}
+	return 0;
+}
+
 
 // Helper: extract socket index from a process fd (via fd_table marker)
 /* Hand an accepted peer address back to userspace.
@@ -109,6 +160,55 @@ static void sock_fd_release(vfs_file_t **held)
 		fdput(*held);
 }
 
+/* ---- the other socket families (AF_NETLINK, AF_PACKET) ----
+ * Their addresses are their own, of the length the caller gives (at most
+ * a sockaddr_storage): copied into a zeroed kernel buffer. */
+#define SOCK_FAMILY_ADDR_MAX 128
+
+static int sock_family_addr_in(uint64_t uaddr, socklen_t len,
+			       uint8_t kaddr[SOCK_FAMILY_ADDR_MAX])
+{
+	mm_memset(kaddr, 0, SOCK_FAMILY_ADDR_MAX);
+	if (len > SOCK_FAMILY_ADDR_MAX)
+		return -EINVAL;
+	if (!len)
+		return 0;
+	if (!uaddr || !validate_user_ptr(uaddr, len))
+		return -EFAULT;
+	if (copy_from_user(kaddr, (const void *)uaddr, len))
+		return -EFAULT;
+	return 0;
+}
+
+/* getsockname()/getpeername(): as much of the address as the caller's
+ * buffer holds, and its real length. */
+static int sock_family_getname(net_socket_t *fs, uint64_t uaddr,
+			       uint64_t ulenp, int peer)
+{
+	uint8_t kaddr[SOCK_FAMILY_ADDR_MAX];
+	socklen_t klen = SOCK_FAMILY_ADDR_MAX, given = 0;
+	int rc;
+
+	mm_memset(kaddr, 0, sizeof(kaddr));
+	if (!ulenp || !validate_user_ptr(ulenp, sizeof(socklen_t)) ||
+	    copy_from_user(&given, (const void *)ulenp, sizeof(socklen_t)))
+		return -EFAULT;
+	if ((int)given < 0)
+		return -EINVAL;
+	rc = fs->pops->getname(fs, kaddr, &klen, peer);
+	if (rc < 0)
+		return rc;
+	if (klen > SOCK_FAMILY_ADDR_MAX)
+		klen = SOCK_FAMILY_ADDR_MAX;
+	if (given > klen)
+		given = klen;
+	if (given && (!uaddr || copy_to_user((void *)uaddr, kaddr, given)))
+		return -EFAULT;
+	if (copy_to_user((void *)ulenp, &klen, sizeof(socklen_t)))
+		return -EFAULT;
+	return 0;
+}
+
 /* One per socket syscall that resolves an AF_INET descriptor; the hold it
  * names is released when the enclosing function returns. */
 #define SOCK_FD_HOLD \
@@ -155,7 +255,8 @@ static unix_socket_t *unix_sock_from_fd(uint64_t fd)
 // ---------------------------------------------------------------------------
 
 __attribute__((noinline)) static int unix_do_sendmsg(unix_socket_t *ufd,
-						     struct msghdr *kmsg)
+						     struct msghdr *kmsg,
+						     int flags)
 {
 	unix_socket_t *us = ufd;
 	if (!us)
@@ -164,7 +265,7 @@ __attribute__((noinline)) static int unix_do_sendmsg(unix_socket_t *ufd,
 	 * using it further down is what let an in-band descriptor be queued on
 	 * a socket that had been replaced in the meantime; unix_send_fd()
 	 * finds and pins it for the length of the operation instead. */
-	if (!us->connected)
+	if (!us->connected && !us->dgram)
 		return -ENOTCONN;
 
 	/* Collect the in-band descriptors FIRST, but do not queue them yet.
@@ -276,6 +377,57 @@ __attribute__((noinline)) static int unix_do_sendmsg(unix_socket_t *ufd,
 			}
 			off += CMSG_ALIGN(cmsg->cmsg_len);
 		}
+	}
+
+	if (us->dgram) {
+		/* One datagram, to msg_name or the connected destination;
+		 * the descriptors go with it or stay ours to release. */
+		struct sockaddr_un kaddr;
+		const struct sockaddr_un *dst = NULL;
+		socklen_t alen = kmsg->msg_namelen;
+		struct iovec *dv = NULL;
+		int dn = kmsg->msg_iovlen > 0 ? kmsg->msg_iovlen : 0;
+		int r;
+
+		if (dn > 1024) {
+			r = -EMSGSIZE;
+			goto dg_out;
+		}
+		if (kmsg->msg_name && alen) {
+			if (alen < sizeof(sa_family_t)) {
+				r = -EINVAL;
+				goto dg_out;
+			}
+			if (alen > sizeof(kaddr))
+				alen = sizeof(kaddr);
+			mm_memset(&kaddr, 0, sizeof(kaddr));
+			if (copy_from_user(&kaddr, kmsg->msg_name, alen)) {
+				r = -EFAULT;
+				goto dg_out;
+			}
+			dst = &kaddr;
+		}
+		if (dn) {
+			dv = (struct iovec *)kalloc(sizeof(*dv) * (size_t)dn);
+			if (!dv) {
+				r = -ENOMEM;
+				goto dg_out;
+			}
+			if (copy_from_user(dv, kmsg->msg_iov,
+					   sizeof(*dv) * (size_t)dn)) {
+				r = -EFAULT;
+				goto dg_out;
+			}
+		}
+		r = unix_dgram_send(us, dst, alen, dv, dn, flags,
+				    seq_entries, seq_nent);
+dg_out:
+		if (dv)
+			kfree(dv);
+		if (r < 0)
+			for (int i = 0; i < seq_nent; i++)
+				fd_release_entry((vfs_file_t *)seq_entries[i]);
+		return r;
 	}
 
 	if (kmsg->msg_iovlen <= 0) {
@@ -448,11 +600,61 @@ seq_done:
 }
 
 __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
-						     struct msghdr *kmsg)
+						     struct msghdr *kmsg,
+						     int flags)
 {
 	unix_socket_t *us = ufd;
 	if (!us)
 		return -EBADF;
+
+	if (us->dgram) {
+		/* One datagram, its sender's name and its descriptors. */
+		struct unix_dgram_rx rx;
+		struct iovec *dv = NULL;
+		int dn = kmsg->msg_iovlen > 0 ? kmsg->msg_iovlen : 0;
+		int r;
+
+		if (dn > 1024)
+			return -EMSGSIZE;
+		if (dn) {
+			dv = (struct iovec *)kalloc(sizeof(*dv) * (size_t)dn);
+			if (!dv)
+				return -ENOMEM;
+			if (copy_from_user(dv, kmsg->msg_iov,
+					   sizeof(*dv) * (size_t)dn)) {
+				kfree(dv);
+				return -EFAULT;
+			}
+		}
+		r = unix_dgram_recv(us, dv, dn, flags, &rx);
+		if (dv)
+			kfree(dv);
+		kmsg->msg_flags = 0;
+		if (r < 0) {
+			for (int i = 0; i < rx.nfds; i++)
+				fd_release_entry((vfs_file_t *)rx.fds[i]);
+			return r;
+		}
+		kmsg->msg_flags = rx.msg_flags;
+		if (kmsg->msg_name) {
+			socklen_t give = kmsg->msg_namelen < rx.fromlen ?
+						 kmsg->msg_namelen :
+						 rx.fromlen;
+
+			if (give && copy_to_user(kmsg->msg_name, &rx.from, give)) {
+				for (int i = 0; i < rx.nfds; i++)
+					fd_release_entry(
+						(vfs_file_t *)rx.fds[i]);
+				return -EFAULT;
+			}
+			kmsg->msg_namelen = rx.fromlen;
+		} else {
+			kmsg->msg_namelen = 0;
+		}
+		if (unix_dgram_put_rights(kmsg, rx.fds, rx.nfds) < 0)
+			return -EFAULT;
+		return r;
+	}
 
 	if (kmsg->msg_iovlen <= 0)
 		return 0;
@@ -907,6 +1109,15 @@ int64_t sys_bind(uint64_t a1, uint64_t a2, uint64_t a3)
 	int idx = sock_idx_from_fd(a1, &sock_held);
 	if (idx < 0)
 		return idx;
+	net_socket_t *fs = sock_family_get(idx);
+	if (fs) {
+		uint8_t kfa[SOCK_FAMILY_ADDR_MAX];
+		int rc = sock_family_addr_in(a2, (socklen_t)a3, kfa);
+
+		if (rc < 0)
+			return rc;
+		return fs->pops->bind(fs, kfa, (socklen_t)a3);
+	}
 	struct sockaddr_in kaddr;
 	if (!validate_user_ptr(a2, sizeof(struct sockaddr_in)))
 		return -EFAULT;
@@ -1018,6 +1229,15 @@ int64_t sys_connect(uint64_t a1, uint64_t a2, uint64_t a3)
 	int idx = sock_idx_from_fd(a1, &sock_held);
 	if (idx < 0)
 		return idx;
+	net_socket_t *fs = sock_family_get(idx);
+	if (fs) {
+		uint8_t kfa[SOCK_FAMILY_ADDR_MAX];
+		int rc = sock_family_addr_in(a2, (socklen_t)a3, kfa);
+
+		if (rc < 0)
+			return rc;
+		return fs->pops->connect(fs, kfa, (socklen_t)a3);
+	}
 	struct sockaddr_in kaddr;
 	if (!validate_user_ptr(a2, sizeof(struct sockaddr_in)))
 		return -EFAULT;
@@ -1026,13 +1246,31 @@ int64_t sys_connect(uint64_t a1, uint64_t a2, uint64_t a3)
 	return sock_connect(idx, &kaddr);
 }
 
-int64_t sys_sendto(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+int64_t sys_sendto(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+		   uint64_t a6)
 {
 	SOCK_FD_HOLD;
 	unix_socket_t *ufd = unix_sock_from_fd(a1);
 	if (ufd) {
 		if (!validate_user_ptr(a2, a3))
 			return -EFAULT;
+		if (ufd->dgram && a5) {
+			/* one datagram to the address given */
+			struct iovec iov = { .iov_base = (void *)a2,
+					     .iov_len = (size_t)a3 };
+			struct sockaddr_un kaddr;
+			socklen_t alen = (socklen_t)a6;
+
+			if (alen < sizeof(sa_family_t))
+				return -EINVAL;
+			if (alen > sizeof(kaddr))
+				alen = sizeof(kaddr);
+			mm_memset(&kaddr, 0, sizeof(kaddr));
+			if (copy_from_user(&kaddr, (const void *)a5, alen))
+				return -EFAULT;
+			return unix_dgram_send(ufd, &kaddr, alen, &iov, 1,
+					       (int)a4, NULL, 0);
+		}
 		return unix_send(ufd, (const void *)a2, (size_t)a3,
 				 (int)a4);
 	}
@@ -1041,6 +1279,27 @@ int64_t sys_sendto(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t 
 		return idx;
 	if (!validate_user_ptr(a2, a3))
 		return -EFAULT;
+	net_socket_t *fs = sock_family_get(idx);
+	if (fs) {
+		/* One buffer and the caller's address, as sendmsg gives
+		 * them: the address a checked user pointer. */
+		struct iovec iov = { .iov_base = (void *)a2, .iov_len = a3 };
+		struct msghdr km;
+		socklen_t alen = (socklen_t)a6;
+
+		mm_memset(&km, 0, sizeof(km));
+		km.msg_iov = &iov;
+		km.msg_iovlen = 1;
+		if (a5) {
+			if (alen > SOCK_FAMILY_ADDR_MAX)
+				return -EINVAL;
+			if (alen && !validate_user_ptr(a5, alen))
+				return -EFAULT;
+			km.msg_name = (void *)a5;
+			km.msg_namelen = alen;
+		}
+		return fs->pops->sendmsg(fs, &km, (int)a4);
+	}
 	struct sockaddr_in kaddr;
 	const struct sockaddr_in *dest = NULL;
 	if (a5 && validate_user_ptr(a5, sizeof(struct sockaddr_in))) {
@@ -1052,13 +1311,44 @@ int64_t sys_sendto(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t 
 			   dest, dest ? sizeof(struct sockaddr_in) : 0);
 }
 
-int64_t sys_recvfrom(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+int64_t sys_recvfrom(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+		     uint64_t a6)
 {
 	SOCK_FD_HOLD;
 	unix_socket_t *ufd = unix_sock_from_fd(a1);
 	if (ufd) {
 		if (!validate_user_ptr(a2, a3))
 			return -EFAULT;
+		if (ufd->dgram) {
+			/* one datagram and who sent it: as much of the name
+			 * as *addrlen says fits, its real length back */
+			struct iovec iov = { .iov_base = (void *)a2,
+					     .iov_len = (size_t)a3 };
+			struct unix_dgram_rx rx;
+			socklen_t given = 0;
+			int r;
+
+			if (a5 && a6 &&
+			    (!validate_user_ptr(a6, sizeof(socklen_t)) ||
+			     copy_from_user(&given, (const void *)a6,
+					    sizeof(socklen_t))))
+				return -EFAULT;
+			if (a5 && a6 && (int)given < 0)
+				return -EINVAL;
+			r = unix_dgram_recv(ufd, &iov, 1, (int)a4, &rx);
+			for (int i = 0; i < rx.nfds; i++)
+				fd_release_entry((vfs_file_t *)rx.fds[i]);
+			if (r < 0 || !a5 || !a6)
+				return r;
+			if (given > rx.fromlen)
+				given = rx.fromlen;
+			if (given && copy_to_user((void *)a5, &rx.from, given))
+				return -EFAULT;
+			if (copy_to_user((void *)a6, &rx.fromlen,
+					 sizeof(socklen_t)))
+				return -EFAULT;
+			return r;
+		}
 		return unix_recv(ufd, (void *)a2, (size_t)a3, (int)a4);
 	}
 	int idx = sock_idx_from_fd(a1, &sock_held);
@@ -1066,6 +1356,39 @@ int64_t sys_recvfrom(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_
 		return idx;
 	if (!validate_user_ptr(a2, a3))
 		return -EFAULT;
+	net_socket_t *fs = sock_family_get(idx);
+	if (fs) {
+		/* The sender's address goes to the caller's buffer, as much
+		 * as *addrlen says fits; its real length comes back. */
+		struct iovec iov = { .iov_base = (void *)a2, .iov_len = a3 };
+		struct msghdr km;
+		socklen_t alen = 0;
+		int ret;
+
+		mm_memset(&km, 0, sizeof(km));
+		km.msg_iov = &iov;
+		km.msg_iovlen = 1;
+		if (a5 && a6) {
+			if (!validate_user_ptr(a6, sizeof(socklen_t)) ||
+			    copy_from_user(&alen, (const void *)a6,
+					   sizeof(socklen_t)))
+				return -EFAULT;
+			if ((int)alen < 0)
+				return -EINVAL;
+			if (alen > SOCK_FAMILY_ADDR_MAX)
+				alen = SOCK_FAMILY_ADDR_MAX;
+			if (alen && !validate_user_ptr(a5, alen))
+				return -EFAULT;
+			km.msg_name = (void *)a5;
+			km.msg_namelen = alen;
+		}
+		ret = fs->pops->recvmsg(fs, &km, (int)a4);
+		if (ret >= 0 && a5 && a6 &&
+		    copy_to_user((void *)a6, &km.msg_namelen,
+				 sizeof(socklen_t)))
+			return -EFAULT;
+		return ret;
+	}
 	struct sockaddr_in kaddr;
 	socklen_t kaddrlen = sizeof(struct sockaddr_in);
 	int ret = sock_recvfrom(idx, (void *)a2, (size_t)a3, (int)a4,
@@ -1259,6 +1582,9 @@ int64_t sys_getpeername(uint64_t a1, uint64_t a2, uint64_t a3)
 	int idx = sock_idx_from_fd(a1, &sock_held);
 	if (idx < 0)
 		return idx;
+	net_socket_t *fs = sock_family_get(idx);
+	if (fs)
+		return sock_family_getname(fs, a2, a3, 1);
 	struct sockaddr_in kaddr;
 	socklen_t kaddrlen = sizeof(struct sockaddr_in);
 	int ret = sock_getpeername(idx, &kaddr, &kaddrlen);
@@ -1321,6 +1647,9 @@ int64_t sys_getsockname(uint64_t a1, uint64_t a2, uint64_t a3)
 	int idx = sock_idx_from_fd(a1, &sock_held);
 	if (idx < 0)
 		return idx;
+	net_socket_t *fs = sock_family_get(idx);
+	if (fs)
+		return sock_family_getname(fs, a2, a3, 0);
 	struct sockaddr_in kaddr;
 	socklen_t kaddrlen = sizeof(struct sockaddr_in);
 	int ret = sock_getsockname(idx, &kaddr, &kaddrlen);
@@ -1556,7 +1885,7 @@ static int msg_send_one(unix_socket_t *ufd, int idx, uint64_t umsg, int flags)
 	if (copy_from_user(&kmsg, (const void *)umsg, sizeof(struct msghdr)))
 		return -EFAULT;
 	if (ufd)
-		return unix_do_sendmsg(ufd, &kmsg);
+		return unix_do_sendmsg(ufd, &kmsg, flags);
 	r = msghdr_prepare(&kmsg, &kiov);
 	if (r < 0)
 		return r;
@@ -1578,7 +1907,7 @@ static int msg_recv_one(unix_socket_t *ufd, int idx, uint64_t umsg, int flags)
 	if (copy_from_user(&kmsg, (const void *)umsg, sizeof(struct msghdr)))
 		return -EFAULT;
 	if (ufd) {
-		ret = unix_do_recvmsg(ufd, &kmsg);
+		ret = unix_do_recvmsg(ufd, &kmsg, flags);
 		if (ret >= 0)
 			copy_to_user((void *)umsg, &kmsg, sizeof(struct msghdr));
 		return ret;
@@ -1923,16 +2252,40 @@ int64_t sys_net_getinfo(uint64_t a1, uint64_t a2, uint64_t a3)
 	}
 }
 
-int64_t sys_dhcp_control(uint64_t a1)
+static int64_t dhcp_control_dev(int subcmd, net_device_t *dev);
+
+/* a2: the interface index the command is about (dhclient eth0); 0 the
+ * default device, as before interfaces could be named. */
+int64_t sys_dhcp_control(uint64_t a1, uint64_t a2)
 {
 	int subcmd = (int)a1;
-	net_device_t *dev = net_get_default_device();
-	if (!dev)
-		return -ENETDOWN;
+	int64_t rc;
+	net_device_t *dev;
+
 	/* DISCOVER/RELEASE/RENEW reconfigure the interface address and
 	 * are privileged; STATUS is read-only and open to all. */
 	if (subcmd != DHCP_CMD_STATUS && !capable())
 		return -EPERM;
+	if (a2 > 0x7FFFFFFFu)
+		return -ENODEV;
+	if (a2 == 0) {
+		dev = net_get_default_device();
+		return dev ? dhcp_control_dev(subcmd, dev) : -ENETDOWN;
+	}
+	dev = dev_get_by_index((int)a2);
+	if (!dev)
+		return -ENODEV;
+	/* the kernel's client runs on wired links only; a wireless one
+	 * gets its address from the network manager */
+	rc = netdev_is_wireless(dev) || dev == net_get_loopback() ?
+		     -EOPNOTSUPP :
+		     dhcp_control_dev(subcmd, dev);
+	dev_put(dev);
+	return rc;
+}
+
+static int64_t dhcp_control_dev(int subcmd, net_device_t *dev)
+{
 	switch (subcmd) {
 	case DHCP_CMD_DISCOVER:
 		return dhcp_discover(dev);
@@ -1953,11 +2306,8 @@ int64_t sys_raw_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_
 	// a2 = dst_ip, a3 = id/seq packed, a4 = ttl, a5 = data_ptr (optional,
 	// not used: the echo always carries the 56-byte pattern below)
 	int subcmd = (int)a1;
-	net_device_t *dev = net_get_default_device();
 
 	(void)a5;
-	if (!dev)
-		return -ENETDOWN;
 	if (subcmd == 1) {
 		// ICMP echo: a2=dst_ip, a3=id<<16|seq, a4=ttl
 		uint32_t dst_ip = (uint32_t)a2;
@@ -1970,13 +2320,21 @@ int64_t sys_raw_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_
 		uint8_t pad[56];
 		for (int pi = 0; pi < 56; pi++)
 			pad[pi] = (uint8_t)pi;
-		int send_ret = icmp_send_echo(dev, dst_ip, id, seq, pad,
+		/* Routed like any unbound socket's datagram: out of the
+		 * device the table picks for dst_ip (Wi-Fi while the cable
+		 * is out), not the first registered one. */
+		int send_ret = icmp_send_echo(NULL, dst_ip, id, seq, pad,
 					      56, ttl);
 		loopback_process_pending();
 		return send_ret;
 	} else if (subcmd == 2) {
 		// ARP request: a2=target_ip
 		uint32_t target_ip = (uint32_t)a2;
+		// on the device the target is routed through
+		net_device_t *dev = ip_route_dev(target_ip);
+
+		if (!dev)
+			return -ENETDOWN;
 		return arp_send_request(dev, target_ip);
 	}
 	return -EINVAL;
@@ -2078,9 +2436,16 @@ int64_t sys_set_dns_server(uint64_t a1, uint64_t a2)
 	// RFC 3493: install resolver server.  Used by the userland
 	// /etc/resolv.conf parser at boot before DHCP completes, and
 	// by `dhclient` for manual overrides.
-	uint32_t ip_nbo = (uint32_t)a2;
+	/* Stored in host byte order like every other address of a device
+	 * (net.h); the call takes network order. */
+	uint32_t ip = net_ntohl((uint32_t)a2);
 	char ifname[16] = { 0 };
 	int have_name = 0;
+	/* The system resolver: changing it redirects every lookup on the
+	 * machine, so it is for root only (an unprivileged res_init() gets
+	 * EPERM and keeps using what root configured). */
+	if (!capable())
+		return -EPERM;
 	if (a1) {
 		if (!validate_user_ptr(a1, 1))
 			return -EFAULT;
@@ -2090,7 +2455,7 @@ int64_t sys_set_dns_server(uint64_t a1, uint64_t a2)
 			have_name = 1;
 	}
 	int updated = 0;
-	for (int i = 0; i < 16; i++) {
+	for (int i = 0; i < net_device_count(); i++) {
 		net_device_t *d = net_get_device(i);
 		if (!d)
 			continue;
@@ -2107,7 +2472,7 @@ int64_t sys_set_dns_server(uint64_t a1, uint64_t a2)
 			if (!match)
 				continue;
 		}
-		d->dns_server = ip_nbo;
+		d->dns_server = ip;
 		updated++;
 	}
 	// Loopback too, so test_libc on loopback still has a resolver.
@@ -2115,7 +2480,7 @@ int64_t sys_set_dns_server(uint64_t a1, uint64_t a2)
 	if (lo &&
 	    (!have_name || (ifname[0] == 'l' && ifname[1] == 'o' &&
 			    ifname[2] == 0))) {
-		lo->dns_server = ip_nbo;
+		lo->dns_server = ip;
 		updated++;
 	}
 	return updated > 0 ? 0 : -ENODEV;

@@ -43,18 +43,28 @@ extern "C" {
 #define AF_UNIX         1
 #define AF_LOCAL        AF_UNIX
 #define AF_INET         2
+#define AF_BRIDGE       7   /* names bridge link messages (ifi_family); no sockets */
 #define AF_INET6        10
+#define AF_NETLINK      16  /* kernel/user messages (netlink) */
+#define AF_ROUTE        AF_NETLINK
+#define AF_PACKET       17  /* link-layer frames: <netpacket/packet.h> */
 #define PF_UNSPEC       AF_UNSPEC
 #define PF_UNIX         AF_UNIX
 #define PF_LOCAL        AF_LOCAL
 #define PF_INET         AF_INET
+#define PF_BRIDGE       AF_BRIDGE
 #define PF_INET6        AF_INET6
+#define PF_NETLINK      AF_NETLINK
+#define PF_ROUTE        AF_ROUTE
+#define PF_PACKET       AF_PACKET
 
 // Socket option levels
 #define SOL_SOCKET      1
 #define SOL_IP          0
 #define SOL_TCP         6
 #define SOL_UDP         17
+#define SOL_PACKET      263
+#define SOL_NETLINK     270
 
 // Socket options (SOL_SOCKET)
 #define SO_REUSEADDR    2
@@ -67,10 +77,19 @@ extern "C" {
 #define SO_OOBINLINE    10
 #define SO_LINGER       13
 #define SO_REUSEPORT    15
+#define SO_PASSCRED     16  /* receive the sender's credentials (SCM_CREDENTIALS) */
 #define SO_PEERCRED     17
 #define SO_RCVTIMEO     20
 #define SO_SNDTIMEO     21
 #define SO_BINDTODEVICE 25
+/* Classic BPF socket filters: attach a program, remove
+ * it, and lock it so neither can happen any more. */
+#define SO_ATTACH_FILTER 26
+#define SO_DETACH_FILTER 27
+#define SO_GET_FILTER   SO_ATTACH_FILTER
+#define SO_LOCK_FILTER  44
+#define SO_SNDBUFFORCE  32  /* privileged: beyond the system maximum */
+#define SO_RCVBUFFORCE  33
 #define SO_ACCEPTCONN   30  /* read-only: is this socket listening? */
 #define SO_PRIORITY     12
 #define SO_RCVLOWAT     18  /* bytes a stream needs queued to poll readable */

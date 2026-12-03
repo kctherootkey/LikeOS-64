@@ -1,4 +1,4 @@
-/* TCP tests of the network harness, wave 6: the SACK scoreboard, RACK,
+/* TCP tests of the network harness: the SACK scoreboard, RACK,
  * TLP, PRR, F-RTO and Eifel undo, CUBIC and HyStart++, pacing, ECN,
  * path-MTU reduction mid-transfer, GRO segment counting, TCP_INFO,
  * TCP_CONGESTION, and connect() over a TIME_WAIT tuple.
@@ -1620,8 +1620,9 @@ static int t_mem_ooo_reclaim(void)
 		cap_start(0, 1);
 		/* one byte missing at the front, then small segments --
 		 * just below the receive buffer, so the connection itself
-		 * never prunes */
-		for (int j = 0; j < 66; j++) {
+		 * never prunes (56 small slots of 2240 bytes: the slot holds
+		 * the shared info with its page fragment array) */
+		for (int j = 0; j < 56; j++) {
 			p[k].ts++;
 			rp_tx(&p[k], F_ACK, p[k].iss + 2 + (uint32_t)j * 100,
 			      p[k].risn + 1, 100, 65535, 0);

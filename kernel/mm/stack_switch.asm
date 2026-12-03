@@ -20,10 +20,9 @@ switch_stack_and_call:
     ; Clear rbp to mark stack bottom
     xor rbp, rbp
 
-    ; Ensure stack is 16-byte aligned before call
-    ; The call instruction will push 8 bytes, so we need RSP to be 8 mod 16
+    ; The calling convention wants RSP 16-byte aligned AT the call, so the
+    ; callee starts with RSP = 8 mod 16 once the return address is pushed.
     and rsp, ~0xF
-    sub rsp, 8
 
     ; Call the function (address is in rsi)
     call rsi

@@ -17,7 +17,43 @@
 // skb_clone() hands out a second header (from the clone-header pool) that
 // points at the SAME data, so the data lives until its last header is gone
 // (shinfo->dataref).  A cloned buffer is read-only: whoever wants to write
-// into it takes skb_unshare() / skb_copy() first.
+// into it takes skb_unshare() / skb_copy() / skb_cow() first.
+//
+// Non-linear skbs
+// ---------------
+// The bytes of a packet need not all be in the slot.  skb->len counts all
+// of them; skb->data_len the part that is elsewhere, so the slot (the
+// "linear part" or "head") holds skb_headlen() = len - data_len bytes,
+// data..tail.  The rest, in order:
+//   * up to MAX_SKB_FRAGS page fragments (shinfo->frags[0..nr_frags-1]):
+//     a page block of the page-use registry (kernel/mm/page_use.h), an
+//     offset into it and a size.  The skb holds one page use per
+//     fragment; drivers hand received pages over this way
+//     (skb_add_rx_frag) instead of copying them;
+//   * then a chain of further skbs (shinfo->frag_list, linked through
+//     ->next), each with its own data, whose lengths count in data_len.
+// Fragments and the frag_list belong to the DATA (they are in the shared
+// info): clones share them, and they are released -- the page uses
+// dropped (a page pool page returns to its pool), the chain freed -- when
+// the last header of the data is gone, in whatever context that is.
+// Whoever reads beyond the linear part uses the helpers: pskb_may_pull()
+// (make the first n bytes linear) before touching a header,
+// skb_header_pointer() / skb_copy_bits() to read anywhere, skb_checksum()
+// to sum, pskb_trim() / pskb_pull() to cut, skb_linearize() where a
+// function needs the whole packet in one piece.  skb_append(), skb_trim()
+// and skb_pull() work on the linear part only (BUG / WARN otherwise).
+//
+// Header/payload split (dataref)
+// ------------------------------
+// shinfo->dataref counts the headers using the data in its low 16 bits
+// and, in its high 16 bits (SKB_DATAREF_SHIFT), those of them that use
+// the PAYLOAD only (skb->nohdr: they never read or write the headroom or
+// the headers in front of skb->data).  TCP marks every skb it queues for
+// sending so (skb_header_release); a clone that goes out then owns the
+// headroom alone and pushes the TCP, IP and link headers into it without
+// a copy, although the payload is shared: skb_header_cloned() is false
+// for it.  skb_cloned() still counts every header -- a second clone of the
+// queued skb while the first is in flight copies (TCP does).
 //
 // Memory
 // ------
@@ -43,7 +79,8 @@
 // A fitted class has no static pool and is never refilled ahead of use:
 // its reserve holds only slots that were released, and the housekeeping
 // softirq gives them back once the class has not been used for a while.
-// All dynamic memory is accounted globally and capped (SKB_DYN_LIMIT).
+// All dynamic memory is accounted globally and capped (skb_dyn_limit: 3/16
+// of the free memory at boot, at least 64 MB).
 //
 // Ownership rules
 // ---------------
@@ -56,10 +93,11 @@
 //     zero, the data when its last header is gone.
 //   * skb_append() adds bytes at the tail (the "put" of other stacks),
 //     skb_push() at the head, skb_pull() removes from the head,
-//     skb_trim() shortens the tail.
+//     skb_trim() shortens the tail (linear part; pskb_* for the rest).
 //
-// Lock order: skb_queue_t locks and the pool locks are leaves.  No lock is
-// ever held across a call into another layer.
+// Lock order: skb_queue_t locks, the pool locks and the page registry's
+// locks are leaves.  No lock is ever held across a call into another
+// layer.
 //
 // Copyright (C) 2026 The LikeOS Project
 
@@ -121,17 +159,41 @@ typedef struct net_device net_device_t;
 #define SKB_NR_CLS (SKB_CLS_FIT0 + SKB_NR_FIT)
 
 struct skb_slot;
+struct page; // a page block of the page-use registry (kernel/mm/page_use.h)
+struct sk_buff;
+
+/* Page fragments per skb. */
+#define MAX_SKB_FRAGS 17
+
+/* One page fragment: `size' bytes at `offset' into page block `page'. */
+typedef struct skb_frag {
+	struct page *page;
+	uint32_t offset;
+	uint32_t size;
+} skb_frag_t;
+
+/* dataref: headers using the data (low 16 bits) and, of those, the ones
+ * using the payload only (high 16 bits; skb->nohdr). */
+#define SKB_DATAREF_SHIFT 16
+#define SKB_DATAREF_MASK ((1u << SKB_DATAREF_SHIFT) - 1)
 
 /* Shared state of one data area, used by every header that points at it. */
 typedef struct skb_shared_info {
-	volatile uint32_t dataref; // headers using this data
+	volatile uint32_t dataref; // see SKB_DATAREF_SHIFT
+	/* lives of the slot: its data in use (1), its embedded header in
+	 * use after that header's data moved to another slot (1) */
+	volatile uint32_t slotref;
 	uint8_t cls; // SKB_CLS_*
 	uint8_t dynamic; // slab-backed (1) or static pool (0)
+	uint8_t nr_frags; // page fragments in frags[]
+	uint8_t tx_flags; // time-stamping requests of drivers (unused: 0)
 	uint16_t gso_segs; // segments merged into this one (GRO), 0/1 = one
 	uint16_t gso_size; // payload size of each merged segment (GRO)
-	uint16_t _pad;
+	uint32_t gso_type; // segmentation offload type (none here: 0)
 	uint32_t size; // bytes of the data area
 	struct skb_slot *slot; // the allocation this lives in
+	struct sk_buff *frag_list; // skbs whose data follows the frags
+	skb_frag_t frags[MAX_SKB_FRAGS];
 } skb_shared_info_t;
 
 typedef struct sk_buff {
@@ -143,6 +205,13 @@ typedef struct sk_buff {
 		/* ... or the node of an ordered tree (TCP's out-of-order
 		 * queue): an skb is on one queue or one tree at a time. */
 		struct rb_node rbnode;
+#ifdef KERNEL_KE_LIST_H
+		/* ... or the same two links as a list_head (wireless
+		 * drivers' private lists of frames).  Only where the list
+		 * header is included (the wl/ compat layer includes it
+		 * first); the union's size and layout do not change. */
+		struct list_head list;
+#endif
 	};
 	/* TCP's list of its segments in flight in the order they were (last)
 	 * sent, beside the queue linkage (tcp_recovery.c: RACK walks it).
@@ -159,8 +228,10 @@ typedef struct sk_buff {
 	uint8_t *tail; // end of valid data (data + len)
 	uint8_t *end; // end of the data area
 
-	uint32_t len; // bytes of valid data
-	uint32_t truesize; // memory charged for this skb (header + area)
+	uint32_t len; // bytes of the packet (linear part + data_len)
+	uint32_t data_len; // of those, in page fragments and the frag_list
+	uint32_t truesize; // memory charged for this skb (header + area
+		// + the fragments' buffers)
 	uint16_t protocol; // ETH_P_* of the payload (host order)
 	uint16_t mac_header; // offsets from head, SKB_HDR_UNSET if unknown
 	uint16_t network_header;
@@ -172,6 +243,13 @@ typedef struct sk_buff {
 	uint8_t hdr_dynamic; // header from slab, not the static pools
 	uint16_t csum_start; // CHECKSUM_PARTIAL: offset from head
 	uint16_t csum_offset; // ... and of the checksum field from there
+	/* This header uses the payload only (counted in the high half of
+	 * dataref): it never touches the headroom (skb_header_release). */
+	uint8_t nohdr;
+	/* truesize includes the slot the linear part is in (an skb that
+	 * owns its slot) rather than the header alone (a clone). */
+	uint8_t head_charged;
+	uint8_t _pad8[2];
 	uint32_t csum; // CHECKSUM_COMPLETE sum
 	uint32_t hash; // flow hash (0: not computed)
 
@@ -182,10 +260,19 @@ typedef struct sk_buff {
 	uint32_t dst_ip; // host order
 	uint8_t ip_proto;
 	uint8_t rx_ttl;
-	uint16_t _pad16;
-	uint32_t _pad32;
+	/* Transmit queue of a multi-queue device (the Wi-Fi drivers' AC
+	 * queues); 0 for single-queue devices. */
+	uint16_t queue_mapping;
+	/* Packet priority (802.1d user priority 0..7 for Wi-Fi QoS, set
+	 * by the wireless stack from the DSCP); 0 = best effort. */
+	uint32_t priority;
 
 	skb_shared_info_t *shinfo; // the data area's shared state
+	/* The slot this header is embedded in, once its data moved to
+	 * another slot (skb_expand_head_inplace): the header's memory keeps
+	 * that slot (shinfo->slotref) until the header is released; the
+	 * old data itself goes when its last user does.  NULL otherwise. */
+	struct skb_slot *hdr_home;
 
 	/* Called once when the header is released (before the data is), with
 	 * the skb still intact: the hook for socket memory accounting.  May
@@ -254,32 +341,88 @@ static inline void skb_free(sk_buff_t *skb)
 	skb_put(skb);
 }
 
-// A new header sharing this skb's data (refcount 1, cloned).  NULL when no
+// A new header sharing this skb's data -- linear part, page fragments and
+// frag_list -- (refcount 1, cloned; never payload-only).  NULL when no
 // header is available.  The data must be treated as read-only by both.
 sk_buff_t *skb_clone(sk_buff_t *skb);
 
-// A private copy (header and data, same headroom).  NULL on no memory.
+// A private copy with ALL the packet's bytes in its linear part (same
+// headroom), header fields copied.  NULL on no memory, or when the packet
+// does not fit one slot.
 sk_buff_t *skb_copy(const sk_buff_t *skb);
 
-// A private copy with at least `headroom` in front and `tailroom` behind.
+// The same with at least `headroom` in front and `tailroom` behind.
 sk_buff_t *skb_copy_expand(const sk_buff_t *skb, uint32_t headroom,
 			   uint32_t tailroom);
+
+// A new skb with a private copy of the header fields and the LINEAR part;
+// the page fragments and the frag_list are shared with `skb' (a page use
+// and an skb hold taken for each).  NULL on no memory.
+sk_buff_t *pskb_copy(sk_buff_t *skb);
+
+// Give this skb -- the same header, so every pointer to it stays valid --
+// a private linear part with at least `headroom' bytes in front of the
+// data and `tailroom' behind it.  The linear part moves into a new slot
+// when the room is missing or the data is shared with a clone (the clones
+// keep the old data); the page fragments and the frag_list are then
+// shared by both (page uses / skb holds taken).  The header is no
+// longer payload-only afterwards.  0, or -ENOMEM with the skb unchanged.
+// Any context the allocation is allowed in (see skb_alloc()).
+int skb_expand_head_inplace(sk_buff_t *skb, uint32_t headroom,
+			    uint32_t tailroom);
+
+// The same, with `nhead' / `ntail' bytes MORE than the skb has now; the
+// data is private afterwards (a cloned skb is always moved).
+int pskb_expand_head(sk_buff_t *skb, uint32_t nhead, uint32_t ntail);
 
 // Make the skb private: returns it unchanged when its data is not shared,
 // otherwise a copy (and the original skb is released).  NULL
 // when the copy failed -- the original's reference is dropped then too.
 sk_buff_t *skb_unshare(sk_buff_t *skb);
 
-// Ensure `headroom` bytes of PRIVATE headroom: returns the skb itself when
-// it already has them and its data is not shared, otherwise a copy with
-// the room (the original reference is dropped).  NULL on failure (original
-// dropped as well).
+// A NEW skb with the same packet and at least `headroom' bytes of private
+// headroom: the linear part copied, the fragments and frag_list shared.
+// The original is not touched (the caller still holds it).  NULL on no
+// memory.  (In place: skb_cow_head.)
 sk_buff_t *skb_realloc_headroom(sk_buff_t *skb, uint32_t headroom);
 
 static inline int skb_cloned(const sk_buff_t *skb)
 {
 	return skb->cloned &&
-	       __atomic_load_n(&skb->shinfo->dataref, __ATOMIC_ACQUIRE) > 1;
+	       (__atomic_load_n(&skb->shinfo->dataref, __ATOMIC_ACQUIRE) &
+		SKB_DATAREF_MASK) != 1;
+}
+
+/* 1 when another header may use this skb's headroom and headers: the
+ * data is shared with a header that is not payload-only. */
+static inline int skb_header_cloned(const sk_buff_t *skb)
+{
+	uint32_t d;
+
+	if (!skb->cloned)
+		return 0;
+	d = __atomic_load_n(&skb->shinfo->dataref, __ATOMIC_ACQUIRE);
+	d = (d & SKB_DATAREF_MASK) - (d >> SKB_DATAREF_SHIFT);
+	return d != 1;
+}
+
+/* Mark this header payload-only: it will never touch the headroom again,
+ * so a clone of it may push its headers there without a copy.  For an skb
+ * that is not shared yet (TCP, when it queues a buffer for sending). */
+static inline void __skb_header_release(sk_buff_t *skb)
+{
+	skb->nohdr = 1;
+	__atomic_store_n(&skb->shinfo->dataref, 1u + (1u << SKB_DATAREF_SHIFT),
+			 __ATOMIC_RELEASE);
+}
+
+/* The same for an skb whose data may be shared already. */
+static inline void skb_header_release(sk_buff_t *skb)
+{
+	BUG_ON(skb->nohdr);
+	skb->nohdr = 1;
+	__atomic_fetch_add(&skb->shinfo->dataref, 1u << SKB_DATAREF_SHIFT,
+			   __ATOMIC_ACQ_REL);
 }
 
 static inline int skb_shared(const sk_buff_t *skb)
@@ -288,14 +431,14 @@ static inline int skb_shared(const sk_buff_t *skb)
 }
 
 // Before writing headers into the headroom: ensure `headroom' bytes of it
-// that no other header shares (skb_realloc_headroom's rule: the skb itself
-// when it has the room and its data is not shared with a clone, otherwise
-// a private copy with it; the original reference is dropped, its
-// destructor runs then as for any copy).  NULL on failure.
-static inline sk_buff_t *skb_cow_head(sk_buff_t *skb, uint32_t headroom)
-{
-	return skb_realloc_headroom(skb, headroom);
-}
+// that no other header uses (it moves the linear part, in place, when the
+// room is short or the headroom is shared: skb_header_cloned).  0, or
+// -ENOMEM with the skb unchanged.
+int skb_cow_head(sk_buff_t *skb, uint32_t headroom);
+
+// The same before writing into the linear DATA as well: the linear part
+// moves when the data is shared at all (skb_cloned).
+int skb_cow(sk_buff_t *skb, uint32_t headroom);
 
 // ---- pointer manipulation (bounds are checked; violations BUG) ----
 
@@ -304,7 +447,40 @@ static inline uint32_t skb_headroom(const sk_buff_t *skb)
 	return (uint32_t)(skb->data - skb->head);
 }
 
+// Bytes in the linear part (the rest is in fragments / the frag_list).
+static inline uint32_t skb_headlen(const sk_buff_t *skb)
+{
+	return skb->len - skb->data_len;
+}
+
+static inline int skb_is_nonlinear(const sk_buff_t *skb)
+{
+	return skb->data_len != 0;
+}
+
+static inline skb_shared_info_t *skb_shinfo(const sk_buff_t *skb)
+{
+	return skb->shinfo;
+}
+
+static inline int skb_has_frag_list(const sk_buff_t *skb)
+{
+	return skb->shinfo->frag_list != NULL;
+}
+
+// Walk the frag_list.
+#define skb_walk_frags(skb, iter) \
+	for ((iter) = skb_shinfo(skb)->frag_list; (iter); (iter) = (iter)->next)
+
+// Room behind the data: none on a non-linear skb (its data continues in
+// the fragments, not in the slot).
 static inline uint32_t skb_tailroom(const sk_buff_t *skb)
+{
+	return skb_is_nonlinear(skb) ? 0 : (uint32_t)(skb->end - skb->tail);
+}
+
+// Room behind the linear part whatever follows it.
+static inline uint32_t skb_availroom(const sk_buff_t *skb)
 {
 	return (uint32_t)(skb->end - skb->tail);
 }
@@ -317,11 +493,13 @@ static inline void skb_reserve(sk_buff_t *skb, uint32_t n)
 	skb->tail += n;
 }
 
-// Append n bytes at the tail; returns a pointer to the new region.
+// Append n bytes at the tail of a linear skb; returns a pointer to the
+// new region.
 static inline uint8_t *skb_append(sk_buff_t *skb, uint32_t n)
 {
 	uint8_t *p = skb->tail;
 
+	BUG_ON(skb_is_nonlinear(skb));
 	BUG_ON(n > skb_tailroom(skb));
 	skb->tail += n;
 	skb->len += n;
@@ -343,24 +521,216 @@ static inline uint8_t *skb_prepend(sk_buff_t *skb, uint32_t n)
 	return skb_push(skb, n);
 }
 
-// Remove n bytes from the front; returns the new data pointer, or NULL
-// (and changes nothing) when the skb is shorter than n.
+// Remove n bytes from the front of the linear part; returns the new data
+// pointer, or NULL (and changes nothing) when the skb is shorter than n.
+// Pulling beyond the linear part is a bug: pskb_pull() does that.
 static inline uint8_t *skb_pull(sk_buff_t *skb, uint32_t n)
 {
 	if (n > skb->len)
 		return NULL;
+	BUG_ON(n > skb_headlen(skb));
 	skb->data += n;
 	skb->len -= n;
 	return skb->data;
 }
 
-// Cut the skb to `len` bytes (no-op when it is not longer).
+// Cut a linear skb to `len` bytes (no-op when it is not longer).  A
+// non-linear skb is cut with pskb_trim() (WARN and no-op here).
 static inline void skb_trim(sk_buff_t *skb, uint32_t len)
 {
 	if (skb->len > len) {
+		if (WARN_ON_ONCE(skb_is_nonlinear(skb)))
+			return;
 		skb->len = len;
 		skb->tail = skb->data + len;
 	}
+}
+
+// ---- page fragments ----
+
+static inline struct page *skb_frag_page(const skb_frag_t *frag)
+{
+	return frag->page;
+}
+
+static inline uint32_t skb_frag_off(const skb_frag_t *frag)
+{
+	return frag->offset;
+}
+
+static inline uint32_t skb_frag_size(const skb_frag_t *frag)
+{
+	return frag->size;
+}
+
+static inline void skb_frag_size_set(skb_frag_t *frag, uint32_t size)
+{
+	frag->size = size;
+}
+
+static inline void skb_frag_size_add(skb_frag_t *frag, int delta)
+{
+	frag->size += (uint32_t)delta;
+}
+
+static inline void skb_frag_size_sub(skb_frag_t *frag, int delta)
+{
+	frag->size -= (uint32_t)delta;
+}
+
+static inline void skb_frag_off_set(skb_frag_t *frag, uint32_t offset)
+{
+	frag->offset = offset;
+}
+
+static inline void skb_frag_off_add(skb_frag_t *frag, int delta)
+{
+	frag->offset += (uint32_t)delta;
+}
+
+// The fragment's first byte (a page block is named by its direct-map
+// address).
+static inline void *skb_frag_address(const skb_frag_t *frag)
+{
+	return (uint8_t *)frag->page + frag->offset;
+}
+
+static inline void skb_frag_fill_page_desc(skb_frag_t *frag,
+					   struct page *page, uint32_t off,
+					   uint32_t size)
+{
+	frag->page = page;
+	frag->offset = off;
+	frag->size = size;
+}
+
+// Take / drop the page use a fragment holds (kernel/mm/page_use.h).
+void __skb_frag_ref(skb_frag_t *frag);
+void __skb_frag_unref(skb_frag_t *frag);
+
+static inline void skb_frag_ref(sk_buff_t *skb, int f)
+{
+	__skb_frag_ref(&skb->shinfo->frags[f]);
+}
+
+static inline void skb_frag_unref(sk_buff_t *skb, int f)
+{
+	__skb_frag_unref(&skb->shinfo->frags[f]);
+}
+
+// Set fragment i (the caller's page use goes to the skb; nr_frags and the
+// lengths are the caller's business).
+static inline void __skb_fill_page_desc(sk_buff_t *skb, int i,
+					struct page *page, uint32_t off,
+					uint32_t size)
+{
+	skb_frag_fill_page_desc(&skb->shinfo->frags[i], page, off, size);
+}
+
+// The same, and fragment i is the last one.
+static inline void skb_fill_page_desc(sk_buff_t *skb, int i,
+				      struct page *page, uint32_t off,
+				      uint32_t size)
+{
+	__skb_fill_page_desc(skb, i, page, off, size);
+	skb->shinfo->nr_frags = (uint8_t)(i + 1);
+}
+
+// The linear part and the page fragments (not the frag_list).
+static inline uint32_t skb_pagelen(const sk_buff_t *skb)
+{
+	const skb_shared_info_t *sh = skb->shinfo;
+	uint32_t len = 0;
+
+	for (int i = (int)sh->nr_frags - 1; i >= 0; i--)
+		len += sh->frags[i].size;
+	return len + skb_headlen(skb);
+}
+
+// A received page fragment as fragment i: `size' bytes at `off' of
+// `page', whose use (taken by the caller) the skb now holds; `truesize'
+// is the memory charged for it.  Any context.
+void skb_add_rx_frag(sk_buff_t *skb, int i, struct page *page, int off,
+		     int size, uint32_t truesize);
+
+// Fragment i grew by `size' bytes (the driver received more into the same
+// buffer).
+static inline void skb_coalesce_rx_frag(sk_buff_t *skb, int i, int size,
+					uint32_t truesize)
+{
+	skb_frag_size_add(&skb->shinfo->frags[i], size);
+	skb->len += (uint32_t)size;
+	skb->data_len += (uint32_t)size;
+	skb->truesize += truesize;
+}
+
+// ---- pulling, trimming, linearizing ----
+
+// Make `delta' more bytes of the non-linear data linear (they move to the
+// tail of the linear part, which is reallocated when it lacks the room or
+// is shared).  The new tail, or NULL on no memory (or when the skb holds
+// fewer bytes) with the skb unchanged.
+uint8_t *__pskb_pull_tail(sk_buff_t *skb, uint32_t delta);
+
+// 1 when the first `len' bytes are (now) in the linear part, 0 when the
+// skb is shorter or there was no memory.  Before reading any header.
+static inline int pskb_may_pull(sk_buff_t *skb, uint32_t len)
+{
+	if (len <= skb_headlen(skb))
+		return 1;
+	if (len > skb->len)
+		return 0;
+	return __pskb_pull_tail(skb, len - skb_headlen(skb)) != NULL;
+}
+
+// skb_pull() that may reach into the non-linear part (it is made linear
+// first).  The new data pointer, NULL when too short or no memory.
+static inline uint8_t *pskb_pull(sk_buff_t *skb, uint32_t len)
+{
+	if (len > skb->len)
+		return NULL;
+	if (len > skb_headlen(skb) &&
+	    !__pskb_pull_tail(skb, len - skb_headlen(skb)))
+		return NULL;
+	skb->len -= len;
+	skb->data += len;
+	return skb->data;
+}
+
+// Cut a non-linear skb to `len' bytes: fragments beyond it dropped, the
+// frag_list trimmed (a shared member replaced by a clone of it); an skb
+// whose data is shared gets a private linear part first.  0 or -ENOMEM.
+int ___pskb_trim(sk_buff_t *skb, uint32_t len);
+
+static inline int __pskb_trim(sk_buff_t *skb, uint32_t len)
+{
+	if (skb->data_len)
+		return ___pskb_trim(skb, len);
+	skb->len = len;
+	skb->tail = skb->data + len;
+	return 0;
+}
+
+// Cut the skb to `len' bytes when it is longer.  0 or -ENOMEM.
+static inline int pskb_trim(sk_buff_t *skb, uint32_t len)
+{
+	return len < skb->len ? __pskb_trim(skb, len) : 0;
+}
+
+// Make the whole packet linear.  0 or -ENOMEM (skb unchanged).
+int __skb_linearize(sk_buff_t *skb);
+
+static inline int skb_linearize(sk_buff_t *skb)
+{
+	return skb_is_nonlinear(skb) ? __skb_linearize(skb) : 0;
+}
+
+// Linear and private (writable).  0 or -ENOMEM.
+static inline int skb_linearize_cow(sk_buff_t *skb)
+{
+	return skb_is_nonlinear(skb) || skb_cloned(skb) ?
+		       __skb_linearize(skb) :
+		       0;
 }
 
 // Header offsets (relative to head, so they survive push/pull).
@@ -409,9 +779,32 @@ static inline int skb_network_offset(const sk_buff_t *skb)
 	return (int)(skb_network_header(skb) - skb->data);
 }
 
-// Copy `len` bytes from offset `off` of the valid data into `to`.  Returns
-// 0, or -1 when the range is outside the data.
+// ---- reading and writing anywhere in the packet ----
+
+// Copy `len` bytes from offset `off` of the packet (linear part,
+// fragments, frag_list) into `to`.  0, or -EFAULT when the range is
+// outside the packet.
 int skb_copy_bits(const sk_buff_t *skb, uint32_t off, void *to, uint32_t len);
+
+// Copy `len` bytes from `from` into the packet at offset `off` (the
+// caller makes the data private first).  0 or -EFAULT.
+int skb_store_bits(sk_buff_t *skb, uint32_t off, const void *from,
+		   uint32_t len);
+
+// `len' bytes at `off': a pointer into the linear part when they are
+// there, else a copy in `buffer' (which must hold len bytes) and `buffer'.
+// NULL when the range is outside the packet.
+static inline void *skb_header_pointer(const sk_buff_t *skb, int off, int len,
+				       void *buffer)
+{
+	if (off < 0 || len < 0)
+		return NULL;
+	if ((uint32_t)off + (uint32_t)len <= skb_headlen(skb))
+		return skb->data + off;
+	if (skb_copy_bits(skb, (uint32_t)off, buffer, (uint32_t)len) < 0)
+		return NULL;
+	return buffer;
+}
 
 // ---- checksums (ones' complement, RFC 1071) ----
 
@@ -431,9 +824,34 @@ static inline uint16_t csum_fold(uint32_t sum)
 uint32_t csum_tcpudp_nofold(uint32_t saddr, uint32_t daddr, uint16_t len,
 			    uint8_t proto, uint32_t sum);
 
-// Checksum over the skb's data from `off` for `len` bytes, added to `sum`.
+// Add `sum2', the sum of a block starting `off' bytes into the summed
+// range, to `sum' (an odd offset swaps the block's bytes).
+static inline uint32_t csum_block_add(uint32_t sum, uint32_t sum2,
+				      uint32_t off)
+{
+	uint64_t acc;
+
+	if (off & 1)
+		sum2 = (sum2 >> 8) | (sum2 << 24);
+	acc = (uint64_t)sum + sum2;
+	return (uint32_t)((acc & 0xFFFFFFFFu) + (acc >> 32));
+}
+
+// Checksum over the packet from `off` for `len` bytes (linear part,
+// fragments, frag_list; any offset), added to `sum`.  A range outside the
+// packet sums nothing (WARN).
 uint32_t skb_checksum(const sk_buff_t *skb, uint32_t off, uint32_t len,
 		      uint32_t sum);
+
+// Finish a CHECKSUM_PARTIAL checksum in software: the sum from csum_start
+// to the end, folded, stored at csum_start + csum_offset (the data made
+// private first); ip_summed becomes CHECKSUM_NONE.  0, -EINVAL (offsets
+// outside the packet) or -ENOMEM.
+int skb_checksum_help(sk_buff_t *skb);
+
+// Copy `len' bytes from `off' into `to' and return their checksum.
+uint32_t skb_copy_and_csum_bits(const sk_buff_t *skb, uint32_t off,
+				void *to, uint32_t len);
 
 // ---- statistics and memory accounting ----
 
@@ -445,6 +863,9 @@ typedef struct skb_mem_stats {
 	uint64_t clone; // clones made
 	uint64_t clone_fail; // no header for a clone
 	uint64_t copy; // skb_copy / unshare copies
+	uint64_t expand; // linear parts moved (expand_head, cow, unclone)
+	uint64_t pull_tail; // __pskb_pull_tail runs (header pulls)
+	uint64_t linearize; // whole packets made linear
 	uint32_t static_free[SKB_NR_CLS]; // free static slots
 	uint32_t static_total[SKB_NR_CLS];
 	uint32_t reserve[SKB_NR_CLS]; // dynamic slots on the reserve

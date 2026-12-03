@@ -483,6 +483,51 @@ struct k_iovec_compat {
 	uint64_t iov_len;
 };
 
+/* readv()/writev() on a datagram socket of the local family: ONE datagram
+ * across all the buffers, as one sendmsg/recvmsg would (a write per buffer
+ * would split it).  1 with the result in *ret when it was one, else 0. */
+static int vec_unix_dgram(uint64_t fd, uint64_t iovp, uint64_t iovcnt,
+			  int writing, int64_t *ret)
+{
+	task_t *cur = sched_current();
+	vfs_file_t *file;
+	unix_socket_t *us;
+	struct iovec *kv;
+
+	if (!cur)
+		return 0;
+	file = fdget(cur, (int)fd);
+	if (!file)
+		return 0;
+	if (!unix_sock_is(file) || !((unix_socket_t *)file)->dgram) {
+		fdput(file);
+		return 0;
+	}
+	us = (unix_socket_t *)file;
+	kv = (struct iovec *)kalloc(sizeof(*kv) * (iovcnt ? iovcnt : 1));
+	if (!kv) {
+		fdput(file);
+		*ret = -ENOMEM;
+		return 1;
+	}
+	if (iovcnt && copy_from_user(kv, (void *)iovp,
+				     sizeof(*kv) * iovcnt) != 0) {
+		*ret = -EFAULT;
+	} else if (writing) {
+		*ret = unix_dgram_send(us, NULL, 0, kv, (int)iovcnt, 0, NULL,
+				       0);
+	} else {
+		struct unix_dgram_rx rx;
+
+		*ret = unix_dgram_recv(us, kv, (int)iovcnt, 0, &rx);
+		for (int i = 0; i < rx.nfds; i++)
+			fd_release_entry((vfs_file_t *)rx.fds[i]);
+	}
+	kfree(kv);
+	fdput(file);
+	return 1;
+}
+
 int64_t sys_writev(uint64_t fd, uint64_t iovp, uint64_t iovcnt)
 {
 	if (iovcnt > 1024)
@@ -491,6 +536,12 @@ int64_t sys_writev(uint64_t fd, uint64_t iovp, uint64_t iovcnt)
 		return -EFAULT;
 	if (!validate_user_ptr(iovp, iovcnt * sizeof(struct k_iovec_compat)))
 		return -EFAULT;
+	{
+		int64_t r;
+
+		if (vec_unix_dgram(fd, iovp, iovcnt, 1, &r))
+			return r;
+	}
 	int64_t total = 0;
 	for (uint64_t i = 0; i < iovcnt; i++) {
 		struct k_iovec_compat iov;
@@ -517,6 +568,12 @@ int64_t sys_readv(uint64_t fd, uint64_t iovp, uint64_t iovcnt)
 		return -EFAULT;
 	if (!validate_user_ptr(iovp, iovcnt * sizeof(struct k_iovec_compat)))
 		return -EFAULT;
+	{
+		int64_t r;
+
+		if (vec_unix_dgram(fd, iovp, iovcnt, 0, &r))
+			return r;
+	}
 	int64_t total = 0;
 	for (uint64_t i = 0; i < iovcnt; i++) {
 		struct k_iovec_compat iov;

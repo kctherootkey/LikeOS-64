@@ -35,6 +35,9 @@ struct rtentry {
 
 #define IFNAMSIZ 16
 
+/* Also declared by <net/if_arp.h>; whichever comes first defines it. */
+#ifndef _LIKEOS_ARPREQ_DEFINED
+#define _LIKEOS_ARPREQ_DEFINED
 struct arpreq {
     struct sockaddr arp_pa;
     struct sockaddr arp_ha;
@@ -42,6 +45,7 @@ struct arpreq {
     struct sockaddr arp_netmask;
     char            arp_dev[IFNAMSIZ];
 };
+#endif
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,9 @@
+Patches applied to the pristine libnl-3.12.0 tarball by ../unpack.sh.
+
+They apply with `patch -p1` from inside src/, in filename order.  Each one
+starts with a few lines of prose saying what it does and why, then the diff.
+
+None so far: libnl-3 and libnl-genl-3 build unchanged against the LikeOS C
+library with the answers in ../config.h and the names in ../likeos-compat.h.
+
+Copyright (C) 2026 The LikeOS Project

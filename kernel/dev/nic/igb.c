@@ -1116,6 +1116,7 @@ void igb_init(void)
 		dev->net_dev.features |= NETIF_F_RXCSUM;
 		dev->stats_tick = timer_ticks();
 
+		dev->net_dev.pci_parent = dev->pci_dev;
 		net_register(&dev->net_dev);
 		if (!dev->link_up)
 			netif_carrier_off(&dev->net_dev);

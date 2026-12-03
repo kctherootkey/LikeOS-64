@@ -317,7 +317,13 @@ void ksoftirqd_start_all(void)
      * user task.  sched_add_user_task requires a non-NULL pml4 and would
      * fail unconditionally here.  Use sched_add_task with a per-thread
      * kalloc'd kernel stack. */
-	const size_t KSOFTIRQD_STACK_SIZE = 16 * 1024;
+	/* 32 KB: the receive path of a wireless device runs here too -- the
+	 * driver's poll, the 802.11 receive path, then the whole IP/TCP
+	 * receive with the replies it sends back down through the 802.11
+	 * transmit path and the driver -- with the hard interrupts that come
+	 * in meanwhile (and the block softirq at their exit) on the same
+	 * stack: no separate interrupt stack here. */
+	const size_t KSOFTIRQD_STACK_SIZE = 32 * 1024;
 	for (uint32_t cpu = 0; cpu < ncpus && cpu < MAX_CPUS; cpu++) {
 		/* Guarded kstack (guard page below): ksoftirqd runs the WHOLE
 		 * network RX path — softirq_drain -> net_rx_softirq -> ipv4_rx

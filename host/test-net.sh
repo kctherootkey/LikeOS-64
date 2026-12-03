@@ -7,8 +7,16 @@
 # discrete-event simulator with a simulated wire between the two, and runs
 # the tests.  See host/net/README.
 #
-#   host/test-net.sh [all|unit|interop|script|fuzz [N]|bench|drivers|epoll] [FILTER] [opts]
-#       all       unit + interop + script tests (default), then epoll
+#   host/test-net.sh [all|unit|interop|script|netlink|fuzz [N]|bench|drivers|epoll|rcu] [FILTER] [opts]
+#       all       unit + interop + script + netlink tests (default), then
+#                 epoll and rcu
+#       rcu       kernel/ke/rcu.c with real threads on simulated CPUs
+#                 (host/net/rcu): grace periods against readers, callback
+#                 order, the packet socket list's add/remove under
+#                 concurrent delivery; ASan + UBSan
+#       netlink   netlink, generic netlink, rtnetlink, the device registry,
+#                 packet sockets and classic BPF (host/net/t_netlink.c,
+#                 kt_netlink.c), with their parser and filter fuzzing
 #       epoll     kernel/net/eventpoll.c against test objects
 #                 (host/net/epoll), ASan + UBSan
 #       drivers   the NIC drivers' pure logic (kernel/dev/nic/nic_util.h):
@@ -30,6 +38,9 @@
 #   TESTNET_REV      test the kernel sources of a git revision (e.g. HEAD)
 #                    instead of the working tree; the harness itself is
 #                    always the working tree's
+#   TESTNET_NONLINEAR  1: every received frame reaches the stack as a
+#                    non-linear skb (a random split into a linear head,
+#                    page fragments and a frag_list; host/net/glue.c)
 # Run from anywhere; builds use -j2 at most.
 #
 # Copyright (C) 2026 The LikeOS Project
@@ -43,6 +54,7 @@ TESTNET_TIMEOUT=${TESTNET_TIMEOUT:-3600}
 export TESTNET_DIR
 
 # ---- the stack's sources: every .c file under kernel/net except these ----
+# (and except kernel/net/wireless and kernel/net/net80211, see net_sources)
 # dhcp/dns: the glue configures addresses statically; poll/eventpoll/
 # syscalls: the descriptor layer (the harness calls the socket layer by
 # socket index; epoll has its own host test, host/net/epoll);
@@ -67,7 +79,11 @@ fi
 
 net_sources() {
 	local f b x skip
-	for f in $(find "$KROOT/kernel/net" -name '*.c' | sort); do
+	# the wireless core and the 802.11 stack have their own harness
+	# (host/test-wifi.sh)
+	for f in $(find "$KROOT/kernel/net" \( -path '*/kernel/net/wireless' \
+		-o -path '*/kernel/net/net80211' \) -prune -o -name '*.c' -print |
+		sort); do
 		b=$(basename "$f")
 		skip=0
 		for x in $EXCLUDE; do [ "$b" = "$x" ] && skip=1; done
@@ -115,7 +131,8 @@ build_variant() {
 		awk -f host/fsimg/kfmt.awk "$KROOT/kernel/io/console.c"
 	} > "$bdir/kfmt.c"
 	local srcs f o objs=""
-	srcs="$(net_sources) host/net/kstubs.c host/net/glue.c host/net/kt_core.c host/net/kt_ip.c host/net/kt_tcp.c host/net/kt_tcp2.c host/net/kt_tcp3.c $bdir/kfmt.c"
+	# the page-use registry the skb page fragments count in
+	srcs="$(net_sources) $KROOT/kernel/mm/page_use.c host/net/kstubs.c host/net/glue.c host/net/kt_core.c host/net/kt_ip.c host/net/kt_tcp.c host/net/kt_tcp2.c host/net/kt_tcp3.c host/net/kt_netlink.c host/net/kt_skb.c $bdir/kfmt.c"
 	# compile the instance once (-j2); the object is instantiated twice
 	local pids="" fails=0 n=0
 	for f in $srcs; do
@@ -170,7 +187,8 @@ build_variant() {
 	for f in host/net/sim.c host/net/testlib.c host/net/pkt.c host/net/main.c \
 		host/net/t_unit.c host/net/t_interop.c host/net/t_script.c \
 		host/net/t_fuzz.c host/net/t_bench.c host/net/t_core.c \
-		host/net/t_ip.c host/net/t_tcp.c host/net/t_tcp2.c; do
+		host/net/t_ip.c host/net/t_tcp.c host/net/t_tcp2.c \
+		host/net/t_netlink.c; do
 		o="$bdir/h_$(basename "$f" .c).o"
 		nice -n 10 gcc -std=gnu11 $opt -g $HWARN $san -Ihost/net -c "$f" -o "$o" || return 1
 		hobjs="$hobjs $o"
@@ -204,14 +222,34 @@ case $MODE in
 	build_variant fast || exit 2
 	exit 0
 	;;
-all | unit | interop | script)
+all | unit | interop | script | netlink)
 	BIN=$(build_variant san) || exit 2
 	bounded "$BIN" "$MODE" "$@"
 	rc=$?
 	if [ "$MODE" = all ] && [ $# -eq 0 ]; then
 		"$0" epoll || rc=1
+		"$0" rcu || rc=1
 	fi
 	exit $rc
+	;;
+rcu)
+	RDIR="$TESTNET_DIR/rcu"
+	mkdir -p "$RDIR" || exit 2
+	RFLAGS="-std=gnu11 -O1 -g -ffreestanding -nostdinc -fno-builtin -I$KROOT
+		-D__LIKEOS__ -D__LIKEOS_KERNEL__ -Wall -Wextra -Werror
+		-Wno-unused-function -Wno-sign-compare $SAN
+		-include host/net/rcu/prelude.h"
+	rm -f "$RDIR"/*.o
+	for f in "$KROOT/kernel/ke/rcu.c" "$KROOT/kernel/ke/workqueue.c" \
+		host/kshim/kshim.c host/net/rcu/test_rcu.c; do
+		nice -n 10 gcc $RFLAGS -c "$f" \
+			-o "$RDIR/$(basename "$f" .c).o" || exit 2
+	done
+	nice -n 10 gcc -std=gnu11 -O1 -g $HWARN $SAN -c host/kshim/hrt.c \
+		-o "$RDIR/hrt.o" || exit 2
+	gcc $SAN -pthread -rdynamic -o "$RDIR/test-rcu" "$RDIR"/*.o || exit 2
+	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 bounded "$RDIR/test-rcu" "$@"
+	exit $?
 	;;
 epoll)
 	EDIR="$TESTNET_DIR/epoll"
@@ -296,7 +334,7 @@ bench)
 	exit 0
 	;;
 *)
-	echo "usage: host/test-net.sh [all|unit|interop|script|fuzz [N]|bench [--record]|drivers|epoll|--build] [FILTER] [options]" >&2
+	echo "usage: host/test-net.sh [all|unit|interop|script|netlink|fuzz [N]|bench [--record]|drivers|epoll|rcu|--build] [FILTER] [options]" >&2
 	exit 2
 	;;
 esac

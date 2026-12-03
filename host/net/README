@@ -206,7 +206,7 @@ Regression tests for the fixes of review A (tmp/net-review-a.md):
 TCP (t_tcp.c, kt_tcp.c)
 -----------------------
 
-t_tcp.c covers the TCP of wave 5: request socks (no full socket before
+t_tcp.c covers TCP connection setup and buffering: request socks (no full socket before
 the handshake completes, their size, SYN-ACK backoff), SYN cookies (a full
 SYN queue, the options carried in the timestamp, a SYN flood whose clients
 all complete), the accept queue limit, closing a listener with pending
@@ -227,7 +227,7 @@ inside the instances: one socket's connection state (struct
 kt_tcp_sockinfo, kt_tcp.h), the extended TCP counters by name, the
 socket, TIME_WAIT and orphan counts, and a red-black tree check.
 
-t_tcp2.c covers the TCP of wave 6: the SACK scoreboard (whole and partial
+t_tcp2.c covers TCP loss recovery and congestion control: the SACK scoreboard (whole and partial
 blocks on a hand-built retransmit queue, the block cache, invalid blocks,
 D-SACK below the ACK and inside the second block, reordering, MSS-aligned
 splits), SACK reneging, RACK's tolerance of reordering, the tail loss

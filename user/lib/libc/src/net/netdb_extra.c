@@ -7,7 +7,8 @@
 //     selected from the high bits of the address per RFC 791 §3.2.
 //   - getprotobyname/number reads /etc/protocols if present, else falls back
 //     to a tiny built-in table covering the protocols we actually transport.
-//   - if_* helpers use ifconfig-style ioctl on a SOCK_DGRAM probe socket.
+//   - if_* helpers use ifconfig-style ioctl on a SOCK_DGRAM probe socket;
+//     if_nameindex() returns a malloc'd list (if_freenameindex() frees it).
 //
 // All returned pointers are owned by the libc and overwritten on the next
 // call (POSIX-2008 §3.2 «Concept»: getprotobyname not thread-safe).
@@ -26,6 +27,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <errno.h>
 
 // ===== inet_network / inet_makeaddr / inet_lnaof / inet_netof =====
 
@@ -236,7 +238,7 @@ unsigned int if_nametoindex(const char *ifname)
 {
 	if (!ifname)
 		return 0;
-	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (s < 0)
 		return 0;
 	struct ifreq ifr;
@@ -251,59 +253,109 @@ unsigned int if_nametoindex(const char *ifname)
 
 char *if_indextoname(unsigned int ifindex, char *ifname)
 {
-	if (!ifname)
+	// One SIOCGIFNAME for the index itself: interface indices are handed
+	// out in increasing order and are never reused, so they are not
+	// bounded by the number of interfaces.
+	if (!ifname || ifindex == 0 || ifindex > (unsigned int)INT32_MAX) {
+		errno = ENXIO;
 		return 0;
-	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	}
+	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (s < 0)
 		return 0;
-	// Walk ifindex 0..N-1 and compare returned indices.
-	for (unsigned int i = 0; i < 16; i++) {
-		struct ifreq ifr;
-		memset(&ifr, 0, sizeof(ifr));
-		ifr.ifr_ifindex = (int)i;
-		if (ioctl(s, SIOCGIFNAME, &ifr) < 0)
-			continue;
-		if ((unsigned int)ifr.ifr_ifindex == ifindex || i == ifindex) {
-			strncpy(ifname, ifr.ifr_name, IFNAMSIZ - 1);
-			ifname[IFNAMSIZ - 1] = 0;
-			close(s);
-			return ifname;
-		}
-	}
+	struct ifreq ifr;
+	memset(&ifr, 0, sizeof(ifr));
+	ifr.ifr_ifindex = (int)ifindex;
+	int r = ioctl(s, SIOCGIFNAME, &ifr);
+	int err = errno;
 	close(s);
-	return 0;
+	if (r < 0) {
+		errno = (err == ENODEV) ? ENXIO : err;
+		return 0;
+	}
+	memcpy(ifname, ifr.ifr_name, IFNAMSIZ);
+	ifname[IFNAMSIZ - 1] = 0;
+	return ifname;
 }
 
-static struct if_nameindex g_nameindex_storage[16];
-static char g_nameindex_names[16][IFNAMSIZ];
-
+// The interface list: SIOCGIFCONF for the names (every interface, the
+// loopback first), SIOCGIFINDEX for each index.  One allocation holds the
+// array, its terminating {0, NULL} entry and the names, so
+// if_freenameindex() is a single free().
 struct if_nameindex *if_nameindex(void)
 {
-	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (s < 0)
 		return 0;
+
+	struct ifconf ifc;
+	struct ifreq *reqs = 0;
 	int n = 0;
-	for (unsigned int i = 0; i < 16 && n < 15; i++) {
+	for (int room = 16; ; room *= 2) {
+		if (room > 4096) {
+			errno = ENOBUFS;
+			goto fail;
+		}
+		struct ifreq *nr = realloc(reqs, (size_t)room * sizeof(*nr));
+		if (!nr) {
+			errno = ENOMEM;
+			goto fail;
+		}
+		reqs = nr;
+		memset(&ifc, 0, sizeof(ifc));
+		ifc.ifc_len = room * (int)sizeof(struct ifreq);
+		ifc.ifc_req = reqs;
+		if (ioctl(s, SIOCGIFCONF, &ifc) < 0)
+			goto fail;
+		// A full buffer may have been cut short; a larger length is the
+		// size the list needs.  Either way: ask again with more room.
+		if (ifc.ifc_len < room * (int)sizeof(struct ifreq)) {
+			n = ifc.ifc_len / (int)sizeof(struct ifreq);
+			break;
+		}
+	}
+
+	size_t size = (size_t)(n + 1) * sizeof(struct if_nameindex) +
+		      (size_t)n * IFNAMSIZ;
+	struct if_nameindex *list = malloc(size);
+	if (!list) {
+		errno = ENOMEM;
+		goto fail;
+	}
+	char *names = (char *)(list + n + 1);
+	int k = 0;
+	for (int i = 0; i < n; i++) {
 		struct ifreq ifr;
 		memset(&ifr, 0, sizeof(ifr));
-		ifr.ifr_ifindex = (int)i;
-		if (ioctl(s, SIOCGIFNAME, &ifr) < 0)
+		memcpy(ifr.ifr_name, reqs[i].ifr_name, IFNAMSIZ);
+		ifr.ifr_name[IFNAMSIZ - 1] = 0;
+		// Gone since the list was taken: leave it out.
+		if (ioctl(s, SIOCGIFINDEX, &ifr) < 0 || ifr.ifr_ifindex <= 0)
 			continue;
-		strncpy(g_nameindex_names[n], ifr.ifr_name, IFNAMSIZ - 1);
-		g_nameindex_names[n][IFNAMSIZ - 1] = 0;
-		g_nameindex_storage[n].if_index = i;
-		g_nameindex_storage[n].if_name = g_nameindex_names[n];
-		n++;
+		char *nm = names + (size_t)k * IFNAMSIZ;
+		memcpy(nm, reqs[i].ifr_name, IFNAMSIZ);
+		nm[IFNAMSIZ - 1] = 0;
+		list[k].if_index = (unsigned int)ifr.ifr_ifindex;
+		list[k].if_name = nm;
+		k++;
 	}
+	list[k].if_index = 0;
+	list[k].if_name = 0;
+	free(reqs);
 	close(s);
-	g_nameindex_storage[n].if_index = 0;
-	g_nameindex_storage[n].if_name = 0;
-	return g_nameindex_storage;
+	return list;
+
+fail:;
+	int err = errno;
+	free(reqs);
+	close(s);
+	errno = err;
+	return 0;
 }
 
 void if_freenameindex(struct if_nameindex *ptr)
 {
-	(void)ptr;
+	free(ptr);
 }
 
 /* res_init() moved to net/resolv.c, where the rest of the resolver now lives.

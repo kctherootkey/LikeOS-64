@@ -1143,7 +1143,8 @@ typedef struct task {
 	 * context switch consults it: saving on top of it would replace the
 	 * task's real values with whatever the kernel left in the registers. */
 	volatile int fpu_saved;
-	/* Nesting depth of kernel_fpu_begin(). */
+	/* Non-zero while this task's registers are saved by an open
+	 * kernel_fpu_begin() section on the CPU it runs on. */
 	volatile int fpu_kdepth;
 	/* A transient pin on this task_t, taken by code that found the task on
 	 * the global task list and must keep dereferencing it AFTER dropping
@@ -1465,9 +1466,12 @@ void task_debugreg_clear(task_t *t);
  * floating-point values the interrupted program had live, and the corrupted
  * values are what get saved.  Bracket any kernel use of these registers.
  *
- * Preemption inside the bracket is safe: begin() pushes the task's registers
- * to its save area and marks it authoritative, so the context switch leaves
- * that copy alone instead of overwriting it with the kernel's scratch. */
+ * begin() saves the owner's registers and raises the preemption gate; the
+ * section must not sleep.  Code that can run in interrupt context asks
+ * kernel_fpu_usable() first and takes its integer path when it says 0: this
+ * CPU is then inside a section whose live vector registers nothing would
+ * save.  See the comment above kernel_fpu_begin() in sched.c. */
+int kernel_fpu_usable(void);
 void kernel_fpu_begin(void);
 void kernel_fpu_end(void);
 

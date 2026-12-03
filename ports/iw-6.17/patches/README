@@ -1,0 +1,9 @@
+Patches applied to the pristine iw-6.17 tarball by ../unpack.sh.
+
+They apply with `patch -p1` from inside src/, in filename order.  Each one
+starts with a few lines of prose saying what it does and why, then the diff.
+
+None so far: iw builds unchanged against the LikeOS C library (it uses its
+own copy of nl80211.h; <asm/errno.h> comes from the libc).
+
+Copyright (C) 2026 The LikeOS Project

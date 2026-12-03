@@ -1,4 +1,4 @@
-/* Kernel-side probes for the TCP tests of wave 6 (host/net/t_tcp2.c calls
+/* Kernel-side probes for the TCP tests in host/net/t_tcp2.c (it calls
  * them as n0_kt2_*): the SACK scoreboard on a hand-built retransmit
  * queue, the integer cube root, the CUBIC window over time, and PRR's
  * send counts -- driven through the stack's own functions.  Every check

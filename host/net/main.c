@@ -22,7 +22,7 @@ const struct test *g_cur_test;
 int tests_collect(const struct test **out, int max)
 {
 	const struct test *tabs[] = { tests_unit,   tests_core,	 tests_ip, tests_tcp,
-				      tests_tcp2,
+				      tests_tcp2, tests_netlink,
 				      tests_interop, tests_script, tests_fuzz,
 				      tests_bench };
 	int n = 0;

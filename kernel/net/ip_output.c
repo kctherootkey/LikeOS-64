@@ -271,14 +271,16 @@ int ip_send_skb(sk_buff_t *skb, const struct ip_tx *tx, struct ip_route *rt,
 
 	/* The header goes into the headroom: it must be ours alone (a clone
 	 * of the same data still in flight would have its header
-	 * rewritten). */
-	if (skb_headroom(skb) < IP_HDR_MIN + ETH_HLEN || skb_cloned(skb)) {
-		skb = skb_cow_head(skb, IP_HDR_MIN + ETH_HLEN);
-		if (!skb) {
-			rc = -ENOBUFS;
-			NET_STATS_INC(NET_MIB_IP_OUTDISCARDS);
-			goto out;
-		}
+	 * rewritten).  A clone of a payload-only skb (TCP's queued segments,
+	 * skb_header_release) owns its headroom: no copy then.  The room
+	 * left below it is what the device's link layer needs (a wireless
+	 * interface's 802.11 header and more), so the device pushes its
+	 * headers without a copy either. */
+	if (skb_cow_head(skb, IP_HDR_MIN +
+				      (rt->dev ? LL_RESERVED_SPACE(rt->dev) :
+						 ETH_HLEN))) {
+		rc = -ENOBUFS;
+		goto drop;
 	}
 	iph = skb_push(skb, IP_HDR_MIN);
 	iph[0] = 0x45;

@@ -986,6 +986,7 @@ void tulip_init(void)
 		dev->net_dev.set_rx_mode = tulip_set_rx_mode;
 		dev->net_dev.get_stats64 = tulip_get_stats64;
 
+		dev->net_dev.pci_parent = dev->pci_dev;
 		net_register(&dev->net_dev);
 
 		/* Rings, general-purpose port, setup frame, RX + TX on,

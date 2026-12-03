@@ -55,9 +55,9 @@ static uint8_t eth_pkt_type(const net_device_t *dev, const uint8_t *dst)
 	return PACKET_HOST;
 }
 
-/* A received frame (skb->data at the Ethernet header): classified by
- * its destination address, the header pulled, and handed to ARP or IPv4.
- * Consumes the skb. */
+/* A received frame (skb->data at the Ethernet header; linear or not):
+ * classified by its destination address, the header pulled, and handed to
+ * ARP or IPv4.  Consumes the skb. */
 int eth_rcv(sk_buff_t *skb)
 {
 	net_device_t *dev = skb->dev;
@@ -65,7 +65,7 @@ int eth_rcv(sk_buff_t *skb)
 	uint16_t ethertype;
 
 	BUG_ON(dev == NULL);
-	if (skb->len < ETH_HLEN) {
+	if (!pskb_may_pull(skb, ETH_HLEN)) {
 		skb_put(skb);
 		return NET_RX_DROP;
 	}
@@ -73,6 +73,13 @@ int eth_rcv(sk_buff_t *skb)
 	hdr = (const eth_header_t *)skb->data;
 	ethertype = net_ntohs(hdr->ethertype);
 	skb->pkt_type = eth_pkt_type(dev, hdr->dst);
+
+	/* Packet sockets see every frame as it came off the wire, before
+	 * the protocols -- frames for other stations included, and frames of
+	 * a protocol the stack does not handle itself (EAPOL for an 802.1X
+	 * supplicant).  One load when there is no packet socket. */
+	if (__atomic_load_n(&packet_sockets_active, __ATOMIC_RELAXED))
+		packet_rcv_tap(skb, ethertype);
 
 	/* A group address as the source: no station sends that (IEEE 802.3
 	 * 3.2.3); bad input from the wire, dropped and counted. */
@@ -96,6 +103,12 @@ int eth_rcv(sk_buff_t *skb)
 
 	switch (ethertype) {
 	case ETH_P_ARP:
+		/* arp_rcv() parses one buffer: the whole packet (a minimal
+		 * frame's worth) linear first. */
+		if (skb_linearize(skb)) {
+			skb_put(skb);
+			return NET_RX_DROP;
+		}
 		arp_rcv(dev, skb->data,
 			(uint16_t)(skb->len > 0xFFFF ? 0xFFFF : skb->len),
 			skb->pkt_type);

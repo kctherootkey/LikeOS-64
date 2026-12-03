@@ -19,7 +19,9 @@
  *   - a spin_trylock loop that never succeeds (the same deadlock, spelled
  *     as a trylock spin);
  *   - spin_unlock of a free lock;
- *   - sleeping with a spinlock held or interrupts disabled.
+ *   - sleeping with a spinlock held or interrupts disabled;
+ *   - sleeping inside an RCU read-side section (the preemption gate,
+ *     percpu_preempt_disable, is a per-instance depth here).
  *
  * BUG()/BUG_ON() print the kernel message and a host stack trace and abort
  * instead of executing ud2.
@@ -43,6 +45,9 @@
 #define timer_rdtsc __kh_timer_rdtsc
 #define read_gs_base_msr __kh_read_gs_base_msr
 #define this_cpu_id __kh_this_cpu_id
+#define percpu_preempt_disable __kh_percpu_preempt_disable
+#define percpu_preempt_enable __kh_percpu_preempt_enable
+#define percpu_preempt_count __kh_percpu_preempt_count
 
 #include <kernel/uapi/types.h>
 #include <kernel/uapi/bug.h>
@@ -64,6 +69,9 @@
 #undef timer_rdtsc
 #undef read_gs_base_msr
 #undef this_cpu_id
+#undef percpu_preempt_disable
+#undef percpu_preempt_enable
+#undef percpu_preempt_count
 
 #include "api-host.h"
 
@@ -74,6 +82,7 @@ void test_fatalf(const char *fmt, ...)
 extern uint64_t test_irq_flag; /* 0x200 while "interrupts" are on */
 extern int test_spins_held; /* spinlocks held right now */
 extern uint64_t test_trylock_fails; /* consecutive failed trylocks */
+extern int test_preempt_depth; /* raised preemption gates (RCU readers) */
 
 /* ---- spinlocks: single-threaded, so contention == deadlock ---- */
 static inline void spinlock_init(spinlock_t *l, const char *name)
@@ -178,6 +187,26 @@ static inline uint32_t this_cpu_id(void)
 	return 0;
 }
 
+/* ---- the preemption gate (RCU read side): a depth that sleeping and
+ * synchronize_rcu() check ---- */
+static inline void percpu_preempt_disable(void)
+{
+	test_preempt_depth++;
+}
+
+static inline void percpu_preempt_enable(void)
+{
+	if (--test_preempt_depth < 0)
+		test_fatal("preemption gate underflow (rcu_read_unlock "
+			   "without rcu_read_lock)",
+			   "percpu_preempt_enable");
+}
+
+static inline int percpu_preempt_count(void)
+{
+	return test_preempt_depth;
+}
+
 /* ---- BUG() without ud2: message, host stack trace, abort ---- */
 void test_bug(const char *cond, const char *file, int line, const char *func)
 	__attribute__((noreturn));
@@ -195,7 +224,8 @@ void bug_report_atomic_sleep(const char *file, int line, const char *func);
 #undef might_sleep
 #define might_sleep()                                                     \
 	do {                                                              \
-		if (unlikely(irqs_disabled() || test_spins_held))         \
+		if (unlikely(irqs_disabled() || test_spins_held ||        \
+			     test_preempt_depth))                         \
 			bug_report_atomic_sleep(__FILE__, __LINE__,       \
 						__func__);                \
 	} while (0)

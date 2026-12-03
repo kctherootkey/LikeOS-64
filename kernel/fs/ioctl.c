@@ -60,6 +60,9 @@ static int64_t ioctl_held(task_t *cur, vfs_file_t *file, uint64_t fd,
 		case SIOCGIFINDEX:
 		case SIOCGIFNAME:
 		case SIOCGIFMETRIC:
+		case SIOCSIFHWADDR:
+		case SIOCGIFTXQLEN:
+		case SIOCSIFTXQLEN:
 			arg_len = sizeof(struct ifreq);
 			break;
 		case 0x5421: /* FIONBIO */
@@ -122,6 +125,8 @@ static int64_t ioctl_held(task_t *cur, vfs_file_t *file, uint64_t fd,
 		case SIOCSIFNETMASK:
 		case SIOCSIFBRDADDR:
 		case SIOCSIFMTU:
+		case SIOCSIFHWADDR:
+		case SIOCSIFTXQLEN:
 			if (!capable())
 				return -EPERM;
 			break;
@@ -174,6 +179,19 @@ static int64_t ioctl_held(task_t *cur, vfs_file_t *file, uint64_t fd,
 			if (copy_from_user(&on, (void *)argp, sizeof(on)) != 0)
 				return -EFAULT;
 			us->nonblock = on ? 1 : 0;
+			return 0;
+		}
+		/* A datagram socket: the next datagram's length and what it
+		 * sent that is still unread (SIOCINQ, SIOCOUTQ). */
+		if (us->dgram && (req == 0x541B || req == 0x5411)) {
+			int v = 0;
+			int r = unix_dgram_ioctl(us, (unsigned long)req, &v);
+
+			if (r < 0)
+				return r;
+			if (!argp || !validate_user_ptr(argp, sizeof(int)) ||
+			    copy_to_user((void *)argp, &v, sizeof(v)))
+				return -EFAULT;
 			return 0;
 		}
 		/* Not a terminal: what tcgetattr()/isatty() expect to see. */

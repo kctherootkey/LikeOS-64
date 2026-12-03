@@ -82,6 +82,14 @@ respawn	/usr/sbin/audiod -f
 # It runs as root: mounting and formatting need it.
 respawn	/usr/sbin/devd -f
 
+# Network manager: Wi-Fi (it runs wpa_supplicant for every wireless
+# interface and connects to the saved networks), DHCP for Wi-Fi and for
+# wired interfaces the kernel did not configure at boot, routes (Ethernet
+# before Wi-Fi) and DNS (/etc/resolv.conf follows the connection in use).
+# The wifi command and the desktop talk to it.  -f keeps it in the
+# foreground for init.  It runs as root: it configures the interfaces.
+respawn	/usr/sbin/netmgrd -f
+
 # Touchpads for the X server: writes /etc/X11/xorg.conf.d/50-likeos-touchpads.conf
 # for the touchpads the kernel reports (and removes it when there is none),
 # then keeps it current as input devices come and go.  -f keeps it in the

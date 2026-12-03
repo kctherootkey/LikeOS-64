@@ -24,6 +24,7 @@
 #include <kernel/net/net.h>
 #include <kernel/net/netdevice.h>
 #include <kernel/ke/sched.h>
+#include <kernel/ke/workqueue.h>
 #include <kernel/dev/nic/e1000.h> // Reuse register definitions and descriptor structs
 
 // ============================================================================
@@ -90,6 +91,14 @@ typedef struct {
 	/* e1000e_link_state_poll() runs from the link watchdog (CPU 0) and
 	 * from init; one at a time, the other skips. */
 	volatile int link_busy;
+	/* The management firmware took the controller (STATUS.PCIM_STATE,
+	 * its DMA-off state) while the link was down: at the next link-up
+	 * the controller is re-initialised as at init (e1000e_reinit_work),
+	 * which runs in reinit_work with reinit_busy set. */
+	int fw_took_over;
+	volatile int reinit_busy;
+	uint64_t reinit_tick; // when the last re-initialisation was started
+	struct work_struct reinit_work;
 	/* CPU-side owner of the PHY: see e1000e_acquire_swflag(). */
 	volatile int phy_busy;
 	int swflag_held; // the hardware semaphore is ours (under phy_busy)

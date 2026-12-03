@@ -510,10 +510,13 @@ int tcp_transmit_skb(tcp_conn_t *c, sk_buff_t *skb, int clone_it)
 	if (flags & TCP_RST)
 		olen = 0;
 	hlen = sizeof(tcp_header_t) + olen;
-	if (skb_headroom(n) < hlen + 20 + ETH_HLEN) {
-		n = skb_realloc_headroom(n, TCP_MAX_HEADER);
-		if (!n)
-			return -ENOBUFS;
+	/* The headers go into the headroom.  A clone of a queued segment
+	 * owns it (the queued skb is payload-only: skb_header_release), so
+	 * this copies nothing unless the room is short. */
+	if ((skb_headroom(n) < hlen + 20 + ETH_HLEN || skb_header_cloned(n)) &&
+	    skb_cow_head(n, TCP_MAX_HEADER)) {
+		skb_put(n);
+		return -ENOBUFS;
 	}
 	th = skb_push(n, hlen);
 	len = n->len;
@@ -748,6 +751,7 @@ int tcp_send_syn(tcp_conn_t *c)
 	c->write_seq = c->iss + 1;
 	c->pushed_seq = c->write_seq;
 	tcp_wmem_charge(c, skb);
+	__skb_header_release(skb); // payload only (see tcp_transmit_skb)
 	__skb_queue_tail(&c->rtx_queue, skb);
 	c->packets_out = 1;
 	if (!c->retrans_stamp)
@@ -860,6 +864,7 @@ int tcp_fragment(tcp_conn_t *c, skb_queue_t *q, sk_buff_t *skb, uint32_t len)
 	cb->tcp_flags &= (uint8_t)~(TCP_FIN | TCP_PSH);
 	skb_trim(skb, len);
 	tcp_wmem_charge(c, n);
+	__skb_header_release(n); // payload only, as every queued segment
 	tcp_queue_insert_after(q, skb, n);
 	tcp_tsorted_insert_after(c, skb, n); // sent together
 	if (q == &c->rtx_queue) {
@@ -1163,6 +1168,7 @@ void tcp_send_fin(tcp_conn_t *c)
 		cb->tcp_flags = TCP_ACK | TCP_FIN;
 		c->write_seq++;
 		tcp_wmem_charge(c, skb);
+		__skb_header_release(skb); // payload only
 		__skb_queue_tail(&c->write_queue, skb);
 	}
 	__tcp_push_pending_frames(c, tcp_current_mss(c), TCP_NAGLE_OFF);

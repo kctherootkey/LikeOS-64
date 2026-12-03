@@ -123,7 +123,14 @@ static uint64_t g_kernel_pml4_phys = 0;
 #define KSTACK_MAX_RECYCLED 256
 
 static uint64_t kstack_virt_next = KSTACK_VIRT_BASE;
-static uint64_t kstack_recycled[KSTACK_MAX_RECYCLED];
+/* A freed slot and its size (guard page included).  Stacks come in several
+ * sizes, and a slot is reused only for a stack of exactly its size: a larger
+ * one would be mapped over the next slot's guard page and stack. */
+struct kstack_slot {
+	uint64_t base;
+	uint64_t total;
+};
+static struct kstack_slot kstack_recycled[KSTACK_MAX_RECYCLED];
 static unsigned int kstack_recycled_count = 0;
 static spinlock_t kstack_virt_lock = SPINLOCK_INIT("kstack_virt");
 
@@ -254,7 +261,9 @@ static uint32_t g_efi_rt_count;
  * the byte loop did. */
 void mm_memset(void *dest, int val, size_t len)
 {
-	BUG_ON(dest == NULL);
+	/* An empty fill touches nothing, so a NULL buffer is fine with a
+	 * length of 0: callers clear "the rest" of optional buffers that way. */
+	BUG_ON(dest == NULL && len != 0);
 	uint8_t *p = (uint8_t *)dest;
 	uint8_t byte_val = (uint8_t)val;
 
@@ -293,7 +302,11 @@ void mm_memset(void *dest, int val, size_t len)
 
 void mm_memcpy(void *dest, const void *src, size_t len)
 {
-	BUG_ON(dest == NULL || src == NULL);
+	/* A copy of 0 bytes touches neither buffer, so either pointer may be
+	 * NULL then.  Drivers rely on it: they copy optional element blocks
+	 * (a band the device does not have, no extra IEs) with a NULL pointer
+	 * and a length of 0. */
+	BUG_ON((dest == NULL || src == NULL) && len != 0);
 	uint8_t *d = (uint8_t *)dest;
 	const uint8_t *s = (const uint8_t *)src;
 
@@ -1664,6 +1677,91 @@ uint64_t mm_allocate_contiguous_pages_aligned(size_t page_count,
 	}
 	return mm_allocate_contiguous_pages_do(page_count, align_pages,
 					       __builtin_return_address(0));
+}
+
+uint64_t mm_allocate_contiguous_pages_below(size_t page_count,
+					    size_t align_pages,
+					    uint64_t max_phys)
+{
+	/* Next fit inside the limited window, with its own hint: a 30-bit
+	 * DMA engine bounces every frame, so do not rescan the busy bottom
+	 * of memory each time.  The ordinary allocator's hint is left
+	 * alone. */
+	static uint64_t below_hint;
+	uint64_t flags, top, last;
+	void *caller = __builtin_return_address(0);
+
+	(void)caller; /* recorded only when page-owner tracking is built */
+	if (page_count == 0 || align_pages == 0 ||
+	    (align_pages & (align_pages - 1)))
+		return 0;
+
+	spin_lock_irqsave(&mm_phys_lock, &flags);
+	if (mm_state.free_pages < page_count ||
+	    page_count > mm_state.total_pages ||
+	    max_phys < mm_state.memory_start) {
+		spin_unlock_irqrestore(&mm_phys_lock, flags);
+		return 0;
+	}
+	/* pages that lie entirely at or below max_phys */
+	top = (max_phys - mm_state.memory_start + 1) / PAGE_SIZE;
+	if (top > mm_state.total_pages)
+		top = mm_state.total_pages;
+	if (top < page_count) {
+		spin_unlock_irqrestore(&mm_phys_lock, flags);
+		return 0;
+	}
+	last = top - page_count; /* the highest start page */
+	if (below_hint > last)
+		below_hint = 0;
+
+	for (int pass = 0; pass < 2; pass++) {
+		uint64_t begin = pass ? 0 : below_hint;
+		uint64_t end = pass ? below_hint : last + 1; /* exclusive */
+
+		for (uint64_t start_page = begin; start_page < end;
+		     start_page++) {
+			bool found = true;
+
+			if (align_pages > 1) {
+				uint64_t phys = mm_state.memory_start +
+						start_page * PAGE_SIZE;
+				uint64_t mis = phys & ((uint64_t)align_pages *
+							       PAGE_SIZE -
+						       1);
+				if (mis) {
+					start_page += ((uint64_t)align_pages *
+							       PAGE_SIZE -
+						       mis) /
+							      PAGE_SIZE -
+						      1;
+					continue;
+				}
+			}
+			for (size_t i = 0; i < page_count; i++) {
+				if (is_page_allocated(start_page + i)) {
+					found = false;
+					start_page += i; /* skip the used page */
+					break;
+				}
+			}
+			if (!found)
+				continue;
+			for (size_t i = 0; i < page_count; i++) {
+				set_page_bit(start_page + i);
+				mm_state.free_pages--;
+				PAGE_OWNER_SET(start_page + i, caller);
+				if (mm_state.page_refcounts)
+					mm_state.page_refcounts[start_page + i] =
+						1;
+			}
+			below_hint = start_page + page_count;
+			spin_unlock_irqrestore(&mm_phys_lock, flags);
+			return mm_state.memory_start + start_page * PAGE_SIZE;
+		}
+	}
+	spin_unlock_irqrestore(&mm_phys_lock, flags);
+	return 0;
 }
 
 // Free contiguous physical pages
@@ -4026,9 +4124,15 @@ void *mm_alloc_guarded_kstack(size_t usable_size)
 	uint64_t slot_base;
 	uint64_t irq;
 	spin_lock_irqsave(&kstack_virt_lock, &irq);
-	if (kstack_recycled_count > 0) {
-		slot_base = kstack_recycled[--kstack_recycled_count];
-	} else {
+	slot_base = 0;
+	for (unsigned int i = kstack_recycled_count; i-- > 0;) {
+		if (kstack_recycled[i].total != total)
+			continue;
+		slot_base = kstack_recycled[i].base;
+		kstack_recycled[i] = kstack_recycled[--kstack_recycled_count];
+		break;
+	}
+	if (!slot_base) {
 		if (kstack_virt_next + total > KSTACK_VIRT_LIMIT) {
 			spin_unlock_irqrestore(&kstack_virt_lock, irq);
 			return NULL;
@@ -4057,8 +4161,10 @@ void *mm_alloc_guarded_kstack(size_t usable_size)
 			// Return the slot to the recycle pool.
 			spin_lock_irqsave(&kstack_virt_lock, &irq);
 			if (kstack_recycled_count < KSTACK_MAX_RECYCLED) {
-				kstack_recycled[kstack_recycled_count++] =
+				kstack_recycled[kstack_recycled_count].base =
 					slot_base;
+				kstack_recycled[kstack_recycled_count++].total =
+					total;
 			}
 			spin_unlock_irqrestore(&kstack_virt_lock, irq);
 			return NULL;
@@ -4076,8 +4182,10 @@ void *mm_alloc_guarded_kstack(size_t usable_size)
 			}
 			spin_lock_irqsave(&kstack_virt_lock, &irq);
 			if (kstack_recycled_count < KSTACK_MAX_RECYCLED) {
-				kstack_recycled[kstack_recycled_count++] =
+				kstack_recycled[kstack_recycled_count].base =
 					slot_base;
+				kstack_recycled[kstack_recycled_count++].total =
+					total;
 			}
 			spin_unlock_irqrestore(&kstack_virt_lock, irq);
 			return NULL;
@@ -4131,7 +4239,9 @@ void mm_free_guarded_kstack(void *stack_base, size_t usable_size)
 	uint64_t irq;
 	spin_lock_irqsave(&kstack_virt_lock, &irq);
 	if (kstack_recycled_count < KSTACK_MAX_RECYCLED) {
-		kstack_recycled[kstack_recycled_count++] = slot_base;
+		kstack_recycled[kstack_recycled_count].base = slot_base;
+		kstack_recycled[kstack_recycled_count++].total =
+			PAGE_SIZE + usable_size;
 	}
 	spin_unlock_irqrestore(&kstack_virt_lock, irq);
 }

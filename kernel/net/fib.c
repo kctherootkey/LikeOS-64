@@ -127,11 +127,31 @@ void fib_init(void)
 	spin_unlock_irqrestore(&fib_lock, f);
 }
 
-static struct fib_entry *fib_find_exact_locked(uint32_t dst, int plen)
+/* The route for this prefix with this metric: a prefix may have several
+ * routes of different metrics (a wired and a wireless default route), the
+ * lowest metric being the one used. */
+static struct fib_entry *fib_find_exact_locked(uint32_t dst, int plen,
+					       uint32_t metric)
 {
 	for (struct fib_entry *e = fib_hash[plen][fib_hashfn(dst)]; e;
 	     e = e->hnext)
-		if (e->dst == dst && e->plen == plen)
+		if (e->dst == dst && e->plen == plen && e->metric == metric)
+			return e;
+	return NULL;
+}
+
+/* The route a kernel-made route (cfg->exact 0) replaces: the prefix's
+ * route of the same metric, else the prefix's route on the same device
+ * (a renewed lease with another metric). */
+static struct fib_entry *fib_find_replace_locked(const struct fib_config *c,
+						 int plen)
+{
+	struct fib_entry *e = fib_find_exact_locked(c->dst, plen, c->metric);
+
+	if (e || c->exact)
+		return e;
+	for (e = fib_hash[plen][fib_hashfn(c->dst)]; e; e = e->hnext)
+		if (e->dst == c->dst && e->plen == plen && e->dev == c->dev)
 			return e;
 	return NULL;
 }
@@ -181,9 +201,9 @@ int fib_table_insert(const struct fib_config *cfg)
 	if (plen < 0 || (cfg->dst & ~cfg->mask))
 		return -EINVAL;
 	spin_lock_irqsave(&fib_lock, &f);
-	e = fib_find_exact_locked(cfg->dst, plen);
+	e = fib_find_replace_locked(cfg, plen);
 	if (e) {
-		// The same prefix again: the new route replaces it.
+		// The same route again: the new one replaces it.
 		old_dst = e->dst_cache;
 		e->dst_cache = NULL;
 		fib_fill(e, cfg, plen);
@@ -224,6 +244,12 @@ int fib_table_insert(const struct fib_config *cfg)
 
 int fib_table_delete(uint32_t dst, uint32_t mask, uint32_t gw)
 {
+	return fib_table_delete_ex(dst, mask, gw, FIB_METRIC_ANY, NULL);
+}
+
+int fib_table_delete_ex(uint32_t dst, uint32_t mask, uint32_t gw,
+			uint32_t metric, const net_device_t *dev)
+{
 	int plen = mask_to_plen(mask);
 	struct fib_entry *e;
 	struct dst_entry *old_dst;
@@ -232,8 +258,26 @@ int fib_table_delete(uint32_t dst, uint32_t mask, uint32_t gw)
 	if (plen < 0)
 		return -ESRCH;
 	spin_lock_irqsave(&fib_lock, &f);
-	e = fib_find_exact_locked(dst & mask, plen);
-	if (!e || (gw && e->gw != gw)) {
+	/* The route of the lowest metric that matches what was given. */
+	{
+		struct fib_entry *best = NULL;
+		uint32_t key = dst & mask;
+
+		for (e = fib_hash[plen][fib_hashfn(key)]; e; e = e->hnext) {
+			if (e->dst != key || e->plen != plen)
+				continue;
+			if (gw && e->gw != gw)
+				continue;
+			if (metric != FIB_METRIC_ANY && e->metric != metric)
+				continue;
+			if (dev && e->dev != dev)
+				continue;
+			if (!best || e->metric < best->metric)
+				best = e;
+		}
+		e = best;
+	}
+	if (!e) {
 		spin_unlock_irqrestore(&fib_lock, f);
 		return -ESRCH;
 	}
@@ -250,17 +294,43 @@ int fib_table_delete(uint32_t dst, uint32_t mask, uint32_t gw)
 	return 0;
 }
 
+/* A route out of a device that cannot carry traffic now -- administratively
+ * down, no carrier (cable pulled, radio not associated), or dormant (a
+ * wireless link before the supplicant authorized it) -- is passed over in
+ * favour of any route out of a usable device: with a wired and a wireless
+ * default route the wired one (lower metric) wins while it has a link, and
+ * the wireless one takes over the moment the cable is pulled.  Every such
+ * change bumps the route generation (route.c), so cached routes are looked
+ * up again.  Only when no usable route matches at all is the best of the
+ * others used, as before (a device whose carrier report is wrong keeps
+ * working).  Loopback is always usable. */
+static inline int fib_dev_usable(const net_device_t *dev)
+{
+	uint32_t fl;
+
+	if (!dev)
+		return 1;
+	fl = __atomic_load_n(&dev->flags, __ATOMIC_ACQUIRE);
+	if (fl & IFF_LOOPBACK)
+		return 1;
+	return (fl & IFF_UP_BIT) && (fl & IFF_RUNNING) && !netif_dormant(dev);
+}
+
 /* Longest-prefix match; with `oif', only among the routes out of that
- * device (a sender bound to a device never leaves through another). */
+ * device (a sender bound to a device never leaves through another).
+ * Among the routes of one prefix the lowest metric wins.  Routes out of
+ * usable devices first, at any prefix length; the longest-prefix,
+ * lowest-metric route out of an unusable device only when there is none. */
 static struct fib_entry *fib_lookup_oif_locked(uint32_t daddr,
 					       const net_device_t *oif)
 {
+	struct fib_entry *fallback = NULL;
 	uint64_t m = plen_mask;
 
 	while (m) {
 		int plen = 63 - __builtin_clzll(m);
 		uint32_t key = daddr & plen_to_mask(plen);
-		struct fib_entry *best = NULL;
+		struct fib_entry *best = NULL, *dead = NULL;
 
 		m &= ~(1ULL << plen);
 		for (struct fib_entry *e = fib_hash[plen][fib_hashfn(key)]; e;
@@ -270,13 +340,20 @@ static struct fib_entry *fib_lookup_oif_locked(uint32_t daddr,
 				continue;
 			if (oif && e->dev != oif)
 				continue;
+			if (!fib_dev_usable(e->dev)) {
+				if (!dead || e->metric < dead->metric)
+					dead = e;
+				continue;
+			}
 			if (!best || e->metric < best->metric)
 				best = e;
 		}
 		if (best)
 			return best;
+		if (!fallback)
+			fallback = dead;
 	}
-	return NULL;
+	return fallback;
 }
 
 static struct fib_entry *fib_lookup_locked(uint32_t daddr)
@@ -525,6 +602,72 @@ void fib_exceptions_flush(void)
 		if (n < 16)
 			return;
 	}
+}
+
+void fib_flush_dev(const net_device_t *dev)
+{
+	for (;;) {
+		struct dst_entry *junk[16];
+		int n = 0;
+		uint64_t f;
+
+		spin_lock_irqsave(&fib_lock, &f);
+		for (int i = 0; i < FIB_MAX_ROUTES && n < 16; i++) {
+			struct fib_entry *e = &fib_entries[i];
+
+			if (!e->in_use || e->dev != dev)
+				continue;
+			fib_unlink_locked(e);
+			junk[n] = e->dst_cache;
+			e->dst_cache = NULL;
+			e->in_use = 0;
+			if (junk[n])
+				dst_mark_obsolete(junk[n]);
+			n++;
+		}
+		for (int i = 0; i < FIB_MAX_EXCEPTIONS && n < 16; i++) {
+			struct fib_exc *x = &exc_pool[i];
+
+			if (x->in_use && x->dev == dev)
+				junk[n++] = exc_remove_locked(x);
+		}
+		if (n)
+			fib_genid_bump();
+		spin_unlock_irqrestore(&fib_lock, f);
+		for (int i = 0; i < n; i++)
+			dst_release(junk[i]);
+		if (n < 16)
+			return;
+	}
+}
+
+int fib_dump_view(struct fib_route_view *out, int max, int skip)
+{
+	int count = 0, seen = 0;
+	uint64_t f;
+
+	spin_lock_irqsave(&fib_lock, &f);
+	for (int i = 0; i < FIB_MAX_ROUTES && count < max; i++) {
+		const struct fib_entry *e = &fib_entries[i];
+		struct fib_route_view *r = &out[count];
+
+		if (!e->in_use)
+			continue;
+		if (seen++ < skip)
+			continue;
+		r->dst = e->dst;
+		r->mask = e->mask;
+		r->plen = e->plen;
+		r->type = e->type;
+		r->flags = e->flags;
+		r->gw = e->gw;
+		r->metric = e->metric;
+		r->prefsrc = e->prefsrc;
+		r->ifindex = e->dev ? e->dev->ifindex : 0;
+		count++;
+	}
+	spin_unlock_irqrestore(&fib_lock, f);
+	return count;
 }
 
 uint32_t fib_exception_count(void)

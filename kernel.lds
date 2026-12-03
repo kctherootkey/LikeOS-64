@@ -26,6 +26,11 @@ SECTIONS
     .rodata : {
         *(.rodata)
         *(.rodata.*)
+        /* Wireless driver parameters (wl/module.h module_param). */
+        . = ALIGN(8);
+        __wl_params_start = .;
+        KEEP(*(wl_params))
+        __wl_params_end = .;
     } :text
     kernel_rodata_end = .;
     

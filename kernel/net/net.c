@@ -267,8 +267,20 @@ void net_init(void)
 	lo_device.lock = (spinlock_t)SPINLOCK_INIT("lo");
 	lo_device.flags = IFF_LOOPBACK;
 	lo_device.priv_flags = IFF_NO_QUEUE;
-	lo_device.features = NETIF_F_LOOPBACK;
+	/* Non-linear skbs go through as they are (the receive path takes
+	 * them); a partial checksum is finished before (no NETIF_F_HW_CSUM:
+	 * the receive path verifies what is not marked verified). */
+	lo_device.features = NETIF_F_LOOPBACK | NETIF_F_SG | NETIF_F_FRAGLIST;
 	lo_device.ifindex = 1;
+	lo_device.type = ARPHRD_LOOPBACK;
+	lo_device.reg_slot = -1;
+	lo_device.operstate = IF_OPER_UNKNOWN;
+	lo_device.refcnt = 1;
+	lo_device.reg_state = NETREG_REGISTERED;
+	for (int i = 0; i < 2; i++)
+		lo_device.ifname[i] = "lo"[i];
+	lo_device.min_mtu = 68;
+	lo_device.max_mtu = 65535;
 	dev_init_core(&lo_device);
 	lo_initialized = 1;
 
@@ -279,6 +291,11 @@ void net_init(void)
 	tcp_init();
 	socket_init();
 	igmp_init();
+	/* The other socket families: netlink (generic netlink, rtnetlink)
+	 * and packet sockets.  Before the drivers register their devices,
+	 * so rtnetlink hears of every one. */
+	netlink_init();
+	packet_init();
 
 	// Initialize DNS resolver
 	dns_init();
@@ -299,7 +316,7 @@ void net_init(void)
 
 	// If we have a NIC, initialize DHCP state (discover sent later after sti)
 	net_device_t *dev = net_get_default_device();
-	if (dev) {
+	if (dev && !netdev_is_wireless(dev)) {
 		kprintf("NET: %s: MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
 			dev->name, dev->mac_addr[0], dev->mac_addr[1],
 			dev->mac_addr[2], dev->mac_addr[3], dev->mac_addr[4],
@@ -314,7 +331,7 @@ void net_init(void)
 void net_start_dhcp(void)
 {
 	net_device_t *dev = net_get_default_device();
-	if (dev && !dhcp_configured()) {
+	if (dev && !netdev_is_wireless(dev) && !dhcp_configured()) {
 		dhcp_discover(dev);
 	}
 }

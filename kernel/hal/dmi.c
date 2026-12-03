@@ -13,8 +13,8 @@
 // characters left out of the values, and a closing ':'.  The sysfs export
 // is dmi_id.c.
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2007 Lennart Poettering
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/hal/dmi.h>
 #include <kernel/io/console.h>
@@ -44,6 +44,10 @@ static uint32_t g_dmi_ver; /* major << 16 | minor << 8 | revision */
  * after the strings are complete; the first reader scans under
  * g_dmi_scan_lock, so the strings are written once and only read after. */
 static volatile int g_dmi_state;
+/* Where the structure table is (dmi_walk maps it again): physical address,
+ * length (capped), structure count (0 = up to the end-of-table structure). */
+static uint64_t g_dmi_table;
+static uint32_t g_dmi_table_len, g_dmi_table_count;
 static DEFINE_MUTEX(g_dmi_scan_lock);
 
 static int dmi_checksum_ok(const uint8_t *p, uint32_t len)
@@ -343,6 +347,9 @@ static void dmi_scan_firmware(void)
 		__atomic_store_n(&g_dmi_state, 1, __ATOMIC_RELEASE);
 		return;
 	}
+	g_dmi_table = table;
+	g_dmi_table_len = tlen;
+	g_dmi_table_count = tcount;
 	dmi_set_version(ver);
 	dmi_load_table(t, tlen, tcount);
 	AcpiOsUnmapMemory((void *)t, tlen);
@@ -422,6 +429,42 @@ const struct dmi_system_id *dmi_first_match(const struct dmi_system_id *list)
 		if (dmi_matches(d))
 			return d;
 	return NULL;
+}
+
+int dmi_walk(void (*decode)(const struct dmi_header *hdr, void *priv),
+	     void *priv)
+{
+	uint32_t pos = 0, count = 0, len, max_count;
+	const uint8_t *t;
+
+	dmi_ensure_loaded();
+	len = g_dmi_table_len;
+	max_count = g_dmi_table_count;
+	if (!g_dmi_table || len < 4 || !decode)
+		return -6; /* ENXIO */
+	t = AcpiOsMapMemory((ACPI_PHYSICAL_ADDRESS)g_dmi_table, len);
+	if (!t)
+		return -6;
+	/* The structure walk of dmi_load_table. */
+	while (pos + 4 <= len && (!max_count || count < max_count)) {
+		uint8_t type = t[pos], flen = t[pos + 1];
+		uint32_t next;
+
+		if (flen < 4 || pos + flen > len)
+			break;
+		next = pos + flen;
+		while (next + 1 < len && (t[next] || t[next + 1]))
+			next++;
+		if (next + 1 >= len)
+			break;
+		decode((const struct dmi_header *)(t + pos), priv);
+		pos = next + 2;
+		count++;
+		if (!max_count && type == 127)
+			break;
+	}
+	AcpiOsUnmapMemory((void *)t, len);
+	return 0;
 }
 
 /* ==========================================================================

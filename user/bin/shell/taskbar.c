@@ -11,7 +11,8 @@
 // under its icon count the windows, and the focused application's tile stays
 // lit with its dots in the accent colour.  At the right are the load
 // monitor, the network and volume icons (one tile for the two, which opens
-// the Control Center) and the one-line clock, which opens the calendar.  A
+// the Control Center: the volume, Wi-Fi and its networks, airplane mode and
+// the other settings) and the one-line clock, which opens the calendar.  A
 // right-click on the empty panel offers Show desktop and the rest of the
 // panel's own menu.
 //
@@ -71,6 +72,7 @@
 #include <math.h>
 #include <net/if.h>
 #include <netdb.h>
+#include <netmgr/netmgr.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -784,8 +786,9 @@ static gint app_cmp(gconstpointer pa, gconstpointer pb)
 
 /* The settings windows are part of this shell and come with desktop entries
  * of their own (res/xorg/applications): Settings, listed in the launcher, and
- * the Display and Keyboard windows it opens, which are not listed -- Settings
- * stands for them -- but give their windows an icon on the panel.  Should an
+ * the Display, Keyboard and Network windows it opens, which are not listed --
+ * Settings stands for them -- but give their windows an icon on the panel.
+ * Should an
  * entry be missing, it is made up here, so the launcher's Settings and the
  * Control Center's rows always have something to start. */
 static void apps_add_builtin(void)
@@ -809,6 +812,11 @@ static void apps_add_builtin(void)
 		  "them",
 		  "preferences-desktop-keyboard", "likeos-keyboard-settings",
 		  "keyboard layout language input keymap", TRUE },
+		{ "likeos-network-settings.desktop", "Network settings",
+		  "Wi-Fi, Ethernet, saved networks and airplane mode",
+		  "network", "likeos-network-settings",
+		  "network wifi wi-fi wireless wlan ethernet internet "
+		  "airplane", TRUE },
 	};
 
 	for (guint i = 0; i < G_N_ELEMENTS(builtin); i++) {
@@ -1200,26 +1208,43 @@ static const char *button_title(const struct button *b)
  * menus.
  *
  * It is a vertical list: the volume row at the top, then one row per thing
- * this system can set from here (the network's details, the display, the
- * keyboard layout, the workspaces), and a footer with Settings and Task
- * Viewer.  The
- * session's own buttons are the launcher's, not this.  The sizes are the shell's: 380 pixels wide, rows of 56, corners of 14. */
+ * this system can set from here (Wi-Fi, airplane mode, the network's
+ * details, the display, the keyboard layout, the workspaces), and a footer
+ * with Settings and Task Viewer.  The session's own buttons are the
+ * launcher's, not this.  The sizes are the shell's: 380 pixels wide, rows of
+ * 56, corners of 14.
+ *
+ * Two of the rows open pages of their own in the same panel: the volume
+ * row's chevron the list of sound outputs (page 1), the Wi-Fi row's the list
+ * of Wi-Fi networks (page 2). */
 #define FLY_W 380	  /* the panel, its 1-pixel border included */
 #define FLY_PAD 8	  /* rows' inset from the border */
 #define FLY_VOL_H 60	  /* the volume row */
 #define FLY_ROW_H 56	  /* every other row */
-#define FLY_INFO_H 44	  /* the network's details, when shown */
+#define FLY_INFO_H 62	  /* the network's details, when shown */
 #define FLY_FOOT_H 56	  /* the footer strip */
 #define FLY_LIST_HEAD 52  /* the outputs page's heading */
 #define FLY_LIST_ROW 44	  /* one output */
-#define FLY_NROWS 4	  /* network, display, keyboard, workspaces */
+#define FLY_NROWS 6	  /* Wi-Fi, airplane mode, network, display, keyboard,
+			     workspaces */
+#define FLY_SPLIT_W 52	  /* the Wi-Fi row's chevron, beside its switch part */
 #define FLY_BTN 36	  /* a round-cornered icon button */
 #define FLY_FOOT_SETTINGS_W 104 /* the footer's two buttons */
 #define FLY_FOOT_MONITOR_W 144
+#define FLY_FOOT_NETSET_W 168 /* the Wi-Fi page's footer: Network settings */
+#define FLY_FOOT_RESCAN_W 104 /* ... and Refresh */
 #define FLY_RADIUS 14
 #define FLY_GAP 8	  /* to the panel and to the screen's right edge */
 #define FLY_SHADOW 24	  /* margin for the shadow, when there is a compositor */
 #define TIP_SHADOW 10
+
+/* The rows, top to bottom. */
+#define ROW_WIFI 0
+#define ROW_AIRPLANE 1
+#define ROW_NET 2
+#define ROW_DISPLAY 3
+#define ROW_KEYBOARD 4
+#define ROW_WORKSPACES 5
 
 /* The volume row, as offsets from the panel's left edge. */
 #define FLY_SPK_X 16	  /* the speaker button, in line with the rows' glyphs */
@@ -1230,18 +1255,32 @@ static const char *button_title(const struct button *b)
 #define TIP_FONT "Selawik 9"
 #define FLY_FONT "Selawik 9"
 #define FLY_FONT_BOLD "Selawik Semibold 9"
+#define FLY_FONT_HEAD "Selawik Semibold 10.5"
 
-/* Hit codes inside the flyout. */
+/* Hit codes inside the flyout.  They double as the keyboard focus: the
+ * control a Tab or an arrow key moved to, ringed in the accent. */
 #define FH_OUTSIDE -1
 #define FH_NONE 0
 #define FH_MUTE 1
 #define FH_SLIDER 2
 #define FH_SETTINGS 3	  /* the footer's Settings button */
-#define FH_ROW 4	  /* 4..7: network, display, keyboard, workspaces */
 #define FH_OUTPUTS 8	  /* the chevron that lists the outputs */
-#define FH_BACK 9	  /* back from that list */
+#define FH_BACK 9	  /* back from that list, or from the Wi-Fi page */
 #define FH_MONITOR 10	  /* the footer's Task Viewer button */
-#define FH_OUT 20	  /* 20..: a row of the outputs page; 20 is "Automatic" */
+#define FH_OUT 20	  /* 20..36: a row of the outputs page; 20 is "Automatic" */
+#define FH_ROW 40	  /* 40..45: the rows, ROW_* */
+#define FH_WIFI_MORE 50	  /* the Wi-Fi row's chevron: the Wi-Fi page */
+/* The Wi-Fi page. */
+#define FH_WSWITCH 51	  /* its heading's switch: the Wi-Fi radio */
+#define FH_NETSET 52	  /* its footer: Network settings */
+#define FH_RESCAN 53	  /* ... and Refresh */
+#define FH_WBTN1 54	  /* the open network's main button: Connect, Next,
+			     Disconnect, Cancel */
+#define FH_WBTN2 55	  /* ... its other one: Cancel, Properties */
+#define FH_WCHECK 56	  /* ... "Connect automatically" */
+#define FH_WFIELD 57	  /* ... the password (or network name) field */
+#define FH_WEYE 58	  /* ... show or hide the password */
+#define FH_WROW 100	  /* 100..: a network of the list */
 
 static struct {
 	GtkWidget *win, *tip;
@@ -1254,10 +1293,14 @@ static struct {
 	gint64 tick_last;
 	int tip_w, tip_h;
 	int grab_tries;
-	int page;	 /* 0 the list, 1 the list of outputs */
+	int page;	 /* 0 the list, 1 the list of outputs, 2 Wi-Fi */
 	gboolean net_info; /* the network row's details are shown */
 	int placed_h;	 /* the height fly_place() last gave it */
 	int owner;	 /* the panel control it belongs to: HIT_TRAY */
+	int focus;	 /* the keyboard focus (FH_*), or FH_NONE */
+	gboolean ring;	 /* it is shown: keys moved it (a click hides it) */
+	int avail_h;	 /* the most height the screen has room for */
+	int win_x, win_y; /* where fly_place() put the window */
 } F = { .knob = 9, .owner = HIT_TRAY };
 
 /* What audiod last told us, as the main thread sees it. */
@@ -1756,6 +1799,11 @@ enum glyph {
 	GL_ACTIVITY,	/* a pulse: the system monitor */
 	GL_CONSOLE,	/* a text screen with a prompt: leave for the console */
 	GL_LOCK,	/* a padlock: lock the screen */
+	GL_AIRPLANE,	/* an aeroplane seen from above: airplane mode */
+	GL_EYE,		/* show the password */
+	GL_EYE_OFF,	/* hide it again: the eye struck through */
+	GL_HIDDEN_NET,	/* a network that does not say its name: arcs and a
+			   question mark */
 };
 
 /* The network: a node at the top joined by a stem and a crossbar to two
@@ -2032,6 +2080,114 @@ static void glyph_draw(cairo_t *cr, enum glyph g, double x, double y,
 		cairo_line_to(cr, 8, 11.75);
 		cairo_stroke(cr);
 		break;
+	case GL_AIRPLANE:
+		/* Seen from above, nose up: a slender body with a round
+		 * nose, swept wings and a small tail, as one outline. */
+		cairo_move_to(cr, 7, 3.25);
+		cairo_arc(cr, 8, 3.25, 1, M_PI, 2 * M_PI);
+		cairo_line_to(cr, 9, 6.5);
+		cairo_line_to(cr, 14.25, 9.5);
+		cairo_line_to(cr, 14.25, 10.75);
+		cairo_line_to(cr, 9, 9.5);
+		cairo_line_to(cr, 9, 12.25);
+		cairo_line_to(cr, 10.75, 13.5);
+		cairo_line_to(cr, 10.75, 14.5);
+		cairo_line_to(cr, 8, 13.75);
+		cairo_line_to(cr, 5.25, 14.5);
+		cairo_line_to(cr, 5.25, 13.5);
+		cairo_line_to(cr, 7, 12.25);
+		cairo_line_to(cr, 7, 9.5);
+		cairo_line_to(cr, 1.75, 10.75);
+		cairo_line_to(cr, 1.75, 9.5);
+		cairo_line_to(cr, 7, 6.5);
+		cairo_close_path(cr);
+		cairo_stroke(cr);
+		break;
+	case GL_EYE:
+	case GL_EYE_OFF:
+		/* An eye: two arcs meeting at the corners, and the pupil. */
+		cairo_move_to(cr, 1.75, 8);
+		cairo_curve_to(cr, 3.75, 4.5, 12.25, 4.5, 14.25, 8);
+		cairo_curve_to(cr, 12.25, 11.5, 3.75, 11.5, 1.75, 8);
+		cairo_close_path(cr);
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, 8, 8, 2, 0, 2 * M_PI);
+		if (g == GL_EYE_OFF) {
+			cairo_move_to(cr, 3, 2.75);
+			cairo_line_to(cr, 13, 13.25);
+		}
+		cairo_stroke(cr);
+		break;
+	case GL_HIDDEN_NET: {
+		/* The outer arc of the signal glyph over a question mark:
+		 * a hook and its dot. */
+		double t = 42 * M_PI / 180;
+
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, 8, 13.5, 10.25, -M_PI / 2 - t, -M_PI / 2 + t);
+		cairo_stroke(cr);
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, 8, 8.25, 2.25, M_PI, 2.25 * M_PI);
+		cairo_line_to(cr, 8, 11.25);
+		cairo_stroke(cr);
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, 8, 13.9, 1, 0, 2 * M_PI);
+		cairo_fill(cr);
+		break;
+	}
+	}
+	cairo_restore(cr);
+}
+
+/* The Wi-Fi signal: a dot and three arcs over it, centred on the dot -- the
+ * dot lights at one bar, each arc at one more, up to four.  The unlit ones
+ * are drawn faintly when `ghost' is set (the panel's tray, like its
+ * speaker), and left out otherwise.  `cross' adds a small cross at the lower
+ * right: Wi-Fi with no connection.  `locked' adds a small padlock there
+ * instead: a secured network, in the list of networks.  16-unit grid. */
+static void glyph_wifi(cairo_t *cr, double x, double y, double size, int bars,
+		       gboolean ghost, gboolean cross, gboolean locked)
+{
+	static const double rad[] = { 4.25, 7.25, 10.25 };
+	double r, g, b, a = 1;
+	double t = 42 * M_PI / 180;
+
+	cairo_pattern_get_rgba(cairo_get_source(cr), &r, &g, &b, &a);
+	glyph_begin(cr, x, y, size);
+	for (int i = 0; i < 4; i++) {
+		if (i >= bars) {
+			if (!ghost)
+				break;
+			cairo_set_source_rgba(cr, r, g, b, a * 0.3);
+		}
+		cairo_new_sub_path(cr);
+		if (i == 0) {
+			cairo_arc(cr, 8, 13.5, 1.35, 0, 2 * M_PI);
+			cairo_fill(cr);
+		} else {
+			cairo_arc(cr, 8, 13.5, rad[i - 1], -M_PI / 2 - t,
+				  -M_PI / 2 + t);
+			cairo_stroke(cr);
+		}
+	}
+	cairo_set_source_rgba(cr, r, g, b, a);
+	if (cross) {
+		cairo_move_to(cr, 11.75, 11);
+		cairo_line_to(cr, 14.75, 14);
+		cairo_move_to(cr, 14.75, 11);
+		cairo_line_to(cr, 11.75, 14);
+		cairo_stroke(cr);
+	} else if (locked) {
+		/* A padlock filled solid, small enough to sit clear of the
+		 * arcs: its shackle a half ring over a square body. */
+		cairo_save(cr);
+		cairo_set_line_width(cr, 1.2 * 16 / size);
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, 14.6, 11.9, 1.55, M_PI, 2 * M_PI);
+		cairo_stroke(cr);
+		panel_round_rect(cr, 12.2, 11.9, 4.8, 4, 0.8);
+		cairo_fill(cr);
+		cairo_restore(cr);
 	}
 	cairo_restore(cr);
 }
@@ -2195,7 +2351,8 @@ static void kbd_watch(void)
  * be read, the address decides alone.  Polled every few seconds -- there is
  * no notification to wait on -- and when the Control Center opens, so the
  * icon, the tooltip and the Control Center's row follow a change on their
- * own. */
+ * own.  This is what they show while the network manager (below) is not
+ * running; when it is, its reports take over. */
 #define NET_POLL_SECS 3
 
 static struct {
@@ -2230,7 +2387,7 @@ static int net_default_route(const char *dev)
 #endif
 }
 
-static char *tray_tooltip(void);
+static void net_changed(void);
 
 static gboolean net_poll(gpointer data)
 {
@@ -2263,32 +2420,673 @@ static gboolean net_poll(gpointer data)
 		g_net.up = up;
 		g_strlcpy(g_net.name, name, sizeof(g_net.name));
 		g_strlcpy(g_net.addr, addr, sizeof(g_net.addr));
-		if (g_area) {
-			gtk_widget_queue_draw(g_area);
-			if (g_hover == HIT_TRAY) {
-				char *tip = tray_tooltip();
-
-				gtk_widget_set_tooltip_text(g_area, tip);
-				g_free(tip);
-			}
-		}
-		if (F.up)
-			gtk_widget_queue_draw(F.win);
+		net_changed();
 	}
 	return G_SOURCE_CONTINUE;
+}
+
+/* --- the network manager ------------------------------------------------------- */
+
+/* The tray's glyph, the Control Center's Wi-Fi and Airplane mode rows and
+ * its Wi-Fi page show what netmgrd, the network manager, reports through
+ * libnetmgr: the interfaces and their state, the Wi-Fi switch and airplane
+ * mode, and the networks in range.
+ *
+ * Every exchange with it runs on a thread of its own, as the volume
+ * control's with audiod does.  libnetmgr's calls wait up to ten seconds for
+ * a daemon that is slow to answer, and on the GTK thread that would freeze
+ * the whole bar.  The thread holds two connections -- one for requests and
+ * one netmgrd pushes its events down -- and after every event that matters
+ * reads the state again and hands a complete copy of it to the main loop.
+ * The main thread queues what the user asked for (a connection, a
+ * disconnection, the Wi-Fi switch, airplane mode, a scan) and hears back how
+ * each request went.  When netmgrd is not running, or goes away, the thread
+ * tries again after one second, then two, four, and so on up to sixteen, and
+ * at once when the user asks for something.  Until it is back the tray
+ * shows what the interface poll above finds.
+ *
+ * The scan list is fetched only while the Wi-Fi page is open: nothing else
+ * shows it, and a busy radio environment can make it long. */
+#define NET_RETRY_MIN_MS 1000
+#define NET_RETRY_MAX_MS 16000
+#define NET_SCAN_MAX_US (15 * G_USEC_PER_SEC) /* the scan indication gives up */
+#define NET_NOTE_US (6 * G_USEC_PER_SEC)    /* a refused change is shown this long */
+
+enum net_op_kind {
+	NOP_SCAN,
+	NOP_RADIO,
+	NOP_AIRPLANE,
+	NOP_CONNECT,
+	NOP_DISCONNECT,
+};
+
+/* One request for netmgrd, from the main thread to the worker. */
+struct net_op {
+	enum net_op_kind kind;
+	guint id;
+	int on;				/* radio, airplane */
+	char iface[NM_IFNAME_MAX];	/* "" for netmgrd's choice */
+	struct nm_ssid ssid;		/* connect */
+	char security[NM_SEC_MAX];	/* "" for netmgrd's choice */
+	char *password;			/* NULL, or wiped and freed with the op */
+	size_t password_len;
+	int hidden, autoconnect;
+};
+
+enum net_report_kind { NR_SNAPSHOT, NR_OFFLINE, NR_OP, NR_FAILED };
+
+/* From the worker to the main thread. */
+struct net_report {
+	enum net_report_kind kind;
+	/* NR_SNAPSHOT */
+	gboolean may_modify;
+	struct nm_status st;
+	struct nm_network *nets;
+	int nnets;		/* -1: the list was not fetched this time */
+	gboolean scan_done;	/* an event said new scan results are in */
+	/* NR_OP */
+	enum net_op_kind op_kind;
+	guint op_id;
+	int op_err;
+	char op_msg[160];
+	/* NR_FAILED */
+	struct nm_event ev;
+};
+
+static struct {
+	gboolean running;
+	GMutex lock;
+	int wake[2];
+	GQueue ops;		/* struct net_op * */
+	gboolean want_nets;	/* the Wi-Fi page is open */
+	gboolean refresh;	/* read everything again */
+} NQ;
+
+/* What netmgrd last told us, as the main thread sees it. */
+static struct {
+	gboolean online;	/* connected to netmgrd */
+	gboolean may_modify;	/* it lets this user make changes */
+	gboolean have_status;
+	struct nm_status st;
+	struct nm_network *nets;
+	int nnets;
+	gboolean scanning;	/* a scan was asked for, no results yet */
+	gint64 scan_since;
+	char note[160];		/* a refused change, shown for a moment */
+	gint64 note_until;
+	guint note_timer;
+	guint next_op;
+} NM;
+
+static void wipe(void *p, size_t n)
+{
+	volatile unsigned char *v = p;
+
+	while (n--)
+		*v++ = 0;
+}
+
+static void net_op_free(struct net_op *op)
+{
+	if (!op)
+		return;
+	if (op->password) {
+		wipe(op->password, op->password_len);
+		g_free(op->password);
+	}
+	wipe(op, sizeof(*op));
+	g_free(op);
+}
+
+static gboolean net_report_in(gpointer data);
+
+static void net_post(struct net_report *r)
+{
+	g_idle_add(net_report_in, r);
+}
+
+/* A failure that means the connection itself is no good any more: the
+ * daemon went away, or a reply came too late and the next one could be
+ * taken for it.  Anything else is netmgrd's answer to the request. */
+static gboolean net_link_error(int r)
+{
+	return r == -ETIMEDOUT || r == -EPROTO || r == -ECONNRESET ||
+	       r == -EPIPE || r == -ENOTCONN || r == -EBADF;
+}
+
+static int net_do_op(nm_client *c, const struct net_op *op)
+{
+	switch (op->kind) {
+	case NOP_SCAN:
+		return nm_wifi_scan(c, op->iface[0] ? op->iface : NULL);
+	case NOP_RADIO:
+		return nm_wifi_radio(c, op->on);
+	case NOP_AIRPLANE:
+		return nm_airplane(c, op->on);
+	case NOP_DISCONNECT:
+		return nm_wifi_disconnect(c, op->iface[0] ? op->iface : NULL);
+	case NOP_CONNECT: {
+		struct nm_connect_params p;
+
+		memset(&p, 0, sizeof(p));
+		p.iface = op->iface[0] ? op->iface : NULL;
+		p.ssid = op->ssid.bytes;
+		p.ssid_len = op->ssid.len;
+		p.password = op->password;
+		p.password_len = op->password_len;
+		p.security = op->security[0] ? op->security : NULL;
+		p.hidden = op->hidden;
+		p.autoconnect = op->autoconnect;
+		return nm_wifi_connect(c, &p);
+	}
+	}
+	return -EINVAL;
+}
+
+/* Read the state (and the scan list when it is wanted) into a snapshot. */
+static int net_fetch(nm_client *c, gboolean nets, gboolean scan_done)
+{
+	struct net_report *r = g_new0(struct net_report, 1);
+	int e;
+
+	r->kind = NR_SNAPSHOT;
+	r->may_modify = nm_may_modify(c);
+	r->nnets = -1;
+	r->scan_done = scan_done;
+	e = nm_status(c, &r->st);
+	if (e < 0) {
+		g_free(r);
+		return e;
+	}
+	if (nets && r->st.wifi_present) {
+		struct nm_network *l = NULL;
+		int n = nm_wifi_networks(c, NULL, &l);
+
+		if (n >= 0) {
+			r->nets = l;
+			r->nnets = n;
+		} else if (net_link_error(n)) {
+			nm_status_free(&r->st);
+			g_free(r);
+			return n;
+		}
+	} else if (nets) {
+		r->nnets = 0;
+	}
+	net_post(r);
+	return 0;
+}
+
+static gpointer net_thread(gpointer data)
+{
+	nm_client *req = NULL, *evc = NULL;
+	gint64 next_try = 0;
+	int backoff = NET_RETRY_MIN_MS;
+	gboolean offline_posted = FALSE, kicked = FALSE;
+
+	(void)data;
+	for (;;) {
+		gint64 now = g_get_monotonic_time();
+		gboolean need_status = FALSE, need_nets = FALSE;
+		gboolean scan_done = FALSE, want_nets, drop = FALSE;
+
+		/* Not connected: try again when the back-off has passed, or
+		 * at once when the main thread has something to do. */
+		if (!req && (now >= next_try || kicked)) {
+			int r = nm_open(&req);
+
+			if (r == 0) {
+				r = nm_open_events(&evc);
+				if (r < 0) {
+					nm_close(req);
+					req = NULL;
+				}
+			}
+			if (r == 0) {
+				backoff = NET_RETRY_MIN_MS;
+				offline_posted = FALSE;
+				need_status = need_nets = TRUE;
+			} else {
+				next_try = now + (gint64)backoff * 1000;
+				backoff = MIN(backoff * 2, NET_RETRY_MAX_MS);
+				if (!offline_posted) {
+					struct net_report *o =
+						g_new0(struct net_report, 1);
+
+					o->kind = NR_OFFLINE;
+					net_post(o);
+					offline_posted = TRUE;
+				}
+			}
+		}
+
+		/* What the user asked for, in order. */
+		for (;;) {
+			struct net_op *op;
+
+			g_mutex_lock(&NQ.lock);
+			op = g_queue_pop_head(&NQ.ops);
+			if (NQ.refresh)
+				need_status = need_nets = TRUE;
+			NQ.refresh = FALSE;
+			g_mutex_unlock(&NQ.lock);
+			if (!op)
+				break;
+
+			struct net_report *r = g_new0(struct net_report, 1);
+			int err = req ? net_do_op(req, op) : -ECONNREFUSED;
+
+			r->kind = NR_OP;
+			r->op_kind = op->kind;
+			r->op_id = op->id;
+			r->op_err = err;
+			if (req && err < 0)
+				g_strlcpy(r->op_msg, nm_last_error(req),
+					  sizeof(r->op_msg));
+			net_post(r);
+			net_op_free(op);
+			if (req && net_link_error(err)) {
+				drop = TRUE;
+				break;
+			}
+			need_status = TRUE;
+		}
+
+		/* Events: what changed.  The state is read again below. */
+		if (req && !drop) {
+			struct nm_event ev;
+			int r;
+
+			while ((r = nm_event_read(evc, &ev)) > 0) {
+				switch (ev.type) {
+				case NM_EVENT_SCAN:
+					scan_done = TRUE;
+					need_nets = TRUE;
+					break;
+				case NM_EVENT_KNOWN:
+					need_nets = TRUE;
+					break;
+				case NM_EVENT_FAILED: {
+					struct net_report *f =
+						g_new0(struct net_report, 1);
+
+					f->kind = NR_FAILED;
+					f->ev = ev;
+					net_post(f);
+					need_status = need_nets = TRUE;
+					break;
+				}
+				default:
+					need_status = need_nets = TRUE;
+					break;
+				}
+			}
+			if (r < 0)
+				drop = TRUE;
+		}
+
+		g_mutex_lock(&NQ.lock);
+		want_nets = NQ.want_nets;
+		g_mutex_unlock(&NQ.lock);
+		if (req && !drop &&
+		    (need_status || scan_done || (need_nets && want_nets))) {
+			int r = net_fetch(req, want_nets && need_nets, scan_done);
+
+			if (r < 0 && net_link_error(r))
+				drop = TRUE;
+		}
+
+		if (drop) {
+			/* netmgrd went away or restarted: a restart brings
+			 * it straight back, so the first retry is soon. */
+			struct net_report *o = g_new0(struct net_report, 1);
+
+			nm_close(req);
+			nm_close(evc);
+			req = evc = NULL;
+			o->kind = NR_OFFLINE;
+			net_post(o);
+			offline_posted = TRUE;
+			backoff = NET_RETRY_MIN_MS;
+			next_try = g_get_monotonic_time() +
+				   (gint64)NET_RETRY_MIN_MS * 1000;
+		}
+
+		struct pollfd pfd[2];
+		int nfd = 1, timeout = -1;
+
+		pfd[0].fd = NQ.wake[0];
+		pfd[0].events = POLLIN;
+		pfd[0].revents = 0;
+		if (req) {
+			pfd[1].fd = nm_event_fd(evc);
+			pfd[1].events = POLLIN;
+			pfd[1].revents = 0;
+			nfd = 2;
+		} else {
+			gint64 left = next_try - g_get_monotonic_time();
+
+			timeout = left > 0 ? (int)(left / 1000) + 1 : 0;
+		}
+		if (poll(pfd, nfd, timeout) < 0 && errno != EINTR)
+			g_usleep(100000);
+
+		kicked = FALSE;
+		if (pfd[0].revents & POLLIN) {
+			char buf[64];
+
+			while (read(NQ.wake[0], buf, sizeof(buf)) > 0)
+				;
+			kicked = TRUE;
+		}
+	}
+	return NULL;
+}
+
+static void net_kick(void)
+{
+	char c = 1;
+
+	if (!NQ.running)
+		return;
+
+	ssize_t r = write(NQ.wake[1], &c, 1);
+
+	(void)r; /* a full pipe is already a pending wake-up */
+}
+
+static void net_start(void)
+{
+	GError *err = NULL;
+
+	g_mutex_init(&NQ.lock);
+	g_queue_init(&NQ.ops);
+	if (!g_unix_open_pipe(NQ.wake, FD_CLOEXEC, &err) ||
+	    !g_unix_set_fd_nonblocking(NQ.wake[0], TRUE, NULL) ||
+	    !g_unix_set_fd_nonblocking(NQ.wake[1], TRUE, NULL)) {
+		g_warning("network: %s", err ? err->message : "no pipe");
+		g_clear_error(&err);
+		return;
+	}
+	NQ.running = TRUE;
+	g_thread_unref(g_thread_new("network", net_thread, NULL));
+}
+
+/* Queue a request; it takes the op.  Returns its id. */
+static guint net_submit(struct net_op *op)
+{
+	if (!NQ.running) {
+		net_op_free(op);
+		return 0;
+	}
+	op->id = ++NM.next_op;
+	if (!op->id)
+		op->id = ++NM.next_op;
+	g_mutex_lock(&NQ.lock);
+	g_queue_push_tail(&NQ.ops, op);
+	g_mutex_unlock(&NQ.lock);
+	net_kick();
+	return op->id;
+}
+
+static guint net_request(enum net_op_kind kind, int on)
+{
+	struct net_op *op = g_new0(struct net_op, 1);
+
+	op->kind = kind;
+	op->on = on;
+	return net_submit(op);
+}
+
+/* The Wi-Fi page opened or closed: the scan list is wanted while it is. */
+static void net_want_networks(gboolean on)
+{
+	if (!NQ.running)
+		return;
+	g_mutex_lock(&NQ.lock);
+	NQ.want_nets = on;
+	if (on)
+		NQ.refresh = TRUE;
+	g_mutex_unlock(&NQ.lock);
+	if (on)
+		net_kick();
+}
+
+/* --- what the state means ------------------------------------------------------- */
+
+/* The first Wi-Fi interface, the busiest one when there are several. */
+static const struct nm_iface *nm_wifi_iface(void)
+{
+	const struct nm_iface *best = NULL;
+
+	if (!NM.online || !NM.have_status)
+		return NULL;
+	for (size_t i = 0; i < NM.st.n_ifaces; i++) {
+		const struct nm_iface *f = &NM.st.ifaces[i];
+
+		if (f->kind == NM_KIND_WIFI && (!best || f->state > best->state))
+			best = f;
+	}
+	return best;
+}
+
+/* The connection the system uses: the primary interface, or failing that
+ * the first one with an address. */
+static const struct nm_iface *nm_primary_iface(void)
+{
+	if (!NM.online || !NM.have_status)
+		return NULL;
+	for (size_t i = 0; i < NM.st.n_ifaces; i++)
+		if (NM.st.ifaces[i].primary ||
+		    (NM.st.primary[0] &&
+		     strcmp(NM.st.ifaces[i].name, NM.st.primary) == 0))
+			return &NM.st.ifaces[i];
+	for (size_t i = 0; i < NM.st.n_ifaces; i++)
+		if (NM.st.ifaces[i].state == NM_STATE_CONNECTED &&
+		    NM.st.ifaces[i].addr)
+			return &NM.st.ifaces[i];
+	return NULL;
+}
+
+static gboolean nm_have_wifi(void)
+{
+	return NM.online && NM.have_status && NM.st.wifi_present;
+}
+
+static gboolean nm_radio_on(void)
+{
+	return nm_have_wifi() && NM.st.radio == NM_RADIO_ON;
+}
+
+/* Bars for an interface's signal; full when the driver gives none. */
+static int nm_iface_bars(const struct nm_iface *f)
+{
+	return f->signal < 0 ? nm_signal_bars(f->signal) : 4;
+}
+
+/* An SSID as text: valid UTF-8 kept, everything else escaped. */
+static void nm_ssid_text(const struct nm_ssid *s, char *buf, size_t cap)
+{
+	nm_ssid_display(s, buf, cap);
+}
+
+static gboolean nm_ssid_eq(const struct nm_ssid *a, const struct nm_ssid *b)
+{
+	return a->len == b->len && memcmp(a->bytes, b->bytes, a->len) == 0;
+}
+
+static gboolean nm_sec_open(const char *s)
+{
+	return !s[0] || strcmp(s, "open") == 0 || strcmp(s, "owe") == 0;
+}
+
+static gboolean nm_sec_supported(const char *s)
+{
+	return strcmp(s, "wep") != 0 && strcmp(s, "enterprise") != 0;
+}
+
+/* The security of a network, in words. */
+static const char *nm_sec_label(const char *s)
+{
+	if (!s[0] || strcmp(s, "open") == 0)
+		return "Open";
+	if (strcmp(s, "owe") == 0)
+		return "Open, encrypted";
+	if (strcmp(s, "wpa2") == 0)
+		return "Secured (WPA2)";
+	if (strcmp(s, "wpa3") == 0)
+		return "Secured (WPA3)";
+	if (strcmp(s, "wpa2-wpa3") == 0)
+		return "Secured (WPA2/WPA3)";
+	if (strcmp(s, "wep") == 0)
+		return "WEP (not supported)";
+	if (strcmp(s, "enterprise") == 0)
+		return "Enterprise (not supported)";
+	return "Secured";
+}
+
+/* Why a connection failed, in words. */
+static const char *nm_fail_text(int reason)
+{
+	switch (reason) {
+	case NM_FAIL_WRONG_PASSWORD:
+		return "Wrong password. Try again.";
+	case NM_FAIL_NOT_FOUND:
+		return "Network not found.";
+	case NM_FAIL_TIMEOUT:
+		return "Couldn't connect: the network did not answer.";
+	case NM_FAIL_REJECTED:
+		return "Couldn't connect: the network refused the connection.";
+	case NM_FAIL_NO_ADDRESS:
+		return "Connected, but no address from the network yet.";
+	case NM_FAIL_SUPPLICANT:
+		return "Couldn't connect: the Wi-Fi adapter stopped responding.";
+	default:
+		return "Couldn't connect to this network.";
+	}
+}
+
+/* A request netmgrd refused, in words. */
+static void nm_err_text(const struct net_report *r, char *buf, size_t cap)
+{
+	switch (r->op_err) {
+	case -EPERM:
+	case -EACCES:
+		/* netmgrd lets root and the user signed in at the
+		 * console make changes. */
+		g_strlcpy(buf, "Not allowed for this account.", cap);
+		return;
+	case -ECONNREFUSED:
+		g_strlcpy(buf, "The network service is not running.", cap);
+		return;
+	case -EOPNOTSUPP:
+		g_strlcpy(buf, "This kind of network security is not supported.",
+			  cap);
+		return;
+	case -ETIMEDOUT:
+		g_strlcpy(buf, "The network service did not answer.", cap);
+		return;
+	case -ENOENT:
+		if (r->op_kind == NOP_CONNECT) {
+			g_strlcpy(buf, "Network not found.", cap);
+			return;
+		}
+		break;
+	default:
+		break;
+	}
+	if (r->op_msg[0])
+		g_snprintf(buf, cap, "%s.", r->op_msg);
+	else
+		g_snprintf(buf, cap, "Couldn't change the network: %s.",
+			   nm_strerror(r->op_err));
+}
+
+/* --- the tray --------------------------------------------------------------------- */
+
+/* What the tray's network glyph shows. */
+enum tray_net {
+	TN_NONE,	/* no connection: the wired glyph struck through */
+	TN_WIFI_NONE,	/* Wi-Fi on but not connected: faint arcs, a cross */
+	TN_WIFI,	/* connected over Wi-Fi: the signal */
+	TN_WIRED,	/* connected over a cable */
+	TN_AIRPLANE,	/* airplane mode, nothing connected */
+};
+
+static enum tray_net tray_net_state(int *bars)
+{
+	const struct nm_iface *p;
+
+	*bars = 0;
+	if (!NM.online || !NM.have_status)
+		return g_net.up ? TN_WIRED : TN_NONE;
+	p = nm_primary_iface();
+	if (p && p->state == NM_STATE_CONNECTED) {
+		if (p->kind == NM_KIND_WIFI) {
+			*bars = nm_iface_bars(p);
+			return TN_WIFI;
+		}
+		return TN_WIRED;
+	}
+	if (NM.st.airplane)
+		return TN_AIRPLANE;
+	if (nm_radio_on())
+		return TN_WIFI_NONE;
+	return TN_NONE;
+}
+
+static void tray_net_glyph(cairo_t *cr, double x, double y)
+{
+	int bars;
+
+	switch (tray_net_state(&bars)) {
+	case TN_WIFI:
+		glyph_wifi(cr, x, y, 16, bars, TRUE, FALSE, FALSE);
+		break;
+	case TN_WIFI_NONE:
+		glyph_wifi(cr, x, y, 16, 0, TRUE, TRUE, FALSE);
+		break;
+	case TN_WIRED:
+		glyph_draw(cr, GL_NET, x, y, 16);
+		break;
+	case TN_AIRPLANE:
+		glyph_draw(cr, GL_AIRPLANE, x, y, 16);
+		break;
+	case TN_NONE:
+		glyph_draw(cr, GL_NO_NET, x, y, 16);
+		break;
+	}
 }
 
 /* The tray's tooltip: the network's state over the sound's. */
 static char *tray_tooltip(void)
 {
 	char *vol = vol_tooltip();
-	char *tip;
+	char *tip, ssid[NM_SSID_MAX * 4 + 1], addr[INET_ADDRSTRLEN] = "";
+	const struct nm_iface *p = nm_primary_iface();
+	int bars;
+	enum tray_net t = tray_net_state(&bars);
 
-	if (g_net.up)
+	if (p && p->addr) {
+		struct in_addr a = { .s_addr = p->addr };
+
+		inet_ntop(AF_INET, &a, addr, sizeof(addr));
+	}
+	if (t == TN_WIFI && p) {
+		nm_ssid_text(&p->ssid, ssid, sizeof(ssid));
+		tip = g_strdup_printf("Network: %s (Wi-Fi, %s)\n%s", ssid, addr,
+				      vol);
+	} else if (t == TN_WIRED && p) {
+		tip = g_strdup_printf("Network: Ethernet (%s, %s)\n%s", p->name,
+				      addr, vol);
+	} else if (t == TN_WIRED) {
 		tip = g_strdup_printf("Network: connected (%s, %s)\n%s",
 				      g_net.name, g_net.addr, vol);
-	else
+	} else if (t == TN_AIRPLANE) {
+		tip = g_strdup_printf("Airplane mode is on\n%s", vol);
+	} else {
 		tip = g_strdup_printf("Network: not connected\n%s", vol);
+	}
 	g_free(vol);
 	return tip;
 }
@@ -2703,7 +3501,7 @@ static void draw_tray(cairo_t *cr, struct layout *L)
 	panel_tile(cr, L->tray_x, L->tile_y, TRAY_W, TILE_H,
 		   tile_state(HIT_TRAY, FALSE));
 	panel_color(cr, PANEL_TEXT);
-	glyph_draw(cr, g_net.up ? GL_NET : GL_NO_NET, gx, gy, 16);
+	tray_net_glyph(cr, gx, gy);
 
 	gx += 16 + TRAY_GLYPH_GAP;
 	if (V.online) {
@@ -3376,6 +4174,303 @@ static void shell_surface(cairo_t *cr, double x, double y, double w, double h,
 	cairo_stroke(cr);
 }
 
+/* --- the Wi-Fi page: its state ------------------------------------------------------ */
+
+/* The list of networks on page 2: the one connected to (or being connected
+ * to) first and opened, then the others as netmgrd lists them -- strongest
+ * first, saved ones marked -- then an entry for a network that does not
+ * broadcast its name.  A click opens a network in place: "Connect
+ * automatically" and Connect; for a secured network nobody has saved yet,
+ * Connect then asks for the password in a field drawn here (masked, with an
+ * eye to show it); the outcome, good or bad, is written under it.  The
+ * network connected to offers Properties (Network settings) and Disconnect.
+ *
+ * The list scrolls when it is longer than the room there is: the wheel,
+ * and the keyboard focus, which keeps itself in view. */
+#define W_ROW_H 52	  /* a network, closed */
+#define W_LINE_H 24	  /* a line of text under it: a label, an error */
+#define W_CHECK_H 34	  /* the "Connect automatically" line */
+#define W_FIELD_H 36	  /* the password field */
+#define W_BTNS_H 46	  /* the buttons' line */
+#define W_BTN_H 32
+#define W_MSG_H 96	  /* a message where the list would be */
+#define W_LIST_MIN 132	  /* the list's least height */
+#define W_LIST_MAX 400	  /* ... and its most */
+#define W_MAX_ITEMS 64
+#define W_FIELD_MAX 128	  /* bytes: the longest password netmgrd takes */
+#define W_SCROLL_STEP 52
+#define W_AUTOSCAN_US (10 * G_USEC_PER_SEC)
+#define FLY_ERROR 0xf2857a /* an error under a network, on the shell surface */
+
+enum w_stage {
+	WS_CLOSED,	/* only the network's own line */
+	WS_CURRENT,	/* connected to it: Properties, Disconnect */
+	WS_OPTIONS,	/* Connect automatically, Connect */
+	WS_PASSWORD,	/* the password: Cancel, Next */
+	WS_HIDDEN,	/* a hidden network's name: Cancel, Next */
+	WS_CONNECTING,	/* asked to connect: Cancel */
+};
+
+struct w_item {
+	struct nm_network net;
+	gboolean current;	/* connected, or being connected, to it */
+	gboolean hidden;	/* the entry for a hidden network */
+};
+
+static struct {
+	struct w_item items[W_MAX_ITEMS + 1];
+	int n, nreal;		/* items; those that are networks in range */
+	/* The open item, by its network: the list is rebuilt under it. */
+	gboolean open, open_hidden;
+	struct nm_ssid open_ssid;
+	char open_sec[NM_SEC_MAX];
+	enum w_stage stage;	/* the open item's, when it is not the current
+				   network (that one's follows its state) */
+	gboolean autoconnect;	/* the check box */
+	char err[160];		/* written under the open item */
+	/* The field: a password, or a hidden network's name. */
+	char text[W_FIELD_MAX + 1];
+	int len, caret;		/* bytes */
+	gboolean reveal;
+	struct nm_ssid hidden_ssid; /* the name a hidden network was given */
+	/* The connection this page asked for, until it is made or fails. */
+	gboolean attempt;
+	struct nm_ssid att_ssid;
+	guint att_op;
+	guint scan_op;		/* a scan the page asked for by itself */
+	gint64 scan_asked;
+	double scroll;
+	gboolean show_open;	/* scroll the open item into sight */
+	gboolean closed_by_user; /* the current network is not opened by
+				    itself again until the page is left */
+	GtkIMContext *im;
+	guint spin;		/* the Refresh glyph turns while a scan runs */
+	double spin_a;
+} W;
+
+static gboolean w_key_eq(const struct nm_ssid *s, const char *sec,
+			 const struct w_item *it)
+{
+	return !it->hidden && nm_ssid_eq(s, &it->net.ssid) &&
+	       strcmp(sec, it->net.security) == 0;
+}
+
+/* The open item's index, or -1. */
+static int w_open_index(void)
+{
+	if (!W.open)
+		return -1;
+	for (int i = 0; i < W.n; i++) {
+		if (W.open_hidden ? W.items[i].hidden :
+				    w_key_eq(&W.open_ssid, W.open_sec,
+					     &W.items[i]))
+			return i;
+	}
+	return -1;
+}
+
+static void w_field_clear(void)
+{
+	wipe(W.text, sizeof(W.text));
+	W.len = W.caret = 0;
+	W.reveal = FALSE;
+}
+
+static void w_close_item(void)
+{
+	W.open = W.open_hidden = FALSE;
+	W.stage = WS_CLOSED;
+	W.err[0] = '\0';
+	w_field_clear();
+}
+
+/* Open item `i' at the stage that suits it. */
+static void w_open_item(int i)
+{
+	const struct w_item *it = &W.items[i];
+
+	w_field_clear();
+	W.err[0] = '\0';
+	W.open = TRUE;
+	W.open_hidden = it->hidden;
+	W.open_ssid = it->net.ssid;
+	g_strlcpy(W.open_sec, it->net.security, sizeof(W.open_sec));
+	W.autoconnect = it->net.known ? it->net.autoconnect != 0 : TRUE;
+	W.show_open = TRUE;
+	if (it->hidden) {
+		W.stage = WS_HIDDEN;
+		memset(&W.hidden_ssid, 0, sizeof(W.hidden_ssid));
+	} else if (it->current) {
+		W.stage = WS_CURRENT;
+	} else {
+		W.stage = WS_OPTIONS;
+	}
+}
+
+/* The stage item `i' shows. */
+static enum w_stage w_item_stage(int i)
+{
+	const struct nm_iface *wi;
+
+	if (i != w_open_index())
+		return WS_CLOSED;
+	if (W.items[i].current && W.stage != WS_PASSWORD) {
+		wi = nm_wifi_iface();
+		return wi && wi->state == NM_STATE_CONNECTING ? WS_CONNECTING :
+								WS_CURRENT;
+	}
+	return W.stage;
+}
+
+static double w_item_height(int i)
+{
+	double h = W_ROW_H;
+	gboolean err = W.err[0] && i == w_open_index();
+
+	switch (w_item_stage(i)) {
+	case WS_CLOSED:
+		return h;
+	case WS_CURRENT:
+	case WS_CONNECTING:
+		h += W_BTNS_H;
+		break;
+	case WS_OPTIONS:
+		h += W_CHECK_H + W_BTNS_H;
+		break;
+	case WS_PASSWORD:
+	case WS_HIDDEN:
+		h += W_LINE_H + W_FIELD_H + W_BTNS_H + 4;
+		break;
+	}
+	return h + (err ? W_LINE_H : 0) + 4;
+}
+
+/* The message shown where the list would be, or NULL when there is a list
+ * to show. */
+static const char *w_message(void)
+{
+	if (!NM.online)
+		return "The network service is not running.";
+	if (!NM.have_status)
+		return "Looking for the network service\xe2\x80\xa6";
+	if (!NM.st.wifi_present)
+		return "No Wi-Fi adapter was found.";
+	if (NM.st.radio == NM_RADIO_HARD_BLOCKED)
+		return "Wi-Fi is switched off by a hardware switch.";
+	if (NM.st.radio != NM_RADIO_ON)
+		return NM.st.airplane ? "Airplane mode is on." :
+					"Wi-Fi is turned off.";
+	if (W.nreal == 0)
+		return NM.scanning ? "Looking for networks\xe2\x80\xa6" :
+				     "No networks found.";
+	return NULL;
+}
+
+/* A refused change, shown for a moment. */
+static gboolean w_note_active(void)
+{
+	return NM.note[0] && g_get_monotonic_time() < NM.note_until;
+}
+
+static double w_content_height(void)
+{
+	double h = 4;
+
+	if (w_note_active())
+		h += W_LINE_H + 4;
+	if (w_message())
+		h += W_MSG_H;
+	for (int i = 0; i < W.n; i++)
+		h += w_item_height(i);
+	return h + 4;
+}
+
+/* The list, again, from what netmgrd last reported. */
+static void w_rebuild(void)
+{
+	const struct nm_iface *wi = nm_wifi_iface();
+	gboolean have_cur = wi && wi->state >= NM_STATE_CONNECTING &&
+			    wi->ssid.len > 0;
+	int cur = -1;
+
+	W.n = W.nreal = 0;
+	if (nm_radio_on() && NM.nets) {
+		for (int i = 0; i < NM.nnets && W.n < W_MAX_ITEMS; i++) {
+			const struct nm_network *n = &NM.nets[i];
+			gboolean is_cur = have_cur && cur < 0 &&
+					  (n->current ||
+					   nm_ssid_eq(&n->ssid, &wi->ssid));
+
+			if (is_cur)
+				cur = W.n;
+			W.items[W.n].net = *n;
+			W.items[W.n].current = is_cur;
+			W.items[W.n].hidden = FALSE;
+			W.n++;
+		}
+	}
+	/* The current network first.  Not in the scan list (a hidden one,
+	 * or a list from before it was found): made up from the status. */
+	if (cur > 0) {
+		struct w_item t = W.items[cur];
+
+		memmove(&W.items[1], &W.items[0], cur * sizeof(W.items[0]));
+		W.items[0] = t;
+	} else if (cur < 0 && have_cur && nm_radio_on()) {
+		if (W.n == W_MAX_ITEMS)
+			W.n--;
+		memmove(&W.items[1], &W.items[0], W.n * sizeof(W.items[0]));
+		memset(&W.items[0], 0, sizeof(W.items[0]));
+		g_strlcpy(W.items[0].net.iface, wi->name,
+			  sizeof(W.items[0].net.iface));
+		W.items[0].net.ssid = wi->ssid;
+		g_strlcpy(W.items[0].net.security, wi->security,
+			  sizeof(W.items[0].net.security));
+		W.items[0].net.signal = wi->signal;
+		W.items[0].net.bars = nm_iface_bars(wi);
+		W.items[0].net.current = 1;
+		W.items[0].current = TRUE;
+		W.n++;
+	}
+	W.nreal = W.n;
+	if (nm_radio_on()) {
+		memset(&W.items[W.n], 0, sizeof(W.items[0]));
+		W.items[W.n].hidden = TRUE;
+		W.n++;
+	}
+
+	/* The attempt this page made is over once its network is the
+	 * connected one. */
+	if (W.attempt && have_cur && wi->state == NM_STATE_CONNECTED &&
+	    nm_ssid_eq(&wi->ssid, &W.att_ssid)) {
+		W.attempt = FALSE;
+		if (W.open && !W.open_hidden &&
+		    nm_ssid_eq(&W.open_ssid, &W.att_ssid))
+			W.err[0] = '\0';
+	}
+	/* With the radio off no attempt goes on. */
+	if (!nm_radio_on())
+		W.attempt = FALSE;
+	/* A hidden network the page connected to shows up as the current
+	 * network now: the entry it was typed into closes. */
+	if (W.open && W.open_hidden && W.stage == WS_CONNECTING && !W.attempt)
+		w_close_item();
+	/* An open item whose network went away closes -- unless a
+	 * connection to it is still being made. */
+	if (W.open && w_open_index() < 0 && !W.attempt)
+		w_close_item();
+	/* The connected network shows its options by default. */
+	if (!W.open && W.n > 0 && W.items[0].current && !W.closed_by_user)
+		w_open_item(0);
+	else if (W.open && w_open_index() >= 0 &&
+		 W.items[w_open_index()].current &&
+		 (W.stage == WS_OPTIONS || W.stage == WS_CONNECTING) &&
+		 !W.attempt)
+		W.stage = WS_CURRENT;
+}
+
+/* --- the Control Center's layout ------------------------------------------------------- */
+
 /* Where everything in the flyout goes, in window coordinates.  Like layout()
  * for the panel: the drawing and the hit-testing both read it. */
 struct fly_layout {
@@ -3386,6 +4481,8 @@ struct fly_layout {
 	double row_y[FLY_NROWS], row_h[FLY_NROWS];
 	double foot_y;		/* the footer's top edge */
 	int nout;		/* rows of the outputs page */
+	double list_y, list_h;	/* the Wi-Fi page's scrolling list */
+	double content_h;	/* ... and everything in it */
 	int win_w, win_h;
 };
 
@@ -3405,21 +4502,37 @@ static void fly_layout(struct fly_layout *L)
 	L->px = m;
 	L->py = m;
 	L->nout = 0;
+	L->list_y = L->list_h = L->content_h = 0;
 	y = L->py + 1;
-	if (F.page == 1) {
-		L->nout = 1 + (int)MIN(V.outs.count, AUD_MAX_OUTPUTS);
-		y += FLY_LIST_HEAD + L->nout * FLY_LIST_ROW + FLY_PAD;
+	if (F.page == 1 || F.page == 2) {
 		L->cy = -100;
 		for (int i = 0; i < FLY_NROWS; i++)
 			L->row_y[i] = L->row_h[i] = -100;
+	}
+	if (F.page == 1) {
+		L->nout = 1 + (int)MIN(V.outs.count, AUD_MAX_OUTPUTS);
+		y += FLY_LIST_HEAD + L->nout * FLY_LIST_ROW + FLY_PAD;
+	} else if (F.page == 2) {
+		double room = (F.avail_h > 0 ? F.avail_h : 700) -
+			      (2 + FLY_LIST_HEAD + 1 + FLY_PAD + FLY_FOOT_H);
+		double most = MIN(W_LIST_MAX, room);
+
+		L->list_y = y + FLY_LIST_HEAD + 1;
+		L->content_h = w_content_height();
+		L->list_h = L->content_h;
+		if (L->list_h > most)
+			L->list_h = most;
+		if (L->list_h < W_LIST_MIN)
+			L->list_h = MIN(W_LIST_MIN, MAX(room, 60));
+		y = L->list_y + L->list_h + FLY_PAD;
 	} else {
 		y += FLY_PAD;
 		L->cy = y + FLY_VOL_H / 2.0;
 		y += FLY_VOL_H + 1 + FLY_PAD / 2;
 		for (int i = 0; i < FLY_NROWS; i++) {
 			L->row_y[i] = y;
-			L->row_h[i] = FLY_ROW_H +
-				      (i == 0 && F.net_info ? FLY_INFO_H : 0);
+			L->row_h[i] = FLY_ROW_H + (i == ROW_NET && F.net_info ?
+							   FLY_INFO_H : 0);
 			y += L->row_h[i];
 		}
 		y += FLY_PAD;
@@ -3452,6 +4565,88 @@ static int fly_value_at(const struct fly_layout *L, double x)
 	return v < 0 ? 0 : v > 100 ? 100 : (int)floor(v + 0.5);
 }
 
+/* Where the parts of item `i' of the Wi-Fi list are, in window coordinates
+ * (the list's scroll applied).  A part an item does not have is 0 wide. */
+struct w_rects {
+	GdkRectangle item;	/* all of it */
+	GdkRectangle head;	/* its own line: opens and closes it */
+	double label_cy;	/* the field's label, or -1 */
+	GdkRectangle field, eye, check, btn1, btn2;
+	double err_cy;		/* the error line, or -1 */
+	const char *label, *btn1_text, *btn2_text;
+	enum w_stage stage;
+};
+
+static double w_items_top(const struct fly_layout *L)
+{
+	double y = L->list_y + 4 - W.scroll;
+
+	if (w_note_active())
+		y += W_LINE_H + 4;
+	if (w_message())
+		y += W_MSG_H;
+	return y;
+}
+
+static void w_item_rects(const struct fly_layout *L, int i,
+			 struct w_rects *R)
+{
+	double y = w_items_top(L);
+	int x = (int)L->px + FLY_PAD, w = (int)L->pw - 2 * FLY_PAD;
+	int x0 = x + 44, x1 = x + w - 12;
+
+	for (int k = 0; k < i; k++)
+		y += w_item_height(k);
+	memset(R, 0, sizeof(*R));
+	R->label_cy = R->err_cy = -1;
+	R->stage = w_item_stage(i);
+	R->item = (GdkRectangle){ x, (int)y, w, (int)w_item_height(i) - 4 };
+	R->head = (GdkRectangle){ x, (int)y, w, W_ROW_H };
+	y += W_ROW_H;
+
+	switch (R->stage) {
+	case WS_CLOSED:
+		return;
+	case WS_OPTIONS:
+		R->check = (GdkRectangle){ x0 - 6, (int)y + 2, 196,
+					   W_CHECK_H - 4 };
+		y += W_CHECK_H;
+		R->btn1_text = "Connect";
+		break;
+	case WS_PASSWORD:
+	case WS_HIDDEN:
+		R->label = R->stage == WS_HIDDEN ? "Network name" :
+						   "Enter the password";
+		R->label_cy = y + W_LINE_H / 2.0;
+		y += W_LINE_H;
+		R->field = (GdkRectangle){ x0, (int)y, x1 - x0, W_FIELD_H };
+		if (R->stage == WS_PASSWORD)
+			R->eye = (GdkRectangle){ x1 - 34, (int)y + 2, 32,
+						 W_FIELD_H - 4 };
+		y += W_FIELD_H + 4;
+		R->btn1_text = "Next";
+		R->btn2_text = "Cancel";
+		break;
+	case WS_CURRENT:
+		R->btn1_text = "Disconnect";
+		R->btn2_text = "Properties";
+		break;
+	case WS_CONNECTING:
+		R->btn1_text = "Cancel";
+		break;
+	}
+	if (W.err[0]) {
+		R->err_cy = y + W_LINE_H / 2.0;
+		y += W_LINE_H;
+	}
+	int by = (int)y + (W_BTNS_H - W_BTN_H) / 2;
+
+	R->btn1 = (GdkRectangle){ x1 - 112, by, 112, W_BTN_H };
+	if (R->btn2_text)
+		R->btn2 = (GdkRectangle){ x1 - 112 - 8 - 104, by, 104,
+					  W_BTN_H };
+}
+
 /* A control's hover tile, which is also its hit area. */
 static void fly_button_rect(const struct fly_layout *L, int hit,
 			    GdkRectangle *r)
@@ -3464,6 +4659,10 @@ static void fly_button_rect(const struct fly_layout *L, int hit,
 		*r = (GdkRectangle){ (int)L->px + FLY_SPK_X,
 				     (int)L->cy - FLY_BTN / 2, FLY_BTN, FLY_BTN };
 		break;
+	case FH_SLIDER:
+		*r = (GdkRectangle){ (int)L->sl_x - 4, (int)L->cy - 16,
+				     (int)L->sl_w + 8, 32 };
+		break;
 	case FH_OUTPUTS: /* the chevron at the volume row's right end */
 		*r = (GdkRectangle){ right - 4 - 32, (int)L->cy - 16, 32, 32 };
 		break;
@@ -3471,6 +4670,11 @@ static void fly_button_rect(const struct fly_layout *L, int hit,
 		*r = (GdkRectangle){ (int)L->px + FLY_PAD + 4,
 				     (int)L->py + 1 + (FLY_LIST_HEAD - 32) / 2,
 				     32, 32 };
+		break;
+	case FH_WSWITCH: /* the Wi-Fi page's heading, at its right end */
+		*r = (GdkRectangle){ right - 4 - 56,
+				     (int)L->py + 1 + (FLY_LIST_HEAD - 32) / 2,
+				     56, 32 };
 		break;
 	case FH_SETTINGS: /* the footer's left end */
 		*r = (GdkRectangle){ (int)L->px + FLY_PAD + 4, fy,
@@ -3480,6 +4684,37 @@ static void fly_button_rect(const struct fly_layout *L, int hit,
 		*r = (GdkRectangle){ right - 4 - FLY_FOOT_MONITOR_W, fy,
 				     FLY_FOOT_MONITOR_W, FLY_BTN };
 		break;
+	case FH_NETSET:
+		*r = (GdkRectangle){ (int)L->px + FLY_PAD + 4, fy,
+				     FLY_FOOT_NETSET_W, FLY_BTN };
+		break;
+	case FH_RESCAN:
+		*r = (GdkRectangle){ right - 4 - FLY_FOOT_RESCAN_W, fy,
+				     FLY_FOOT_RESCAN_W, FLY_BTN };
+		break;
+	case FH_WIFI_MORE: /* the Wi-Fi row's own chevron */
+		*r = (GdkRectangle){ right - FLY_SPLIT_W,
+				     (int)L->row_y[ROW_WIFI] + 2, FLY_SPLIT_W,
+				     (int)L->row_h[ROW_WIFI] - 4 };
+		break;
+	case FH_WBTN1:
+	case FH_WBTN2:
+	case FH_WCHECK:
+	case FH_WFIELD:
+	case FH_WEYE: {
+		struct w_rects R;
+		int i = w_open_index();
+
+		*r = (GdkRectangle){ 0, 0, 0, 0 };
+		if (i < 0)
+			break;
+		w_item_rects(L, i, &R);
+		*r = hit == FH_WBTN1 ? R.btn1 :
+		     hit == FH_WBTN2 ? R.btn2 :
+		     hit == FH_WCHECK ? R.check :
+		     hit == FH_WFIELD ? R.field : R.eye;
+		break;
+	}
 	default:
 		if (hit >= FH_ROW && hit < FH_ROW + FLY_NROWS) {
 			int i = hit - FH_ROW;
@@ -3488,6 +4723,10 @@ static void fly_button_rect(const struct fly_layout *L, int hit,
 					     (int)L->row_y[i] + 2,
 					     (int)L->pw - 2 * FLY_PAD,
 					     (int)L->row_h[i] - 4 };
+			/* The Wi-Fi row is split: its switch part stops
+			 * short of the chevron. */
+			if (i == ROW_WIFI)
+				r->width -= FLY_SPLIT_W + 2;
 			break;
 		}
 		if (hit >= FH_OUT && hit < FH_OUT + L->nout) {
@@ -3497,6 +4736,13 @@ static void fly_button_rect(const struct fly_layout *L, int hit,
 					(hit - FH_OUT) * FLY_LIST_ROW,
 				(int)L->pw - 2 * FLY_PAD, FLY_LIST_ROW - 2
 			};
+			break;
+		}
+		if (hit >= FH_WROW && hit < FH_WROW + W.n) {
+			struct w_rects R;
+
+			w_item_rects(L, hit - FH_WROW, &R);
+			*r = R.head;
 			break;
 		}
 		*r = (GdkRectangle){ 0, 0, 0, 0 };
@@ -3509,9 +4755,17 @@ static gboolean in_rect(const GdkRectangle *r, double x, double y)
 	       y < r->y + r->height;
 }
 
+/* Is window point y inside the Wi-Fi list's visible part? */
+static gboolean w_in_list(const struct fly_layout *L, double y)
+{
+	return y >= L->list_y && y < L->list_y + L->list_h;
+}
+
 static int fly_hit(double x, double y)
 {
-	static const int foot[] = { FH_SETTINGS, FH_MONITOR };
+	static const int foot0[] = { FH_SETTINGS, FH_MONITOR };
+	static const int foot2[] = { FH_NETSET, FH_RESCAN };
+	const int *foot = F.page == 2 ? foot2 : foot0;
 	struct fly_layout L;
 	GdkRectangle r;
 
@@ -3519,15 +4773,17 @@ static int fly_hit(double x, double y)
 	if (x < L.px || x >= L.px + L.pw || y < L.py || y >= L.py + L.ph)
 		return FH_OUTSIDE;
 
-	for (guint i = 0; i < G_N_ELEMENTS(foot); i++) {
+	for (guint i = 0; i < 2; i++) {
 		fly_button_rect(&L, foot[i], &r);
 		if (in_rect(&r, x, y))
 			return foot[i];
 	}
-	if (F.page == 1) {
+	if (F.page == 1 || F.page == 2) {
 		fly_button_rect(&L, FH_BACK, &r);
 		if (in_rect(&r, x, y))
 			return FH_BACK;
+	}
+	if (F.page == 1) {
 		for (int i = 0; i < L.nout; i++) {
 			fly_button_rect(&L, FH_OUT + i, &r);
 			if (in_rect(&r, x, y))
@@ -3535,6 +4791,30 @@ static int fly_hit(double x, double y)
 		}
 		return FH_NONE;
 	}
+	if (F.page == 2) {
+		static const int sub[] = { FH_WBTN1, FH_WBTN2, FH_WEYE,
+					   FH_WFIELD, FH_WCHECK };
+
+		fly_button_rect(&L, FH_WSWITCH, &r);
+		if (in_rect(&r, x, y))
+			return FH_WSWITCH;
+		if (!w_in_list(&L, y))
+			return FH_NONE;
+		for (guint i = 0; i < G_N_ELEMENTS(sub); i++) {
+			fly_button_rect(&L, sub[i], &r);
+			if (r.width > 0 && in_rect(&r, x, y))
+				return sub[i];
+		}
+		for (int i = 0; i < W.n; i++) {
+			fly_button_rect(&L, FH_WROW + i, &r);
+			if (in_rect(&r, x, y))
+				return FH_WROW + i;
+		}
+		return FH_NONE;
+	}
+	fly_button_rect(&L, FH_WIFI_MORE, &r);
+	if (in_rect(&r, x, y))
+		return FH_WIFI_MORE;
 	for (int i = 0; i < FLY_NROWS; i++) {
 		fly_button_rect(&L, FH_ROW + i, &r);
 		if (in_rect(&r, x, y))
@@ -3554,6 +4834,25 @@ static int fly_hit(double x, double y)
 	return FH_NONE;
 }
 
+/* Can the control be used now?  A disabled one shows no hover tile and does
+ * nothing when clicked. */
+static gboolean fly_enabled(int hit)
+{
+	switch (hit) {
+	case FH_ROW + ROW_WIFI:
+	case FH_WSWITCH:
+		return nm_have_wifi() && NM.st.radio != NM_RADIO_HARD_BLOCKED;
+	case FH_ROW + ROW_AIRPLANE:
+		return NM.online && NM.have_status;
+	case FH_RESCAN:
+		return nm_radio_on();
+	default:
+		return TRUE;
+	}
+}
+
+/* --- drawing it --------------------------------------------------------------------- */
+
 /* A control's tile: the shell's hover fill under the pointer, a firmer one
  * while held, nothing at rest. */
 static void fly_button_tile(cairo_t *cr, const struct fly_layout *L, int hit)
@@ -3561,6 +4860,8 @@ static void fly_button_tile(cairo_t *cr, const struct fly_layout *L, int hit)
 	GdkRectangle r;
 	double a;
 
+	if (!fly_enabled(hit))
+		return;
 	if (F.pressed == hit && F.hover == hit)
 		a = 0.12;
 	else if (F.hover == hit && F.pressed == FH_NONE)
@@ -3571,6 +4872,17 @@ static void fly_button_tile(cairo_t *cr, const struct fly_layout *L, int hit)
 	panel_round_rect(cr, r.x, r.y, r.width, r.height, 10);
 	cairo_set_source_rgba(cr, 1, 1, 1, a);
 	cairo_fill(cr);
+}
+
+/* The keyboard focus: a ring in the accent just inside the control's
+ * tile, as the launcher's GTK theme draws it. */
+static void fly_ring(cairo_t *cr, const GdkRectangle *r, double radius)
+{
+	panel_round_rect(cr, r->x + 1, r->y + 1, r->width - 2, r->height - 2,
+			 radius - 1);
+	panel_color(cr, PANEL_ACCENT);
+	cairo_set_line_width(cr, 2);
+	cairo_stroke(cr);
 }
 
 /* The slider: a six-pixel track, filled in the accent up to the thumb, and
@@ -3600,6 +4912,80 @@ static void slider_paint(cairo_t *cr, double x, double w, double cy, int value,
 	cairo_arc(cr, tx, cy, 8, 0, 2 * M_PI);
 	panel_color(cr, enabled ? PANEL_TEXT : PANEL_TEXT_DISABLED);
 	cairo_fill(cr);
+}
+
+/* An on/off switch, 36 by 18, its left end at x and centred on cy: a
+ * capsule filled in the accent with the knob at its right end when on, an
+ * outline with the knob at its left end when off. */
+static void switch_paint(cairo_t *cr, double x, double cy, gboolean on,
+			 gboolean enabled)
+{
+	double a = enabled ? 1 : 0.4;
+
+	panel_round_rect(cr, x + 0.75, cy - 8.25, 34.5, 16.5, 8.25);
+	if (on) {
+		panel_color_a(cr, PANEL_ACCENT_FILL, a);
+		cairo_fill_preserve(cr);
+		panel_color_a(cr, PANEL_ACCENT_FILL, a);
+	} else {
+		panel_color_a(cr, PANEL_TEXT_DIM, a);
+	}
+	cairo_set_line_width(cr, 1.5);
+	cairo_stroke(cr);
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, on ? x + 27 : x + 9, cy, on ? 5 : 4.25, 0, 2 * M_PI);
+	if (on)
+		panel_color_a(cr, 0xffffff, a);
+	else
+		panel_color_a(cr, PANEL_TEXT_DIM, a);
+	cairo_fill(cr);
+}
+
+/* A check box, 18 pixels square, its left edge at x and centred on cy. */
+static void check_paint(cairo_t *cr, double x, double cy, gboolean on)
+{
+	if (on) {
+		panel_round_rect(cr, x, cy - 9, 18, 18, 4);
+		panel_color(cr, PANEL_ACCENT_FILL);
+		cairo_fill(cr);
+		panel_color(cr, 0xffffff);
+		glyph_draw(cr, GL_CHECK, x + 2, cy - 7, 14);
+	} else {
+		panel_round_rect(cr, x + 0.75, cy - 8.25, 16.5, 16.5, 3.5);
+		panel_color(cr, PANEL_TEXT_DIM);
+		cairo_set_line_width(cr, 1.5);
+		cairo_stroke(cr);
+	}
+}
+
+/* A push button with a label: the accent fill for the one an item is
+ * about, a raised one for the other. */
+static void push_paint(cairo_t *cr, const struct fly_layout *L, int hit,
+		       const GdkRectangle *r, const char *text,
+		       gboolean primary)
+{
+	double a = F.pressed == hit && F.hover == hit ? 0.12 :
+		   F.hover == hit && F.pressed == FH_NONE ? 0.08 : 0;
+
+	(void)L;
+	panel_round_rect(cr, r->x, r->y, r->width, r->height, 8);
+	panel_color(cr, primary ? PANEL_ACCENT_FILL : PANEL_RAISED);
+	cairo_fill(cr);
+	if (!primary) {
+		panel_round_rect(cr, r->x + 0.5, r->y + 0.5, r->width - 1,
+				 r->height - 1, 7.5);
+		panel_color(cr, PANEL_BORDER);
+		cairo_set_line_width(cr, 1);
+		cairo_stroke(cr);
+	}
+	if (a > 0) {
+		panel_round_rect(cr, r->x, r->y, r->width, r->height, 8);
+		cairo_set_source_rgba(cr, 1, 1, 1, a);
+		cairo_fill(cr);
+	}
+	fly_text(cr, r->x + 6, r->y + r->height / 2.0, r->width - 12, text,
+		 primary ? FLY_FONT_BOLD : FLY_FONT,
+		 primary ? 0xffffff : PANEL_TEXT, 1);
 }
 
 /* The volume row: the speaker (mute), the slider, the level, and the
@@ -3641,36 +5027,141 @@ static void fly_draw_volume(cairo_t *cr, const struct fly_layout *L)
 	}
 }
 
+/* What a row has at its right end. */
+enum row_end {
+	END_CHEVRON,	/* a chevron: it opens something */
+	END_SPLIT,	/* a chevron of its own, apart from the row: the row
+			   itself is a switch, the chevron opens a page */
+	END_SWITCH,	/* an on/off switch: the row is one */
+};
+
+struct row_spec {
+	enum glyph g;
+	int wifi;		/* >= 0: the Wi-Fi glyph instead, with these
+				   bars; 5 for the faint one with a cross */
+	gboolean on;		/* the glyph's tile in the accent */
+	gboolean enabled;
+	const char *title, *state;
+	unsigned int state_rgb;
+	enum row_end end;
+	enum glyph chev;
+	gboolean sw_on;
+};
+
 /* One row of the list: a glyph on a raised tile, a title over its state,
- * and a chevron at the right end.  `on' fills the tile with the accent. */
+ * and at the right end a chevron or a switch. */
 static void fly_draw_row(cairo_t *cr, const struct fly_layout *L, int i,
-			 enum glyph g, gboolean on, const char *title,
-			 const char *state, enum glyph chev)
+			 const struct row_spec *s)
 {
 	GdkRectangle r;
 	double cy = L->row_y[i] + FLY_ROW_H / 2.0;
 	double gx = L->px + FLY_PAD + 8;
+	double right = L->px + L->pw - FLY_PAD;
+	unsigned int ink = s->enabled ? PANEL_TEXT : PANEL_TEXT_DISABLED;
 
 	fly_button_tile(cr, L, FH_ROW + i);
 	fly_button_rect(L, FH_ROW + i, &r);
 
 	panel_round_rect(cr, gx, cy - 18, 36, 36, 10);
-	panel_color(cr, on ? PANEL_ACCENT_FILL : PANEL_RAISED);
+	panel_color(cr, s->on ? PANEL_ACCENT_FILL : PANEL_RAISED);
 	cairo_fill(cr);
-	panel_color(cr, on ? 0xffffff : PANEL_TEXT);
-	glyph_draw(cr, g, gx + 10, cy - 8, 16);
+	panel_color(cr, s->on ? 0xffffff : ink);
+	if (s->wifi >= 0)
+		glyph_wifi(cr, gx + 10, cy - 8, 16, s->wifi > 4 ? 0 : s->wifi,
+			   TRUE, s->wifi > 4, FALSE);
+	else
+		glyph_draw(cr, s->g, gx + 10, cy - 8, 16);
 
-	fly_text(cr, gx + 48, cy - 8, r.width - 110, title, FLY_FONT_BOLD,
-		 PANEL_TEXT, 0);
-	fly_text(cr, gx + 48, cy + 9, r.width - 110, state, FLY_FONT,
-		 PANEL_TEXT_DIM, 0);
-	panel_color(cr, PANEL_TEXT_DIM);
-	glyph_draw(cr, chev, r.x + r.width - 30, cy - 8, 16);
+	double tw = right - (gx + 48) - (s->end == END_CHEVRON ? 40 : 66);
+
+	fly_text(cr, gx + 48, cy - 8, tw, s->title, FLY_FONT_BOLD, ink, 0);
+	fly_text(cr, gx + 48, cy + 9, tw, s->state, FLY_FONT,
+		 s->enabled ? s->state_rgb : PANEL_TEXT_DISABLED, 0);
+
+	switch (s->end) {
+	case END_CHEVRON:
+		panel_color(cr, PANEL_TEXT_DIM);
+		glyph_draw(cr, s->chev, r.x + r.width - 30, cy - 8, 16);
+		break;
+	case END_SWITCH:
+		switch_paint(cr, right - 12 - 36, cy, s->sw_on, s->enabled);
+		break;
+	case END_SPLIT:
+		fly_button_tile(cr, L, FH_WIFI_MORE);
+		fly_button_rect(L, FH_WIFI_MORE, &r);
+		/* The hairline that makes it two controls. */
+		panel_color(cr, PANEL_BORDER);
+		cairo_rectangle(cr, r.x - 1, cy - 14, 1, 28);
+		cairo_fill(cr);
+		panel_color(cr, PANEL_TEXT_DIM);
+		glyph_draw(cr, GL_CHEVRON_RIGHT, r.x + (r.width - 16) / 2,
+			   cy - 8, 16);
+		break;
+	}
+}
+
+static const char *dotted(uint32_t a, char *buf, size_t cap)
+{
+	struct in_addr in = { .s_addr = a };
+
+	if (!a)
+		return "none";
+	inet_ntop(AF_INET, &in, buf, (socklen_t)cap);
+	return buf;
+}
+
+/* The Wi-Fi row: a switch for the radio on its left, the chevron to the
+ * list of networks on its right. */
+static void fly_draw_wifi_row(cairo_t *cr, const struct fly_layout *L)
+{
+	const struct nm_iface *wi = nm_wifi_iface();
+	char ssid[NM_SSID_MAX * 4 + 1], state[200];
+	struct row_spec s = { .wifi = 5, .title = "Wi-Fi",
+			      .state_rgb = PANEL_TEXT_DIM, .end = END_SPLIT,
+			      .enabled = TRUE, .state = state };
+
+	if (!NM.online) {
+		g_strlcpy(state, "Network service not running", sizeof(state));
+		s.enabled = FALSE;
+	} else if (!NM.have_status) {
+		g_strlcpy(state, "\xe2\x80\xa6", sizeof(state));
+	} else if (!NM.st.wifi_present) {
+		g_strlcpy(state, "Unavailable", sizeof(state));
+		s.enabled = FALSE;
+	} else if (NM.st.radio == NM_RADIO_HARD_BLOCKED) {
+		g_strlcpy(state, "Off (hardware switch)", sizeof(state));
+		s.enabled = FALSE;
+	} else if (NM.st.radio != NM_RADIO_ON) {
+		g_strlcpy(state, NM.st.airplane ? "Off (airplane mode)" : "Off",
+			  sizeof(state));
+	} else {
+		s.on = TRUE;
+		s.wifi = 0;
+		if (wi && wi->state >= NM_STATE_CONNECTING && wi->ssid.len) {
+			nm_ssid_text(&wi->ssid, ssid, sizeof(ssid));
+			if (wi->state == NM_STATE_CONNECTED) {
+				g_strlcpy(state, ssid, sizeof(state));
+				s.wifi = nm_iface_bars(wi);
+			} else {
+				g_snprintf(state, sizeof(state),
+					   "Connecting to %s\xe2\x80\xa6", ssid);
+			}
+		} else {
+			g_strlcpy(state, "Not connected", sizeof(state));
+		}
+	}
+	if (w_note_active()) {
+		g_strlcpy(state, NM.note, sizeof(state));
+		s.state_rgb = FLY_ERROR;
+	}
+	fly_draw_row(cr, L, ROW_WIFI, &s);
 }
 
 static void fly_draw_rows(cairo_t *cr, const struct fly_layout *L)
 {
-	char state[96], ws[64];
+	char state[96], ws[64], a1[INET_ADDRSTRLEN], a2[INET_ADDRSTRLEN];
+	const struct nm_iface *p = nm_primary_iface();
+	gboolean up;
 
 	/* The hairline between the volume row and the list. */
 	panel_color(cr, PANEL_BORDER);
@@ -3678,41 +5169,89 @@ static void fly_draw_rows(cairo_t *cr, const struct fly_layout *L)
 			L->pw - 32, 1);
 	cairo_fill(cr);
 
-	if (g_net.up)
-		g_snprintf(state, sizeof(state), "Connected \xc2\xb7 %s",
-			   g_net.addr);
-	else
-		g_strlcpy(state, "Not connected", sizeof(state));
-	fly_draw_row(cr, L, 0, g_net.up ? GL_NET : GL_NO_NET, g_net.up,
-		     "Network", state,
-		     F.net_info ? GL_CHEVRON_UP : GL_CHEVRON_DOWN);
+	fly_draw_wifi_row(cr, L);
+
+	struct row_spec air = { .g = GL_AIRPLANE, .wifi = -1,
+				.title = "Airplane mode",
+				.state_rgb = PANEL_TEXT_DIM, .end = END_SWITCH,
+				.enabled = fly_enabled(FH_ROW + ROW_AIRPLANE) };
+
+	air.on = air.sw_on = air.enabled && NM.st.airplane;
+	air.state = !air.enabled ? "Unavailable" : air.on ? "On" : "Off";
+	fly_draw_row(cr, L, ROW_AIRPLANE, &air);
+
+	/* The connection in use: what netmgrd says, or without it what the
+	 * interfaces say. */
+	struct row_spec net = { .wifi = -1, .title = "Network",
+				.state_rgb = PANEL_TEXT_DIM, .enabled = TRUE,
+				.end = END_CHEVRON, .state = state,
+				.chev = F.net_info ? GL_CHEVRON_UP :
+						     GL_CHEVRON_DOWN };
+	const char *ifname, *addr, *gw = NULL;
+
+	if (NM.online && NM.have_status) {
+		up = p && p->state == NM_STATE_CONNECTED;
+		ifname = up ? p->name : "none";
+		addr = up ? dotted(p->addr, a1, sizeof(a1)) : "none";
+		if (up)
+			gw = dotted(p->gateway, a2, sizeof(a2));
+		if (up && p->kind == NM_KIND_WIFI)
+			net.wifi = nm_iface_bars(p);
+		if (up)
+			g_snprintf(state, sizeof(state),
+				   "%s \xc2\xb7 %s",
+				   p->kind == NM_KIND_WIFI ? "Wi-Fi" :
+							     "Ethernet",
+				   addr);
+		else
+			g_strlcpy(state, "Not connected", sizeof(state));
+	} else {
+		up = g_net.up;
+		ifname = up ? g_net.name : "none";
+		addr = up ? g_net.addr : "none";
+		if (up)
+			g_snprintf(state, sizeof(state),
+				   "Connected \xc2\xb7 %s", g_net.addr);
+		else
+			g_strlcpy(state, "Not connected", sizeof(state));
+	}
+	net.g = up ? GL_NET : GL_NO_NET;
+	net.on = up;
+	fly_draw_row(cr, L, ROW_NET, &net);
 
 	/* The network row's details, opened by a click on it. */
 	if (F.net_info) {
 		double x = L->px + FLY_PAD + 56;
-		double y = L->row_y[0] + FLY_ROW_H - 4;
+		double y = L->row_y[ROW_NET] + FLY_ROW_H - 4;
+		const char *lab[3] = { "Interface", "IPv4 address", "Gateway" };
+		const char *val[3] = { ifname, addr, gw ? gw : "none" };
 
-		fly_text(cr, x, y + 10, 100, "Interface", FLY_FONT,
-			 PANEL_TEXT_DIM, 0);
-		fly_text(cr, x + 100, y + 10, 180,
-			 g_net.up ? g_net.name : "none", FLY_FONT, PANEL_TEXT,
-			 0);
-		fly_text(cr, x, y + 28, 100, "IPv4 address", FLY_FONT,
-			 PANEL_TEXT_DIM, 0);
-		fly_text(cr, x + 100, y + 28, 180,
-			 g_net.up ? g_net.addr : "none", FLY_FONT, PANEL_TEXT,
-			 0);
+		for (int k = 0; k < 3; k++) {
+			fly_text(cr, x, y + 10 + 18 * k, 100, lab[k], FLY_FONT,
+				 PANEL_TEXT_DIM, 0);
+			fly_text(cr, x + 100, y + 10 + 18 * k, 180, val[k],
+				 FLY_FONT, PANEL_TEXT, 0);
+		}
 	}
 
-	fly_draw_row(cr, L, 1, GL_DISPLAY, FALSE, "Display",
-		     "Resolution and layout", GL_CHEVRON_RIGHT);
-	fly_draw_row(cr, L, 2, GL_KEYBOARD, FALSE, "Keyboard",
-		     g_kbd.summary ? g_kbd.summary : "English (US)",
-		     GL_CHEVRON_RIGHT);
+	struct row_spec r = { .wifi = -1, .state_rgb = PANEL_TEXT_DIM,
+			      .enabled = TRUE, .end = END_CHEVRON,
+			      .chev = GL_CHEVRON_RIGHT };
+
+	r.g = GL_DISPLAY;
+	r.title = "Display";
+	r.state = "Resolution and layout";
+	fly_draw_row(cr, L, ROW_DISPLAY, &r);
+	r.g = GL_KEYBOARD;
+	r.title = "Keyboard";
+	r.state = g_kbd.summary ? g_kbd.summary : "English (US)";
+	fly_draw_row(cr, L, ROW_KEYBOARD, &r);
 	g_snprintf(ws, sizeof(ws), "Workspace %ld of %ld", g_desktop + 1,
 		   g_ndesktops < 1 ? 1 : g_ndesktops);
-	fly_draw_row(cr, L, 3, GL_WORKSPACES, FALSE, "Workspaces", ws,
-		     GL_CHEVRON_RIGHT);
+	r.g = GL_WORKSPACES;
+	r.title = "Workspaces";
+	r.state = ws;
+	fly_draw_row(cr, L, ROW_WORKSPACES, &r);
 }
 
 /* The output for row `i' of the outputs page: -1 for "Automatic". */
@@ -3737,9 +5276,9 @@ static const char *fly_out_name(const struct aud_output *o)
 	}
 }
 
-/* The outputs page: a back chevron and the heading, then "Automatic" and
- * every output, the one in use ticked. */
-static void fly_draw_outputs(cairo_t *cr, const struct fly_layout *L)
+/* A page's heading: the back chevron and the title. */
+static void fly_draw_head(cairo_t *cr, const struct fly_layout *L,
+			  const char *title)
 {
 	GdkRectangle r;
 
@@ -3747,8 +5286,17 @@ static void fly_draw_outputs(cairo_t *cr, const struct fly_layout *L)
 	fly_button_rect(L, FH_BACK, &r);
 	panel_color(cr, PANEL_TEXT);
 	glyph_draw(cr, GL_CHEVRON_LEFT, r.x + 8, r.y + 8, 16);
-	fly_text(cr, r.x + 42, r.y + 16, 200, "Sound output",
-		 "Selawik Semibold 10.5", PANEL_TEXT, 0);
+	fly_text(cr, r.x + 42, r.y + 16, 200, title, FLY_FONT_HEAD, PANEL_TEXT,
+		 0);
+}
+
+/* The outputs page: a back chevron and the heading, then "Automatic" and
+ * every output, the one in use ticked. */
+static void fly_draw_outputs(cairo_t *cr, const struct fly_layout *L)
+{
+	GdkRectangle r;
+
+	fly_draw_head(cr, L, "Sound output");
 
 	for (int i = 0; i < L->nout; i++) {
 		int k = fly_out_index(i);
@@ -3781,18 +5329,278 @@ static void fly_draw_outputs(cairo_t *cr, const struct fly_layout *L)
 	}
 }
 
-/* The footer: a strip a shade lighter than the body, with Settings at its
- * left and Task Viewer at its right, each a glyph and its name. */
+/* The status line of the network connected to (or being connected to). */
+static const char *w_current_state(const struct w_item *it)
+{
+	const struct nm_iface *wi = nm_wifi_iface();
+	gboolean open = nm_sec_open(it->net.security);
+
+	if (!wi || wi->state == NM_STATE_CONNECTING)
+		return "Connecting\xe2\x80\xa6";
+	if (wi->state == NM_STATE_CONFIGURING)
+		return "Obtaining address\xe2\x80\xa6";
+	return open ? "Connected, open" : "Connected, secured";
+}
+
+/* The password field: its text masked (or shown), the caret where typing
+ * goes, and the eye that shows the text. */
+static void w_draw_field(cairo_t *cr, const struct w_rects *R)
+{
+	const GdkRectangle *f = &R->field;
+	gboolean focus = F.focus == FH_WFIELD;
+	gboolean masked = R->stage == WS_PASSWORD && !W.reveal;
+	double tx = f->x + 10, tw = f->width - 20 - (R->eye.width ? 30 : 0);
+	double cy = f->y + f->height / 2.0;
+	GString *shown = g_string_new(NULL);
+	int caret_bytes = 0;
+
+	panel_round_rect(cr, f->x, f->y, f->width, f->height, 8);
+	cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
+	cairo_fill(cr);
+	panel_round_rect(cr, f->x + 0.75, f->y + 0.75, f->width - 1.5,
+			 f->height - 1.5, 7.25);
+	panel_color(cr, focus ? PANEL_ACCENT : PANEL_BORDER);
+	cairo_set_line_width(cr, focus ? 1.5 : 1);
+	cairo_stroke(cr);
+
+	/* The text as shown, and where the caret falls in it. */
+	if (masked) {
+		const char *p = W.text;
+
+		while (p < W.text + W.len) {
+			if (p - W.text == W.caret)
+				caret_bytes = (int)shown->len;
+			g_string_append(shown, "\xe2\x80\xa2");
+			p = g_utf8_next_char(p);
+		}
+		if (W.caret >= W.len)
+			caret_bytes = (int)shown->len;
+	} else {
+		g_string_append_len(shown, W.text, W.len);
+		caret_bytes = W.caret;
+	}
+
+	cairo_save(cr);
+	cairo_rectangle(cr, tx - 2, f->y + 2, tw + 4, f->height - 4);
+	cairo_clip(cr);
+	if (W.len == 0) {
+		if (!focus)
+			fly_text(cr, tx, cy, tw,
+				 R->stage == WS_HIDDEN ? "Network name" :
+							 "Password",
+				 FLY_FONT, PANEL_TEXT_DISABLED, 0);
+	} else {
+		char *pre = g_strndup(shown->str, caret_bytes);
+		int cw = panel_text_width(cr, pre, FLY_FONT);
+		int all = panel_text_width(cr, shown->str, FLY_FONT);
+		double off = 0;
+
+		/* Long text slides left to keep the caret in sight. */
+		if (cw > tw - 2)
+			off = cw - (tw - 2);
+		g_free(pre);
+		fly_text(cr, tx - off, cy, all + 8, shown->str, FLY_FONT,
+			 PANEL_TEXT, 0);
+		if (focus) {
+			panel_color(cr, PANEL_TEXT);
+			cairo_rectangle(cr, floor(tx - off + cw), cy - 8, 1, 16);
+			cairo_fill(cr);
+		}
+	}
+	if (W.len == 0 && focus) {
+		panel_color(cr, PANEL_TEXT);
+		cairo_rectangle(cr, floor(tx), cy - 8, 1, 16);
+		cairo_fill(cr);
+	}
+	cairo_restore(cr);
+	wipe(shown->str, shown->len);
+	g_string_free(shown, TRUE);
+
+	if (R->eye.width) {
+		const GdkRectangle *e = &R->eye;
+		double a = F.hover == FH_WEYE ? 0.08 : 0;
+
+		if (a > 0) {
+			panel_round_rect(cr, e->x, e->y, e->width, e->height, 6);
+			cairo_set_source_rgba(cr, 1, 1, 1, a);
+			cairo_fill(cr);
+		}
+		panel_color(cr, PANEL_TEXT_DIM);
+		glyph_draw(cr, W.reveal ? GL_EYE_OFF : GL_EYE,
+			   e->x + (e->width - 16) / 2,
+			   e->y + (e->height - 16) / 2, 16);
+	}
+}
+
+/* One network of the list. */
+static void w_draw_item(cairo_t *cr, const struct fly_layout *L, int i)
+{
+	const struct w_item *it = &W.items[i];
+	struct w_rects R;
+	char ssid[NM_SSID_MAX * 4 + 1], sub[200];
+	double cy;
+	gboolean two;
+
+	w_item_rects(L, i, &R);
+	if (R.item.y + R.item.height < L->list_y ||
+	    R.item.y > L->list_y + L->list_h)
+		return;
+	cy = R.head.y + W_ROW_H / 2.0;
+
+	/* The open item stands out as a card; a closed one shows the hover
+	 * tile on its line. */
+	if (R.stage != WS_CLOSED) {
+		panel_round_rect(cr, R.item.x, R.item.y, R.item.width,
+				 R.item.height, 10);
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.05);
+		cairo_fill(cr);
+	}
+	fly_button_tile(cr, L, FH_WROW + i);
+
+	panel_color(cr, PANEL_TEXT);
+	if (it->hidden) {
+		glyph_draw(cr, GL_HIDDEN_NET, R.head.x + 14, cy - 8, 16);
+		two = R.stage == WS_CONNECTING && W.hidden_ssid.len;
+		fly_text(cr, R.head.x + 44, two ? cy - 8 : cy,
+			 R.head.width - 60, "Hidden network", FLY_FONT,
+			 PANEL_TEXT, 0);
+		if (two) {
+			nm_ssid_text(&W.hidden_ssid, ssid, sizeof(ssid));
+			g_snprintf(sub, sizeof(sub),
+				   "Connecting to %s\xe2\x80\xa6", ssid);
+			fly_text(cr, R.head.x + 44, cy + 9, R.head.width - 60,
+				 sub, FLY_FONT, PANEL_TEXT_DIM, 0);
+		}
+	} else {
+		gboolean locked = !nm_sec_open(it->net.security);
+
+		glyph_wifi(cr, R.head.x + 14, cy - 8, 16, it->net.bars, TRUE,
+			   FALSE, locked);
+		nm_ssid_text(&it->net.ssid, ssid, sizeof(ssid));
+
+		/* The second line: the state of the network connected to;
+		 * else "Saved", and the security on hover and when open. */
+		gboolean detail = R.stage != WS_CLOSED ||
+				  F.hover == FH_WROW + i ||
+				  (F.ring && F.focus == FH_WROW + i);
+
+		sub[0] = '\0';
+		if (it->current && R.stage != WS_PASSWORD) {
+			g_strlcpy(sub, w_current_state(it), sizeof(sub));
+		} else if (W.attempt && R.stage == WS_CONNECTING) {
+			g_strlcpy(sub, "Connecting\xe2\x80\xa6", sizeof(sub));
+		} else if (detail) {
+			g_snprintf(sub, sizeof(sub), "%s%s",
+				   nm_sec_label(it->net.security),
+				   it->net.known ? " \xc2\xb7 Saved" : "");
+		} else if (it->net.known) {
+			g_strlcpy(sub, "Saved", sizeof(sub));
+		}
+		two = sub[0] != '\0';
+		fly_text(cr, R.head.x + 44, two ? cy - 8 : cy,
+			 R.head.width - 60, ssid,
+			 it->current ? FLY_FONT_BOLD : FLY_FONT, PANEL_TEXT, 0);
+		if (two)
+			fly_text(cr, R.head.x + 44, cy + 9, R.head.width - 60,
+				 sub, FLY_FONT, PANEL_TEXT_DIM, 0);
+	}
+
+	if (R.stage == WS_CLOSED)
+		return;
+
+	if (R.check.width) {
+		double ccy = R.check.y + R.check.height / 2.0;
+
+		if (F.hover == FH_WCHECK) {
+			panel_round_rect(cr, R.check.x, R.check.y,
+					 R.check.width, R.check.height, 8);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.07);
+			cairo_fill(cr);
+		}
+		check_paint(cr, R.check.x + 6, ccy, W.autoconnect);
+		fly_text(cr, R.check.x + 32, ccy, R.check.width - 36,
+			 "Connect automatically", FLY_FONT, PANEL_TEXT, 0);
+	}
+	if (R.label)
+		fly_text(cr, R.field.x, R.label_cy, R.field.width, R.label,
+			 FLY_FONT, PANEL_TEXT_DIM, 0);
+	if (R.field.width)
+		w_draw_field(cr, &R);
+	if (R.err_cy >= 0)
+		fly_text(cr, R.head.x + 44, R.err_cy, R.head.width - 56, W.err,
+			 FLY_FONT, FLY_ERROR, 0);
+	if (R.btn2.width)
+		push_paint(cr, L, FH_WBTN2, &R.btn2, R.btn2_text, FALSE);
+	if (R.btn1.width)
+		push_paint(cr, L, FH_WBTN1, &R.btn1, R.btn1_text,
+			   R.stage != WS_CURRENT && R.stage != WS_CONNECTING);
+}
+
+/* The Wi-Fi page: the heading with the radio's switch, then the networks
+ * (or a word on why there are none), scrolled. */
+static void fly_draw_wifi(cairo_t *cr, const struct fly_layout *L)
+{
+	GdkRectangle r;
+
+	fly_draw_head(cr, L, "Wi-Fi");
+	fly_button_tile(cr, L, FH_WSWITCH);
+	fly_button_rect(L, FH_WSWITCH, &r);
+	switch_paint(cr, r.x + (r.width - 36) / 2, r.y + r.height / 2.0,
+		     nm_radio_on(), fly_enabled(FH_WSWITCH));
+
+	panel_color(cr, PANEL_BORDER);
+	cairo_rectangle(cr, L->px + 16, L->list_y - 1, L->pw - 32, 1);
+	cairo_fill(cr);
+
+	cairo_save(cr);
+	cairo_rectangle(cr, L->px + 1, L->list_y, L->pw - 2, L->list_h);
+	cairo_clip(cr);
+
+	double y = L->list_y + 4 - W.scroll;
+
+	if (w_note_active()) {
+		fly_text(cr, L->px + FLY_PAD + 14, y + W_LINE_H / 2.0,
+			 L->pw - 2 * FLY_PAD - 28, NM.note, FLY_FONT, FLY_ERROR,
+			 0);
+		y += W_LINE_H + 4;
+	}
+	if (w_message())
+		fly_text(cr, L->px + 24, y + W_MSG_H / 2.0, L->pw - 48,
+			 w_message(), FLY_FONT, PANEL_TEXT_DIM, 1);
+	for (int i = 0; i < W.n; i++)
+		w_draw_item(cr, L, i);
+	cairo_restore(cr);
+
+	/* A thin bar at the right edge when the list scrolls. */
+	if (L->content_h > L->list_h + 0.5) {
+		double h = L->list_h * L->list_h / L->content_h;
+		double t = L->list_y + (L->list_h - h) * W.scroll /
+					       (L->content_h - L->list_h);
+
+		panel_round_rect(cr, L->px + L->pw - 6, t + 2, 3, h - 4, 1.5);
+		panel_color_a(cr, PANEL_TEXT, 0.28);
+		cairo_fill(cr);
+	}
+}
+
+/* The footer: a strip a shade lighter than the body, with a button at each
+ * end: Settings and Task Viewer, or on the Wi-Fi page Network settings and
+ * Refresh (which turns while a scan runs). */
 static void fly_draw_footer(cairo_t *cr, const struct fly_layout *L)
 {
-	static const struct {
+	struct foot_btn {
 		int hit;
 		enum glyph g;
 		const char *name;
-	} btn[] = {
+	};
+	static const struct foot_btn btn0[] = {
 		{ FH_SETTINGS, GL_SETTINGS, "Settings" },
 		{ FH_MONITOR, GL_ACTIVITY, "Task Viewer" },
+	}, btn2[] = {
+		{ FH_NETSET, GL_SETTINGS, "Network settings" },
+		{ FH_RESCAN, GL_RESTART, "Refresh" },
 	};
+	const struct foot_btn *btn = F.page == 2 ? btn2 : btn0;
 	GdkRectangle r;
 
 	cairo_save(cr);
@@ -3807,14 +5615,55 @@ static void fly_draw_footer(cairo_t *cr, const struct fly_layout *L)
 	cairo_fill(cr);
 	cairo_restore(cr);
 
-	for (guint i = 0; i < G_N_ELEMENTS(btn); i++) {
+	for (guint i = 0; i < 2; i++) {
+		gboolean en = fly_enabled(btn[i].hit);
+
 		fly_button_tile(cr, L, btn[i].hit);
 		fly_button_rect(L, btn[i].hit, &r);
-		panel_color(cr, PANEL_TEXT);
-		glyph_draw(cr, btn[i].g, r.x + 10, r.y + 10, 16);
+		panel_color(cr, en ? PANEL_TEXT : PANEL_TEXT_DISABLED);
+		if (btn[i].hit == FH_RESCAN && NM.scanning) {
+			cairo_save(cr);
+			cairo_translate(cr, r.x + 18, r.y + 18);
+			cairo_rotate(cr, W.spin_a);
+			glyph_draw(cr, GL_RESTART, -8, -8, 16);
+			cairo_restore(cr);
+		} else {
+			glyph_draw(cr, btn[i].g, r.x + 10, r.y + 10, 16);
+		}
 		fly_text(cr, r.x + 36, r.y + r.height / 2.0, r.width - 44,
-			 btn[i].name, FLY_FONT, PANEL_TEXT, 0);
+			 btn[i].name, FLY_FONT,
+			 en ? PANEL_TEXT : PANEL_TEXT_DISABLED, 0);
 	}
+}
+
+/* The keyboard focus, when keys have been used to move it. */
+static void fly_draw_focus(cairo_t *cr, const struct fly_layout *L)
+{
+	GdkRectangle r;
+	gboolean in_list;
+
+	if (!F.ring || F.focus == FH_NONE || F.focus == FH_WFIELD)
+		return;
+	fly_button_rect(L, F.focus, &r);
+	if (r.width <= 0)
+		return;
+	in_list = F.page == 2 && (F.focus >= FH_WROW ||
+				  (F.focus >= FH_WBTN1 && F.focus <= FH_WEYE));
+	cairo_save(cr);
+	if (in_list) {
+		cairo_rectangle(cr, L->px + 1, L->list_y, L->pw - 2, L->list_h);
+		cairo_clip(cr);
+	}
+	if (F.focus == FH_WBTN1 || F.focus == FH_WBTN2) {
+		/* A push button: round its outside, where the ring does not
+		 * vanish into the accent fill. */
+		GdkRectangle o = { r.x - 3, r.y - 3, r.width + 6, r.height + 6 };
+
+		fly_ring(cr, &o, 11);
+	} else {
+		fly_ring(cr, &r, 10);
+	}
+	cairo_restore(cr);
 }
 
 /* The whole flyout, into a cairo context the size of the window. */
@@ -3837,10 +5686,13 @@ static void fly_paint(cairo_t *cr)
 	fly_draw_footer(cr, &L);
 	if (F.page == 1) {
 		fly_draw_outputs(cr, &L);
+	} else if (F.page == 2) {
+		fly_draw_wifi(cr, &L);
 	} else {
 		fly_draw_volume(cr, &L);
 		fly_draw_rows(cr, &L);
 	}
+	fly_draw_focus(cr, &L);
 }
 
 /* The value bubble shown above the thumb while it is dragged. */
@@ -4214,7 +6066,6 @@ static void fly_place(void)
 	struct fly_layout L;
 	int ox = 0, oy = 0;
 
-	fly_layout(&L);
 	gdk_window_get_origin(g_gdkwin, &ox, &oy);
 
 	GdkMonitor *mon = gdk_display_get_monitor_at_window(
@@ -4223,6 +6074,9 @@ static void fly_place(void)
 
 	if (mon)
 		gdk_monitor_get_geometry(mon, &geo);
+	/* The Wi-Fi page's list grows only as far as the screen has room. */
+	F.avail_h = oy - geo.y - 2 * FLY_GAP;
+	fly_layout(&L);
 
 	int m = F.margin;
 	int x = geo.x + geo.width - FLY_GAP - (int)L.pw - m;
@@ -4233,6 +6087,8 @@ static void fly_place(void)
 		x = ox + g_panel_w - FLY_GAP - (int)L.pw - m;
 
 	F.placed_h = L.win_h;
+	F.win_x = x;
+	F.win_y = y;
 	gtk_widget_set_size_request(F.win, L.win_w, L.win_h);
 	gtk_window_resize(GTK_WINDOW(F.win), L.win_w, L.win_h);
 	gtk_window_move(GTK_WINDOW(F.win), x, y);
@@ -4293,6 +6149,9 @@ static void fly_end_drag(void)
 	fly_animate();
 }
 
+static void w_leave(void);
+static void w_spin_update(void);
+
 static void fly_close(void)
 {
 	if (!F.up)
@@ -4300,6 +6159,10 @@ static void fly_close(void)
 	fly_end_drag();
 	F.up = FALSE;
 	F.hover = F.pressed = FH_NONE;
+	F.focus = FH_NONE;
+	F.ring = FALSE;
+	if (F.page == 2)
+		w_leave();
 	gdk_seat_ungrab(gdk_display_get_default_seat(gdk_display_get_default()));
 	gtk_widget_hide(F.win);
 	tip_update();
@@ -4307,6 +6170,861 @@ static void fly_close(void)
 	bar_rehover();
 	gtk_widget_queue_draw(g_area);
 }
+
+/* --- the keyboard focus ------------------------------------------------------------- */
+
+/* The controls Tab and the arrow keys go through, in order. */
+static int fly_focus_order(int *v, int cap)
+{
+	int n = 0;
+
+#define ADD(h)                          \
+	do {                            \
+		if (n < cap)            \
+			v[n++] = (h);   \
+	} while (0)
+	if (F.page == 0) {
+		ADD(FH_MUTE);
+		ADD(FH_SLIDER);
+		if (fly_can_choose_output())
+			ADD(FH_OUTPUTS);
+		if (fly_enabled(FH_ROW + ROW_WIFI))
+			ADD(FH_ROW + ROW_WIFI);
+		ADD(FH_WIFI_MORE);
+		if (fly_enabled(FH_ROW + ROW_AIRPLANE))
+			ADD(FH_ROW + ROW_AIRPLANE);
+		for (int i = ROW_NET; i < FLY_NROWS; i++)
+			ADD(FH_ROW + i);
+		ADD(FH_SETTINGS);
+		ADD(FH_MONITOR);
+	} else if (F.page == 1) {
+		struct fly_layout L;
+
+		fly_layout(&L);
+		ADD(FH_BACK);
+		for (int i = 0; i < L.nout; i++)
+			ADD(FH_OUT + i);
+		ADD(FH_SETTINGS);
+		ADD(FH_MONITOR);
+	} else {
+		int open = w_open_index();
+
+		ADD(FH_BACK);
+		if (fly_enabled(FH_WSWITCH))
+			ADD(FH_WSWITCH);
+		for (int i = 0; i < W.n; i++) {
+			ADD(FH_WROW + i);
+			if (i != open)
+				continue;
+			switch (w_item_stage(i)) {
+			case WS_PASSWORD:
+				ADD(FH_WFIELD);
+				ADD(FH_WEYE);
+				ADD(FH_WBTN2);
+				ADD(FH_WBTN1);
+				break;
+			case WS_HIDDEN:
+				ADD(FH_WFIELD);
+				ADD(FH_WBTN2);
+				ADD(FH_WBTN1);
+				break;
+			case WS_OPTIONS:
+				ADD(FH_WCHECK);
+				ADD(FH_WBTN1);
+				break;
+			case WS_CURRENT:
+				ADD(FH_WBTN2);
+				ADD(FH_WBTN1);
+				break;
+			case WS_CONNECTING:
+				ADD(FH_WBTN1);
+				break;
+			case WS_CLOSED:
+				break;
+			}
+		}
+		ADD(FH_NETSET);
+		if (fly_enabled(FH_RESCAN))
+			ADD(FH_RESCAN);
+	}
+#undef ADD
+	return n;
+}
+
+static void w_scroll_clamp(const struct fly_layout *L)
+{
+	double most = L->content_h - L->list_h;
+
+	if (W.scroll > most)
+		W.scroll = most;
+	if (W.scroll < 0)
+		W.scroll = 0;
+}
+
+/* Scroll the Wi-Fi list so the control `hit' is in sight. */
+static void w_scroll_to(int hit)
+{
+	struct fly_layout L;
+	GdkRectangle r;
+
+	if (F.page != 2)
+		return;
+	fly_layout(&L);
+	fly_button_rect(&L, hit, &r);
+	if (r.width <= 0 || !(hit >= FH_WROW ||
+			      (hit >= FH_WBTN1 && hit <= FH_WEYE)))
+		return;
+	if (r.y < L.list_y)
+		W.scroll -= L.list_y - r.y + 4;
+	else if (r.y + r.height > L.list_y + L.list_h)
+		W.scroll += r.y + r.height - (L.list_y + L.list_h) + 4;
+	w_scroll_clamp(&L);
+}
+
+/* Move the focus to `hit' (FH_NONE: nowhere).  `ring' shows it. */
+static void fly_focus_set(int hit, gboolean ring)
+{
+	gboolean was_field = F.focus == FH_WFIELD;
+
+	F.focus = hit;
+	F.ring = ring && hit != FH_NONE;
+	if (W.im) {
+		if (hit == FH_WFIELD && !was_field)
+			gtk_im_context_focus_in(W.im);
+		else if (hit != FH_WFIELD && was_field)
+			gtk_im_context_focus_out(W.im);
+	}
+	if (hit != FH_NONE)
+		w_scroll_to(hit);
+	if (F.win)
+		gtk_widget_queue_draw(F.win);
+}
+
+/* The next (dir 1) or previous (-1) control. */
+static void fly_focus_step(int dir)
+{
+	int v[FLY_NROWS + W_MAX_ITEMS + 32], n = fly_focus_order(v, G_N_ELEMENTS(v));
+	int at = -1;
+
+	if (n == 0)
+		return;
+	for (int i = 0; i < n; i++)
+		if (v[i] == F.focus)
+			at = i;
+	if (at < 0)
+		at = dir > 0 ? 0 : n - 1;
+	else if (F.ring || F.focus == FH_WFIELD)
+		at = (at + dir + n) % n;
+	fly_focus_set(v[at], TRUE);
+}
+
+/* A focus on a control that is not there any more moves to the open
+ * network's line, or goes. */
+static void fly_focus_check(void)
+{
+	int v[FLY_NROWS + W_MAX_ITEMS + 32], n = fly_focus_order(v, G_N_ELEMENTS(v));
+
+	if (F.focus == FH_NONE)
+		return;
+	for (int i = 0; i < n; i++)
+		if (v[i] == F.focus)
+			return;
+	if (F.page == 2 && w_open_index() >= 0)
+		fly_focus_set(FH_WROW + w_open_index(), F.ring);
+	else
+		fly_focus_set(FH_NONE, FALSE);
+}
+
+/* What is under the pointer, again: the content moved under it. */
+static void fly_rehover(void)
+{
+	GdkSeat *seat = gdk_display_get_default_seat(gdk_display_get_default());
+	GdkDevice *ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
+	int x = -1, y = -1;
+
+	if (!F.win || !ptr || F.dragging)
+		return;
+	/* From the pointer's place on the screen and where fly_place() put
+	 * the window: the window may have moved this very moment, and what
+	 * GDK knows of its position can be a step behind. */
+	gdk_device_get_position(ptr, NULL, &x, &y);
+	F.hover = fly_hit(x - F.win_x, y - F.win_y);
+	if (F.hover == FH_OUTSIDE)
+		F.hover = FH_NONE;
+}
+
+/* The flyout's content changed: keep the size it needs and draw it. */
+static void fly_refit(void)
+{
+	struct fly_layout L;
+
+	if (!F.up || !F.win)
+		return;
+	fly_layout(&L);
+	if (F.page == 2 && W.show_open && w_open_index() >= 0) {
+		/* All of the open item in sight, its top first. */
+		struct w_rects R;
+
+		w_item_rects(&L, w_open_index(), &R);
+		if (R.item.y + R.item.height > L.list_y + L.list_h)
+			W.scroll += R.item.y + R.item.height + 4 -
+				    (L.list_y + L.list_h);
+		w_item_rects(&L, w_open_index(), &R);
+		if (R.item.y < L.list_y)
+			W.scroll -= L.list_y - R.item.y + 4;
+	}
+	W.show_open = FALSE;
+	if (F.page == 2)
+		w_scroll_clamp(&L);
+	fly_focus_check();
+	fly_rehover();
+	if (L.win_h != F.placed_h)
+		fly_place();
+	else
+		gtk_widget_queue_draw(F.win);
+}
+
+/* --- the Wi-Fi page: what it does --------------------------------------------------- */
+
+/* Network settings, from the page's footer and a network's Properties. */
+static void net_settings_open(void)
+{
+	fly_close();
+	app_launch(app_by_id("likeos-network-settings.desktop"));
+}
+
+/* Show a refused change for a moment, in the Wi-Fi row and on the page. */
+static gboolean net_note_expired(gpointer data)
+{
+	(void)data;
+	NM.note_timer = 0;
+	NM.note[0] = '\0';
+	fly_refit();
+	return G_SOURCE_REMOVE;
+}
+
+static void net_note(const char *text)
+{
+	g_strlcpy(NM.note, text, sizeof(NM.note));
+	NM.note_until = g_get_monotonic_time() + NET_NOTE_US;
+	if (NM.note_timer)
+		g_source_remove(NM.note_timer);
+	NM.note_timer = g_timeout_add(NET_NOTE_US / 1000 + 50,
+				      net_note_expired, NULL);
+}
+
+static gboolean w_spin_tick(gpointer data)
+{
+	(void)data;
+	if (NM.scanning &&
+	    g_get_monotonic_time() - NM.scan_since > NET_SCAN_MAX_US)
+		NM.scanning = FALSE;
+	if (!NM.scanning || !F.up || F.page != 2) {
+		W.spin = 0;
+		fly_refit();
+		return G_SOURCE_REMOVE;
+	}
+	W.spin_a = fmod(W.spin_a + 0.28, 2 * M_PI);
+	gtk_widget_queue_draw(F.win);
+	return G_SOURCE_CONTINUE;
+}
+
+static void w_spin_update(void)
+{
+	if (NM.scanning && F.up && F.page == 2 && !W.spin)
+		W.spin = g_timeout_add(40, w_spin_tick, NULL);
+}
+
+/* Ask for a scan.  `quiet': the page's own, when it opens -- a user who
+ * may not make changes is not told it was refused. */
+static void w_scan(gboolean quiet)
+{
+	guint id;
+
+	if (!nm_radio_on())
+		return;
+	NM.scanning = TRUE;
+	NM.scan_since = W.scan_asked = g_get_monotonic_time();
+	id = net_request(NOP_SCAN, 0);
+	W.scan_op = quiet ? id : 0;
+	w_spin_update();
+}
+
+static void w_enter(void)
+{
+	net_want_networks(TRUE);
+	W.scroll = 0;
+	W.closed_by_user = FALSE;
+	w_rebuild();
+	if (nm_radio_on() && !NM.scanning &&
+	    (!W.scan_asked ||
+	     g_get_monotonic_time() - W.scan_asked > W_AUTOSCAN_US))
+		w_scan(TRUE);
+	w_spin_update();
+}
+
+static void w_leave(void)
+{
+	net_want_networks(FALSE);
+	if (W.open && (W.stage == WS_PASSWORD || W.stage == WS_HIDDEN))
+		w_close_item();
+	w_field_clear();
+	if (F.focus == FH_WFIELD && W.im)
+		gtk_im_context_focus_out(W.im);
+}
+
+static void fly_set_page(int page)
+{
+	if (F.page == 2 && page != 2)
+		w_leave();
+	F.page = page;
+	F.hover = FH_NONE;
+	if (page == 2)
+		w_enter();
+	fly_place();
+	fly_rehover();
+}
+
+/* Is the password acceptable for the security?  When not, says why. */
+static gboolean w_password_ok(const char *sec, const char *pw, int len,
+			      char *why, size_t cap)
+{
+	gboolean hex = len == 64;
+
+	if (!sec[0])		/* a hidden network: netmgrd decides */
+		return TRUE;
+	if (len == 0) {
+		g_strlcpy(why, "Enter the password.", cap);
+		return FALSE;
+	}
+	if (strcmp(sec, "wpa3") == 0)
+		return len <= W_FIELD_MAX;
+	for (int i = 0; i < len; i++) {
+		if (!g_ascii_isxdigit(pw[i]))
+			hex = FALSE;
+		if ((unsigned char)pw[i] < 0x20 || (unsigned char)pw[i] > 0x7e) {
+			g_strlcpy(why, "The password can only have plain "
+				       "letters, digits and symbols.", cap);
+			return FALSE;
+		}
+	}
+	if (hex)
+		return TRUE;
+	if (len < 8 || len > 63) {
+		g_strlcpy(why, "The password must be 8 to 63 characters long.",
+			  cap);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* Send the connection request.  The password is copied into the request,
+ * which wipes it once sent. */
+static void w_send_connect(const struct nm_ssid *ssid, const char *sec,
+			   const char *iface, const char *pw, int pwlen,
+			   gboolean hidden)
+{
+	struct net_op *op = g_new0(struct net_op, 1);
+
+	op->kind = NOP_CONNECT;
+	op->ssid = *ssid;
+	g_strlcpy(op->security, sec ? sec : "", sizeof(op->security));
+	g_strlcpy(op->iface, iface ? iface : "", sizeof(op->iface));
+	if (pw && pwlen > 0) {
+		op->password = g_malloc((gsize)pwlen + 1);
+		memcpy(op->password, pw, (size_t)pwlen);
+		op->password[pwlen] = '\0';
+		op->password_len = (size_t)pwlen;
+	}
+	op->hidden = hidden;
+	op->autoconnect = W.autoconnect ? 1 : 0;
+	W.att_op = net_submit(op);
+	W.attempt = W.att_op != 0;
+	W.att_ssid = *ssid;
+	W.err[0] = '\0';
+	W.stage = WS_CONNECTING;
+	if (!W.attempt) {
+		g_strlcpy(W.err, "The network service is not running.",
+			  sizeof(W.err));
+		W.stage = hidden ? WS_HIDDEN : WS_OPTIONS;
+	}
+	w_field_clear();
+}
+
+/* Connect on the open network: at once when it is saved or open, else
+ * after the password. */
+static void w_connect(int i)
+{
+	const struct w_item *it = &W.items[i];
+
+	if (!nm_sec_supported(it->net.security)) {
+		g_strlcpy(W.err, "This kind of network security is not "
+				 "supported.", sizeof(W.err));
+		return;
+	}
+	if (it->net.known || nm_sec_open(it->net.security)) {
+		w_send_connect(&it->net.ssid, it->net.security, it->net.iface,
+			       NULL, 0, FALSE);
+		return;
+	}
+	W.stage = WS_PASSWORD;
+	W.err[0] = '\0';
+	W.show_open = TRUE;
+	w_field_clear();
+	fly_focus_set(FH_WFIELD, F.ring);
+}
+
+/* Next, under the password or a hidden network's name. */
+static void w_next(void)
+{
+	if (W.stage == WS_HIDDEN) {
+		if (W.len < 1 || W.len > NM_SSID_MAX) {
+			g_strlcpy(W.err, "Enter the network's name.",
+				  sizeof(W.err));
+			return;
+		}
+		W.hidden_ssid.len = (uint8_t)W.len;
+		memcpy(W.hidden_ssid.bytes, W.text, (size_t)W.len);
+		w_field_clear();
+		W.err[0] = '\0';
+		W.stage = WS_PASSWORD;
+		W.show_open = TRUE;
+		fly_focus_set(FH_WFIELD, F.ring);
+		return;
+	}
+
+	const char *sec = W.open_hidden ? "" : W.open_sec;
+	const struct nm_ssid *ssid = W.open_hidden ? &W.hidden_ssid :
+						     &W.open_ssid;
+	int i = w_open_index();
+
+	if (!w_password_ok(sec, W.text, W.len, W.err, sizeof(W.err)))
+		return;
+	w_send_connect(ssid, sec, i >= 0 ? W.items[i].net.iface : NULL,
+		       W.text, W.len, W.open_hidden);
+	fly_focus_set(F.ring ? FH_WBTN1 : FH_NONE, F.ring);
+}
+
+/* Cancel under the password or the name: one step back. */
+static void w_cancel_stage(void)
+{
+	w_field_clear();
+	W.err[0] = '\0';
+	if (W.open_hidden)
+		w_close_item();
+	else
+		W.stage = WS_OPTIONS;
+	if (F.focus == FH_WFIELD)
+		fly_focus_set(w_open_index() >= 0 ? FH_WROW + w_open_index() :
+						    FH_NONE,
+			      F.ring);
+}
+
+static void w_disconnect(int i)
+{
+	struct net_op *op = g_new0(struct net_op, 1);
+
+	op->kind = NOP_DISCONNECT;
+	if (i >= 0)
+		g_strlcpy(op->iface, W.items[i].net.iface, sizeof(op->iface));
+	net_submit(op);
+	W.attempt = FALSE;
+	W.err[0] = '\0';
+}
+
+/* A click (or Enter) on a control of the open network. */
+static void w_control(int hit)
+{
+	int i = w_open_index();
+	enum w_stage st = i >= 0 ? w_item_stage(i) : WS_CLOSED;
+
+	if (i < 0)
+		return;
+	switch (hit) {
+	case FH_WCHECK:
+		W.autoconnect = !W.autoconnect;
+		break;
+	case FH_WEYE:
+		W.reveal = !W.reveal;
+		break;
+	case FH_WFIELD:
+		fly_focus_set(FH_WFIELD, F.ring);
+		break;
+	case FH_WBTN1:
+		if (st == WS_CURRENT) {
+			w_disconnect(i);
+		} else if (st == WS_CONNECTING) {
+			w_disconnect(i);
+			W.stage = W.open_hidden ? WS_HIDDEN : WS_OPTIONS;
+		} else if (st == WS_OPTIONS) {
+			w_connect(i);
+		} else if (st == WS_PASSWORD || st == WS_HIDDEN) {
+			w_next();
+		}
+		break;
+	case FH_WBTN2:
+		if (st == WS_CURRENT)
+			net_settings_open();
+		else if (st == WS_PASSWORD || st == WS_HIDDEN)
+			w_cancel_stage();
+		break;
+	default:
+		break;
+	}
+}
+
+/* A click on a network's own line: open it, or close it again. */
+static void w_toggle_item(int i)
+{
+	if (i == w_open_index()) {
+		w_close_item();
+		W.closed_by_user = TRUE;
+		return;
+	}
+	w_open_item(i);
+	if (W.stage == WS_HIDDEN)
+		fly_focus_set(FH_WFIELD, F.ring);
+}
+
+/* Back to a hidden network's name after a failed attempt, the name as it
+ * was typed. */
+static void w_hidden_again(void)
+{
+	w_field_clear();
+	W.stage = WS_HIDDEN;
+	if (g_utf8_validate((const char *)W.hidden_ssid.bytes,
+			    W.hidden_ssid.len, NULL)) {
+		memcpy(W.text, W.hidden_ssid.bytes, W.hidden_ssid.len);
+		W.len = W.caret = W.hidden_ssid.len;
+		W.text[W.len] = '\0';
+	}
+	W.show_open = TRUE;
+	if (F.up && F.page == 2)
+		fly_focus_set(FH_WFIELD, F.ring);
+}
+
+/* --- reports from netmgrd --------------------------------------------------------- */
+
+static void net_status_clear(void)
+{
+	if (NM.have_status)
+		nm_status_free(&NM.st);
+	memset(&NM.st, 0, sizeof(NM.st));
+	NM.have_status = FALSE;
+	nm_free(NM.nets);
+	NM.nets = NULL;
+	NM.nnets = 0;
+}
+
+/* A request came back. */
+static void net_op_done(const struct net_report *r)
+{
+	char text[200];
+
+	if (r->op_kind == NOP_SCAN && (r->op_err < 0 || !nm_radio_on()))
+		NM.scanning = FALSE;
+	if (r->op_err >= 0)
+		return;
+	nm_err_text(r, text, sizeof(text));
+	if (W.attempt && r->op_id == W.att_op) {
+		int i = w_open_index();
+
+		W.attempt = FALSE;
+		g_strlcpy(W.err, text, sizeof(W.err));
+		if (W.open_hidden)
+			w_hidden_again();
+		else if (i >= 0 && !W.items[i].net.known &&
+			 !nm_sec_open(W.items[i].net.security) &&
+			 r->op_err == -EINVAL)
+			W.stage = WS_PASSWORD;
+		else
+			W.stage = WS_OPTIONS;
+		return;
+	}
+	if (r->op_kind == NOP_SCAN && r->op_id == W.scan_op)
+		return; /* the page's own scan: refused is not news */
+	net_note(text);
+}
+
+/* A connection failed. */
+static void net_failed(const struct nm_event *e)
+{
+	gboolean ours = W.attempt && nm_ssid_eq(&e->ssid, &W.att_ssid);
+	int idx = -1, open = w_open_index();
+
+	if (e->reason == NM_FAIL_NO_ADDRESS) {
+		/* Not over: DHCP keeps trying.  Said under the network. */
+		if (open >= 0 && W.items[open].current)
+			g_strlcpy(W.err, nm_fail_text(e->reason), sizeof(W.err));
+		return;
+	}
+	if (ours)
+		W.attempt = FALSE;
+	if (!ours && !(F.up && F.page == 2))
+		return;
+	/* The attempt this page started superseded another one: that one
+	 * is given up, not failed, and the network being connected to
+	 * stays in view. */
+	if (!ours && W.attempt && e->reason == NM_FAIL_OTHER)
+		return;
+	for (int i = 0; i < W.nreal && idx < 0; i++)
+		if (nm_ssid_eq(&e->ssid, &W.items[i].net.ssid))
+			idx = i;
+	if (ours && W.open_hidden) {
+		if (e->reason == NM_FAIL_WRONG_PASSWORD) {
+			w_field_clear();
+			W.stage = WS_PASSWORD;
+			W.show_open = TRUE;
+			if (F.up && F.page == 2)
+				fly_focus_set(FH_WFIELD, F.ring);
+		} else {
+			w_hidden_again();
+		}
+		g_strlcpy(W.err, nm_fail_text(e->reason), sizeof(W.err));
+		return;
+	}
+	if (idx < 0) {
+		/* The network this page tried is not in the list (any
+		 * more): the failure is said all the same. */
+		if (ours)
+			net_note(nm_fail_text(e->reason));
+		return;
+	}
+	/* Someone typing a password for another network is not
+	 * interrupted by news about this one. */
+	if (!ours && open >= 0 && open != idx &&
+	    (W.stage == WS_PASSWORD || W.stage == WS_HIDDEN))
+		return;
+	if (open != idx)
+		w_open_item(idx);
+	if (e->reason == NM_FAIL_WRONG_PASSWORD &&
+	    !nm_sec_open(W.items[idx].net.security)) {
+		W.stage = WS_PASSWORD;
+		w_field_clear();
+		if (F.up && F.page == 2)
+			fly_focus_set(FH_WFIELD, F.ring);
+	} else {
+		W.stage = WS_OPTIONS;
+	}
+	g_strlcpy(W.err, nm_fail_text(e->reason), sizeof(W.err));
+	W.show_open = TRUE;
+}
+
+static gboolean net_report_in(gpointer data)
+{
+	struct net_report *r = data;
+
+	switch (r->kind) {
+	case NR_SNAPSHOT:
+		if (NM.have_status)
+			nm_status_free(&NM.st);
+		NM.st = r->st;
+		NM.have_status = TRUE;
+		NM.online = TRUE;
+		NM.may_modify = r->may_modify;
+		if (r->nnets >= 0) {
+			nm_free(NM.nets);
+			NM.nets = r->nets;
+			NM.nnets = r->nnets;
+		}
+		if (r->scan_done || NM.st.radio != NM_RADIO_ON)
+			NM.scanning = FALSE;
+		break;
+	case NR_OFFLINE:
+		net_status_clear();
+		NM.online = FALSE;
+		NM.scanning = FALSE;
+		if (W.attempt) {
+			W.attempt = FALSE;
+			W.stage = W.open_hidden ? WS_HIDDEN : WS_OPTIONS;
+		}
+		break;
+	case NR_OP:
+		net_op_done(r);
+		break;
+	case NR_FAILED:
+		net_failed(&r->ev);
+		break;
+	}
+	g_free(r);
+	net_changed();
+	return G_SOURCE_REMOVE;
+}
+
+/* Something about the network changed: the tray, its tooltip and the
+ * Control Center follow. */
+static void net_changed(void)
+{
+	if (g_area) {
+		gtk_widget_queue_draw(g_area);
+		if (g_hover == HIT_TRAY) {
+			char *tip = tray_tooltip();
+
+			gtk_widget_set_tooltip_text(g_area, tip);
+			g_free(tip);
+		}
+	}
+	if (!F.up || !F.win)
+		return;
+	w_rebuild();
+	w_spin_update();
+	fly_refit();
+}
+
+/* --- the password field ----------------------------------------------------------- */
+
+/* The most bytes the field takes: a network name is at most 32. */
+static int w_field_cap(void)
+{
+	return W.stage == WS_HIDDEN ? NM_SSID_MAX : W_FIELD_MAX;
+}
+
+/* Insert UTF-8 text at the caret, dropping control characters and what
+ * does not fit. */
+static void w_field_insert(const char *s, gssize n)
+{
+	const char *end;
+
+	if (n < 0)
+		n = (gssize)strlen(s);
+	if (!g_utf8_validate(s, n, &end))
+		n = end - s;
+	for (const char *p = s; p < s + n; p = g_utf8_next_char(p)) {
+		gunichar c = g_utf8_get_char(p);
+		int cl = (int)(g_utf8_next_char(p) - p);
+
+		if (c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0))
+			continue;
+		if (W.len + cl > w_field_cap())
+			break;
+		memmove(W.text + W.caret + cl, W.text + W.caret,
+			(size_t)(W.len - W.caret));
+		memcpy(W.text + W.caret, p, (size_t)cl);
+		W.len += cl;
+		W.caret += cl;
+		W.text[W.len] = '\0';
+	}
+	W.err[0] = '\0';
+	fly_refit();
+}
+
+static void w_field_delete(gboolean forward)
+{
+	int from, to;
+
+	if (forward) {
+		if (W.caret >= W.len)
+			return;
+		from = W.caret;
+		to = (int)(g_utf8_next_char(W.text + W.caret) - W.text);
+	} else {
+		if (W.caret <= 0)
+			return;
+		to = W.caret;
+		from = (int)(g_utf8_find_prev_char(W.text, W.text + W.caret) -
+			     W.text);
+	}
+	memmove(W.text + from, W.text + to, (size_t)(W.len - to));
+	W.len -= to - from;
+	wipe(W.text + W.len, sizeof(W.text) - (size_t)W.len);
+	W.caret = from;
+	fly_refit();
+}
+
+static void on_w_commit(GtkIMContext *im, const char *s, gpointer data)
+{
+	(void)im;
+	(void)data;
+	if (F.up && F.page == 2 && F.focus == FH_WFIELD)
+		w_field_insert(s, -1);
+}
+
+static void on_w_paste(GtkClipboard *cb, const char *text, gpointer data)
+{
+	(void)cb;
+	(void)data;
+	if (text && F.up && F.page == 2 && F.focus == FH_WFIELD)
+		w_field_insert(text, -1);
+}
+
+/* A key for the field.  Returns FALSE for the keys it leaves to the
+ * flyout: Tab, Esc, Up and Down. */
+static gboolean w_field_key(GdkEventKey *ev)
+{
+	gboolean ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
+
+	switch (ev->keyval) {
+	case GDK_KEY_Tab:
+	case GDK_KEY_KP_Tab:
+	case GDK_KEY_ISO_Left_Tab:
+	case GDK_KEY_Escape:
+	case GDK_KEY_Up:
+	case GDK_KEY_Down:
+	case GDK_KEY_KP_Up:
+	case GDK_KEY_KP_Down:
+		return FALSE;
+	case GDK_KEY_Return:
+	case GDK_KEY_KP_Enter:
+		w_next();
+		fly_refit();
+		return TRUE;
+	case GDK_KEY_BackSpace:
+		w_field_delete(FALSE);
+		return TRUE;
+	case GDK_KEY_Delete:
+	case GDK_KEY_KP_Delete:
+		w_field_delete(TRUE);
+		return TRUE;
+	case GDK_KEY_Left:
+	case GDK_KEY_KP_Left:
+		if (W.caret > 0)
+			W.caret = (int)(g_utf8_find_prev_char(
+					     W.text, W.text + W.caret) - W.text);
+		gtk_widget_queue_draw(F.win);
+		return TRUE;
+	case GDK_KEY_Right:
+	case GDK_KEY_KP_Right:
+		if (W.caret < W.len)
+			W.caret = (int)(g_utf8_next_char(W.text + W.caret) -
+					W.text);
+		gtk_widget_queue_draw(F.win);
+		return TRUE;
+	case GDK_KEY_Home:
+	case GDK_KEY_KP_Home:
+		W.caret = 0;
+		gtk_widget_queue_draw(F.win);
+		return TRUE;
+	case GDK_KEY_End:
+	case GDK_KEY_KP_End:
+		W.caret = W.len;
+		gtk_widget_queue_draw(F.win);
+		return TRUE;
+	default:
+		break;
+	}
+	if (ctrl && (ev->keyval == GDK_KEY_v || ev->keyval == GDK_KEY_V)) {
+		gtk_clipboard_request_text(
+			gtk_widget_get_clipboard(F.win, GDK_SELECTION_CLIPBOARD),
+			on_w_paste, NULL);
+		return TRUE;
+	}
+	if (ctrl)
+		return TRUE;
+	if (W.im && gtk_im_context_filter_keypress(W.im, ev))
+		return TRUE;
+
+	gunichar c = gdk_keyval_to_unicode(ev->keyval);
+
+	if (c >= 0x20) {
+		char buf[8];
+		int n = g_unichar_to_utf8(c, buf);
+
+		w_field_insert(buf, n);
+	}
+	return TRUE;
+}
+
+/* --- pointer and keys ----------------------------------------------------------------- */
 
 static void fly_press(int hit, double x)
 {
@@ -4324,6 +7042,104 @@ static void fly_press(int hit, double x)
 	gtk_widget_queue_draw(F.win);
 }
 
+/* Do what control `hit' is for: a click on it, or Enter or Space on it. */
+static void fly_activate(int hit)
+{
+	if (!fly_enabled(hit))
+		return;
+	switch (hit) {
+	case FH_MUTE:
+		vol_toggle_mute();
+		break;
+	case FH_SETTINGS:
+		fly_close();
+		app_launch(app_by_id("likeos-settings.desktop"));
+		return;
+	case FH_MONITOR:
+		fly_close();
+		spawn_command(TASKVIEWER);
+		return;
+	case FH_ROW + ROW_WIFI:
+	case FH_WSWITCH:
+		net_request(NOP_RADIO, !nm_radio_on());
+		break;
+	case FH_WIFI_MORE:
+		fly_set_page(2);
+		if (F.ring)
+			fly_focus_set(W.n > 0 ? FH_WROW : FH_BACK, TRUE);
+		break;
+	case FH_ROW + ROW_AIRPLANE:
+		net_request(NOP_AIRPLANE, !NM.st.airplane);
+		break;
+	case FH_ROW + ROW_NET:
+		F.net_info = !F.net_info;
+		fly_place();
+		break;
+	case FH_ROW + ROW_DISPLAY:
+		fly_close();
+		app_launch(app_by_id("likeos-display-settings.desktop"));
+		return;
+	case FH_ROW + ROW_KEYBOARD:
+		fly_close();
+		app_launch(app_by_id("likeos-keyboard-settings.desktop"));
+		return;
+	case FH_ROW + ROW_WORKSPACES:
+		fly_close();
+		tv_open();
+		return;
+	case FH_OUTPUTS:
+		fly_set_page(1);
+		if (F.ring)
+			fly_focus_set(FH_OUT, TRUE);
+		break;
+	case FH_BACK: {
+		int from = F.page == 2 ? FH_WIFI_MORE : FH_OUTPUTS;
+
+		fly_set_page(0);
+		if (F.ring)
+			fly_focus_set(from, TRUE);
+		break;
+	}
+	case FH_NETSET:
+		net_settings_open();
+		return;
+	case FH_RESCAN:
+		w_scan(FALSE);
+		break;
+	case FH_WBTN1:
+	case FH_WBTN2:
+	case FH_WCHECK:
+	case FH_WFIELD:
+	case FH_WEYE:
+		w_control(hit);
+		if (!F.up)
+			return;
+		fly_refit();
+		break;
+	default:
+		if (F.page == 1 && hit >= FH_OUT && hit < FH_ROW) {
+			int k = fly_out_index(hit - FH_OUT);
+
+			if (k < 0)
+				audio_request_output(AUDIO_OUTSEL_AUTO, 0);
+			else if (k < AUD_MAX_OUTPUTS)
+				audio_request_output(AUDIO_OUTSEL_ID,
+						     V.outs.out[k].id);
+			fly_set_page(0);
+			if (F.ring)
+				fly_focus_set(FH_OUTPUTS, TRUE);
+		} else if (F.page == 2 && hit >= FH_WROW &&
+			   hit < FH_WROW + W.n) {
+			w_toggle_item(hit - FH_WROW);
+			fly_refit();
+			w_scroll_to(hit);
+		}
+		break;
+	}
+	if (F.up && F.win)
+		gtk_widget_queue_draw(F.win);
+}
+
 static gboolean on_fly_button_press(GtkWidget *w, GdkEventButton *ev,
 				    gpointer d)
 {
@@ -4339,10 +7155,19 @@ static gboolean on_fly_button_press(GtkWidget *w, GdkEventButton *ev,
 		bar_click_through(ev->x_root, ev->y_root, F.owner);
 		return TRUE;
 	}
-	if (ev->button == 1)
+	if (ev->button == 1) {
+		/* A click puts the keyboard's ring away; the field keeps the
+		 * typing for itself while its eye is used. */
+		if (hit == FH_WFIELD) {
+			fly_focus_set(FH_WFIELD, FALSE);
+			W.caret = W.len;
+		} else if (!(F.focus == FH_WFIELD && hit == FH_WEYE)) {
+			fly_focus_set(FH_NONE, FALSE);
+		}
 		fly_press(hit, ev->x);
-	else if (ev->button == 2 && (hit == FH_MUTE || hit == FH_SLIDER))
+	} else if (ev->button == 2 && (hit == FH_MUTE || hit == FH_SLIDER)) {
 		vol_toggle_mute();
+	}
 	return TRUE;
 }
 
@@ -4360,51 +7185,9 @@ static gboolean on_fly_button_release(GtkWidget *w, GdkEventButton *ev,
 	F.pressed = FH_NONE;
 	if (F.dragging)
 		fly_end_drag();
-	else if (hit == was && hit == FH_MUTE)
-		vol_toggle_mute();
-	else if (hit == was && hit == FH_SETTINGS) {
-		fly_close();
-		app_launch(app_by_id("likeos-settings.desktop"));
-		return TRUE;
-	} else if (hit == was && hit == FH_ROW + 1) {
-		fly_close();
-		app_launch(app_by_id("likeos-display-settings.desktop"));
-		return TRUE;
-	} else if (hit == was && hit == FH_ROW + 2) {
-		fly_close();
-		app_launch(app_by_id("likeos-keyboard-settings.desktop"));
-		return TRUE;
-	} else if (hit == was && hit == FH_ROW) {
-		F.net_info = !F.net_info;
-		fly_place();
-	} else if (hit == was && hit == FH_ROW + 3) {
-		fly_close();
-		tv_open();
-		return TRUE;
-	} else if (hit == was && hit == FH_MONITOR) {
-		fly_close();
-		spawn_command(TASKVIEWER);
-		return TRUE;
-	} else if (hit == was && hit == FH_OUTPUTS) {
-		F.page = 1;
-		F.hover = FH_NONE;
-		fly_place();
-	} else if (hit == was && hit == FH_BACK) {
-		F.page = 0;
-		F.hover = FH_NONE;
-		fly_place();
-	} else if (hit == was && hit >= FH_OUT) {
-		int k = fly_out_index(hit - FH_OUT);
-
-		if (k < 0)
-			audio_request_output(AUDIO_OUTSEL_AUTO, 0);
-		else
-			audio_request_output(AUDIO_OUTSEL_ID, V.outs.out[k].id);
-		F.page = 0;
-		F.hover = FH_NONE;
-		fly_place();
-	}
-	if (F.win)
+	else if (hit == was && hit != FH_NONE && hit != FH_SLIDER)
+		fly_activate(hit);
+	if (F.up && F.win)
 		gtk_widget_queue_draw(F.win);
 	return TRUE;
 }
@@ -4433,10 +7216,32 @@ static gboolean on_fly_motion(GtkWidget *w, GdkEventMotion *ev, gpointer d)
 	return TRUE;
 }
 
+static void w_scroll_by(double dy)
+{
+	struct fly_layout L;
+
+	fly_layout(&L);
+	W.scroll += dy;
+	w_scroll_clamp(&L);
+	gtk_widget_queue_draw(F.win);
+}
+
 static gboolean on_fly_scroll(GtkWidget *w, GdkEventScroll *ev, gpointer d)
 {
 	(void)w;
 	(void)d;
+	if (F.page == 2) {
+		/* The Wi-Fi page scrolls its list rather than the volume. */
+		if (ev->direction == GDK_SCROLL_UP)
+			w_scroll_by(-W_SCROLL_STEP);
+		else if (ev->direction == GDK_SCROLL_DOWN)
+			w_scroll_by(W_SCROLL_STEP);
+		else if (ev->direction == GDK_SCROLL_SMOOTH)
+			w_scroll_by(ev->delta_y * W_SCROLL_STEP);
+		/* What is under the pointer has moved. */
+		fly_rehover();
+		return TRUE;
+	}
 	if (ev->direction == GDK_SCROLL_UP || ev->direction == GDK_SCROLL_RIGHT)
 		vol_set_user(V.vol + 2);
 	else if (ev->direction == GDK_SCROLL_DOWN ||
@@ -4448,28 +7253,117 @@ static gboolean on_fly_scroll(GtkWidget *w, GdkEventScroll *ev, gpointer d)
 	return TRUE;
 }
 
-/* The slider's keys: arrows by one, Page Up and Page Down by ten, Home and
- * End to the ends.  Esc closes, as it closes every flyout. */
+static gboolean key_activates(guint k)
+{
+	return k == GDK_KEY_Return || k == GDK_KEY_KP_Enter ||
+	       k == GDK_KEY_space || k == GDK_KEY_KP_Space;
+}
+
+/* The keys.  Tab and Shift+Tab go from control to control and show the
+ * focus; Enter and Space use the control.  Esc steps back: out of a
+ * password, then off a page, then closes, as it closes every flyout.
+ *
+ * Without a focus shown (and with it on the slider) the main page and the
+ * outputs page keep the slider's keys: the arrows by one, Page Up and Page
+ * Down by ten, Home and End to the ends.  With the focus on another
+ * control the arrows move it instead; on the Wi-Fi page they always do,
+ * and Page Up and Page Down scroll its list. */
 static gboolean on_fly_key(GtkWidget *w, GdkEventKey *ev, gpointer d)
 {
+	guint k = ev->keyval;
 	int v = V.vol;
 
 	(void)w;
 	(void)d;
-	switch (ev->keyval) {
+	if (F.page == 2 && F.focus == FH_WFIELD && w_field_key(ev))
+		return TRUE;
+
+	switch (k) {
 	case GDK_KEY_Escape:
-		/* Back from the outputs first, then away. */
-		if (F.page == 1) {
-			F.page = 0;
-			fly_place();
+		if (F.page == 2 && W.open &&
+		    (W.stage == WS_PASSWORD || W.stage == WS_HIDDEN)) {
+			w_cancel_stage();
+			fly_refit();
+		} else if (F.page != 0) {
+			fly_activate(FH_BACK);
 		} else {
 			fly_close();
 		}
 		return TRUE;
+	case GDK_KEY_Tab:
+	case GDK_KEY_KP_Tab:
+	case GDK_KEY_ISO_Left_Tab:
+		fly_focus_step(k == GDK_KEY_ISO_Left_Tab ||
+					       (ev->state & GDK_SHIFT_MASK) ?
+				       -1 :
+				       1);
+		return TRUE;
 	default:
 		break;
 	}
-	switch (ev->keyval) {
+
+	if (F.page == 2) {
+		struct fly_layout L;
+
+		switch (k) {
+		case GDK_KEY_Up:
+		case GDK_KEY_KP_Up:
+			fly_focus_step(-1);
+			break;
+		case GDK_KEY_Down:
+		case GDK_KEY_KP_Down:
+			fly_focus_step(1);
+			break;
+		case GDK_KEY_Page_Up:
+		case GDK_KEY_KP_Page_Up:
+		case GDK_KEY_Page_Down:
+		case GDK_KEY_KP_Page_Down:
+			fly_layout(&L);
+			w_scroll_by(k == GDK_KEY_Page_Up ||
+						    k == GDK_KEY_KP_Page_Up ?
+					    -L.list_h :
+					    L.list_h);
+			break;
+		default:
+			if (key_activates(k) && F.focus != FH_NONE)
+				fly_activate(F.focus);
+			break;
+		}
+		return TRUE;
+	}
+
+	if (F.focus != FH_NONE && F.focus != FH_SLIDER) {
+		switch (k) {
+		case GDK_KEY_Up:
+		case GDK_KEY_KP_Up:
+			fly_focus_step(-1);
+			break;
+		case GDK_KEY_Down:
+		case GDK_KEY_KP_Down:
+			fly_focus_step(1);
+			break;
+		case GDK_KEY_Left:
+		case GDK_KEY_KP_Left:
+		case GDK_KEY_Right:
+		case GDK_KEY_KP_Right:
+			/* Across the Wi-Fi row's two halves. */
+			if (F.focus == FH_ROW + ROW_WIFI ||
+			    F.focus == FH_WIFI_MORE)
+				fly_focus_set(k == GDK_KEY_Left ||
+							      k == GDK_KEY_KP_Left ?
+						      FH_ROW + ROW_WIFI :
+						      FH_WIFI_MORE,
+					      TRUE);
+			break;
+		default:
+			if (key_activates(k))
+				fly_activate(F.focus);
+			break;
+		}
+		return TRUE;
+	}
+
+	switch (k) {
 	case GDK_KEY_Left:
 	case GDK_KEY_Down:
 	case GDK_KEY_KP_Left:
@@ -4523,6 +7417,13 @@ static gboolean on_fly_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 	return TRUE;
 }
 
+static void on_fly_realize(GtkWidget *w, gpointer data)
+{
+	(void)data;
+	if (W.im)
+		gtk_im_context_set_client_window(W.im, gtk_widget_get_window(w));
+}
+
 static void fly_open(void)
 {
 	if (F.up)
@@ -4539,6 +7440,12 @@ static void fly_open(void)
 						     GDK_POINTER_MOTION_MASK |
 						     GDK_SCROLL_MASK |
 						     GDK_KEY_PRESS_MASK);
+		/* Typing into the password field: the simple input method
+		 * gives dead keys and compose sequences, as any GTK entry. */
+		W.im = gtk_im_context_simple_new();
+		g_signal_connect(W.im, "commit", G_CALLBACK(on_w_commit), NULL);
+		g_signal_connect(F.win, "realize", G_CALLBACK(on_fly_realize),
+				 NULL);
 		g_signal_connect(F.win, "map-event", G_CALLBACK(on_fly_map),
 				 NULL);
 		g_signal_connect(F.win, "button-press-event",
@@ -4555,10 +7462,20 @@ static void fly_open(void)
 				 G_CALLBACK(on_fly_grab_broken), NULL);
 	}
 	F.hover = F.pressed = FH_NONE;
+	F.focus = FH_NONE;
+	F.ring = FALSE;
 	F.page = 0;
 	F.net_info = FALSE;
 	F.knob = fly_knob_target();
 	F.up = TRUE;
+	/* Fresh state from netmgrd for whoever looks now. */
+	if (NQ.running) {
+		g_mutex_lock(&NQ.lock);
+		NQ.refresh = TRUE;
+		g_mutex_unlock(&NQ.lock);
+		net_kick();
+	}
+	w_rebuild();
 	fly_place();
 	gtk_widget_show(F.win);
 	fly_place(); /* again now that it is mapped; see fly_place() */
@@ -4584,12 +7501,7 @@ static void vol_state_changed(void)
 
 	/* The output list or the chevron can come and go with a report: the
 	 * flyout keeps its size only while its content does. */
-	struct fly_layout L;
-
-	fly_layout(&L);
-	if (L.win_h != F.placed_h)
-		fly_place();
-	gtk_widget_queue_draw(F.win);
+	fly_refit();
 }
 
 /* --- the other flyouts ------------------------------------------------------------ */
@@ -9861,6 +12773,8 @@ int main(int argc, char **argv)
 	 * that waits for the desktop. */
 	audio_start();
 	startup_sound_arm();
+	/* And the network's, to netmgrd. */
+	net_start();
 
 	g_signal_connect(gdk_display_get_default_screen(disp), "monitors-changed",
 			 G_CALLBACK(on_monitors_changed), NULL);

@@ -91,6 +91,19 @@
 #include <sys/select.h>
 #include <sys/epoll.h>
 #include <net/if.h>
+#include <net/if_arp.h>
+/* Netlink (rtnetlink, generic netlink) and packet sockets with classic
+ * BPF filters -- the network section. */
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/genetlink.h>
+#include <linux/nl80211.h>
+#include <linux/rfkill.h>
+#include <linux/filter.h>
+#include <linux/if_ether.h>
+#include <linux/if_arp.h>
+#include <netpacket/packet.h>
+#include <linux/if_packet.h>
 #include <sys/uio.h>
 #include <sys/resource.h>
 #include <dirent.h>
@@ -14734,6 +14747,414 @@ static void test_unix_seqpacket(void)
 }
 
 // ========================================
+// AF_UNIX SOCK_DGRAM (named sockets)
+// ========================================
+/* A datagram socket bound to `path' (unlinked first), or -1. */
+static int udg_bound(const char *path)
+{
+	struct sockaddr_un a;
+	int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+
+	if (s < 0)
+		return -1;
+	memset(&a, 0, sizeof(a));
+	a.sun_family = AF_UNIX;
+	snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+	unlink(path);
+	if (bind(s, (struct sockaddr *)&a, sizeof(a)) < 0) {
+		close(s);
+		return -1;
+	}
+	return s;
+}
+
+static int udg_addr(struct sockaddr_un *a, const char *path)
+{
+	memset(a, 0, sizeof(*a));
+	a->sun_family = AF_UNIX;
+	snprintf(a->sun_path, sizeof(a->sun_path), "%s", path);
+	return (int)sizeof(*a);
+}
+
+struct udg_blocked {
+	int fd;
+	volatile int done;
+	ssize_t r;
+};
+
+static void *udg_blocked_send(void *arg)
+{
+	struct udg_blocked *b = arg;
+
+	b->r = send(b->fd, "late", 4, 0);
+	b->done = 1;
+	return NULL;
+}
+
+static void test_unix_dgram(void)
+{
+	char base[64], ps[96], pc[96], px[96], pf[96], buf[256];
+	struct sockaddr_un from, a;
+	socklen_t fl;
+	int srv, cl, x;
+	ssize_t r;
+
+	printf("\n[AF_UNIX SOCK_DGRAM]\n");
+	snprintf(base, sizeof(base), "/tmp/udg%d", (int)getpid());
+	mkdir(base, 0755);
+	snprintf(ps, sizeof(ps), "%s/server", base);
+	snprintf(pc, sizeof(pc), "%s/wpa_ctrl_%d-1", base, (int)getpid());
+	snprintf(px, sizeof(px), "%s/third", base);
+	snprintf(pf, sizeof(pf), "%s/plain", base);
+
+	/* The control-interface pattern: the server binds its path, the
+	 * client binds its own and connects to the server's, the server
+	 * answers to the address recvfrom() gave it. */
+	srv = udg_bound(ps);
+	cl = udg_bound(pc);
+	test_result("dgram: server and client bind", srv >= 0 && cl >= 0);
+	if (srv < 0 || cl < 0)
+		goto out;
+	{
+		struct stat st;
+
+		test_result("dgram: bind leaves a socket node",
+			    stat(ps, &st) == 0 && S_ISSOCK(st.st_mode));
+	}
+	test_result("dgram: client connects to the server",
+		    connect(cl, (struct sockaddr *)&a, udg_addr(&a, ps)) == 0);
+	test_result("dgram: send PING", send(cl, "PING", 4, 0) == 4);
+	fl = sizeof(from);
+	memset(&from, 0, sizeof(from));
+	r = recvfrom(srv, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
+	test_result("dgram: server receives one datagram",
+		    r == 4 && memcmp(buf, "PING", 4) == 0);
+	test_result("dgram: recvfrom names the client",
+		    from.sun_family == AF_UNIX && strcmp(from.sun_path, pc) == 0);
+	test_result("dgram: the name's length counts the terminator",
+		    fl == offsetof(struct sockaddr_un, sun_path) + strlen(pc) + 1);
+	test_result("dgram: server answers to that address",
+		    sendto(srv, "PONG\n", 5, 0, (struct sockaddr *)&from, fl) == 5);
+	memset(buf, 0, sizeof(buf));
+	r = recv(cl, buf, sizeof(buf), 0);
+	test_result("dgram: client gets the answer",
+		    r == 5 && memcmp(buf, "PONG\n", 5) == 0);
+
+	/* Boundaries: one datagram per receive, whatever the buffer. */
+	send(cl, "a", 1, 0);
+	send(cl, "bb", 2, 0);
+	send(cl, "ccc", 3, 0);
+	{
+		ssize_t r1 = recv(srv, buf, sizeof(buf), 0);
+		ssize_t r2 = recv(srv, buf, sizeof(buf), 0);
+		ssize_t r3 = read(srv, buf, sizeof(buf));
+
+		test_result("dgram: three sends are three receives",
+			    r1 == 1 && r2 == 2 && r3 == 3 &&
+				    memcmp(buf, "ccc", 3) == 0);
+	}
+	test_result("dgram: empty queue, MSG_DONTWAIT is EAGAIN",
+		    recv(srv, buf, sizeof(buf), MSG_DONTWAIT) < 0 &&
+			    errno == EAGAIN);
+
+	/* A datagram larger than the buffer is cut, the rest lost. */
+	send(cl, "0123456789", 10, 0);
+	send(cl, "NEXT", 4, 0);
+	{
+		int n = -1;
+
+		test_result("dgram: FIONREAD is the next datagram's length",
+			    ioctl(srv, FIONREAD, &n) == 0 && n == 10);
+	}
+	r = recv(srv, buf, 4, MSG_TRUNC);
+	test_result("dgram: MSG_TRUNC returns the real length",
+		    r == 10 && memcmp(buf, "0123", 4) == 0);
+	r = recv(srv, buf, sizeof(buf), 0);
+	test_result("dgram: the next datagram is whole",
+		    r == 4 && memcmp(buf, "NEXT", 4) == 0);
+	{
+		struct iovec iov = { buf, 3 };
+		struct msghdr m;
+
+		send(cl, "abcdef", 6, 0);
+		memset(&m, 0, sizeof(m));
+		m.msg_iov = &iov;
+		m.msg_iovlen = 1;
+		m.msg_name = &from;
+		m.msg_namelen = sizeof(from);
+		r = recvmsg(srv, &m, 0);
+		test_result("dgram: recvmsg flags MSG_TRUNC",
+			    r == 3 && (m.msg_flags & MSG_TRUNC) &&
+				    m.msg_namelen == fl);
+	}
+
+	/* MSG_PEEK leaves the datagram queued. */
+	send(cl, "peek", 4, 0);
+	r = recv(srv, buf, sizeof(buf), MSG_PEEK);
+	test_result("dgram: MSG_PEEK sees it", r == 4);
+	r = recv(srv, buf, sizeof(buf), 0);
+	test_result("dgram: and it is still there",
+		    r == 4 && memcmp(buf, "peek", 4) == 0);
+
+	/* poll: readable with something queued. */
+	{
+		struct pollfd p = { .fd = srv, .events = POLLIN };
+
+		test_result("dgram: poll, nothing queued",
+			    poll(&p, 1, 0) == 0);
+		send(cl, "x", 1, 0);
+		p.revents = 0;
+		test_result("dgram: poll POLLIN with a datagram",
+			    poll(&p, 1, 1000) == 1 && (p.revents & POLLIN));
+		recv(srv, buf, sizeof(buf), 0);
+	}
+
+	/* Errors of the address. */
+	x = socket(AF_UNIX, SOCK_DGRAM, 0);
+	test_result("dgram: send unconnected is ENOTCONN",
+		    send(x, "z", 1, 0) < 0 && errno == ENOTCONN);
+	{
+		char nopath[128];
+
+		snprintf(nopath, sizeof(nopath), "%s/none", base);
+		test_result("dgram: sendto a missing path is ENOENT",
+			    sendto(x, "z", 1, 0, (struct sockaddr *)&a,
+				   udg_addr(&a, nopath)) < 0 &&
+				    errno == ENOENT);
+		test_result("dgram: connect to a missing path is ENOENT",
+			    connect(x, (struct sockaddr *)&a,
+				    udg_addr(&a, nopath)) < 0 &&
+				    errno == ENOENT);
+	}
+	{
+		int fd = open(pf, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+
+		if (fd >= 0)
+			close(fd);
+		test_result("dgram: sendto a plain file is ECONNREFUSED",
+			    sendto(x, "z", 1, 0, (struct sockaddr *)&a,
+				   udg_addr(&a, pf)) < 0 &&
+				    errno == ECONNREFUSED);
+		unlink(pf);
+	}
+	{
+		char sp[128];
+		int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+
+		snprintf(sp, sizeof(sp), "%s/stream", base);
+		unlink(sp);
+		if (ls >= 0 &&
+		    bind(ls, (struct sockaddr *)&a, udg_addr(&a, sp)) == 0 &&
+		    listen(ls, 1) == 0)
+			test_result("dgram: connect to a stream socket is EPROTOTYPE",
+				    connect(x, (struct sockaddr *)&a,
+					    udg_addr(&a, sp)) < 0 &&
+					    errno == EPROTOTYPE);
+		else
+			test_fail("dgram: stream listener for EPROTOTYPE");
+		if (ls >= 0)
+			close(ls);
+	}
+
+	/* An unbound sender: the receiver gets no address; one that binds
+	 * with only the family gets a name of its own (abstract). */
+	test_result("dgram: unbound sendto",
+		    sendto(x, "anon", 4, 0, (struct sockaddr *)&a,
+			   udg_addr(&a, ps)) == 4);
+	fl = sizeof(from);
+	r = recvfrom(srv, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
+	test_result("dgram: an unbound sender has no address",
+		    r == 4 && fl == 0);
+	{
+		struct sockaddr_un an;
+		socklen_t al = sizeof(an);
+		int ab = socket(AF_UNIX, SOCK_DGRAM, 0);
+
+		memset(&an, 0, sizeof(an));
+		an.sun_family = AF_UNIX;
+		test_result("dgram: bind with only the family autobinds",
+			    ab >= 0 &&
+				    bind(ab, (struct sockaddr *)&an,
+					 sizeof(sa_family_t)) == 0);
+		test_result("dgram: the automatic name is abstract",
+			    getsockname(ab, (struct sockaddr *)&an, &al) == 0 &&
+				    an.sun_path[0] == '\0' &&
+				    al == sizeof(sa_family_t) + 6);
+		sendto(ab, "auto", 4, 0, (struct sockaddr *)&a, udg_addr(&a, ps));
+		fl = sizeof(from);
+		r = recvfrom(srv, buf, sizeof(buf), 0, (struct sockaddr *)&from,
+			     &fl);
+		test_result("dgram: the receiver sees the automatic name",
+			    r == 4 && fl == sizeof(sa_family_t) + 6 &&
+				    from.sun_path[0] == '\0' &&
+				    memcmp(from.sun_path, an.sun_path, 6) == 0);
+		test_result("dgram: and can answer it",
+			    sendto(srv, "ok", 2, 0, (struct sockaddr *)&from, fl) == 2 &&
+				    recv(ab, buf, sizeof(buf), 0) == 2);
+		close(ab);
+	}
+
+	/* A socket connected elsewhere takes nothing from third parties. */
+	{
+		int third = udg_bound(px);
+
+		test_result("dgram: server connects to the client",
+			    connect(srv, (struct sockaddr *)&a,
+				    udg_addr(&a, pc)) == 0);
+		test_result("dgram: a third socket is refused (EPERM)",
+			    third >= 0 &&
+				    sendto(third, "t", 1, 0, (struct sockaddr *)&a,
+					   udg_addr(&a, ps)) < 0 &&
+				    errno == EPERM);
+		a.sun_family = AF_UNSPEC;
+		test_result("dgram: connect(AF_UNSPEC) dissolves it",
+			    connect(srv, (struct sockaddr *)&a,
+				    sizeof(sa_family_t)) == 0);
+		test_result("dgram: then the third one gets through",
+			    sendto(third, "t", 1, 0, (struct sockaddr *)&a,
+				   udg_addr(&a, ps)) == 1 &&
+				    recv(srv, buf, sizeof(buf), 0) == 1);
+		if (third >= 0)
+			close(third);
+	}
+
+	/* A full receiver: 10 datagrams queue, the 11th and later wait
+	 * (EAGAIN without blocking); a connected sender's poll says not
+	 * writable until the receiver reads, then a blocked send goes. */
+	{
+		int queued = 0;
+		struct pollfd p = { .fd = cl, .events = POLLOUT };
+		struct udg_blocked b = { cl, 0, 0 };
+		pthread_t th;
+
+		while (queued < 64 && send(cl, "q", 1, MSG_DONTWAIT) == 1)
+			queued++;
+		test_result("dgram: a full queue answers EAGAIN",
+			    queued == 11 && errno == EAGAIN);
+		test_result("dgram: the sender is not writable meanwhile",
+			    poll(&p, 1, 0) == 0);
+		test_result("dgram: a blocking send waits",
+			    pthread_create(&th, NULL, udg_blocked_send, &b) == 0);
+		usleep(100000);
+		test_result("dgram: (still waiting)", !b.done);
+		recv(srv, buf, sizeof(buf), 0);
+		for (int i = 0; i < 2000 && !b.done; i++)
+			usleep(1000);
+		test_result("dgram: reading made room for it",
+			    b.done && b.r == 4);
+		pthread_join(th, NULL);
+		p.revents = 0;
+		while (recv(srv, buf, sizeof(buf), MSG_DONTWAIT) > 0)
+			;
+		test_result("dgram: writable again once drained",
+			    poll(&p, 1, 1000) == 1 && (p.revents & POLLOUT));
+	}
+
+	/* Descriptors travel with a datagram. */
+	{
+		int pfd[2];
+		char cb[CMSG_SPACE(sizeof(int))];
+		struct iovec iov = { "f", 1 };
+		struct msghdr m;
+		struct cmsghdr *c;
+		int got = -1;
+
+		if (pipe(pfd) == 0) {
+			memset(&m, 0, sizeof(m));
+			memset(cb, 0, sizeof(cb));
+			m.msg_iov = &iov;
+			m.msg_iovlen = 1;
+			m.msg_control = cb;
+			m.msg_controllen = sizeof(cb);
+			c = CMSG_FIRSTHDR(&m);
+			c->cmsg_level = SOL_SOCKET;
+			c->cmsg_type = SCM_RIGHTS;
+			c->cmsg_len = CMSG_LEN(sizeof(int));
+			memcpy(CMSG_DATA(c), &pfd[1], sizeof(int));
+			test_result("dgram: sendmsg with SCM_RIGHTS",
+				    sendmsg(cl, &m, 0) == 1);
+			close(pfd[1]);
+			memset(&m, 0, sizeof(m));
+			memset(cb, 0, sizeof(cb));
+			iov.iov_base = buf;
+			iov.iov_len = sizeof(buf);
+			m.msg_iov = &iov;
+			m.msg_iovlen = 1;
+			m.msg_control = cb;
+			m.msg_controllen = sizeof(cb);
+			r = recvmsg(srv, &m, 0);
+			c = CMSG_FIRSTHDR(&m);
+			if (r == 1 && c && c->cmsg_type == SCM_RIGHTS)
+				memcpy(&got, CMSG_DATA(c), sizeof(int));
+			test_result("dgram: the descriptor arrives",
+				    got >= 0 && write(got, "W", 1) == 1 &&
+					    read(pfd[0], buf, 1) == 1 &&
+					    buf[0] == 'W');
+			if (got >= 0)
+				close(got);
+			close(pfd[0]);
+		}
+	}
+
+	/* shutdown(SHUT_RD): reads end. */
+	{
+		int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+
+		test_result("dgram: SHUT_RD makes reads return 0",
+			    s >= 0 && shutdown(s, SHUT_RD) == 0 &&
+				    recv(s, buf, sizeof(buf), 0) == 0);
+		if (s >= 0)
+			close(s);
+	}
+
+	/* The peer closing: the connected sender is refused once, then is
+	 * unconnected; the name goes with the socket. */
+	close(srv);
+	srv = -1;
+	{
+		struct stat st;
+
+		test_result("dgram: the closed server's node is gone",
+			    stat(ps, &st) < 0 && errno == ENOENT);
+	}
+	test_result("dgram: send to a closed peer is ECONNREFUSED",
+		    send(cl, "dead", 4, 0) < 0 && errno == ECONNREFUSED);
+	test_result("dgram: then the socket is unconnected",
+		    send(cl, "dead", 4, 0) < 0 && errno == ENOTCONN);
+
+	/* A stale node (a server killed without unlinking): bind refuses,
+	 * connect says nobody is there, unlink and bind again work -- how
+	 * a restarted server takes its name back. */
+	{
+		int fd = open(ps, O_CREAT | O_WRONLY, 0644);
+		int s2 = socket(AF_UNIX, SOCK_DGRAM, 0);
+
+		if (fd >= 0)
+			close(fd);
+		test_result("dgram: bind over an existing node is EADDRINUSE",
+			    bind(s2, (struct sockaddr *)&a, udg_addr(&a, ps)) < 0 &&
+				    errno == EADDRINUSE);
+		test_result("dgram: connect there is ECONNREFUSED",
+			    connect(x, (struct sockaddr *)&a, udg_addr(&a, ps)) < 0 &&
+				    errno == ECONNREFUSED);
+		unlink(ps);
+		test_result("dgram: unlink, then bind works",
+			    bind(s2, (struct sockaddr *)&a, udg_addr(&a, ps)) == 0);
+		close(s2);
+	}
+	close(x);
+out:
+	if (srv >= 0)
+		close(srv);
+	if (cl >= 0)
+		close(cl);
+	unlink(ps);
+	unlink(pc);
+	unlink(px);
+	rmdir(base);
+}
+
+// ========================================
 // getentropy: the fill-or-fail entropy call
 // ========================================
 static void test_getentropy(void)
@@ -16022,6 +16443,1299 @@ out:
 		close(ep);
 	if (lfd >= 0)
 		close(lfd);
+}
+
+/* ===========================================================================
+ * AF_NETLINK (rtnetlink, generic netlink) and AF_PACKET sockets
+ * ======================================================================== */
+
+/* Wait up to `ms' for something to read on `fd'. */
+static int tl_wait_readable(int fd, int ms)
+{
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+
+	return poll(&p, 1, ms) == 1 && (p.revents & POLLIN);
+}
+
+/* One netlink datagram, waiting up to `ms'; the length or -errno. */
+static int tl_nl_recv(int fd, void *buf, size_t len, int ms)
+{
+	ssize_t n;
+
+	if (!tl_wait_readable(fd, ms))
+		return -EAGAIN;
+	n = recv(fd, buf, len, MSG_DONTWAIT);
+	return n < 0 ? -errno : (int)n;
+}
+
+/* The NLMSG_ERROR answering a request: its error, 1 for another
+ * message, 2 for none. */
+static int tl_nl_ack(int fd, int ms, unsigned *flags_out)
+{
+	char buf[8192];
+	struct nlmsghdr *h = (struct nlmsghdr *)buf;
+	int n = tl_nl_recv(fd, buf, sizeof(buf), ms);
+
+	if (n < (int)sizeof(*h))
+		return 2;
+	if (flags_out)
+		*flags_out = h->nlmsg_flags;
+	if (h->nlmsg_type != NLMSG_ERROR)
+		return 1;
+	return ((struct nlmsgerr *)NLMSG_DATA(h))->error;
+}
+
+struct tl_nlreq {
+	struct nlmsghdr h;
+	struct ifinfomsg ifi;
+	char attrs[256];
+};
+
+static void tl_nl_link_req(struct tl_nlreq *r, int type, int flags, int seq,
+			   int ifindex)
+{
+	memset(r, 0, sizeof(*r));
+	r->h.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+	r->h.nlmsg_type = (unsigned short)type;
+	r->h.nlmsg_flags = (unsigned short)flags;
+	r->h.nlmsg_seq = (unsigned)seq;
+	r->ifi.ifi_family = AF_UNSPEC;
+	r->ifi.ifi_index = ifindex;
+}
+
+static void tl_nl_add_attr(struct tl_nlreq *r, int type, const void *data,
+			   int len)
+{
+	struct rtattr *rta =
+		(struct rtattr *)((char *)r + NLMSG_ALIGN(r->h.nlmsg_len));
+
+	rta->rta_type = (unsigned short)type;
+	rta->rta_len = (unsigned short)RTA_LENGTH(len);
+	memcpy(RTA_DATA(rta), data, (size_t)len);
+	r->h.nlmsg_len = NLMSG_ALIGN(r->h.nlmsg_len) + RTA_SPACE(len);
+}
+
+/* RTM_GETLINK for one interface: its operational state and flags. */
+static int tl_nl_link_state(int fd, int ifindex, int *oper, unsigned *flags,
+			    unsigned *txqlen)
+{
+	struct tl_nlreq r;
+	char buf[8192];
+	struct nlmsghdr *h = (struct nlmsghdr *)buf;
+	int n;
+
+	tl_nl_link_req(&r, RTM_GETLINK, NLM_F_REQUEST, 900, ifindex);
+	if (send(fd, &r, r.h.nlmsg_len, 0) != (ssize_t)r.h.nlmsg_len)
+		return -1;
+	n = tl_nl_recv(fd, buf, sizeof(buf), 2000);
+	if (n <= 0 || h->nlmsg_type != RTM_NEWLINK)
+		return -1;
+	*flags = ((struct ifinfomsg *)NLMSG_DATA(h))->ifi_flags;
+	*oper = -1;
+	{
+		int alen = (int)IFLA_PAYLOAD(h);
+
+		for (struct rtattr *a = IFLA_RTA(NLMSG_DATA(h)); RTA_OK(a, alen);
+		     a = RTA_NEXT(a, alen))
+		{
+			if (a->rta_type == IFLA_OPERSTATE)
+				*oper = *(unsigned char *)RTA_DATA(a);
+			if (a->rta_type == IFLA_TXQLEN && txqlen)
+				*txqlen = *(unsigned *)RTA_DATA(a);
+		}
+	}
+	return 0;
+}
+
+static void test_netlink(void)
+{
+	char buf[32768];
+	struct sockaddr_nl sa;
+	socklen_t salen;
+	struct tl_nlreq r;
+	int fd, n;
+
+	printf("\n--- AF_NETLINK: rtnetlink ---\n");
+	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	test_result("netlink: socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)",
+		    fd >= 0);
+	if (fd < 0)
+		return;
+	memset(&sa, 0, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	test_result("netlink: bind (port id chosen by the kernel)",
+		    bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+	salen = sizeof(sa);
+	memset(&sa, 0, sizeof(sa));
+	test_result("netlink: getsockname: family, the process id as port id",
+		    getsockname(fd, (struct sockaddr *)&sa, &salen) == 0 &&
+			    salen == sizeof(sa) && sa.nl_family == AF_NETLINK &&
+			    sa.nl_pid == (unsigned)getpid());
+
+	/* The link dump: lo and the other interfaces, NLMSG_DONE last. */
+	{
+		int seen_lo = 0, links = 0, done = 0, done_err = -1, bad = 0;
+		int eth_idx = (int)if_nametoindex("eth0"), seen_eth = 0;
+
+		tl_nl_link_req(&r, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, 1, 0);
+		test_result("netlink: RTM_GETLINK dump request sent",
+			    send(fd, &r, r.h.nlmsg_len, 0) ==
+				    (ssize_t)r.h.nlmsg_len);
+		while (!done && (n = tl_nl_recv(fd, buf, sizeof(buf), 2000)) > 0) {
+			for (struct nlmsghdr *h = (struct nlmsghdr *)buf;
+			     NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+				struct ifinfomsg *ifi;
+				int alen, have_name = 0, have_mtu = 0;
+				char name[IFNAMSIZ] = { 0 };
+
+				if (h->nlmsg_type == NLMSG_DONE) {
+					done = 1;
+					done_err = *(int *)NLMSG_DATA(h);
+					break;
+				}
+				if (h->nlmsg_type != RTM_NEWLINK ||
+				    !(h->nlmsg_flags & NLM_F_MULTI) ||
+				    h->nlmsg_seq != 1) {
+					bad++;
+					continue;
+				}
+				links++;
+				ifi = (struct ifinfomsg *)NLMSG_DATA(h);
+				alen = (int)IFLA_PAYLOAD(h);
+				for (struct rtattr *a = IFLA_RTA(ifi);
+				     RTA_OK(a, alen); a = RTA_NEXT(a, alen)) {
+					if (a->rta_type == IFLA_IFNAME) {
+						have_name = 1;
+						strncpy(name, RTA_DATA(a),
+							IFNAMSIZ - 1);
+					}
+					if (a->rta_type == IFLA_MTU)
+						have_mtu = 1;
+				}
+				if (!have_name || !have_mtu)
+					bad++;
+				if (ifi->ifi_index == 1 && !strcmp(name, "lo") &&
+				    (ifi->ifi_flags & IFF_LOOPBACK) &&
+				    ifi->ifi_type == ARPHRD_LOOPBACK)
+					seen_lo = 1;
+				if (eth_idx > 0 && ifi->ifi_index == eth_idx &&
+				    !strcmp(name, "eth0"))
+					seen_eth = 1;
+			}
+		}
+		test_result("netlink: link dump ends with NLMSG_DONE, error 0",
+			    done && done_err == 0);
+		test_result("netlink: link dump has lo (index 1, loopback)",
+			    seen_lo);
+		test_result("netlink: link messages well formed (multi, seq, name, mtu)",
+			    links >= 1 && bad == 0);
+		test_result("netlink: eth0 in the dump with its SIOCGIFINDEX index",
+			    eth_idx <= 0 || seen_eth);
+	}
+
+	/* One link by index, with an acknowledgement. */
+	{
+		unsigned flags = 0;
+
+		tl_nl_link_req(&r, RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK, 2, 1);
+		send(fd, &r, r.h.nlmsg_len, 0);
+		n = tl_nl_recv(fd, buf, sizeof(buf), 2000);
+		test_result("netlink: RTM_GETLINK by index answers RTM_NEWLINK",
+			    n > 0 && ((struct nlmsghdr *)buf)->nlmsg_type ==
+					     RTM_NEWLINK);
+		test_result("netlink: NLM_F_ACK: an acknowledgement (error 0, capped)",
+			    tl_nl_ack(fd, 2000, &flags) == 0 &&
+				    (flags & NLM_F_CAPPED));
+		tl_nl_link_req(&r, RTM_GETLINK, NLM_F_REQUEST, 3, 32767);
+		send(fd, &r, r.h.nlmsg_len, 0);
+		test_result("netlink: no such interface -> ENODEV",
+			    tl_nl_ack(fd, 2000, NULL) == -ENODEV);
+	}
+
+	/* Bad requests are answered with errors. */
+	{
+		int one = 1;
+		unsigned flags = 0;
+
+		tl_nl_link_req(&r, 0x7FF0, NLM_F_REQUEST, 4, 0);
+		send(fd, &r, r.h.nlmsg_len, 0);
+		test_result("netlink: unknown message type -> EOPNOTSUPP",
+			    tl_nl_ack(fd, 2000, NULL) == -EOPNOTSUPP);
+		tl_nl_link_req(&r, RTM_GETLINK, NLM_F_REQUEST, 5, 1);
+		r.h.nlmsg_len = NLMSG_LENGTH(2); // shorter than ifinfomsg
+		send(fd, &r, r.h.nlmsg_len, 0);
+		test_result("netlink: short RTM_GETLINK -> EINVAL",
+			    tl_nl_ack(fd, 2000, NULL) == -EINVAL);
+		test_result("netlink: NETLINK_EXT_ACK accepted",
+			    setsockopt(fd, SOL_NETLINK, NETLINK_EXT_ACK, &one,
+				       sizeof(one)) == 0);
+		send(fd, &r, r.h.nlmsg_len, 0);
+		n = tl_nl_recv(fd, buf, sizeof(buf), 2000);
+		{
+			struct nlmsghdr *h = (struct nlmsghdr *)buf;
+			int has_msg = 0;
+
+			if (n > 0 && h->nlmsg_type == NLMSG_ERROR &&
+			    (h->nlmsg_flags & NLM_F_ACK_TLVS)) {
+				struct nlmsgerr *e = NLMSG_DATA(h);
+				int off = (int)NLMSG_ALIGN(sizeof(*e));
+				int alen;
+				struct nlattr *a;
+
+				if (!(h->nlmsg_flags & NLM_F_CAPPED))
+					off += (int)NLMSG_ALIGN(e->msg.nlmsg_len) -
+					       NLMSG_HDRLEN;
+				a = (struct nlattr *)((char *)NLMSG_DATA(h) + off);
+				alen = (int)h->nlmsg_len - NLMSG_HDRLEN - off;
+				while (alen >= NLA_HDRLEN && a->nla_len >= NLA_HDRLEN &&
+				       a->nla_len <= alen) {
+					if (a->nla_type == NLMSGERR_ATTR_MSG &&
+					    a->nla_len > NLA_HDRLEN + 1)
+						has_msg = 1;
+					alen -= NLA_ALIGN(a->nla_len);
+					a = (struct nlattr *)((char *)a +
+							      NLA_ALIGN(a->nla_len));
+				}
+			}
+			test_result("netlink: extended ack carries NLMSGERR_ATTR_MSG",
+				    has_msg);
+		}
+		test_result("netlink: NETLINK_CAP_ACK accepted",
+			    setsockopt(fd, SOL_NETLINK, NETLINK_CAP_ACK, &one,
+				       sizeof(one)) == 0);
+		tl_nl_link_req(&r, 0x7FF0, NLM_F_REQUEST, 6, 0);
+		send(fd, &r, r.h.nlmsg_len, 0);
+		test_result("netlink: capped error ack (NLM_F_CAPPED)",
+			    tl_nl_ack(fd, 2000, &flags) == -EOPNOTSUPP &&
+				    (flags & NLM_F_CAPPED));
+		/* A message longer than the datagram: dropped silently. */
+		tl_nl_link_req(&r, RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK, 7, 1);
+		r.h.nlmsg_len += 64;
+		send(fd, &r, NLMSG_LENGTH(sizeof(struct ifinfomsg)), 0);
+		test_result("netlink: truncated message gets no answer",
+			    tl_nl_recv(fd, buf, sizeof(buf), 300) == -EAGAIN);
+	}
+
+	/* Socket and address errors. */
+	{
+		int s = socket(AF_NETLINK, SOCK_STREAM, NETLINK_ROUTE);
+
+		test_result("netlink: SOCK_STREAM -> ESOCKTNOSUPPORT",
+			    s < 0 && errno == ESOCKTNOSUPPORT);
+		if (s >= 0)
+			close(s);
+		s = socket(AF_NETLINK, SOCK_RAW, 31);
+		test_result("netlink: unknown protocol -> EPROTONOSUPPORT",
+			    s < 0 && errno == EPROTONOSUPPORT);
+		if (s >= 0)
+			close(s);
+		s = socket(AF_NETLINK, SOCK_DGRAM, NETLINK_ROUTE);
+		memset(&sa, 0, sizeof(sa));
+		sa.nl_family = AF_INET;
+		test_result("netlink: bind with a foreign family -> EINVAL",
+			    s >= 0 && bind(s, (struct sockaddr *)&sa,
+					   sizeof(sa)) < 0 && errno == EINVAL);
+		sa.nl_family = AF_NETLINK;
+		test_result("netlink: bind with a short address -> EINVAL",
+			    s >= 0 && bind(s, (struct sockaddr *)&sa, 4) < 0 &&
+				    errno == EINVAL);
+		if (s >= 0)
+			close(s);
+	}
+
+	/* Multicast: RTNLGRP_LINK events on a change; join and leave; the
+	 * overrun of a small receive buffer reported once as ENOBUFS. */
+	{
+		int ev = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), grp, i;
+		int q1000 = 1000, q999 = 999, small = 1, got = 0, enobufs = 0;
+		int lo_oper = -1;
+		unsigned bits = 0, lo_flags = 0, lo_q = 0;
+		socklen_t blen = sizeof(bits);
+
+		/* lo's own queue length is put back at the end. */
+		if (tl_nl_link_state(fd, 1, &lo_oper, &lo_flags, &lo_q) == 0 &&
+		    lo_q > 2 && lo_q < 100000) {
+			q1000 = (int)lo_q;
+			q999 = (int)lo_q - 1;
+		}
+
+		grp = RTNLGRP_LINK;
+		test_result("netlink: NETLINK_ADD_MEMBERSHIP RTNLGRP_LINK",
+			    ev >= 0 && setsockopt(ev, SOL_NETLINK,
+						  NETLINK_ADD_MEMBERSHIP, &grp,
+						  sizeof(grp)) == 0);
+		grp = 0;
+		test_result("netlink: joining group 0 -> EINVAL",
+			    setsockopt(ev, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+				       &grp, sizeof(grp)) < 0 && errno == EINVAL);
+		test_result("netlink: NETLINK_LIST_MEMBERSHIPS shows the group",
+			    getsockopt(ev, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+				       &bits, &blen) == 0 &&
+				    (bits & (1u << (RTNLGRP_LINK - 1))));
+		/* A change of lo's queue length is an RTM_NEWLINK event. */
+		tl_nl_link_req(&r, RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK, 20, 1);
+		tl_nl_add_attr(&r, IFLA_TXQLEN, &q999, 4);
+		send(fd, &r, r.h.nlmsg_len, 0);
+		test_result("netlink: RTM_SETLINK IFLA_TXQLEN acknowledged",
+			    tl_nl_ack(fd, 2000, NULL) == 0);
+		test_result("netlink: the event wakes poll()",
+			    tl_wait_readable(ev, 2000));
+		n = tl_nl_recv(ev, buf, sizeof(buf), 0);
+		test_result("netlink: RTM_NEWLINK event for lo",
+			    n > 0 && ((struct nlmsghdr *)buf)->nlmsg_type ==
+					     RTM_NEWLINK &&
+				    ((struct ifinfomsg *)NLMSG_DATA(
+					     (struct nlmsghdr *)buf))
+						    ->ifi_index == 1);
+		while (tl_nl_recv(ev, buf, sizeof(buf), 0) > 0)
+			;
+		/* Overrun: a full queue loses events and says so once. */
+		setsockopt(ev, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+		for (i = 0; i < 60; i++) {
+			tl_nl_link_req(&r, RTM_SETLINK, NLM_F_REQUEST, 21 + i, 1);
+			tl_nl_add_attr(&r, IFLA_TXQLEN, (i & 1) ? &q1000 : &q999,
+				       4);
+			send(fd, &r, r.h.nlmsg_len, 0);
+		}
+		for (i = 0; i < 100; i++) {
+			n = tl_nl_recv(ev, buf, sizeof(buf), 200);
+			if (n == -ENOBUFS)
+				enobufs++;
+			else if (n > 0)
+				got++;
+			else
+				break;
+		}
+		test_result("netlink: overrun -> ENOBUFS once, then the queued events",
+			    enobufs == 1 && got >= 1);
+		grp = RTNLGRP_LINK;
+		test_result("netlink: NETLINK_DROP_MEMBERSHIP",
+			    setsockopt(ev, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP,
+				       &grp, sizeof(grp)) == 0);
+		tl_nl_link_req(&r, RTM_SETLINK, NLM_F_REQUEST, 90, 1);
+		tl_nl_add_attr(&r, IFLA_TXQLEN, &q999, 4);
+		send(fd, &r, r.h.nlmsg_len, 0);
+		test_result("netlink: no event after leaving the group",
+			    tl_nl_recv(ev, buf, sizeof(buf), 300) == -EAGAIN);
+		/* q1000 is lo's original queue length. */
+		tl_nl_link_req(&r, RTM_SETLINK, NLM_F_REQUEST, 91, 1);
+		tl_nl_add_attr(&r, IFLA_TXQLEN, &q1000, 4);
+		send(fd, &r, r.h.nlmsg_len, 0);
+		if (ev >= 0)
+			close(ev);
+	}
+
+	/* An unprivileged process may read but not change links. */
+	{
+		pid_t pid = fork();
+
+		if (pid == 0) {
+			int s, q = 1000;
+
+			if (setgid(65534) != 0 || setuid(65534) != 0)
+				_exit(30);
+			s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+			if (s < 0)
+				_exit(31);
+			tl_nl_link_req(&r, RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK,
+				       1, 1);
+			tl_nl_add_attr(&r, IFLA_TXQLEN, &q, 4);
+			send(s, &r, r.h.nlmsg_len, 0);
+			if (tl_nl_ack(s, 2000, NULL) != -EPERM)
+				_exit(32);
+			tl_nl_link_req(&r, RTM_GETLINK, NLM_F_REQUEST, 2, 1);
+			send(s, &r, r.h.nlmsg_len, 0);
+			n = tl_nl_recv(s, buf, sizeof(buf), 2000);
+			if (n <= 0 ||
+			    ((struct nlmsghdr *)buf)->nlmsg_type != RTM_NEWLINK)
+				_exit(33);
+			_exit(0);
+		}
+		int st = -1;
+
+		waitpid(pid, &st, 0);
+		test_result("netlink: unprivileged RTM_SETLINK -> EPERM, GETLINK ok",
+			    WIFEXITED(st) && WEXITSTATUS(st) == 0);
+		if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+			printf("    (child status %d)\n", st);
+	}
+
+	/* What a supplicant does: dormant link mode, DORMANT until the link
+	 * is authorized, then UP (on eth0, when it is up). */
+	{
+		int idx = (int)if_nametoindex("eth0"), oper = -1;
+		unsigned flags = 0;
+		unsigned char mode = 1, st = 5 /* DORMANT */;
+
+		while (tl_nl_recv(fd, buf, sizeof(buf), 0) > 0)
+			;
+		if (idx > 0 &&
+		    tl_nl_link_state(fd, idx, &oper, &flags, NULL) == 0 &&
+		    oper == 6 /* UP */) {
+			tl_nl_link_req(&r, RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK,
+				       30, idx);
+			tl_nl_add_attr(&r, IFLA_LINKMODE, &mode, 1);
+			tl_nl_add_attr(&r, IFLA_OPERSTATE, &st, 1);
+			send(fd, &r, r.h.nlmsg_len, 0);
+			test_result("netlink: IFLA_LINKMODE/IFLA_OPERSTATE accepted",
+				    tl_nl_ack(fd, 2000, NULL) == 0);
+			test_result("netlink: eth0 DORMANT (LOWER_UP, not RUNNING)",
+				    tl_nl_link_state(fd, idx, &oper, &flags,
+						     NULL) == 0 &&
+					    oper == 5 && !(flags & IFF_RUNNING) &&
+					    (flags & IFF_LOWER_UP));
+			st = 6;
+			mode = 0;
+			tl_nl_link_req(&r, RTM_SETLINK, NLM_F_REQUEST | NLM_F_ACK,
+				       31, idx);
+			tl_nl_add_attr(&r, IFLA_OPERSTATE, &st, 1);
+			tl_nl_add_attr(&r, IFLA_LINKMODE, &mode, 1);
+			send(fd, &r, r.h.nlmsg_len, 0);
+			tl_nl_ack(fd, 2000, NULL);
+			test_result("netlink: eth0 UP again (RUNNING)",
+				    tl_nl_link_state(fd, idx, &oper, &flags,
+						     NULL) == 0 &&
+					    oper == 6 && (flags & IFF_RUNNING));
+		} else {
+			printf("  (eth0 missing or not up: operstate test skipped)\n");
+		}
+	}
+
+	/* The address dump has 127.0.0.1/8 on lo. */
+	{
+		struct {
+			struct nlmsghdr h;
+			struct ifaddrmsg a;
+		} q;
+		int done = 0, lo_addr = 0;
+
+		memset(&q, 0, sizeof(q));
+		q.h.nlmsg_len = NLMSG_LENGTH(sizeof(q.a));
+		q.h.nlmsg_type = RTM_GETADDR;
+		q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+		q.h.nlmsg_seq = 40;
+		q.a.ifa_family = AF_INET;
+		send(fd, &q, q.h.nlmsg_len, 0);
+		while (!done && (n = tl_nl_recv(fd, buf, sizeof(buf), 2000)) > 0) {
+			for (struct nlmsghdr *h = (struct nlmsghdr *)buf;
+			     NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+				struct ifaddrmsg *a = NLMSG_DATA(h);
+				int alen = (int)IFA_PAYLOAD(h);
+
+				if (h->nlmsg_type == NLMSG_DONE)
+					done = 1;
+				if (h->nlmsg_type != RTM_NEWADDR || a->ifa_index != 1)
+					continue;
+				for (struct rtattr *ra = IFA_RTA(a);
+				     RTA_OK(ra, alen); ra = RTA_NEXT(ra, alen))
+					if (ra->rta_type == IFA_LOCAL &&
+					    *(uint32_t *)RTA_DATA(ra) ==
+						    htonl(0x7F000001) &&
+					    a->ifa_prefixlen == 8)
+						lo_addr = 1;
+			}
+		}
+		test_result("netlink: RTM_GETADDR dump has 127.0.0.1/8 on lo",
+			    done && lo_addr);
+	}
+	close(fd);
+}
+
+/* A generic netlink request: CTRL_CMD_GETFAMILY by name.  The family id
+ * (and the controller's notify group), or -errno. */
+static int tl_genl_family(int fd, const char *name, int *notify_grp)
+{
+	struct {
+		struct nlmsghdr h;
+		struct genlmsghdr g;
+		char attrs[64];
+	} q;
+	char buf[8192];
+	struct nlmsghdr *h = (struct nlmsghdr *)buf;
+	struct nlattr *a;
+	int n, alen, id = -1;
+	size_t nl = strlen(name) + 1;
+
+	memset(&q, 0, sizeof(q));
+	q.h.nlmsg_type = GENL_ID_CTRL;
+	q.h.nlmsg_flags = NLM_F_REQUEST;
+	q.h.nlmsg_seq = 1;
+	q.g.cmd = CTRL_CMD_GETFAMILY;
+	q.g.version = 1;
+	a = (struct nlattr *)q.attrs;
+	a->nla_type = CTRL_ATTR_FAMILY_NAME;
+	a->nla_len = (unsigned short)(NLA_HDRLEN + nl);
+	memcpy((char *)a + NLA_HDRLEN, name, nl);
+	q.h.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN) + NLA_ALIGN(a->nla_len);
+	if (send(fd, &q, q.h.nlmsg_len, 0) < 0)
+		return -errno;
+	n = tl_nl_recv(fd, buf, sizeof(buf), 2000);
+	if (n <= 0)
+		return -EAGAIN;
+	if (h->nlmsg_type == NLMSG_ERROR)
+		return ((struct nlmsgerr *)NLMSG_DATA(h))->error;
+	alen = (int)h->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
+	a = (struct nlattr *)((char *)NLMSG_DATA(h) + GENL_HDRLEN);
+	while (alen >= NLA_HDRLEN && a->nla_len >= NLA_HDRLEN &&
+	       a->nla_len <= alen) {
+		int t = a->nla_type & NLA_TYPE_MASK;
+
+		if (t == CTRL_ATTR_FAMILY_ID)
+			id = *(unsigned short *)((char *)a + NLA_HDRLEN);
+		if (t == CTRL_ATTR_MCAST_GROUPS && notify_grp) {
+			/* nests of {name, id} */
+			struct nlattr *g = (struct nlattr *)((char *)a + NLA_HDRLEN);
+			int glen = a->nla_len - NLA_HDRLEN;
+
+			while (glen >= NLA_HDRLEN && g->nla_len >= NLA_HDRLEN &&
+			       g->nla_len <= glen) {
+				struct nlattr *f =
+					(struct nlattr *)((char *)g + NLA_HDRLEN);
+				int flen = g->nla_len - NLA_HDRLEN, gid = -1;
+				int is_notify = 0;
+
+				while (flen >= NLA_HDRLEN &&
+				       f->nla_len >= NLA_HDRLEN &&
+				       f->nla_len <= flen) {
+					if (f->nla_type == CTRL_ATTR_MCAST_GRP_NAME &&
+					    !strcmp((char *)f + NLA_HDRLEN,
+						    "notify"))
+						is_notify = 1;
+					if (f->nla_type == CTRL_ATTR_MCAST_GRP_ID)
+						gid = *(int *)((char *)f +
+							       NLA_HDRLEN);
+					flen -= NLA_ALIGN(f->nla_len);
+					f = (struct nlattr *)((char *)f +
+							      NLA_ALIGN(f->nla_len));
+				}
+				if (is_notify)
+					*notify_grp = gid;
+				glen -= NLA_ALIGN(g->nla_len);
+				g = (struct nlattr *)((char *)g + NLA_ALIGN(g->nla_len));
+			}
+		}
+		alen -= NLA_ALIGN(a->nla_len);
+		a = (struct nlattr *)((char *)a + NLA_ALIGN(a->nla_len));
+	}
+	return id;
+}
+
+static void test_genetlink(void)
+{
+	int fd, id, grp = -1, n;
+	char buf[32768];
+
+	printf("\n--- AF_NETLINK: generic netlink ---\n");
+	fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+	test_result("genl: socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC)",
+		    fd >= 0);
+	if (fd < 0)
+		return;
+	id = tl_genl_family(fd, "nlctrl", &grp);
+	test_result("genl: CTRL_CMD_GETFAMILY nlctrl -> GENL_ID_CTRL",
+		    id == GENL_ID_CTRL);
+	test_result("genl: nlctrl's \"notify\" multicast group listed",
+		    grp == GENL_ID_CTRL);
+	test_result("genl: unknown family -> ENOENT",
+		    tl_genl_family(fd, "no-such-family", NULL) == -ENOENT);
+	test_result("genl: joining the notify group",
+		    grp > 0 && setsockopt(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+					  &grp, sizeof(grp)) == 0);
+	/* The family dump: nlctrl among them, NLMSG_DONE last. */
+	{
+		struct {
+			struct nlmsghdr h;
+			struct genlmsghdr g;
+		} q;
+		int done = 0, fams = 0;
+
+		memset(&q, 0, sizeof(q));
+		q.h.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
+		q.h.nlmsg_type = GENL_ID_CTRL;
+		q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+		q.h.nlmsg_seq = 2;
+		q.g.cmd = CTRL_CMD_GETFAMILY;
+		q.g.version = 1;
+		send(fd, &q, q.h.nlmsg_len, 0);
+		while (!done && (n = tl_nl_recv(fd, buf, sizeof(buf), 2000)) > 0) {
+			for (struct nlmsghdr *h = (struct nlmsghdr *)buf;
+			     NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+				if (h->nlmsg_type == NLMSG_DONE)
+					done = 1;
+				else if (h->nlmsg_type == GENL_ID_CTRL &&
+					 (h->nlmsg_flags & NLM_F_MULTI))
+					fams++;
+			}
+		}
+		test_result("genl: family dump (nlctrl at least, NLMSG_DONE)",
+			    done && fams >= 1);
+		/* A command the controller does not have. */
+		q.h.nlmsg_flags = NLM_F_REQUEST;
+		q.g.cmd = 99;
+		send(fd, &q, q.h.nlmsg_len, 0);
+		test_result("genl: unknown command -> EOPNOTSUPP",
+			    tl_nl_ack(fd, 2000, NULL) == -EOPNOTSUPP);
+		/* A family id nobody has. */
+		q.h.nlmsg_type = 0x3FF;
+		q.g.cmd = 1;
+		send(fd, &q, q.h.nlmsg_len, 0);
+		test_result("genl: unknown family id -> ENOENT",
+			    tl_nl_ack(fd, 2000, NULL) == -ENOENT);
+		/* No genlmsghdr at all. */
+		q.h.nlmsg_type = GENL_ID_CTRL;
+		q.h.nlmsg_len = NLMSG_LENGTH(0);
+		send(fd, &q, q.h.nlmsg_len, 0);
+		test_result("genl: message without the family header -> EINVAL",
+			    tl_nl_ack(fd, 2000, NULL) == -EINVAL);
+	}
+	close(fd);
+}
+
+/* The first attribute of `type' in a generic netlink message, or NULL. */
+static struct nlattr *tl_genl_attr(struct nlmsghdr *h, int type)
+{
+	int alen = (int)h->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
+	struct nlattr *a = (struct nlattr *)((char *)NLMSG_DATA(h) + GENL_HDRLEN);
+
+	while (alen >= NLA_HDRLEN && a->nla_len >= NLA_HDRLEN &&
+	       a->nla_len <= alen) {
+		if ((a->nla_type & NLA_TYPE_MASK) == type)
+			return a;
+		alen -= NLA_ALIGN(a->nla_len);
+		a = (struct nlattr *)((char *)a + NLA_ALIGN(a->nla_len));
+	}
+	return NULL;
+}
+
+/* A request of the nl80211 family with at most one u32 and one flag
+ * attribute (type 0: none). */
+static int tl_nl80211_send(int fd, int fam, int cmd, int flags, int seq,
+			   int u32_type, uint32_t u32_val, int flag_type)
+{
+	struct {
+		struct nlmsghdr h;
+		struct genlmsghdr g;
+		char attrs[32];
+	} q;
+	int off = 0;
+
+	memset(&q, 0, sizeof(q));
+	q.h.nlmsg_type = (unsigned short)fam;
+	q.h.nlmsg_flags = (unsigned short)(NLM_F_REQUEST | flags);
+	q.h.nlmsg_seq = (unsigned)seq;
+	q.g.cmd = (unsigned char)cmd;
+	q.g.version = 1;
+	if (u32_type) {
+		struct nlattr *a = (struct nlattr *)(q.attrs + off);
+
+		a->nla_type = (unsigned short)u32_type;
+		a->nla_len = NLA_HDRLEN + 4;
+		memcpy((char *)a + NLA_HDRLEN, &u32_val, 4);
+		off += NLA_ALIGN(a->nla_len);
+	}
+	if (flag_type) {
+		struct nlattr *a = (struct nlattr *)(q.attrs + off);
+
+		a->nla_type = (unsigned short)flag_type;
+		a->nla_len = NLA_HDRLEN;
+		off += NLA_HDRLEN;
+	}
+	q.h.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN) + (unsigned)off;
+	return send(fd, &q, q.h.nlmsg_len, 0) < 0 ? -errno : 0;
+}
+
+/* nl80211, the way wpa_supplicant and iw start: the family and its
+ * multicast groups through the controller, the protocol features, the
+ * split wiphy dump (every wiphy there is; none without Wi-Fi hardware),
+ * the regulatory domain. */
+static void test_nl80211(void)
+{
+	char buf[32768];
+	int fd, fam = -1, n, groups = 0;
+
+	printf("\n--- nl80211 ---\n");
+	fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+	test_result("nl80211: generic netlink socket", fd >= 0);
+	if (fd < 0)
+		return;
+	/* the family and its groups (the controller's reply, parsed) */
+	{
+		struct {
+			struct nlmsghdr h;
+			struct genlmsghdr g;
+			char attrs[16];
+		} q;
+		struct nlattr *a;
+
+		memset(&q, 0, sizeof(q));
+		q.h.nlmsg_type = GENL_ID_CTRL;
+		q.h.nlmsg_flags = NLM_F_REQUEST;
+		q.h.nlmsg_seq = 1;
+		q.g.cmd = CTRL_CMD_GETFAMILY;
+		q.g.version = 1;
+		a = (struct nlattr *)q.attrs;
+		a->nla_type = CTRL_ATTR_FAMILY_NAME;
+		a->nla_len = NLA_HDRLEN + sizeof(NL80211_GENL_NAME);
+		memcpy((char *)a + NLA_HDRLEN, NL80211_GENL_NAME,
+		       sizeof(NL80211_GENL_NAME));
+		q.h.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN) + NLA_ALIGN(a->nla_len);
+		send(fd, &q, q.h.nlmsg_len, 0);
+		n = tl_nl_recv(fd, buf, sizeof(buf), 2000);
+		if (n > 0 && ((struct nlmsghdr *)buf)->nlmsg_type == GENL_ID_CTRL) {
+			struct nlmsghdr *h = (struct nlmsghdr *)buf;
+			struct nlattr *id = tl_genl_attr(h, CTRL_ATTR_FAMILY_ID);
+			struct nlattr *g = tl_genl_attr(h, CTRL_ATTR_MCAST_GROUPS);
+
+			if (id)
+				fam = *(unsigned short *)((char *)id + NLA_HDRLEN);
+			if (g) {
+				struct nlattr *e = (struct nlattr *)((char *)g + NLA_HDRLEN);
+				int glen = g->nla_len - NLA_HDRLEN;
+
+				while (glen >= NLA_HDRLEN && e->nla_len >= NLA_HDRLEN &&
+				       e->nla_len <= glen) {
+					struct nlattr *f = (struct nlattr *)((char *)e +
+									     NLA_HDRLEN);
+					int flen = e->nla_len - NLA_HDRLEN;
+
+					while (flen >= NLA_HDRLEN &&
+					       f->nla_len >= NLA_HDRLEN &&
+					       f->nla_len <= flen) {
+						const char *nm = (char *)f + NLA_HDRLEN;
+
+						if (f->nla_type == CTRL_ATTR_MCAST_GRP_NAME &&
+						    (!strcmp(nm, NL80211_MULTICAST_GROUP_CONFIG) ||
+						     !strcmp(nm, NL80211_MULTICAST_GROUP_SCAN) ||
+						     !strcmp(nm, NL80211_MULTICAST_GROUP_REG) ||
+						     !strcmp(nm, NL80211_MULTICAST_GROUP_MLME)))
+							groups++;
+						flen -= NLA_ALIGN(f->nla_len);
+						f = (struct nlattr *)((char *)f +
+								      NLA_ALIGN(f->nla_len));
+					}
+					glen -= NLA_ALIGN(e->nla_len);
+					e = (struct nlattr *)((char *)e + NLA_ALIGN(e->nla_len));
+				}
+			}
+		}
+	}
+	test_result("nl80211: family \"nl80211\" resolved through nlctrl",
+		    fam > GENL_ID_CTRL);
+	test_result("nl80211: groups config, scan, regulatory, mlme listed",
+		    groups == 4);
+	if (fam <= GENL_ID_CTRL) {
+		close(fd);
+		return;
+	}
+	/* the protocol features: the split wiphy dump */
+	{
+		int ok = 0;
+
+		tl_nl80211_send(fd, fam, NL80211_CMD_GET_PROTOCOL_FEATURES, 0, 2,
+				0, 0, 0);
+		n = tl_nl_recv(fd, buf, sizeof(buf), 2000);
+		if (n > 0 && ((struct nlmsghdr *)buf)->nlmsg_type == fam) {
+			struct nlattr *a = tl_genl_attr((struct nlmsghdr *)buf,
+							NL80211_ATTR_PROTOCOL_FEATURES);
+			uint32_t v = 0;
+
+			if (a)
+				memcpy(&v, (char *)a + NLA_HDRLEN, 4);
+			ok = (v & NL80211_PROTOCOL_FEATURE_SPLIT_WIPHY_DUMP) != 0;
+		}
+		test_result("nl80211: GET_PROTOCOL_FEATURES -> SPLIT_WIPHY_DUMP",
+			    ok);
+	}
+	/* the split wiphy dump: every message names its wiphy; NLMSG_DONE */
+	{
+		int done = 0, msgs = 0, bad = 0, wiphys = 0, last = -1;
+
+		tl_nl80211_send(fd, fam, NL80211_CMD_GET_WIPHY, NLM_F_DUMP, 3, 0, 0,
+				NL80211_ATTR_SPLIT_WIPHY_DUMP);
+		while (!done && (n = tl_nl_recv(fd, buf, sizeof(buf), 2000)) > 0) {
+			for (struct nlmsghdr *h = (struct nlmsghdr *)buf;
+			     NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+				struct nlattr *w;
+
+				if (h->nlmsg_type == NLMSG_DONE) {
+					done = 1;
+					break;
+				}
+				if (h->nlmsg_type != fam) {
+					bad++;
+					continue;
+				}
+				msgs++;
+				w = tl_genl_attr(h, NL80211_ATTR_WIPHY);
+				if (!w) {
+					bad++;
+					continue;
+				}
+				if (*(int *)((char *)w + NLA_HDRLEN) != last) {
+					last = *(int *)((char *)w + NLA_HDRLEN);
+					wiphys++;
+				}
+			}
+		}
+		printf("  (%d wiphys, %d messages)\n", wiphys, msgs);
+		test_result("nl80211: split GET_WIPHY dump ends with NLMSG_DONE",
+			    done && !bad);
+	}
+	/* a wiphy nobody has */
+	tl_nl80211_send(fd, fam, NL80211_CMD_GET_WIPHY, 0, 4, NL80211_ATTR_WIPHY,
+			0x7fff, 0);
+	test_result("nl80211: GET_WIPHY of a missing wiphy -> ENODEV",
+		    tl_nl_ack(fd, 2000, NULL) == -ENODEV);
+	/* an interface that is not wireless (lo) */
+	tl_nl80211_send(fd, fam, NL80211_CMD_GET_INTERFACE, 0, 5,
+			NL80211_ATTR_IFINDEX, 1, 0);
+	test_result("nl80211: GET_INTERFACE on lo -> ENODEV",
+		    tl_nl_ack(fd, 2000, NULL) == -ENODEV);
+	/* the regulatory domain: a country code (00 = world) */
+	{
+		int ok = 0;
+
+		tl_nl80211_send(fd, fam, NL80211_CMD_GET_REG, 0, 6, 0, 0, 0);
+		n = tl_nl_recv(fd, buf, sizeof(buf), 2000);
+		if (n > 0 && ((struct nlmsghdr *)buf)->nlmsg_type == fam) {
+			struct nlmsghdr *h = (struct nlmsghdr *)buf;
+			struct nlattr *a = tl_genl_attr(h, NL80211_ATTR_REG_ALPHA2);
+
+			ok = a && a->nla_len >= NLA_HDRLEN + 2 &&
+			     tl_genl_attr(h, NL80211_ATTR_REG_RULES) != NULL;
+			if (a)
+				printf("  (regulatory domain %.2s)\n",
+				       (char *)a + NLA_HDRLEN);
+		}
+		test_result("nl80211: GET_REG -> country code and rules", ok);
+	}
+	/* a command the family does not know */
+	tl_nl80211_send(fd, fam, 250, 0, 7, 0, 0, 0);
+	test_result("nl80211: unknown command -> EOPNOTSUPP",
+		    tl_nl_ack(fd, 2000, NULL) == -EOPNOTSUPP);
+	close(fd);
+}
+
+/* /dev/rfkill: an ADD event per switch, then nothing (EAGAIN). */
+static void test_rfkill(void)
+{
+	struct rfkill_event_ext ev;
+	struct pollfd pfd;
+	uint32_t size;
+	int fd, n, adds = 0, bad = 0;
+
+	printf("\n--- rfkill ---\n");
+	test_result("rfkill: struct rfkill_event is 8 bytes",
+		    sizeof(struct rfkill_event) == 8);
+	test_result("rfkill: struct rfkill_event_ext is 9 bytes",
+		    sizeof(struct rfkill_event_ext) == 9);
+	fd = open("/dev/rfkill", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	test_result("rfkill: open /dev/rfkill", fd >= 0);
+	if (fd < 0)
+		return;
+	/* the old size until told otherwise */
+	while ((n = (int)read(fd, &ev, sizeof(ev))) > 0) {
+		if (n != (int)RFKILL_EVENT_SIZE_V1 || ev.op != RFKILL_OP_ADD)
+			bad++;
+		adds++;
+	}
+	printf("  (%d switches)\n", adds);
+	test_result("rfkill: ADD events (8 bytes), then EAGAIN",
+		    !bad && n < 0 && errno == EAGAIN);
+	pfd.fd = fd;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	test_result("rfkill: poll: not readable with nothing queued",
+		    poll(&pfd, 1, 0) == 0);
+	size = 4;
+	test_result("rfkill: RFKILL_IOCTL_MAX_SIZE 4 -> EINVAL",
+		    ioctl(fd, RFKILL_IOCTL_MAX_SIZE, &size) < 0 &&
+			    errno == EINVAL);
+	size = sizeof(struct rfkill_event_ext);
+	test_result("rfkill: RFKILL_IOCTL_MAX_SIZE 9",
+		    ioctl(fd, RFKILL_IOCTL_MAX_SIZE, &size) == 0);
+	test_result("rfkill: RFKILL_IOCTL_NOINPUT",
+		    ioctl(fd, RFKILL_IOCTL_NOINPUT) == 0);
+	memset(&ev, 0, sizeof(ev));
+	ev.op = RFKILL_OP_CHANGE_ALL;
+	ev.type = RFKILL_TYPE_WLAN;
+	test_result("rfkill: write on a read-only descriptor -> EBADF",
+		    write(fd, &ev, RFKILL_EVENT_SIZE_V1) < 0 && errno == EBADF);
+	close(fd);
+	/* a second open gets the switches again */
+	fd = open("/dev/rfkill", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	test_result("rfkill: open /dev/rfkill read-write (root)", fd >= 0);
+	if (fd >= 0) {
+		int again = 0;
+
+		while (read(fd, &ev, sizeof(ev)) > 0)
+			again++;
+		test_result("rfkill: the same ADD events for a new reader",
+			    again == adds);
+		ev.op = 9;
+		test_result("rfkill: write of an unknown op -> EINVAL",
+			    write(fd, &ev, RFKILL_EVENT_SIZE_V1) < 0 &&
+				    errno == EINVAL);
+		close(fd);
+	}
+}
+
+/* Classic BPF helpers for the packet socket tests. */
+static int tl_attach(int fd, struct sock_filter *f, unsigned short n)
+{
+	struct sock_fprog p = { .len = n, .filter = f };
+
+	return setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &p, sizeof(p));
+}
+
+static void test_packet_socket(void)
+{
+	char buf[2048];
+	struct sockaddr_ll sll;
+	socklen_t sl;
+	int fd, n;
+
+	printf("\n--- AF_PACKET ---\n");
+	fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+	test_result("packet: socket(AF_PACKET, SOCK_RAW, ETH_P_ALL)", fd >= 0);
+	if (fd < 0)
+		return;
+	/* l2_packet's way to the interface index: SIOCGIFINDEX on it. */
+	{
+		struct ifreq ifr;
+
+		memset(&ifr, 0, sizeof(ifr));
+		strcpy(ifr.ifr_name, "lo");
+		test_result("packet: SIOCGIFINDEX on a packet socket (lo = 1)",
+			    ioctl(fd, SIOCGIFINDEX, &ifr) == 0 &&
+				    ifr.ifr_ifindex == 1);
+	}
+	memset(&sll, 0, sizeof(sll));
+	sll.sll_family = AF_PACKET;
+	sll.sll_protocol = htons(ETH_P_ALL);
+	sll.sll_ifindex = 1;
+	test_result("packet: bind to lo",
+		    bind(fd, (struct sockaddr *)&sll, sizeof(sll)) == 0);
+	sl = sizeof(sll);
+	memset(&sll, 0, sizeof(sll));
+	test_result("packet: getsockname: family, index, protocol",
+		    getsockname(fd, (struct sockaddr *)&sll, &sl) == 0 &&
+			    sll.sll_family == AF_PACKET && sll.sll_ifindex == 1 &&
+			    sll.sll_protocol == htons(ETH_P_ALL));
+
+	/* A UDP datagram to 127.0.0.1 is seen leaving and arriving. */
+	{
+		int u = socket(AF_INET, SOCK_DGRAM, 0), out = 0, in = 0;
+		struct sockaddr_in to;
+		const char marker[] = "likeos-packet-tap";
+
+		memset(&to, 0, sizeof(to));
+		to.sin_family = AF_INET;
+		to.sin_port = htons(39999);
+		to.sin_addr.s_addr = htonl(0x7F000001);
+		while (tl_wait_readable(fd, 0))
+			recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+		sendto(u, marker, sizeof(marker), 0, (struct sockaddr *)&to,
+		       sizeof(to));
+		for (int i = 0; i < 20 && (out == 0 || in == 0); i++) {
+			sl = sizeof(sll);
+			if (!tl_wait_readable(fd, 1000))
+				break;
+			n = (int)recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT,
+					  (struct sockaddr *)&sll, &sl);
+			if (n < 42 || memcmp(buf + n - sizeof(marker), marker,
+					     sizeof(marker)) != 0)
+				continue;
+			if (sll.sll_ifindex == 1 &&
+			    sll.sll_protocol == htons(ETH_P_IP) &&
+			    sll.sll_hatype == ARPHRD_LOOPBACK &&
+			    buf[12] == 0x08 && buf[13] == 0x00 &&
+			    buf[ETH_HLEN + 9] == IPPROTO_UDP) {
+				if (sll.sll_pkttype == PACKET_OUTGOING)
+					out++;
+				else if (sll.sll_pkttype == PACKET_HOST)
+					in++;
+			}
+		}
+		test_result("packet: lo traffic seen as PACKET_OUTGOING and PACKET_HOST",
+			    out == 1 && in == 1);
+		close(u);
+	}
+
+	/* Filters: invalid programs refused, a reject-all one drops all. */
+	{
+		struct sock_filter jump_out[] = {
+			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 5, 0),
+			BPF_STMT(BPF_RET | BPF_K, 0),
+		};
+		struct sock_filter no_ret[] = { BPF_STMT(BPF_LD | BPF_IMM, 1) };
+		struct sock_filter uninit[] = {
+			BPF_STMT(BPF_LD | BPF_MEM, 2),
+			BPF_STMT(BPF_RET | BPF_A, 0),
+		};
+		struct sock_filter reject[] = { BPF_STMT(BPF_RET | BPF_K, 0) };
+		struct sock_filter ip_only[] = {
+			BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 12),
+			BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 0, 1),
+			BPF_STMT(BPF_RET | BPF_K, 0xFFFF),
+			BPF_STMT(BPF_RET | BPF_K, 0),
+		};
+		struct sockaddr_in to;
+		int u = socket(AF_INET, SOCK_DGRAM, 0);
+
+		test_result("packet: filter jumping out of the program -> EINVAL",
+			    tl_attach(fd, jump_out, 2) < 0 && errno == EINVAL);
+		test_result("packet: filter without a return -> EINVAL",
+			    tl_attach(fd, no_ret, 1) < 0 && errno == EINVAL);
+		test_result("packet: filter reading unwritten memory -> EINVAL",
+			    tl_attach(fd, uninit, 2) < 0 && errno == EINVAL);
+		test_result("packet: empty filter -> EINVAL",
+			    tl_attach(fd, reject, 0) < 0 && errno == EINVAL);
+		test_result("packet: SO_DETACH_FILTER without a filter -> ENOENT",
+			    setsockopt(fd, SOL_SOCKET, SO_DETACH_FILTER, NULL, 0) <
+					    0 &&
+				    errno == ENOENT);
+		test_result("packet: valid filter attached",
+			    tl_attach(fd, reject, 1) == 0);
+		memset(&to, 0, sizeof(to));
+		to.sin_family = AF_INET;
+		to.sin_port = htons(39998);
+		to.sin_addr.s_addr = htonl(0x7F000001);
+		while (tl_wait_readable(fd, 0))
+			recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+		sendto(u, "x", 1, 0, (struct sockaddr *)&to, sizeof(to));
+		test_result("packet: reject-all filter: nothing received",
+			    !tl_wait_readable(fd, 300));
+		test_result("packet: filter replaced by an accepting one",
+			    tl_attach(fd, ip_only, 4) == 0);
+		sendto(u, "y", 1, 0, (struct sockaddr *)&to, sizeof(to));
+		test_result("packet: accepting filter lets IPv4 through",
+			    tl_wait_readable(fd, 1000));
+		test_result("packet: SO_DETACH_FILTER",
+			    setsockopt(fd, SOL_SOCKET, SO_DETACH_FILTER, NULL, 0) ==
+				    0);
+		close(u);
+	}
+
+	/* PACKET_STATISTICS read and reset. */
+	{
+		struct tpacket_stats st;
+		socklen_t l = sizeof(st);
+
+		test_result("packet: PACKET_STATISTICS",
+			    getsockopt(fd, SOL_PACKET, PACKET_STATISTICS, &st, &l) ==
+					    0 &&
+				    l == sizeof(st));
+	}
+
+	/* SOCK_DGRAM on lo with another protocol: the kernel builds the link
+	 * header, the ETH_P_ALL socket sees it with that protocol. */
+	{
+		int d = socket(AF_PACKET, SOCK_DGRAM, htons(0x88B5)), seen = 0;
+		struct sockaddr_ll to;
+
+		memset(&to, 0, sizeof(to));
+		to.sll_family = AF_PACKET;
+		to.sll_protocol = htons(0x88B5);
+		to.sll_ifindex = 1;
+		to.sll_halen = 6;
+		while (tl_wait_readable(fd, 0))
+			recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+		test_result("packet: SOCK_DGRAM sendto on lo",
+			    d >= 0 && sendto(d, "hello-dgram", 11, 0,
+					     (struct sockaddr *)&to,
+					     sizeof(to)) == 11);
+		for (int i = 0; i < 10 && !seen; i++) {
+			if (!tl_wait_readable(fd, 500))
+				break;
+			sl = sizeof(sll);
+			n = (int)recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT,
+					  (struct sockaddr *)&sll, &sl);
+			if (n == 25 && buf[12] == (char)0x88 &&
+			    buf[13] == (char)0xB5 && !memcmp(buf + 14, "hello-dgram", 11))
+				seen = 1;
+		}
+		test_result("packet: the frame seen with its protocol (0x88B5)",
+			    seen);
+		if (d >= 0)
+			close(d);
+	}
+
+	/* eth0, when there is one: a crafted frame sent on one socket is seen
+	 * as PACKET_OUTGOING by another, never by its sender. */
+	{
+		int idx = (int)if_nametoindex("eth0");
+		struct ifreq ifr;
+
+		memset(&ifr, 0, sizeof(ifr));
+		strcpy(ifr.ifr_name, "eth0");
+		if (idx > 0 && ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) {
+			int rx = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+			int tx = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+			unsigned char frame[60];
+			int seen = 0, own = 0;
+
+			memset(&sll, 0, sizeof(sll));
+			sll.sll_family = AF_PACKET;
+			sll.sll_protocol = htons(ETH_P_ALL);
+			sll.sll_ifindex = idx;
+			bind(rx, (struct sockaddr *)&sll, sizeof(sll));
+			bind(tx, (struct sockaddr *)&sll, sizeof(sll));
+			memset(frame, 0, sizeof(frame));
+			memset(frame, 0xFF, 6);
+			memcpy(frame + 6, ifr.ifr_hwaddr.sa_data, 6);
+			frame[12] = 0x88;
+			frame[13] = 0xB5; // local experimental
+			memcpy(frame + 14, "likeos-raw-frame", 16);
+			while (tl_wait_readable(rx, 0))
+				recv(rx, buf, sizeof(buf), MSG_DONTWAIT);
+			test_result("packet: raw frame sent on eth0",
+				    send(tx, frame, sizeof(frame), 0) ==
+					    (ssize_t)sizeof(frame));
+			for (int i = 0; i < 20 && !seen; i++) {
+				if (!tl_wait_readable(rx, 500))
+					break;
+				sl = sizeof(sll);
+				n = (int)recvfrom(rx, buf, sizeof(buf),
+						  MSG_DONTWAIT,
+						  (struct sockaddr *)&sll, &sl);
+				if (n == 60 && !memcmp(buf, frame, 60) &&
+				    sll.sll_pkttype == PACKET_OUTGOING &&
+				    sll.sll_ifindex == idx &&
+				    sll.sll_hatype == ARPHRD_ETHER &&
+				    sll.sll_halen == 6)
+					seen = 1;
+			}
+			test_result("packet: another socket sees it as PACKET_OUTGOING",
+				    seen);
+			for (int i = 0; i < 64 && tl_wait_readable(tx, 100); i++) {
+				n = (int)recv(tx, buf, sizeof(buf), MSG_DONTWAIT);
+				if (n == 60 && !memcmp(buf, frame, 60))
+					own++;
+				else if (n <= 0)
+					break;
+			}
+			test_result("packet: the sender does not see its own frame",
+				    own == 0);
+			test_result("packet: frame shorter than the link header -> EINVAL",
+				    send(tx, frame, 10, 0) < 0 && errno == EINVAL);
+			close(rx);
+			close(tx);
+		} else {
+			printf("  (no eth0: raw frame test skipped)\n");
+		}
+	}
+
+	/* Large and odd-sized frames: a 60000-byte UDP datagram and a
+	 * 1001-byte one on lo, picked out by a filter that loads bytes deep
+	 * in the frame (at SKF_NET_OFF too) and copied whole: every byte
+	 * where it was sent, the length exact, truncation reported. */
+	{
+		static char big[60000], rbuf[65536];
+		int u = socket(AF_INET, SOCK_DGRAM, 0), r;
+		const int sizes[2] = { 60000, 1001 };
+		struct sockaddr_in to;
+
+		r = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP));
+		if (r >= 0) {
+			int rb = 1 << 20;
+
+			setsockopt(r, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));
+		}
+		memset(&to, 0, sizeof(to));
+		to.sin_family = AF_INET;
+		to.sin_port = htons(39998);
+		to.sin_addr.s_addr = htonl(0x7F000001);
+		for (int k = 0; k < 2; k++) {
+			int sz = sizes[k], ok = 0, got = 0;
+			/* frame = 14 (link) + 20 (IP) + 8 (UDP) + payload; the
+			 * filter wants UDP to port 39998 (SKF_NET_OFF + 22),
+			 * the payload's last byte (BPF_LEN - 1) to be 0x5D and
+			 * the byte 1000 bytes in to be its pattern value */
+			struct sock_filter f[] = {
+				BPF_STMT(BPF_LD | BPF_H | BPF_ABS, SKF_NET_OFF + 22),
+				BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 39998, 0, 6),
+				BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 14 + 28 + 1000 - 1),
+				BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+					 (unsigned char)((1000 - 1) * 7 + k), 0, 4),
+				BPF_STMT(BPF_LD | BPF_W | BPF_LEN, 0),
+				BPF_STMT(BPF_MISC | BPF_TAX, 0),
+				BPF_STMT(BPF_LD | BPF_B | BPF_IND, (unsigned)-1),
+				BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x5D, 1, 0),
+				BPF_STMT(BPF_RET | BPF_K, 0),
+				BPF_STMT(BPF_RET | BPF_K, 0xFFFF),
+			};
+
+			for (int i = 0; i < sz; i++)
+				big[i] = (char)(i * 7 + k);
+			big[sz - 1] = 0x5D;
+			if (u < 0 || r < 0 || tl_attach(r, f, 10) != 0)
+				break;
+			while (tl_wait_readable(r, 0))
+				recv(r, rbuf, sizeof(rbuf), MSG_DONTWAIT);
+			if (sendto(u, big, (size_t)sz, 0, (struct sockaddr *)&to,
+				   sizeof(to)) != sz)
+				break;
+			for (int i = 0; i < 10 && got < 2; i++) {
+				int n;
+
+				if (!tl_wait_readable(r, 1000))
+					break;
+				n = (int)recv(r, rbuf, sizeof(rbuf), MSG_DONTWAIT);
+				if (n != 14 + 28 + sz)
+					continue;
+				got++; // leaving and arriving
+				ok += !memcmp(rbuf + 42, big, (size_t)sz);
+			}
+			test_result(k ? "packet: 1001-byte datagram on lo copied whole, twice"
+				      : "packet: 60000-byte datagram on lo copied whole, twice",
+				    got == 2 && ok == 2);
+			if (k == 1) {
+				/* a short read of a big frame: MSG_TRUNC says
+				 * how long it was */
+				int n;
+
+				sendto(u, big, (size_t)sz, 0,
+				       (struct sockaddr *)&to, sizeof(to));
+				n = tl_wait_readable(r, 1000) ?
+					    (int)recv(r, rbuf, 100,
+						      MSG_DONTWAIT | MSG_TRUNC) :
+					    -1;
+				test_result("packet: MSG_TRUNC reports the whole frame",
+					    n == 14 + 28 + sz &&
+						    !memcmp(rbuf + 42, big, 58));
+			}
+		}
+		if (u >= 0)
+			close(u);
+		if (r >= 0)
+			close(r);
+	}
+	close(fd);
+
+	/* EAPOL sockets (what a supplicant opens), and the privilege. */
+	{
+		int e = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_PAE));
+
+		test_result("packet: socket(AF_PACKET, SOCK_DGRAM, ETH_P_PAE)", e >= 0);
+		if (e >= 0)
+			close(e);
+	}
+	{
+		pid_t pid = fork();
+		int st = -1;
+
+		if (pid == 0) {
+			if (setgid(65534) != 0 || setuid(65534) != 0)
+				_exit(30);
+			int s = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+
+			_exit(s < 0 && errno == EPERM ? 0 : 31);
+		}
+		waitpid(pid, &st, 0);
+		test_result("packet: unprivileged socket(AF_PACKET) -> EPERM",
+			    WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	}
 }
 
 static void test_inet_socket_layer(void)
@@ -33708,6 +35422,79 @@ network_section:
 		}
 	}
 
+	// Interface requests on an unknown name fail with ENODEV; the ARP
+	// table ioctls use the standard numbers and SIOCDARP removes an entry.
+	{
+		test_result("SIOCDARP/SIOCGARP/SIOCSARP = 0x8953/0x8954/0x8955",
+			    SIOCDARP == 0x8953 && SIOCGARP == 0x8954 &&
+				    SIOCSARP == 0x8955);
+		int s = socket(AF_INET, SOCK_DGRAM, 0);
+		test_result("ioctl ENODEV: socket", s >= 0);
+		if (s >= 0) {
+			static const unsigned long byname[] = {
+				SIOCGIFFLAGS, SIOCGIFMTU, SIOCGIFADDR,
+				SIOCGIFINDEX, SIOCGIFHWADDR,
+			};
+			int all_enodev = 1;
+
+			for (unsigned i = 0;
+			     i < sizeof(byname) / sizeof(byname[0]); i++) {
+				struct ifreq ifr;
+
+				memset(&ifr, 0, sizeof(ifr));
+				memcpy(ifr.ifr_name, "nosuch9", 8);
+				errno = 0;
+				if (ioctl(s, byname[i], &ifr) != -1 ||
+				    errno != ENODEV) {
+					printf("    ioctl %#lx on nosuch9: "
+					       "errno %d\n",
+					       byname[i], errno);
+					all_enodev = 0;
+				}
+			}
+			test_result("SIOCGIF* on an unknown interface -> ENODEV",
+				    all_enodev);
+
+			struct arpreq ar;
+			struct sockaddr_in *pa =
+				(struct sockaddr_in *)&ar.arp_pa;
+			static const unsigned char mac[6] = { 0x02, 0x00, 0x5e,
+							      0xa7, 0x0d, 0x01 };
+			memset(&ar, 0, sizeof(ar));
+			pa->sin_family = AF_INET;
+			pa->sin_addr.s_addr = htonl(0x0AFEFE4Du); // 10.254.254.77
+			ar.arp_ha.sa_family = ARPHRD_ETHER;
+			memcpy(ar.arp_ha.sa_data, mac, 6);
+			ar.arp_flags = ATF_PERM;
+			if (geteuid() != 0) {
+				errno = 0;
+				test_result("SIOCDARP as non-root -> EPERM",
+					    ioctl(s, SIOCDARP, &ar) == -1 &&
+						    errno == EPERM);
+			} else if (ioctl(s, SIOCSARP, &ar) != 0) {
+				// no network device to hold the entry
+				test_result("SIOCSARP (no device, skip)", 1);
+			} else {
+				struct arpreq q;
+
+				memset(&q, 0, sizeof(q));
+				q.arp_pa = ar.arp_pa;
+				test_result("SIOCGARP finds the SIOCSARP entry",
+					    ioctl(s, SIOCGARP, &q) == 0 &&
+						    memcmp(q.arp_ha.sa_data, mac,
+							   6) == 0);
+				test_result("SIOCDARP removes the entry",
+					    ioctl(s, SIOCDARP, &ar) == 0);
+				memset(&q, 0, sizeof(q));
+				q.arp_pa = ar.arp_pa;
+				errno = 0;
+				test_result("SIOCGARP after SIOCDARP: no entry",
+					    ioctl(s, SIOCGARP, &q) == -1);
+			}
+			close(s);
+		}
+	}
+
 	// Test poll on stdin (should return immediately with timeout=0)
 	{
 		struct pollfd pfd;
@@ -39854,8 +41641,40 @@ network_section:
 		unsigned int idx = if_nametoindex("lo");
 		char nm[IFNAMSIZ] = { 0 };
 		char *r = (idx > 0) ? if_indextoname(idx, nm) : NULL;
-		test_result("if_nametoindex(lo) > 0", idx > 0 || idx == 0);
-		(void)r;
+		test_result("if_nametoindex(lo) > 0", idx > 0);
+		test_result("if_indextoname(if_nametoindex(lo)) == lo",
+			    r == nm && strcmp(nm, "lo") == 0);
+		test_result("if_nametoindex(no such interface) == 0",
+			    if_nametoindex("nosuchif9") == 0);
+		errno = 0;
+		test_result("if_indextoname(unused index) NULL/ENXIO",
+			    if_indextoname(0x7fffff00u, nm) == NULL &&
+				    errno == ENXIO);
+		errno = 0;
+		test_result("if_indextoname(0) NULL/ENXIO",
+			    if_indextoname(0, nm) == NULL && errno == ENXIO);
+		// if_nameindex: every interface once, lo among them, each entry
+		// consistent with the single-interface calls, {0, NULL} at the
+		// end; if_freenameindex releases it.
+		struct if_nameindex *ni = if_nameindex();
+		int n = 0, has_lo = 0, consistent = 1;
+		for (struct if_nameindex *p = ni; p && p->if_index != 0; p++) {
+			char nm2[IFNAMSIZ] = { 0 };
+			n++;
+			if (strcmp(p->if_name, "lo") == 0 && p->if_index == idx)
+				has_lo = 1;
+			if (if_nametoindex(p->if_name) != p->if_index ||
+			    !if_indextoname(p->if_index, nm2) ||
+			    strcmp(nm2, p->if_name) != 0)
+				consistent = 0;
+			for (struct if_nameindex *q = ni; q < p; q++)
+				if (q->if_index == p->if_index)
+					consistent = 0;
+		}
+		test_result("if_nameindex lists lo", ni && n >= 1 && has_lo);
+		test_result("if_nameindex entries match if_nametoindex/if_indextoname",
+			    ni && consistent && ni[n].if_name == NULL);
+		if_freenameindex(ni);
 	}
 	{
 		// IP_HDRINCL sockopt accepted on SOCK_RAW.
@@ -39910,12 +41729,16 @@ network_section:
 		if (res)
 			freeaddrinfo(res);
 	}
-	{
+	if (geteuid() == 0) {
 		// res_init() reads /etc/resolv.conf and installs >=1 nameserver.
 		int n = res_init();
 		test_result("res_init() programs >=1 nameserver", n >= 1);
+	} else {
+		// the system resolver is root's: res_init() installs nothing
+		int n = res_init();
+		test_result("res_init() as non-root installs nothing", n == 0);
 	}
-	{
+	if (geteuid() == 0) {
 		// set_dns_server: install + clear round-trip on loopback.
 		struct in_addr a;
 		inet_aton("1.1.1.1", &a);
@@ -39924,12 +41747,32 @@ network_section:
 		test_result("set_dns_server install+clear on lo",
 			    r1 == 0 && r2 == 0);
 	}
+	if (geteuid() == 0) {
+		// Network byte order in, the same address back: an address
+		// whose bytes are not a palindrome tells the orders apart.
+		static net_iface_info_t info[64];
+		struct in_addr a;
+		inet_aton("192.168.7.1", &a);
+		int r = set_dns_server(NULL, a.s_addr);
+		int n = net_getinfo(NET_GET_IFACE_INFO, info, 64);
+		test_result("set_dns_server stores the address it was given",
+			    r == 0 && n >= 1 &&
+				    info[0].dns_server == ntohl(a.s_addr));
+		// Restore via res_init so any later DNS test still works.
+		res_init();
+	}
 	{
-		// set_dns_server with NULL ifname applies broadly (>=1 device).
+		// set_dns_server with NULL ifname applies broadly (>=1 device);
+		// root only.
 		struct in_addr a;
 		inet_aton("9.9.9.9", &a);
+		errno = 0;
 		int r = set_dns_server(NULL, a.s_addr);
-		test_result("set_dns_server(NULL,...) succeeds", r == 0);
+		if (geteuid() == 0)
+			test_result("set_dns_server(NULL,...) succeeds", r == 0);
+		else
+			test_result("set_dns_server as non-root: EPERM",
+				    r < 0 && errno == EPERM);
 		// Restore via res_init so any later DNS test still works.
 		res_init();
 	}
@@ -42426,6 +44269,14 @@ tls_eth0_done:;
 
 openssl_skip:;
 
+	/* Netlink and packet sockets (the interfaces a Wi-Fi supplicant and
+	 * a user-space DHCP client use). */
+	test_netlink();
+	test_genetlink();
+	test_nl80211();
+	test_rfkill();
+	test_packet_socket();
+
 	/* ====================================================== */
 	/* End of OpenSSL tests                                    */
 	/* ====================================================== */
@@ -42717,6 +44568,7 @@ network_skip:;
 	test_c99_math_additions();
 	test_pthread_kill_and_getattr();
 	test_unix_seqpacket();
+	test_unix_dgram();
 	test_getentropy();
 	test_timegm();
 	test_so_acceptconn();

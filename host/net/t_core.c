@@ -1,4 +1,4 @@
-/* Tests of the network core (wave 3): skb, the softirq loop, the timer
+/* Tests of the network core: skb, the softirq loop, the timer
  * wheel, FIB/dst and path-MTU exceptions, NAPI and GRO, the device
  * transmit queue, and the neighbour (ARP) state machine.
  *
@@ -31,6 +31,7 @@ int n0_kt_fib_dst(void);
 int n0_kt_fib_exc_set(void);
 int n0_kt_fib_exc_expired(void);
 int n0_kt_napi_budget(void);
+int n0_kt_napi_prep_del(void);
 int n0_kt_gro(void);
 int n0_kt_xmit_setup(void);
 int n0_kt_xmit_paths(void);
@@ -40,6 +41,9 @@ int n0_kt_xmit_calls(void);
 int n0_kt_xmit_bounded(void);
 int n0_kt_if_events(void);
 int n0_kt_route_oif(void);
+int n0_kt_route_prio(void);
+int n0_kt_route_unbound(void);
+int n0_kt_tcp_mem_limits(void);
 int n0_kt_exc_scope(void);
 int n0_kt_ts_math(void);
 int n0_kt_neigh_state(unsigned ip, unsigned char *mac_out);
@@ -55,6 +59,20 @@ void n0_kt_gro_enable(int on);
 void n0_kt_rx_batch(const unsigned char *buf, const unsigned *lens, int n);
 void n1_kt_rx_batch(const unsigned char *buf, const unsigned *lens, int n);
 unsigned long long n1_kt_gro_merged(void);
+/* non-linear skbs and RCU (host/net/kt_skb.c) */
+int n0_kt_skb_nl_layout(void);
+int n0_kt_skb_nl_pull(void);
+int n0_kt_skb_nl_trim(void);
+int n0_kt_skb_nl_copy(void);
+int n0_kt_skb_nl_split(void);
+int n0_kt_skb_nl_pages(void);
+int n0_kt_skb_nl_csum_help(void);
+int n0_kt_skb_nl_xmit(void);
+int n0_kt_rcu_basic(void);
+unsigned long long n0_kt_skb_copies(void);
+unsigned long long n1_kt_skb_copies(void);
+unsigned long long n0_kt_nl_frames(void);
+unsigned long long n1_kt_nl_frames(void);
 
 #define KRUN(fn)                                                         \
 	do {                                                             \
@@ -93,6 +111,107 @@ static void my_mac(uint8_t m[6])
 static int t_skb_basic(void)
 {
 	KRUN(n0_kt_skb_basic);
+	return 0;
+}
+
+static int t_skb_nl_layout(void)
+{
+	KRUN(n0_kt_skb_nl_layout);
+	return 0;
+}
+
+static int t_skb_nl_pull(void)
+{
+	KRUN(n0_kt_skb_nl_pull);
+	return 0;
+}
+
+static int t_skb_nl_trim(void)
+{
+	KRUN(n0_kt_skb_nl_trim);
+	return 0;
+}
+
+static int t_skb_nl_copy(void)
+{
+	KRUN(n0_kt_skb_nl_copy);
+	return 0;
+}
+
+static int t_skb_nl_split(void)
+{
+	KRUN(n0_kt_skb_nl_split);
+	return 0;
+}
+
+static int t_skb_nl_pages(void)
+{
+	KRUN(n0_kt_skb_nl_pages);
+	return 0;
+}
+
+static int t_skb_nl_csum_help(void)
+{
+	KRUN(n0_kt_skb_nl_csum_help);
+	return 0;
+}
+
+static int t_skb_nl_xmit(void)
+{
+	KRUN(n0_kt_skb_nl_xmit);
+	return 0;
+}
+
+static int t_rcu_basic(void)
+{
+	KRUN(n0_kt_rcu_basic);
+	return 0;
+}
+
+/* TCP transmits a clone of each queued segment; the clone owns the
+ * headroom (the queued skb is payload-only), so neither TCP nor IP nor
+ * the link layer copies it: a bulk transfer makes (almost) no skb copies
+ * on the sending side -- only retransmissions of a segment whose earlier
+ * transmission is still in the host would. */
+static int t_tcp_tx_nocopy(void)
+{
+	int c, s;
+	unsigned long long c0, c1, segs0, segs1, rtx0, rtx1;
+
+	CHECK(tcp_pair(0, 1, 8080, &c, &s, NULL, 5 * SEC) == 0, "pair");
+	c0 = n0_kt_skb_copies();
+	segs0 = NS[0]->counter(NSC_TCP_OUT_SEGS);
+	rtx0 = NS[0]->counter(NSC_TCP_RETRANS_SEGS);
+	CHECK(transfer(0, c, 1, s, 3, 4000000, 30 * SEC) == 4000000,
+	      "transfer");
+	c1 = n0_kt_skb_copies();
+	segs1 = NS[0]->counter(NSC_TCP_OUT_SEGS);
+	rtx1 = NS[0]->counter(NSC_TCP_RETRANS_SEGS);
+	tlog("sender: %llu segments, %llu retransmitted, %llu skb copies",
+	     segs1 - segs0, rtx1 - rtx0, c1 - c0);
+	CHECK(segs1 - segs0 > 2000, "too few segments: %llu", segs1 - segs0);
+	CHECK(c1 - c0 <= rtx1 - rtx0 + 4,
+	      "%llu copies for %llu segments (%llu retransmitted)", c1 - c0,
+	      segs1 - segs0, rtx1 - rtx0);
+	return 0;
+}
+
+/* The non-linear receive mode is in effect when asked for (the whole
+ * suite runs through it with TESTNET_NONLINEAR=1). */
+static int t_nl_mode(void)
+{
+	int c, s;
+
+	CHECK(tcp_pair(0, 1, 8080, &c, &s, NULL, 5 * SEC) == 0, "pair");
+	CHECK(transfer(0, c, 1, s, 4, 200000, 30 * SEC) == 200000,
+	      "transfer");
+	if (getenv("TESTNET_NONLINEAR") && atoi(getenv("TESTNET_NONLINEAR")))
+		CHECK(n1_kt_nl_frames() > 100 && n0_kt_nl_frames() > 10,
+		      "frames handed over non-linear: %llu / %llu",
+		      n0_kt_nl_frames(), n1_kt_nl_frames());
+	else
+		CHECK(n1_kt_nl_frames() == 0, "non-linear frames without "
+					      "the mode");
 	return 0;
 }
 
@@ -174,6 +293,12 @@ static int t_napi_budget(void)
 	return 0;
 }
 
+static int t_napi_prep_del(void)
+{
+	KRUN(n0_kt_napi_prep_del);
+	return 0;
+}
+
 static int t_gro(void)
 {
 	KRUN(n0_kt_gro);
@@ -220,6 +345,26 @@ static int t_route_oif(void)
 {
 	KRUN(n0_kt_xmit_setup);
 	KRUN(n0_kt_route_oif);
+	return 0;
+}
+
+static int t_route_prio(void)
+{
+	KRUN(n0_kt_xmit_setup);
+	KRUN(n0_kt_route_prio);
+	return 0;
+}
+
+static int t_route_unbound(void)
+{
+	KRUN(n0_kt_xmit_setup);
+	KRUN(n0_kt_route_unbound);
+	return 0;
+}
+
+static int t_tcp_mem_limits(void)
+{
+	KRUN(n0_kt_tcp_mem_limits);
 	return 0;
 }
 
@@ -704,6 +849,17 @@ static int t_gro_fuzz(void)
 #define T(n, f, ...) { .name = n, .group = "unit", .fn = f, __VA_ARGS__ }
 const struct test tests_core[] = {
 	T("core-skb-basic", t_skb_basic, .ninst = 1, .allow_warn = 1),
+	T("core-skb-nl-layout", t_skb_nl_layout, .ninst = 1),
+	T("core-skb-nl-pull", t_skb_nl_pull, .ninst = 1),
+	T("core-skb-nl-trim", t_skb_nl_trim, .ninst = 1),
+	T("core-skb-nl-copy", t_skb_nl_copy, .ninst = 1),
+	T("core-skb-nl-split", t_skb_nl_split, .ninst = 1),
+	T("core-skb-nl-pages", t_skb_nl_pages, .ninst = 1, .allow_warn = 1),
+	T("core-skb-nl-csum-help", t_skb_nl_csum_help, .ninst = 1),
+	T("core-skb-nl-xmit", t_skb_nl_xmit, .ninst = 1),
+	T("core-rcu-basic", t_rcu_basic, .ninst = 1),
+	T("core-tcp-tx-nocopy", t_tcp_tx_nocopy),
+	T("core-nl-mode", t_nl_mode),
 	T("core-skb-clone", t_skb_clone, .ninst = 1),
 	T("core-skb-fit", t_skb_fit, .ninst = 1),
 	T("core-skb-queue", t_skb_queue, .ninst = 1),
@@ -715,6 +871,7 @@ const struct test tests_core[] = {
 	T("core-fib-dst", t_fib_dst, .ninst = 1),
 	T("core-pmtu-expiry", t_pmtu_expiry, .ninst = 1),
 	T("core-napi-budget", t_napi_budget, .ninst = 1),
+	T("core-napi-prep-del", t_napi_prep_del, .ninst = 1),
 	T("core-gro", t_gro, .ninst = 1),
 	T("core-gro-interop", t_gro_interop),
 	T("core-gro-interop-merged", t_gro_interop_merged),
@@ -724,6 +881,9 @@ const struct test tests_core[] = {
 	T("core-xmit-bounded", t_xmit_bounded, .ninst = 1),
 	T("core-if-events", t_if_events, .ninst = 1),
 	T("core-route-oif", t_route_oif, .ninst = 1),
+	T("core-route-prio", t_route_prio, .ninst = 1),
+	T("core-route-unbound", t_route_unbound, .ninst = 1),
+	T("core-tcp-mem-limits", t_tcp_mem_limits, .ninst = 1),
 	T("core-pmtu-exception-scope", t_exc_scope, .ninst = 1),
 	T("core-recvmmsg-timeout-math", t_ts_math, .ninst = 1),
 	T("neigh-incomplete-failed", t_neigh_incomplete_failed, .ninst = 1),

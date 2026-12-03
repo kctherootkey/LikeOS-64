@@ -53,8 +53,10 @@ void procfs_init(void);
 #include <kernel/dev/hid/usb_hid.h>
 #include <kernel/dev/usb/usb_serial.h>
 #include <kernel/net/net.h>
+#include <kernel/dev/nic/wireless/wl_drivers.h>
 #include <kernel/uapi/types.h>
 #include <kernel/ke/futex.h>
+#include <kernel/ke/rcu.h>
 #include <kernel/uapi/bug.h>
 
 void system_startup(boot_info_t *boot_info);
@@ -387,6 +389,8 @@ __no_stack_protector void continue_system_startup(void)
 
 	// Initialize networking (E1000 NIC driver, protocol stack, DHCP)
 	net_init();
+	/* /sys/class/net: the interfaces, as they come and go */
+	net_sysfs_init();
 
 	futex_init();
 	sched_init();
@@ -438,6 +442,11 @@ __no_stack_protector void continue_system_startup(void)
 		extern void ksoftirqd_start_all(void);
 		ksoftirqd_start_all();
 	}
+	/* RCU's grace-period threads, one pinned to each CPU that is online
+	 * now (kernel/ke/rcu.c).  Until here synchronize_rcu() returned at
+	 * once (nothing reads before the APs run) and call_rcu() callbacks
+	 * waited.  Without them no grace period could ever be detected. */
+	BUG_ON(rcu_init() != 0);
 
 	// Enable interrupts (SCI stays masked — no EC event storm).
 	WARN_ON_ONCE(smp_get_cpu_count() <
@@ -571,6 +580,10 @@ __no_stack_protector void continue_system_startup(void)
 
 	/* Gives memory back from the caches when free memory runs low. */
 	vm_reclaim_start();
+
+	/* Wireless: the drivers probe from their own thread once the root
+	 * filesystem (their firmware) is mounted. */
+	wl_late_init();
 
 	{
 		task_t *t = sched_add_task(devpoll_thread, 0, g_devpoll_stack,

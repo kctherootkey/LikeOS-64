@@ -199,7 +199,8 @@ static sk_buff_t *ip_frag_build(struct ipfrag_done *d)
 		uint32_t n = FRAG_CB(f)->end - off;
 
 		BUG_ON(off + n > d->len || n > f->len);
-		mm_memcpy(p + ihl + off, f->data, n);
+		if (skb_copy_bits(f, 0, p + ihl + off, n))
+			goto fail_copy;
 	}
 	p[2] = (uint8_t)(total >> 8);
 	p[3] = (uint8_t)total;
@@ -228,6 +229,8 @@ static sk_buff_t *ip_frag_build(struct ipfrag_done *d)
 	NET_STATS_INC(NET_MIB_IP_REASMOKS);
 	ipfrag_free_list(head);
 	return nskb;
+fail_copy:
+	skb_put(nskb);
 fail:
 	NET_STATS_INC(NET_MIB_IP_REASMFAILS);
 	ipfrag_free_list(head);
@@ -277,8 +280,9 @@ static int ip_frag_queue(struct inet_frag_queue *q, sk_buff_t *skb,
 		goto discard_qp;
 	if (end > IP_MAX_PACKET)
 		goto discard_qp; // can never fit a datagram
-	skb_pull(skb, ihl);
-	skb_trim(skb, end - offset);
+	skb_pull(skb, ihl); // the header is linear (ip_rcv pulled it)
+	if (pskb_trim(skb, end - offset))
+		goto discard_qp;
 	skb_set_transport_header(skb, 0);
 
 	rc = frag_insert(q, skb, offset, end);
@@ -334,8 +338,11 @@ sk_buff_t *ip_defrag(sk_buff_t *skb)
 	uint64_t fl;
 
 	NET_STATS_INC(NET_MIB_IP_REASMREQDS);
+	/* over the memory limit: the oldest queues go, each a failed
+	 * reassembly (RFC 4293 ipSystemStatsReasmFails) */
 	if (inet_frag_mem(&ip4_frags) > ip4_frags.high_thresh)
-		inet_frag_evict(&ip4_frags);
+		for (uint32_t n = inet_frag_evict(&ip4_frags); n; n--)
+			NET_STATS_INC(NET_MIB_IP_REASMFAILS);
 	key.saddr = cb->saddr;
 	key.daddr = cb->daddr;
 	key.id = (uint16_t)((skb->data[4] << 8) | skb->data[5]);
@@ -364,11 +371,12 @@ int ip_do_fragment(sk_buff_t *skb, uint32_t mtu,
 	uint16_t frag_field;
 	int not_last, err = 0, first = 1;
 
-	if (skb->len < IP_HDR_MIN)
+	if (!pskb_may_pull(skb, IP_HDR_MIN))
 		goto fail;
 	hlen = (uint32_t)(skb->data[0] & 0x0F) * 4;
 	total = (uint32_t)((skb->data[2] << 8) | skb->data[3]);
-	if (hlen < IP_HDR_MIN || total != skb->len || total <= hlen)
+	if (hlen < IP_HDR_MIN || total != skb->len || total <= hlen ||
+	    !pskb_may_pull(skb, hlen))
 		goto fail;
 	if (mtu < hlen + 8)
 		goto fail; // no room for the smallest fragment
@@ -393,7 +401,11 @@ int ip_do_fragment(sk_buff_t *skb, uint32_t mtu,
 		}
 		p = skb_append(f, hlen + len);
 		mm_memcpy(p, hdr, hlen);
-		mm_memcpy(p + hlen, skb->data + ptr, len);
+		if (skb_copy_bits(skb, ptr, p + hlen, len)) {
+			skb_put(f);
+			err = -EFAULT;
+			break;
+		}
 		left -= len;
 		if (left > 0 || not_last)
 			ff |= IP_MF;

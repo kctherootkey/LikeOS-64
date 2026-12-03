@@ -32,11 +32,37 @@ static void route_exc_gc(net_timer_t *t)
 	net_timer_mod(t, timer_ticks() + net_ms_to_ticks(ROUTE_EXC_GC_MS));
 }
 
+/* A device leaves the registry: its routes and route exceptions go, and
+ * the local/broadcast entries kept for its slot (the slot is still its
+ * own while the notifiers run). */
+static void route_dev_unregister(net_device_t *dev)
+{
+	struct dst_entry *old[2] = { NULL, NULL };
+	int slot = dev->reg_slot;
+	uint64_t f;
+
+	fib_flush_dev(dev);
+	if (slot >= 0 && slot < NET_MAX_DEVICES) {
+		spin_lock_irqsave(&special_lock, &f);
+		old[0] = special_dst[slot][0];
+		old[1] = special_dst[slot][1];
+		special_dst[slot][0] = NULL;
+		special_dst[slot][1] = NULL;
+		spin_unlock_irqrestore(&special_lock, f);
+	}
+	fib_genid_bump();
+	for (int k = 0; k < 2; k++) {
+		if (old[k]) {
+			dst_mark_obsolete(old[k]);
+			dst_release(old[k]);
+		}
+	}
+}
+
 static void route_netdev_event(struct netdev_notifier *nb, unsigned long ev,
 			       net_device_t *dev)
 {
 	(void)nb;
-	(void)dev;
 	switch (ev) {
 	case NETDEV_UP:
 	case NETDEV_DOWN:
@@ -45,6 +71,9 @@ static void route_netdev_event(struct netdev_notifier *nb, unsigned long ev,
 	case NETDEV_CHANGEMTU:
 		// every route handed out is looked up again
 		fib_genid_bump();
+		break;
+	case NETDEV_UNREGISTER:
+		route_dev_unregister(dev);
 		break;
 	default:
 		break;
@@ -67,6 +96,12 @@ void route_init(void)
 
 int route_add(uint32_t dst_net, uint32_t netmask, uint32_t gateway,
 	      net_device_t *dev, uint32_t metric, uint16_t flags)
+{
+	return route_add_ex(dst_net, netmask, gateway, dev, metric, flags, 0);
+}
+
+int route_add_ex(uint32_t dst_net, uint32_t netmask, uint32_t gateway,
+		 net_device_t *dev, uint32_t metric, uint16_t flags, int exact)
 {
 	struct fib_config cfg = { 0 };
 
@@ -93,6 +128,7 @@ int route_add(uint32_t dst_net, uint32_t netmask, uint32_t gateway,
 	cfg.metric = metric;
 	cfg.flags = flags;
 	cfg.type = (flags & RTF_REJECT) ? RTN_UNREACHABLE : RTN_UNICAST;
+	cfg.exact = exact ? 1 : 0;
 	return fib_table_insert(&cfg);
 }
 
@@ -116,6 +152,21 @@ net_device_t *route_lookup(uint32_t dst_ip, uint32_t *next_hop_out)
 	if (next_hop_out)
 		*next_hop_out = dst_ip;
 	return NULL;
+}
+
+/* The device traffic to `daddr' leaves through when the sender named
+ * none: the one the table routes it through, else (no route, or only the
+ * loopback device) the default device.  Never "the first device" while a
+ * route exists: with the cable out, that one is dead and the route goes
+ * through another interface. */
+net_device_t *ip_route_dev(uint32_t daddr)
+{
+	uint32_t nh = daddr;
+	net_device_t *dev = route_lookup(daddr, &nh);
+
+	if (!dev || dev == net_get_loopback())
+		dev = net_get_default_device();
+	return dev;
 }
 
 /* The held local (kind 0) or broadcast (kind 1) entry of `dev'. */
@@ -153,7 +204,9 @@ int ip_route_output(uint32_t daddr, uint32_t saddr, net_device_t *oif,
 	(void)saddr;
 	*out = NULL;
 	if (daddr == 0xFFFFFFFFu) {
-		net_device_t *dev = oif ? oif : net_get_default_device();
+		/* without a named device: out of the default route's
+		 * device, like any other destination */
+		net_device_t *dev = oif ? oif : ip_route_dev(daddr);
 		int slot = NET_MAX_DEVICES;
 
 		if (!dev)

@@ -20,6 +20,8 @@
 #include <kernel/net/stats.h>
 #include <kernel/ke/sched.h>
 #include <kernel/ke/hrtimer.h>
+#include <kernel/ke/timer.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/uapi/bug.h>
 
@@ -54,6 +56,47 @@ int dgram_enqueue(net_socket_t *s, sk_buff_t *skb)
 	__skb_queue_tail(&s->rx_queue, skb);
 	s->udp_rx_ready = 1;
 	spin_unlock_irqrestore(&s->lock, f);
+	return 0;
+}
+
+int dgram_wait(net_socket_t *s, int nonblock, uint64_t deadline)
+{
+	task_t *cur = sched_current();
+
+	if (nonblock)
+		return -EAGAIN;
+	if (deadline && timer_ticks() >= deadline)
+		return -ETIMEDOUT;
+	if (cur && signal_pending(cur))
+		return -EINTR;
+	if (!cur) {
+		sched_yield_in_kernel();
+		return 0;
+	}
+	/* Park on &s->udp_rx_ready, which every delivery and error wakes:
+	 * marked BLOCKED, then re-checked, and un-parked by CAS so the
+	 * waker's claim never enqueues the task twice. */
+	cur->wait_channel = (void *)&s->udp_rx_ready;
+	cur->wakeup_tick = deadline; /* 0 = no timeout */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	task_set_blocked(cur);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&s->udp_rx_ready, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&s->rx_shutdown, __ATOMIC_ACQUIRE)) {
+		task_state_t expected = TASK_BLOCKED;
+
+		if (__atomic_compare_exchange_n(&cur->state, &expected,
+						TASK_RUNNING, false,
+						__ATOMIC_ACQ_REL,
+						__ATOMIC_ACQUIRE)) {
+			cur->wait_channel = NULL;
+			cur->wakeup_tick = 0;
+			return 0;
+		}
+	}
+	sched_schedule();
+	cur->wait_channel = NULL;
+	cur->wakeup_tick = 0;
 	return 0;
 }
 

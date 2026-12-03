@@ -550,18 +550,20 @@ int udp_rcv(sk_buff_t *skb)
 	uint64_t f;
 	int rc;
 
-	if (skb->len < 8)
+	if (!pskb_may_pull(skb, 8))
 		goto short_packet;
 	uh = skb->data;
 	ulen = rd16(uh + 4);
 	if (ulen < 8 || ulen > skb->len)
 		goto short_packet;
-	skb_trim(skb, ulen);
+	if (pskb_trim(skb, ulen))
+		goto short_packet;
+	uh = skb->data; // a trim of shared data moves the linear part
 	// checksum 0: the sender did not compute one (RFC 768)
 	if ((uh[6] || uh[7]) && skb->ip_summed != CHECKSUM_UNNECESSARY) {
 		uint32_t sum = csum_tcpudp_nofold(cb->saddr, cb->daddr, ulen,
 						  IP_PROTO_UDP,
-						  csum_partial(uh, ulen, 0));
+						  skb_checksum(skb, 0, ulen, 0));
 
 		if (csum_fold(sum) != 0) {
 			NET_STATS_INC(NET_MIB_UDP_INCSUMERRORS);
@@ -573,16 +575,21 @@ int udp_rcv(sk_buff_t *skb)
 	sport = rd16(uh);
 	dport = rd16(uh + 2);
 
-	// the kernel's own clients
-	if (dport == DHCP_CLIENT_PORT) {
+	/* the kernel's own clients (a wireless link's DHCP client is in user
+	 * space and receives on its own socket) */
+	/* (Both parse the message as one buffer: linear first.) */
+	if (dport == DHCP_CLIENT_PORT &&
+	    !(skb->dev && netdev_is_wireless(skb->dev))) {
 		NET_STATS_INC(NET_MIB_UDP_INDATAGRAMS);
-		dhcp_rx(skb->dev, uh + 8, (uint16_t)(ulen - 8));
+		if (!skb_linearize(skb))
+			dhcp_rx(skb->dev, skb->data + 8, (uint16_t)(ulen - 8));
 		skb_put(skb);
 		return 0;
 	}
 	if (dport == DNS_CLIENT_PORT && sport == 53) {
 		NET_STATS_INC(NET_MIB_UDP_INDATAGRAMS);
-		dns_rx(uh + 8, (uint16_t)(ulen - 8));
+		if (!skb_linearize(skb))
+			dns_rx(skb->data + 8, (uint16_t)(ulen - 8));
 		skb_put(skb);
 		return 0;
 	}

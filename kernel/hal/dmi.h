@@ -18,8 +18,8 @@
 // `modalias' and `uevent' with the "dmi:bvn...:" match string), which
 // hardware databases and input quirk tables key on.
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2007 Lennart Poettering
+// Copyright (C) 2026 The LikeOS Project
 
 #ifndef KERNEL_HAL_DMI_H
 #define KERNEL_HAL_DMI_H
@@ -97,5 +97,19 @@ void dmi_load_table(const uint8_t *table, uint32_t len, uint32_t count);
  * | revision; the UUID's byte order depends on it).  The firmware path
  * takes it from the entry point. */
 void dmi_set_version(uint32_t version);
+
+/* The common header of every SMBIOS structure. */
+struct dmi_header {
+	uint8_t type;
+	uint8_t length;
+	uint16_t handle;
+} __attribute__((packed));
+/* Call decode for every structure of the firmware's table, in table order
+ * (process context: maps the table).  A structure is passed only when its
+ * formatted area and its string set (ended by two NULs) lie inside the
+ * table, so a callback may read the strings behind hdr + hdr->length up to
+ * that end.  0, or -6 (ENXIO) when there is no table. */
+int dmi_walk(void (*decode)(const struct dmi_header *hdr, void *priv),
+	     void *priv);
 
 #endif /* KERNEL_HAL_DMI_H */

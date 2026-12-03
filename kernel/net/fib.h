@@ -47,7 +47,11 @@ struct fib_config {
 	uint32_t metric;
 	uint16_t flags; // RTF_*
 	uint8_t type; // RTN_*
-	uint8_t _pad;
+	/* 1: the route is keyed by prefix and metric (requests from user
+	 * space: routes of other metrics stay).  0: the kernel's own routes,
+	 * replacing the prefix's route of the same metric, else the prefix's
+	 * route on the same device. */
+	uint8_t exact;
 	uint32_t mtu, advmss, hoplimit; // metrics, 0: none
 	uint32_t prefsrc;
 };
@@ -63,11 +67,33 @@ struct fib_result {
 };
 
 void fib_init(void);
-// Add, or replace the route for the same prefix (dst/mask).  0, -EINVAL
-// (mask not contiguous, host bits set), -ENOSPC.
+/* Default metrics of the address configuration a device gets (the kernel
+ * DHCP client on wired devices, the network manager on wireless ones): a
+ * wired link is preferred while it has carrier, see fib_lookup(). */
+#define FIB_METRIC_WIRED 100
+#define FIB_METRIC_WIRELESS 600
+// Add, or replace the route for the same prefix (dst/mask) and metric.
+// 0, -EINVAL (mask not contiguous, host bits set), -ENOSPC.
 int fib_table_insert(const struct fib_config *cfg);
 // Remove the route for dst/mask (and gw, when nonzero).  0 or -ESRCH.
+// With several metrics for the prefix, the lowest-metric match goes.
 int fib_table_delete(uint32_t dst, uint32_t mask, uint32_t gw);
+#define FIB_METRIC_ANY 0xFFFFFFFFu
+// The same, also matching the metric (FIB_METRIC_ANY: any) and the
+// device (NULL: any).
+int fib_table_delete_ex(uint32_t dst, uint32_t mask, uint32_t gw,
+			uint32_t metric, const net_device_t *dev);
+// Every route and path-MTU exception through `dev' (unregistration).
+void fib_flush_dev(const net_device_t *dev);
+// A route as rtnetlink reports it.
+struct fib_route_view {
+	uint32_t dst, mask, gw, metric, prefsrc; // host order
+	uint16_t flags; // RTF_*
+	uint8_t type, plen; // RTN_*, prefix length
+	int ifindex; // 0: none
+};
+// Up to `max' routes after the first `skip', in table order.  The count.
+int fib_dump_view(struct fib_route_view *out, int max, int skip);
 // Longest-prefix match.  0, or -ENETUNREACH when nothing matches.
 int fib_lookup(uint32_t daddr, struct fib_result *res);
 // The output entry for `daddr' through the matching route, held (the

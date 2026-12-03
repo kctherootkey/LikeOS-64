@@ -1,6 +1,6 @@
 /* Per-module tests of the network stack: crafted frames into one
- * instance's receive path with what it transmits captured, and the known
- * bugs (expected failures) the overhaul's wave 2 fixes.
+ * instance's receive path with what it transmits captured, and regression
+ * checks for bugs fixed in the stack.
  *
  * Copyright (C) 2026 The LikeOS Project */
 #include "tests.h"

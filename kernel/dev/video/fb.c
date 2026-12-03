@@ -216,10 +216,31 @@ const char *cpu_features_to_string(uint32_t features)
 	return feature_str;
 }
 
-// SSE-optimized memory copy for aligned addresses
-void sse_copy_aligned(void *dst, const void *src, size_t bytes)
+/* The vector code of this file: the three copies below are the only
+ * functions built with SSE2 code generation, and they touch the vector
+ * registers only between kernel_fpu_begin() and kernel_fpu_end().  The rest
+ * of the file is built like the rest of the kernel (no vector registers),
+ * so code the compiler writes on its own -- a structure copy, a vectorised
+ * loop -- never clobbers registers that belong to the task or to the kernel
+ * FPU section an interrupt came in on (console output from an interrupt
+ * handler reaches the dirty-region bookkeeping here).  fast_memcpy() stays
+ * out of line so its loops are not compiled into the copies with vector
+ * code outside their section. */
+#define FB_SSE_FN __attribute__((target("sse2")))
+
+/* The SSE copies only where the CPU has SSE2 and this CPU is not inside a
+ * kernel FPU section already -- a blit from an interrupt that came in on
+ * such a section (a cipher, a firmware call) takes the integer copy. */
+static inline int fb_sse_ok(void)
 {
-	if (!(g_double_buffer.cpu_features & CPU_FEATURE_SSE2) || bytes < 16) {
+	return (g_double_buffer.cpu_features & CPU_FEATURE_SSE2) &&
+	       kernel_fpu_usable();
+}
+
+// SSE-optimized memory copy for aligned addresses
+FB_SSE_FN void sse_copy_aligned(void *dst, const void *src, size_t bytes)
+{
+	if (!fb_sse_ok() || bytes < 16) {
 		// Fallback to regular memory copy
 		fast_memcpy(dst, src, bytes);
 		return;
@@ -232,8 +253,7 @@ void sse_copy_aligned(void *dst, const void *src, size_t bytes)
 	 * interrupted, and are only written back to its save area at the next
 	 * context switch -- so without this the blit rewrote a running
 	 * program's floating-point state, and the corrupted values were the
-	 * ones saved.  Preemption inside the bracket is safe; see
-	 * kernel_fpu_begin(). */
+	 * ones saved.  The caller checked kernel_fpu_usable(). */
 	kernel_fpu_begin();
 
 	__asm__ volatile("1:\n\t"
@@ -260,9 +280,9 @@ void sse_copy_aligned(void *dst, const void *src, size_t bytes)
 }
 
 // SSE-optimized memory copy for unaligned addresses
-void sse_copy_unaligned(void *dst, const void *src, size_t bytes)
+FB_SSE_FN void sse_copy_unaligned(void *dst, const void *src, size_t bytes)
 {
-	if (!(g_double_buffer.cpu_features & CPU_FEATURE_SSE2) || bytes < 16) {
+	if (!fb_sse_ok() || bytes < 16) {
 		// Fallback to regular memory copy
 		fast_memcpy(dst, src, bytes);
 		return;
@@ -275,8 +295,7 @@ void sse_copy_unaligned(void *dst, const void *src, size_t bytes)
 	 * interrupted, and are only written back to its save area at the next
 	 * context switch -- so without this the blit rewrote a running
 	 * program's floating-point state, and the corrupted values were the
-	 * ones saved.  Preemption inside the bracket is safe; see
-	 * kernel_fpu_begin(). */
+	 * ones saved.  The caller checked kernel_fpu_usable(). */
 	kernel_fpu_begin();
 
 	__asm__ volatile("1:\n\t"
@@ -305,9 +324,9 @@ void sse_copy_unaligned(void *dst, const void *src, size_t bytes)
 // SSE non-temporal copy for write-combining memory (VRAM front buffer)
 // Uses movntdq to bypass cache - ideal for WC memory writes
 // Does NOT issue sfence - caller must sfence after all NT writes are done
-void sse_copy_nt(void *dst, const void *src, size_t bytes)
+FB_SSE_FN void sse_copy_nt(void *dst, const void *src, size_t bytes)
 {
-	if (!(g_double_buffer.cpu_features & CPU_FEATURE_SSE2) || bytes < 16) {
+	if (!fb_sse_ok() || bytes < 16) {
 		fast_memcpy(dst, src, bytes);
 		return;
 	}
@@ -331,8 +350,7 @@ void sse_copy_nt(void *dst, const void *src, size_t bytes)
 	 * interrupted, and are only written back to its save area at the next
 	 * context switch -- so without this the blit rewrote a running
 	 * program's floating-point state, and the corrupted values were the
-	 * ones saved.  Preemption inside the bracket is safe; see
-	 * kernel_fpu_begin(). */
+	 * ones saved.  The caller checked kernel_fpu_usable(). */
 	kernel_fpu_begin();
 	// Main NT copy: 64 bytes per iteration (4 x movntdq) for WC buffer filling
 	size_t bulk = bytes & ~63;
@@ -391,13 +409,14 @@ void sse_copy_nt(void *dst, const void *src, size_t bytes)
 }
 
 // Fast memory copy with automatic alignment detection
-void *fast_memcpy(void *dst, const void *src, size_t bytes)
+__attribute__((noinline)) void *fast_memcpy(void *dst, const void *src,
+					    size_t bytes)
 {
 	if (!bytes) {
 		return dst;
 	}
 	// If bytes are small (<16) or SSE2 unavailable, do scalar copy to avoid recursion
-	if (!(g_double_buffer.cpu_features & CPU_FEATURE_SSE2) || bytes < 16) {
+	if (!fb_sse_ok() || bytes < 16) {
 		char *d = (char *)dst;
 		const char *s = (const char *)src;
 		// Try to use 64-bit copies for large-enough, aligned chunks

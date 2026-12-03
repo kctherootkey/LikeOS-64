@@ -13,6 +13,7 @@
 #include <kernel/uapi/bug.h>
 #include <kernel/fs/vfs.h> /* vfs_permission_parent, MAY_* */
 #include <kernel/fs/file.h>
+#include <kernel/ke/uaccess.h>
 
 /* Wake tasks blocked in select()/poll()/epoll_wait().
  *
@@ -372,6 +373,8 @@ int unix_create(int type, unix_socket_t **out)
 
 	us->active = 1;
 	us->type = type;
+	/* a datagram socket of its own (socketpair() pairs are made below) */
+	us->dgram = type == SOCK_DGRAM;
 	us->ref_count = 1;
 	refcount_set(&us->refcount, 1);
 	us->magic = UNIX_SOCK_MAGIC;
@@ -388,6 +391,42 @@ int unix_create(int type, unix_socket_t **out)
 // ============================================================================
 // unix_bind - Bind a UNIX socket to a pathname or abstract name
 // ============================================================================
+/* Give `us' a fresh abstract name ("\0" and five hex digits) no bound
+ * socket has. */
+static int unix_autobind(unix_socket_t *us)
+{
+	static uint32_t next_name;
+	static const char hex[] = "0123456789abcdef";
+	uint64_t tflags;
+
+	spin_lock_irqsave(&unix_table_lock, &tflags);
+	if (us->bound) {
+		spin_unlock_irqrestore(&unix_table_lock, tflags);
+		return -EINVAL;
+	}
+	for (uint32_t tries = 0; tries <= 0xFFFFF; tries++) {
+		char name[6];
+		uint32_t v = next_name++ & 0xFFFFF;
+
+		name[0] = '\0';
+		for (int i = 5; i >= 1; i--) {
+			name[i] = hex[v & 0xF];
+			v >>= 4;
+		}
+		if (unix_find_by_name_locked(name, 6))
+			continue;
+		for (int i = 0; i < 6; i++)
+			us->path[i] = name[i];
+		us->path_len = 6;
+		us->bound = 1;
+		us->has_node = 0;
+		spin_unlock_irqrestore(&unix_table_lock, tflags);
+		return 0;
+	}
+	spin_unlock_irqrestore(&unix_table_lock, tflags);
+	return -ENOSPC;
+}
+
 int unix_bind(unix_socket_t *us, const struct sockaddr_un *addr,
 	      socklen_t addrlen)
 {
@@ -402,12 +441,11 @@ int unix_bind(unix_socket_t *us, const struct sockaddr_un *addr,
 	int nlen = uds_name_from_addr(addr, addrlen, &name);
 	if (nlen < 0)
 		return nlen;
-	/* Unnamed bind (addrlen carries no sun_path): there is no name to
-	 * register, so there is nothing to bind to.  Auto-generating one is not
-	 * supported; say so rather than registering the socket under a name
-	 * every other unnamed socket would also answer to. */
+	/* Unnamed bind (addrlen carries no sun_path): the socket gets a name
+	 * of its own in the abstract namespace -- a NUL and five hex digits,
+	 * unique among the bound sockets. */
 	if (nlen == 0)
-		return -EINVAL;
+		return unix_autobind(us);
 	if (nlen > UNIX_PATH_MAX)
 		return -EINVAL;
 
@@ -490,6 +528,711 @@ int unix_bind(unix_socket_t *us, const struct sockaddr_un *addr,
 	}
 
 	return 0;
+}
+
+/* ============================================================================
+ * Datagram sockets (SOCK_DGRAM made by socket()).
+ *
+ * Every send is one datagram, delivered whole or not at all, and every
+ * receive takes exactly one (the rest of a datagram larger than the
+ * caller's buffer is lost, MSG_TRUNC).  A datagram goes to the socket
+ * bound to the name it is sent to, or to the socket connect() chose; it
+ * carries the sender's name as it was at the send (the receiver's
+ * recvfrom() address -- what a control-interface server answers to) and
+ * the descriptors of an SCM_RIGHTS message.
+ *
+ * Flow control, two limits:
+ *   - the sender's send buffer: what it sent and nobody has read yet is
+ *     charged to it (dg_wmem); a send waits while that is at least
+ *     UNIX_DGRAM_SNDBUF (EAGAIN when non-blocking) and is woken when a
+ *     receiver frees one of its datagrams;
+ *   - the receiver's queue: more than UNIX_DGRAM_QLEN datagrams waiting
+ *     and a sender waits for it to drain (EAGAIN when non-blocking) --
+ *     unless the receiver is connected to that very sender, which is the
+ *     reply channel of a request/answer pair and never held back.  When a
+ *     full queue drains, the sockets connected to it are told through
+ *     their poll queues (they report POLLOUT again).
+ *
+ * Connections are one-way: connect() only sets where a send without an
+ * address goes, and which sender a connected socket accepts (a socket
+ * connected elsewhere refuses datagrams from third parties, EPERM).  A
+ * destination that closed refuses the next send with ECONNREFUSED and is
+ * forgotten; reconnecting -- or that discovery -- discards what had been
+ * received, and a peer that was connected back is told ECONNRESET.
+ *
+ * Lifetimes: a datagram holds its sender (the charge must be returned
+ * to a live socket); dg_peer holds its socket; a send or poll holds the
+ * destination while it looks at it.  The last hold to go frees the slot
+ * (unix_put).
+ *
+ * Locks: unix_table_lock -> one socket's lock, as everywhere in this
+ * file; never two socket locks at once.  A queue is changed under its
+ * owner's lock, dg_wmem under the sender's, dg_peer under both
+ * unix_table_lock and its socket's lock (so either one is enough to read
+ * it).  Nothing touches user memory or sleeps with a lock held; a sleeper
+ * marks itself blocked under the lock of the state it waits for, and the
+ * waker changes that state under the same lock before it wakes the
+ * channel, so a wake-up is never lost.
+ * ==========================================================================*/
+
+/* The default send buffer, and the most one datagram may carry of it. */
+#define UNIX_DGRAM_SNDBUF 212992
+#define UNIX_DGRAM_MAX (UNIX_DGRAM_SNDBUF - 32)
+/* Datagrams a receiver holds before senders are held back. */
+#define UNIX_DGRAM_QLEN 10
+
+struct unix_dgram {
+	struct unix_dgram *next;
+	unix_socket_t *sender; /* held; charged `charge' bytes */
+	int refs; /* the queue's, and a peeking reader's */
+	uint32_t len;
+	uint32_t charge;
+	int from_len; /* the sender's name: raw bytes, 0 = unnamed */
+	char from[UNIX_PATH_MAX];
+	int nfds;
+	void *fds[UNIX_PENDING_FDS];
+	uint8_t data[];
+};
+
+/* Park the caller on `chan' unless `still' is false, deciding under `s''s
+ * lock (taken here).  -EINTR with a signal pending, else 0 to look again. */
+static int unix_dg_wait(unix_socket_t *s, void *chan,
+			int (*still)(unix_socket_t *s, void *arg), void *arg)
+{
+	task_t *cur = sched_current();
+	uint64_t f;
+
+	if (!cur) {
+		sched_yield_in_kernel();
+		return 0;
+	}
+	if (signal_pending(cur))
+		return -EINTR;
+	spin_lock_irqsave(&s->lock, &f);
+	if (still(s, arg)) {
+		cur->wait_channel = chan;
+		task_set_blocked(cur);
+		spin_unlock_irqrestore(&s->lock, f);
+		sched_schedule();
+		cur->wait_channel = NULL;
+	} else {
+		spin_unlock_irqrestore(&s->lock, f);
+	}
+	return signal_pending(cur) ? -EINTR : 0;
+}
+
+/* Give a datagram's charge back to its sender. */
+static void unix_dg_uncharge(unix_socket_t *s, uint32_t charge)
+{
+	uint64_t f;
+
+	spin_lock_irqsave(&s->lock, &f);
+	WARN_ON(s->dg_wmem < charge);
+	s->dg_wmem = s->dg_wmem >= charge ? s->dg_wmem - charge : 0;
+	spin_unlock_irqrestore(&s->lock, f);
+	sched_wake_channel(&s->dg_wmem);
+	poll_notify_wq(&s->poll_wq);
+}
+
+/* Drop one hold on a datagram; the last frees it, with whatever
+ * descriptors it still carries and its sender's charge.  No lock held. */
+static void unix_dg_put(struct unix_dgram *d)
+{
+	if (__atomic_sub_fetch(&d->refs, 1, __ATOMIC_ACQ_REL))
+		return;
+	for (int i = 0; i < d->nfds; i++)
+		fd_release_entry((vfs_file_t *)d->fds[i]);
+	if (d->sender) {
+		unix_dg_uncharge(d->sender, d->charge);
+		unix_put(d->sender);
+	}
+	kfree(d);
+}
+
+/* Unhook a socket's whole receive queue (caller holds its lock); the
+ * datagrams are freed by unix_dg_free_list() once the lock is dropped. */
+static struct unix_dgram *unix_dg_take_all_locked(unix_socket_t *s)
+{
+	struct unix_dgram *l = s->dg_head;
+
+	s->dg_head = NULL;
+	s->dg_tail = NULL;
+	s->dg_count = 0;
+	return l;
+}
+
+static void unix_dg_free_list(struct unix_dgram *l)
+{
+	while (l) {
+		struct unix_dgram *n = l->next;
+
+		unix_dg_put(l);
+		l = n;
+	}
+}
+
+/* `s''s queue drained below the limit: the senders parked on it look
+ * again, and every socket connected to it reports POLLOUT again. */
+static void unix_dg_wake_writers(unix_socket_t *s)
+{
+	unix_socket_t *batch[32];
+	int start = 0;
+
+	sched_wake_channel(&s->dg_count);
+	while (start < MAX_UNIX_SOCKETS) {
+		uint64_t tf;
+		int n = 0, i;
+
+		spin_lock_irqsave(&unix_table_lock, &tf);
+		for (i = start; i < MAX_UNIX_SOCKETS && n < 32; i++) {
+			unix_socket_t *w = &unix_sockets[i];
+
+			if (w->active && w->dg_peer == s && unix_tryhold(w))
+				batch[n++] = w;
+		}
+		spin_unlock_irqrestore(&unix_table_lock, tf);
+		start = i;
+		for (int k = 0; k < n; k++) {
+			poll_notify_wq(&batch[k]->poll_wq);
+			unix_put(batch[k]);
+		}
+	}
+}
+
+/* `sk' lost its connection to `other' (reconnected elsewhere, or found
+ * `other' closed): what it had received is discarded, and a live `other'
+ * that was connected back to it is told so (ECONNRESET). */
+static void unix_dg_disconnected(unix_socket_t *sk, unix_socket_t *other)
+{
+	struct unix_dgram *lost;
+	int reset = 0;
+	uint64_t f;
+
+	spin_lock_irqsave(&sk->lock, &f);
+	lost = unix_dg_take_all_locked(sk);
+	spin_unlock_irqrestore(&sk->lock, f);
+	if (!lost)
+		return;
+	unix_dg_free_list(lost);
+	unix_dg_wake_writers(sk);
+	spin_lock_irqsave(&other->lock, &f);
+	if (!other->closed && other->dg_peer == sk) {
+		other->error = ECONNRESET;
+		reset = 1;
+	}
+	spin_unlock_irqrestore(&other->lock, f);
+	if (reset) {
+		sched_wake_channel(other);
+		poll_notify_wq(&other->poll_wq);
+	}
+}
+
+/* Make `np' (held, or NULL) the socket's default destination; the old
+ * one's hold is dropped here. */
+static void unix_dg_set_peer(unix_socket_t *us, unix_socket_t *np)
+{
+	unix_socket_t *old;
+	uint64_t tf, f;
+
+	spin_lock_irqsave(&unix_table_lock, &tf);
+	spin_lock_irqsave(&us->lock, &f);
+	old = us->dg_peer;
+	us->dg_peer = np;
+	us->connected = np != NULL;
+	us->peer_valid = np != NULL;
+	us->peer_path_len = 0;
+	if (np) {
+		int pl = np->path_len;
+
+		if (pl < 0)
+			pl = 0;
+		if (pl > UNIX_PATH_MAX)
+			pl = UNIX_PATH_MAX;
+		for (int i = 0; i < pl; i++)
+			us->peer_path[i] = np->path[i];
+		us->peer_path_len = pl;
+		us->peer_cred = np->self_cred;
+		us->has_peer_cred = 1;
+	}
+	spin_unlock_irqrestore(&us->lock, f);
+	spin_unlock_irqrestore(&unix_table_lock, tf);
+	if (old && old != np)
+		unix_dg_disconnected(us, old);
+	if (old)
+		unix_put(old);
+}
+
+/* The socket bound to the name in `addr', held: 0, or -ENOENT (no such
+ * file), -ECONNREFUSED (nothing bound there), -EPROTOTYPE, -EACCES. */
+static int unix_dg_lookup(unix_socket_t *us, const struct sockaddr_un *addr,
+			  socklen_t addrlen, unix_socket_t **out)
+{
+	char pathbuf[UNIX_PATH_MAX + 1];
+	unix_socket_t *o;
+	const char *name;
+	uint64_t tf;
+	int nlen;
+
+	*out = NULL;
+	if (!addr || addr->sun_family != AF_UNIX)
+		return -EINVAL;
+	nlen = uds_name_from_addr(addr, addrlen, &name);
+	if (nlen < 0)
+		return nlen;
+	if (nlen == 0 || nlen > UNIX_PATH_MAX)
+		return -EINVAL;
+	if (name[0] != '\0') {
+		int pr;
+
+		for (int i = 0; i < nlen; i++)
+			pathbuf[i] = name[i];
+		pathbuf[nlen] = '\0';
+		/* Sending to a pathname socket needs write permission on
+		 * its node, as connecting to one does. */
+		pr = vfs_permission(pathbuf, MAY_WRITE);
+		if (pr != ST_OK)
+			return (pr == ST_PERM) ? -EPERM : -EACCES;
+	}
+	spin_lock_irqsave(&unix_table_lock, &tf);
+	o = unix_find_by_name_locked(name, nlen);
+	if (o && !unix_tryhold(o))
+		o = NULL;
+	spin_unlock_irqrestore(&unix_table_lock, tf);
+	if (!o) {
+		struct kstat st;
+
+		/* No such file at all, or a name nothing is bound to. */
+		if (name[0] != '\0' && vfs_stat(pathbuf, &st) != ST_OK)
+			return -ENOENT;
+		return -ECONNREFUSED;
+	}
+	if (o->type != us->type || !o->dgram) {
+		unix_put(o);
+		return -EPROTOTYPE;
+	}
+	*out = o;
+	return 0;
+}
+
+static int unix_dgram_connect(unix_socket_t *us, const struct sockaddr_un *addr,
+		       socklen_t addrlen)
+{
+	unix_socket_t *other;
+	uint64_t f;
+	int r, refuse;
+
+	might_sleep();
+	if (addrlen >= sizeof(sa_family_t) && addr->sun_family == 0 /* AF_UNSPEC */) {
+		/* dissolve the association */
+		unix_dg_set_peer(us, NULL);
+		return 0;
+	}
+	r = unix_dg_lookup(us, addr, addrlen, &other);
+	if (r < 0)
+		return r;
+	/* A socket connected to a third one takes nothing from us. */
+	spin_lock_irqsave(&other->lock, &f);
+	refuse = other->closed ? -ECONNREFUSED :
+		 (other->dg_peer && other->dg_peer != us && other != us) ?
+				 -EPERM :
+				 0;
+	spin_unlock_irqrestore(&other->lock, f);
+	if (refuse) {
+		unix_put(other);
+		return refuse;
+	}
+	unix_cred_of_current(&us->self_cred);
+	unix_dg_set_peer(us, other); /* takes over our hold */
+	return 0;
+}
+
+struct unix_dg_full_arg {
+	unix_socket_t *sender;
+};
+
+/* Is `s''s queue full for this sender (s->lock held)? */
+static int unix_dg_full_locked(unix_socket_t *s, unix_socket_t *sender)
+{
+	return s != sender && s->dg_peer != sender &&
+	       s->dg_count > UNIX_DGRAM_QLEN;
+}
+
+static int unix_dg_still_full(unix_socket_t *s, void *arg)
+{
+	return !s->closed &&
+	       unix_dg_full_locked(s, ((struct unix_dg_full_arg *)arg)->sender);
+}
+
+static int unix_dg_still_charged(unix_socket_t *s, void *arg)
+{
+	(void)arg;
+	return !s->closed && !s->shut_wr && s->dg_wmem >= UNIX_DGRAM_SNDBUF;
+}
+
+static int unix_dg_still_empty(unix_socket_t *s, void *arg)
+{
+	(void)arg;
+	return !s->dg_head && !s->shut_rd && !s->closed && !s->error;
+}
+
+int unix_dgram_send(unix_socket_t *us, const struct sockaddr_un *addr,
+		    socklen_t addrlen, const struct iovec *iov, int iovcnt,
+		    int flags, void **fds, int nfds)
+{
+	struct unix_dg_full_arg fa = { us };
+	unix_socket_t *other = NULL;
+	struct unix_dgram *d;
+	size_t len = 0, off = 0;
+	int nonblock, r;
+	uint64_t f;
+
+	might_sleep();
+	if (!us)
+		return -EBADF;
+	if (flags & MSG_OOB)
+		return -EOPNOTSUPP;
+	if (nfds < 0 || nfds > UNIX_PENDING_FDS || iovcnt < 0)
+		return -EINVAL;
+	for (int i = 0; i < iovcnt; i++) {
+		if (iov[i].iov_len > UNIX_DGRAM_MAX - len)
+			return -EMSGSIZE;
+		len += iov[i].iov_len;
+	}
+	nonblock = us->nonblock || (flags & MSG_DONTWAIT);
+
+	/* The datagram is built from user memory before any lock. */
+	d = (struct unix_dgram *)kalloc(sizeof(*d) + (len ? len : 1));
+	if (!d)
+		return -ENOBUFS;
+	mm_memset(d, 0, sizeof(*d));
+	d->refs = 1;
+	d->len = (uint32_t)len;
+	d->charge = (uint32_t)(len + sizeof(*d));
+	for (int i = 0; i < iovcnt; i++) {
+		size_t l = iov[i].iov_len;
+
+		if (l && copy_from_user(d->data + off, iov[i].iov_base, l)) {
+			kfree(d);
+			return -EFAULT;
+		}
+		off += l;
+	}
+
+	/* The sender's name as it is now, and its send buffer. */
+	spin_lock_irqsave(&us->lock, &f);
+	if (us->shut_wr || us->closed) {
+		spin_unlock_irqrestore(&us->lock, f);
+		kfree(d);
+		return -EPIPE;
+	}
+	d->from_len = us->path_len > 0 ? us->path_len : 0;
+	for (int i = 0; i < d->from_len && i < UNIX_PATH_MAX; i++)
+		d->from[i] = us->path[i];
+	spin_unlock_irqrestore(&us->lock, f);
+	for (;;) {
+		spin_lock_irqsave(&us->lock, &f);
+		if (us->shut_wr || us->closed) {
+			spin_unlock_irqrestore(&us->lock, f);
+			kfree(d);
+			return -EPIPE;
+		}
+		if (us->dg_wmem < UNIX_DGRAM_SNDBUF) {
+			us->dg_wmem += d->charge;
+			spin_unlock_irqrestore(&us->lock, f);
+			break;
+		}
+		spin_unlock_irqrestore(&us->lock, f);
+		if (nonblock) {
+			kfree(d);
+			return -EAGAIN;
+		}
+		r = unix_dg_wait(us, &us->dg_wmem, unix_dg_still_charged, NULL);
+		if (r) {
+			kfree(d);
+			return r;
+		}
+	}
+	unix_hold(us);
+	d->sender = us;
+
+restart:
+	if (addr) {
+		r = unix_dg_lookup(us, addr, addrlen, &other);
+		if (r < 0)
+			goto fail;
+	} else {
+		uint64_t tf;
+
+		spin_lock_irqsave(&unix_table_lock, &tf);
+		other = us->dg_peer;
+		if (other && !unix_tryhold(other))
+			other = NULL;
+		spin_unlock_irqrestore(&unix_table_lock, tf);
+		if (!other) {
+			r = -ENOTCONN;
+			goto fail;
+		}
+	}
+
+	spin_lock_irqsave(&other->lock, &f);
+	if (other->closed) {
+		spin_unlock_irqrestore(&other->lock, f);
+		if (!addr) {
+			/* The connected destination is gone: forget it. */
+			int was = 0;
+			uint64_t tf, sf;
+
+			spin_lock_irqsave(&unix_table_lock, &tf);
+			spin_lock_irqsave(&us->lock, &sf);
+			if (us->dg_peer == other) {
+				us->dg_peer = NULL;
+				us->connected = 0;
+				us->peer_valid = 0;
+				was = 1;
+			}
+			spin_unlock_irqrestore(&us->lock, sf);
+			spin_unlock_irqrestore(&unix_table_lock, tf);
+			if (was) {
+				unix_dg_disconnected(us, other);
+				unix_put(other); /* dg_peer's */
+			}
+			unix_put(other);
+			r = -ECONNREFUSED;
+			goto fail;
+		}
+		/* Its name was released with it: look it up again. */
+		unix_put(other);
+		other = NULL;
+		goto restart;
+	}
+	if (addr && other != us && other->dg_peer && other->dg_peer != us) {
+		spin_unlock_irqrestore(&other->lock, f);
+		unix_put(other);
+		r = -EPERM;
+		goto fail;
+	}
+	if (other->shut_rd) {
+		spin_unlock_irqrestore(&other->lock, f);
+		unix_put(other);
+		r = -EPIPE;
+		goto fail;
+	}
+	if (unix_dg_full_locked(other, us)) {
+		spin_unlock_irqrestore(&other->lock, f);
+		if (nonblock) {
+			unix_put(other);
+			r = -EAGAIN;
+			goto fail;
+		}
+		r = unix_dg_wait(other, &other->dg_count, unix_dg_still_full,
+				 &fa);
+		unix_put(other);
+		other = NULL;
+		if (r)
+			goto fail;
+		goto restart;
+	}
+	for (int i = 0; i < nfds; i++)
+		d->fds[i] = fds[i];
+	d->nfds = nfds;
+	if (other->dg_tail)
+		other->dg_tail->next = d;
+	else
+		other->dg_head = d;
+	other->dg_tail = d;
+	other->dg_count++;
+	spin_unlock_irqrestore(&other->lock, f);
+	sched_wake_channel(other);
+	poll_notify_wq(&other->poll_wq);
+	unix_put(other);
+	return (int)len;
+
+fail:
+	/* Nothing queued: the descriptors are still the caller's. */
+	d->nfds = 0;
+	unix_dg_put(d);
+	return r;
+}
+
+int unix_dgram_recv(unix_socket_t *us, const struct iovec *iov, int iovcnt,
+		    int flags, struct unix_dgram_rx *rx)
+{
+	int peek = (flags & MSG_PEEK) != 0, was_full = 0;
+	int nonblock = us->nonblock || (flags & MSG_DONTWAIT);
+	struct unix_dgram *d;
+	size_t cap = 0, n, off = 0;
+	uint32_t dlen;
+	uint64_t f;
+	int r;
+
+	might_sleep();
+	mm_memset(rx, 0, sizeof(*rx));
+	if (flags & MSG_OOB)
+		return -EOPNOTSUPP;
+	for (int i = 0; i < iovcnt; i++)
+		cap += iov[i].iov_len;
+	for (;;) {
+		spin_lock_irqsave(&us->lock, &f);
+		d = us->dg_head;
+		if (d) {
+			if (peek) {
+				__atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
+			} else {
+				was_full = us->dg_count > UNIX_DGRAM_QLEN;
+				us->dg_head = d->next;
+				if (!us->dg_head)
+					us->dg_tail = NULL;
+				us->dg_count--;
+				d->next = NULL;
+			}
+			spin_unlock_irqrestore(&us->lock, f);
+			break;
+		}
+		if (us->error) {
+			r = -us->error;
+			us->error = 0;
+			spin_unlock_irqrestore(&us->lock, f);
+			return r;
+		}
+		if (us->shut_rd || us->closed) {
+			spin_unlock_irqrestore(&us->lock, f);
+			return 0;
+		}
+		spin_unlock_irqrestore(&us->lock, f);
+		if (nonblock)
+			return -EAGAIN;
+		r = unix_dg_wait(us, us, unix_dg_still_empty, NULL);
+		if (r)
+			return r;
+	}
+	if (!peek) {
+		/* room in the queue for the senders held back */
+		sched_wake_channel(&us->dg_count);
+		if (was_full)
+			unix_dg_wake_writers(us);
+	}
+
+	dlen = d->len;
+	n = dlen < cap ? dlen : cap;
+	r = 0;
+	for (int i = 0; i < iovcnt && off < n; i++) {
+		size_t l = iov[i].iov_len;
+
+		if (l > n - off)
+			l = n - off;
+		if (l && copy_to_user(iov[i].iov_base, d->data + off, l)) {
+			r = -EFAULT;
+			break;
+		}
+		off += l;
+	}
+	if (dlen > cap)
+		rx->msg_flags |= MSG_TRUNC;
+	if (d->from_len > 0) {
+		rx->from.sun_family = AF_UNIX;
+		for (int i = 0; i < d->from_len && i < UNIX_PATH_MAX; i++)
+			rx->from.sun_path[i] = d->from[i];
+		/* a pathname's length counts its terminator, an abstract
+		 * name's does not */
+		rx->fromlen = (socklen_t)(sizeof(sa_family_t) + d->from_len +
+					  (d->from[0] != '\0' ? 1 : 0));
+		if (rx->fromlen > sizeof(struct sockaddr_un))
+			rx->fromlen = sizeof(struct sockaddr_un);
+	}
+	if (!peek && !r) {
+		/* the descriptors are the reader's from here on */
+		rx->nfds = d->nfds;
+		for (int i = 0; i < d->nfds; i++)
+			rx->fds[i] = d->fds[i];
+		d->nfds = 0;
+	}
+	unix_dg_put(d);
+	if (r)
+		return r;
+	return (flags & MSG_TRUNC) ? (int)dlen : (int)n;
+}
+
+int unix_dgram_ioctl(unix_socket_t *us, unsigned long req, int *val)
+{
+	uint64_t f;
+
+	if (!us || !us->dgram)
+		return -ENOTTY;
+	spin_lock_irqsave(&us->lock, &f);
+	if (req == 0x541B /* FIONREAD, SIOCINQ */)
+		*val = us->dg_head ? (int)us->dg_head->len : 0;
+	else if (req == 0x5411 /* TIOCOUTQ, SIOCOUTQ */)
+		*val = (int)us->dg_wmem;
+	else
+		req = 0;
+	spin_unlock_irqrestore(&us->lock, f);
+	return req ? 0 : -ENOTTY;
+}
+
+/* The last descriptor of a datagram socket closed (unix_close, after the
+ * socket was marked closed and its name released): what it received is
+ * discarded, its connection dropped, and everyone waiting on it told. */
+static void unix_dgram_release(unix_socket_t *us)
+{
+	struct unix_dgram *lost;
+	unix_socket_t *peer;
+	uint64_t tf, f;
+
+	spin_lock_irqsave(&unix_table_lock, &tf);
+	spin_lock_irqsave(&us->lock, &f);
+	lost = unix_dg_take_all_locked(us);
+	peer = us->dg_peer;
+	us->dg_peer = NULL;
+	spin_unlock_irqrestore(&us->lock, f);
+	spin_unlock_irqrestore(&unix_table_lock, tf);
+	unix_dg_free_list(lost);
+	sched_wake_channel(&us->dg_wmem);
+	/* senders parked on this queue, and the sockets connected to it */
+	unix_dg_wake_writers(us);
+	if (peer)
+		unix_put(peer);
+}
+
+/* Datagram poll: readable with a datagram queued (or after SHUT_RD),
+ * writable while the send buffer is mostly free and the connected peer's
+ * queue has room. */
+static int unix_dgram_poll(unix_socket_t *us, short events)
+{
+	int have, shut_rd, shut_wr, closed, error, writable, peer_full = 0;
+	short revents = 0;
+	unix_socket_t *peer;
+	uint64_t f, tf;
+
+	spin_lock_irqsave(&us->lock, &f);
+	have = us->dg_head != NULL;
+	shut_rd = us->shut_rd;
+	shut_wr = us->shut_wr;
+	closed = us->closed;
+	error = us->error;
+	writable = ((uint64_t)us->dg_wmem << 2) <= UNIX_DGRAM_SNDBUF;
+	spin_unlock_irqrestore(&us->lock, f);
+
+	spin_lock_irqsave(&unix_table_lock, &tf);
+	peer = us->dg_peer;
+	if (peer && !unix_tryhold(peer))
+		peer = NULL;
+	spin_unlock_irqrestore(&unix_table_lock, tf);
+	if (peer) {
+		spin_lock_irqsave(&peer->lock, &f);
+		peer_full = !peer->closed && unix_dg_full_locked(peer, us);
+		spin_unlock_irqrestore(&peer->lock, f);
+		unix_put(peer);
+	}
+
+	if ((events & POLLIN) && (have || shut_rd))
+		revents |= POLLIN;
+	if ((events & POLLOUT) && writable && !peer_full)
+		revents |= POLLOUT;
+	if (closed || (shut_rd && shut_wr))
+		revents |= POLLHUP;
+	if (error)
+		revents |= POLLERR;
+	return revents;
 }
 
 // ============================================================================
@@ -642,6 +1385,13 @@ int unix_connect(unix_socket_t *us, const struct sockaddr_un *addr,
 {
 	if (!us)
 		return -EBADF;
+	/* A datagram socket may be connected again and again: connect() only
+	 * names its default destination. */
+	if (us->dgram) {
+		if (!addr)
+			return -EINVAL;
+		return unix_dgram_connect(us, addr, addrlen);
+	}
 	if (us->connected)
 		return -EISCONN;
 	if (!addr || addr->sun_family != AF_UNIX)
@@ -1180,11 +1930,18 @@ int unix_send_fds(unix_socket_t *us, const void *buf, size_t len, int flags,
 {
 	might_sleep();
 	BUG_ON(buf == NULL && len > 0);
-	(void)flags;
 	if (!us)
 		return -EBADF;
 	if (nfds < 0 || (nfds > 0 && !fd_entries))
 		return -EINVAL;
+	if (us->dgram) {
+		/* one datagram to the connected destination */
+		struct iovec iov = { .iov_base = (void *)buf, .iov_len = len };
+
+		return unix_dgram_send(us, NULL, 0, &iov, 1, flags,
+				       fd_entries, nfds);
+	}
+	(void)flags;
 
 	/* Take a reference on the peer and keep it for the whole call.
 	 *
@@ -1463,6 +2220,18 @@ int unix_recv(unix_socket_t *us, void *buf, size_t len, int flags)
 	if (!us)
 		return -EBADF;
 
+	if (us->dgram) {
+		/* One datagram; read()/recv() have nowhere to put descriptors
+		 * that came with it, so they are closed. */
+		struct iovec iov = { .iov_base = buf, .iov_len = len };
+		struct unix_dgram_rx rx;
+		int r = unix_dgram_recv(us, &iov, 1, flags, &rx);
+
+		for (int i = 0; i < rx.nfds; i++)
+			fd_release_entry((vfs_file_t *)rx.fds[i]);
+		return r;
+	}
+
 	/* MSG_DONTWAIT makes this one call non-blocking without touching the
 	 * socket's own O_NONBLOCK state.  recvmsg() filling a second iovec
 	 * needs it: the first one may block waiting for the stream to start,
@@ -1725,6 +2494,8 @@ static void unix_put(unix_socket_t *us)
 	spin_lock_irqsave(&unix_table_lock, &tflags);
 	spin_lock_irqsave(&us->lock, &flags);
 	WARN_ON(us->peer != NULL); /* destroyed still linked to a peer */
+	/* a datagram socket gave both up when its last descriptor closed */
+	WARN_ON(us->dg_peer != NULL || us->dg_head != NULL);
 	WARN_ON(us->accept_head !=
 		us->accept_tail); /* destroyed with connections queued */
 	while (us->pending_fd_head != us->pending_fd_tail &&
@@ -1971,6 +2742,10 @@ int unix_close(unix_socket_t *us)
 		poll_notify_wq(&peer->poll_wq);
 	}
 
+	/* A datagram socket: its queue and its connection go now. */
+	if (us->dgram)
+		unix_dgram_release(us);
+
 	/* Tell each abandoned client the connection is not coming, then let go
 	 * of the reference its queue entry held.  Outside the locks: waking
 	 * takes scheduler locks, and the last put frees a ring. */
@@ -2097,6 +2872,23 @@ int unix_shutdown(unix_socket_t *us, int how)
 {
 	if (!us)
 		return -EBADF;
+	if (us->dgram) {
+		/* This end only: a datagram peer is not told. */
+		uint64_t flags;
+
+		if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR)
+			return -EINVAL;
+		spin_lock_irqsave(&us->lock, &flags);
+		if (how != SHUT_WR)
+			us->shut_rd = 1;
+		if (how != SHUT_RD)
+			us->shut_wr = 1;
+		spin_unlock_irqrestore(&us->lock, flags);
+		sched_wake_channel(us);
+		sched_wake_channel(&us->dg_wmem);
+		poll_notify_wq(&us->poll_wq);
+		return 0;
+	}
 	if (!us->connected)
 		return -ENOTCONN;
 
@@ -2277,7 +3069,8 @@ int unix_getsockopt(unix_socket_t *us, int level, int optname, void *optval,
 	case SO_RCVBUF:
 		/* The real ring size when one has been allocated; a socket that
 		 * has not carried data yet reports the size it would get. */
-		val = us->bufsz ? us->bufsz : UNIX_RING_SIZE;
+		val = us->dgram ? UNIX_DGRAM_SNDBUF :
+		      us->bufsz ? us->bufsz : UNIX_RING_SIZE;
 		break;
 
 	case SO_REUSEADDR:
@@ -2330,6 +3123,9 @@ int unix_poll(unix_socket_t *us, short events)
 	unix_socket_t *peer;
 	int have_data, listening, has_pending, closed, error, peer_closed;
 	int shut_rd;
+
+	if (us->dgram)
+		return unix_dgram_poll(us, events);
 
 	spin_lock_irqsave(&us->lock, &flags);
 	have_data = (us->head != us->tail);

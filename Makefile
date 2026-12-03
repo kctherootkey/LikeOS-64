@@ -177,7 +177,7 @@ BUILD_DIR = build
 # ---------------------------------------------------------------------------
 BUILD_MODE := DEBUG=$(DEBUG)/CRASH_VERBOSE=$(CRASH_VERBOSE)
 MODE_STAMP := $(BUILD_DIR)/.build-mode
-$(shell mkdir -p $(BUILD_DIR);   if [ ! -f $(MODE_STAMP) ] || [ "$$(cat $(MODE_STAMP) 2>/dev/null)" != "$(BUILD_MODE)" ]; then     if ls $(BUILD_DIR)/*.o >/dev/null 2>&1; then       echo "build mode changed to $(BUILD_MODE): cleaning kernel objects" >&2;       rm -f $(BUILD_DIR)/*.o; rm -rf $(BUILD_DIR)/acpica; rm -rf $(BUILD_DIR)/fs;     fi;     printf '%s' "$(BUILD_MODE)" > $(MODE_STAMP);   fi)
+$(shell mkdir -p $(BUILD_DIR);   if [ ! -f $(MODE_STAMP) ] || [ "$$(cat $(MODE_STAMP) 2>/dev/null)" != "$(BUILD_MODE)" ]; then     if ls $(BUILD_DIR)/*.o >/dev/null 2>&1; then       echo "build mode changed to $(BUILD_MODE): cleaning kernel objects" >&2;       rm -f $(BUILD_DIR)/*.o; rm -rf $(BUILD_DIR)/acpica; rm -rf $(BUILD_DIR)/fs; rm -rf $(BUILD_DIR)/w;     fi;     printf '%s' "$(BUILD_MODE)" > $(MODE_STAMP);   fi)
 
 KERNEL_DIR = kernel
 BOOT_DIR = boot
@@ -490,6 +490,7 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/stack_switch.o \
 			  $(BUILD_DIR)/slab.o $(BUILD_DIR)/shm.o $(BUILD_DIR)/sysv_sem.o \
 			  $(BUILD_DIR)/mm_rwsem.o \
+			  $(BUILD_DIR)/page_use.o \
 			  $(BUILD_DIR)/scrollbar.o \
 			  $(BUILD_DIR)/vfs.o \
 			  $(BUILD_DIR)/frlock.o \
@@ -531,6 +532,7 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/completion.o \
 			  $(BUILD_DIR)/mutex.o \
 			  $(BUILD_DIR)/waitq.o \
+			  $(BUILD_DIR)/rcu.o \
 			  $(BUILD_DIR)/cpumask.o \
 			  $(BUILD_DIR)/ida.o \
 			  $(BUILD_DIR)/syscall.o \
@@ -630,6 +632,7 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/ratelimit.o \
 			  $(BUILD_DIR)/netstats.o \
 			  $(BUILD_DIR)/net_dev.o \
+			  $(BUILD_DIR)/net_sysfs.o \
 			  $(BUILD_DIR)/napi.o \
 			  $(BUILD_DIR)/net_timer.o \
 			  $(BUILD_DIR)/neighbour.o \
@@ -832,6 +835,572 @@ I2C_HID_OBJS = $(BUILD_DIR)/i2c-hid-core.o \
 	       $(BUILD_DIR)/i2c-hid-acpi.o \
 	       $(BUILD_DIR)/i2c-hid-dmi-quirks.o
 KERNEL_OBJS += $(I2C_HID_OBJS)
+
+# The generic DMA API (kernel/hal/dma.c: coherent memory, streaming
+# mappings with bounce buffers, DMA pools).  Contract: dma.h.
+KERNEL_OBJS += $(BUILD_DIR)/dma.o
+
+# ---- netlink sockets with generic netlink and rtnetlink
+# (kernel/net/netlink), packet sockets with classic BPF filters
+# (kernel/net/packet).  Contracts: netlink.h, genetlink.h, packet.h. ----
+NETLINK_PACKET_OBJS = $(BUILD_DIR)/nl_af_netlink.o \
+		      $(BUILD_DIR)/nl_nlattr.o \
+		      $(BUILD_DIR)/nl_genetlink.o \
+		      $(BUILD_DIR)/nl_rtnetlink.o \
+		      $(BUILD_DIR)/pk_af_packet.o \
+		      $(BUILD_DIR)/pk_bpf_classic.o
+KERNEL_OBJS += $(NETLINK_PACKET_OBJS)
+
+$(BUILD_DIR)/nl_%.o: $(KERNEL_DIR)/net/netlink/%.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/pk_%.o: $(KERNEL_DIR)/net/packet/%.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+# ---- end of the netlink and packet sockets ----
+
+# ===========================================================================
+# WIFI: the wireless stack -- the compat layer and bring-up
+# (kernel/dev/nic/wireless), the crypto library (kernel/crypto), the
+# wireless core (kernel/net/wireless), the SoftMAC stack
+# (kernel/net/net80211) and the drivers.  Contract: tmp/WIFI-CONTRACT.md.
+#
+# Every component lists its sources in its own sub-block below; the
+# objects are mirrored under $(BUILD_DIR)/w/<source path>.o by the one
+# pattern rule at the end of the block (drivers have many same-named
+# files).  WIFI_CFLAGS adds the include directories of the compat layer
+# and of the wireless API headers.  Per-object settings are target-
+# specific variables:
+#   WIFI_MODNAME       the module name (KBUILD_MODNAME, wifi.<name>.<param>=)
+#   WIFI_EXTRA_CFLAGS  more flags; sources taken over from elsewhere use
+#                      $(WIFI_DRV_WARN), their own warning baseline
+# e.g.  $(call wifi_objs,$(WIFI_DRV_foo_SRCS)): WIFI_MODNAME := foo
+# ===========================================================================
+WIFI_INC = -I$(KERNEL_DIR)/dev/nic/wireless/compat/include \
+	   -I$(KERNEL_DIR)/net/net80211/include \
+	   -I$(KERNEL_DIR)/net/wireless/include
+WIFI_CFLAGS = $(KERNEL_CFLAGS) $(WIFI_INC)
+WIFI_DRV_WARN = -Wno-unused-parameter -Wno-sign-compare \
+	-Wno-missing-field-initializers -Wno-type-limits
+WIFI_MODNAME = wifi
+WIFI_EXTRA_CFLAGS =
+wifi_objs = $(patsubst %.c,$(BUILD_DIR)/w/%.o,$(1))
+
+# ---- the compat layer (kernel/dev/nic/wireless/compat) and the
+# bring-up thread with the driver table (wl_drivers.c) ----
+WIFI_COMPAT_SRCS = $(addprefix $(KERNEL_DIR)/dev/nic/wireless/compat/, \
+	wl_core.c wl_alloc.c wl_device.c wl_pci.c wl_acpi.c wl_sched.c \
+	wl_timer.c wl_idr.c wl_rhashtable.c wl_bitmap.c wl_crc.c) \
+	$(KERNEL_DIR)/dev/nic/wireless/wl_drivers.c
+
+# ---- the cipher library (kernel/crypto).  aes_ni.c alone is built
+# with vector code generation (AES-NI, PCLMULQDQ, SSSE3/SSE4.1); it only
+# runs between cr_simd_begin() and cr_simd_end() (kernel_fpu_begin/end,
+# interrupts off), the rest of the library stays integer-only ----
+WIFI_CRYPTO_SRCS = $(addprefix $(KERNEL_DIR)/crypto/, \
+	aes.c aes_ni.c ghash.c ccm.c gcm.c cmac.c arc4.c tkip.c sha256.c \
+	ieee80211.c selftest.c)
+# -mincoming-stack-boundary=3: vector code assumes only the 8-byte stack
+# alignment every kernel entry guarantees and realigns its own frame where it
+# keeps 16-byte vectors on the stack, so no entry path can make it fault.
+SIMD_STACK_CFLAGS = -mincoming-stack-boundary=3
+WIFI_CRYPTO_SIMD_CFLAGS = -msse -msse2 -mssse3 -msse4.1 -maes -mpclmul \
+	$(SIMD_STACK_CFLAGS)
+$(call wifi_objs,$(WIFI_CRYPTO_SRCS)): WIFI_MODNAME := crypto80211
+$(call wifi_objs,$(KERNEL_DIR)/crypto/aes_ni.c): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_CRYPTO_SIMD_CFLAGS)
+# ---- end of the cipher library ----
+
+# ---- the wireless core (kernel/net/wireless): cfg80211, nl80211,
+# regulatory, the BSS table, the SME, rfkill and /dev/rfkill.  The
+# regulatory table is generated at build time from the wireless-regdb
+# source (kernel/net/wireless/regdb/db.txt, version in regdb/VERSION) by
+# the host tool kernel/net/wireless/gen_regdb.c ----
+WIFI_CFG_SRCS = $(addprefix $(KERNEL_DIR)/net/wireless/, \
+	core.c util.c chan.c reg.c scan.c sme.c mlme.c nl80211.c \
+	nl80211_cmd.c nl80211_cmd2.c nl80211_ev.c rfkill.c rfkill_dev.c \
+	wl_sysfs.c)
+$(call wifi_objs,$(WIFI_CFG_SRCS)): WIFI_MODNAME := cfg80211
+WIFI_REGDB_DIR = $(KERNEL_DIR)/net/wireless/regdb
+WIFI_REGDB_VERSION = $(shell cat $(WIFI_REGDB_DIR)/VERSION)
+WIFI_REGDB_GEN = $(BUILD_DIR)/w/gen_regdb
+WIFI_REGDB_C = $(BUILD_DIR)/w/$(KERNEL_DIR)/net/wireless/regdb_data.c
+WIFI_REGDB_OBJ = $(BUILD_DIR)/w/$(KERNEL_DIR)/net/wireless/regdb_data.o
+$(WIFI_REGDB_GEN): $(KERNEL_DIR)/net/wireless/gen_regdb.c | $(BUILD_DIR)
+	@mkdir -p $(@D)
+	cc -O2 -Wall -Wextra -Werror -o $@ $< -lm
+$(WIFI_REGDB_C): $(WIFI_REGDB_GEN) $(WIFI_REGDB_DIR)/db.txt \
+		$(WIFI_REGDB_DIR)/VERSION
+	@mkdir -p $(@D)
+	$(WIFI_REGDB_GEN) $(WIFI_REGDB_DIR)/db.txt "$(WIFI_REGDB_VERSION)" $@
+$(WIFI_REGDB_OBJ): $(WIFI_REGDB_C)
+	$(GCC) $(WIFI_CFLAGS) -DKBUILD_MODNAME='"cfg80211"' -c $< -o $@
+KERNEL_OBJS += $(WIFI_REGDB_OBJ)
+# ---- end of the wireless core ----
+
+# ---- net80211 (kernel/net/net80211), the SoftMAC stack offering the
+# driver interface of include/net/mac80211.h: radios, interfaces, channel
+# contexts, stations, keys and software crypto, the receive and transmit
+# paths with the intermediate TX queues, the client MLME, scanning,
+# off-channel, A-MPDU receive reordering, rate control (minstrel_ht),
+# radiotap ----
+WIFI_N80211_SRCS = $(addprefix $(KERNEL_DIR)/net/net80211/, \
+	main.c iface.c chan.c sta_info.c key.c wpa.c parse.c caps.c rx.c \
+	agg_rx.c tx.c status.c util.c mlme.c scan.c offchannel.c cfg.c \
+	rate.c radiotap.c stubs.c)
+$(call wifi_objs,$(WIFI_N80211_SRCS)): WIFI_MODNAME := net80211
+# ---- end of net80211 ----
+
+# ---- the Intel wireless driver (kernel/dev/nic/wireless/iwlwifi):
+# the PCIe transport (gen1 and gen2), firmware loading and parsing, NVM,
+# the device configurations of every supported chip.  The op modes dvm,
+# mvm and mld follow in their own lists below.  Every file is built with
+# the driver directory on the include path and iwl-likeos-config.h
+# (the feature switches) force-included.  Firmware: res/firmware/wifi.list ----
+WIFI_IWL_DIR = $(KERNEL_DIR)/dev/nic/wireless/iwlwifi
+WIFI_DRV_iwlwifi_SRCS = $(addprefix $(WIFI_IWL_DIR)/, \
+	iwl-io.c iwl-drv.c iwl-debug.c iwl-nvm-utils.c iwl-utils.c \
+	iwl-phy-db.c iwl-nvm-parse.c iwl-dbg-tlv.c iwl-trans.c iwl-opmodes.c \
+	pcie/ctxt-info.c pcie/ctxt-info-v2.c pcie/drv.c pcie/utils.c \
+	pcie/gen1_2/rx.c pcie/gen1_2/tx.c pcie/gen1_2/trans.c \
+	pcie/gen1_2/trans-gen2.c pcie/gen1_2/tx-gen2.c \
+	cfg/1000.c cfg/2000.c cfg/5000.c cfg/6000.c cfg/7000.c cfg/8000.c \
+	cfg/9000.c cfg/22000.c cfg/ax210.c cfg/bz.c cfg/sc.c cfg/dr.c \
+	cfg/rf-jf.c cfg/rf-hr.c cfg/rf-gf.c cfg/rf-fm.c cfg/rf-wh.c \
+	cfg/rf-pe.c \
+	fw/img.c fw/notif-wait.c fw/rs.c fw/dbg.c fw/dbg-old.c fw/pnvm.c \
+	fw/dump.c fw/regulatory.c fw/paging.c fw/smem.c fw/init.c \
+	fw/acpi.c fw/uefi.c)
+WIFI_IWL_CFLAGS = $(WIFI_DRV_WARN) -Wno-address-of-packed-member \
+	-Wno-pointer-sign -fshort-wchar -I$(WIFI_IWL_DIR) \
+	-include $(WIFI_IWL_DIR)/iwl-likeos-config.h
+WIFI_DRV_SRCS += $(WIFI_DRV_iwlwifi_SRCS)
+# compat pieces the driver brought in: scatter lists + core dump hooks +
+# the linear skb shared-info view, UEFI variable reads
+WIFI_COMPAT_SRCS += $(addprefix $(KERNEL_DIR)/dev/nic/wireless/compat/, \
+	wl_scatterlist.c wl_efi.c)
+$(call wifi_objs,$(WIFI_DRV_iwlwifi_SRCS)): WIFI_MODNAME := iwlwifi
+$(call wifi_objs,$(WIFI_DRV_iwlwifi_SRCS)): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_IWL_CFLAGS)
+$(call wifi_objs,$(WIFI_IWL_DIR)/pcie/drv.c): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_IWL_CFLAGS) -Wno-override-init
+# ---- end of the Intel wireless driver ----
+
+# ---- the op modes of the Intel wireless driver, linked in and
+# registered by iwl-opmodes.c: dvm (1000..6000 series), mvm (7260 ..
+# AX211) and mld (BE200 and newer firmware).  Same flags as the driver;
+# module names iwldvm/iwlmvm/iwlmld (wifi.iwlmvm.<param>= etc.).  Not
+# built, as their switches are off: debugfs, LEDs, system sleep (d3),
+# the CSME link (mei, vendor-cmd) ----
+WIFI_DRV_iwldvm_SRCS = $(addprefix $(WIFI_IWL_DIR)/dvm/, \
+	main.c rs.c mac80211.c ucode.c tx.c lib.c calib.c tt.c sta.c rx.c \
+	eeprom.c power.c scan.c rxon.c devices.c)
+WIFI_DRV_iwlmvm_SRCS = $(addprefix $(WIFI_IWL_DIR)/mvm/, \
+	fw.c mac80211.c nvm.c ops.c phy-ctxt.c mac-ctxt.c utils.c rx.c \
+	rxmq.c tx.c binding.c quota.c sta.c sf.c scan.c time-event.c rs.c \
+	rs-fw.c power.c coex.c tt.c offloading.c tdls.c ftm-responder.c \
+	ftm-initiator.c rfi.c mld-key.c mld-mac.c link.c mld-sta.c \
+	mld-mac80211.c ptp.c time-sync.c)
+WIFI_DRV_iwlmld_SRCS = $(addprefix $(WIFI_IWL_DIR)/mld/, \
+	mld.c notif.c mac80211.c fw.c power.c iface.c link.c rx.c mcc.c \
+	session-protect.c phy.c scan.c sta.c tx.c coex.c tlc.c agg.c key.c \
+	regulatory.c ap.c thermal.c roc.c stats.c low_latency.c mlo.c ptp.c \
+	time_sync.c ftm-initiator.c nan.c)
+WIFI_DRV_SRCS += $(WIFI_DRV_iwldvm_SRCS) $(WIFI_DRV_iwlmvm_SRCS) \
+	$(WIFI_DRV_iwlmld_SRCS)
+$(call wifi_objs,$(WIFI_DRV_iwldvm_SRCS)): WIFI_MODNAME := iwldvm
+$(call wifi_objs,$(WIFI_DRV_iwlmvm_SRCS)): WIFI_MODNAME := iwlmvm
+$(call wifi_objs,$(WIFI_DRV_iwlmld_SRCS)): WIFI_MODNAME := iwlmld
+$(call wifi_objs,$(WIFI_DRV_iwldvm_SRCS) $(WIFI_DRV_iwlmvm_SRCS) \
+	$(WIFI_DRV_iwlmld_SRCS)): WIFI_EXTRA_CFLAGS := $(WIFI_IWL_CFLAGS)
+# net80211: A-MPDU transmit sessions (the host rate control of dvm and of
+# mvm on 7000/8000-class parts starts them)
+WIFI_N80211_SRCS += $(KERNEL_DIR)/net/net80211/agg_tx.c
+$(call wifi_objs,$(KERNEL_DIR)/net/net80211/agg_tx.c): WIFI_MODNAME := net80211
+# ---- end of the Intel op modes ----
+
+# ---- the Broadcom FullMAC driver (kernel/dev/nic/wireless/broadcom/
+# brcmfmac), PCIe bus with the message-buffer protocol only (no SDIO/USB,
+# no BCDC); it sits on the wireless core directly (no SoftMAC stack).
+# Built with the driver directory and its include/ on the include path and
+# brcmf-likeos-config.h (the feature switches) force-included.  Firmware:
+# res/firmware/wifi.list ----
+WIFI_BRCMF_DIR = $(KERNEL_DIR)/dev/nic/wireless/broadcom/brcmfmac
+WIFI_DRV_brcmfmac_SRCS = $(addprefix $(WIFI_BRCMF_DIR)/, \
+	cfg80211.c chip.c fwil.c fweh.c p2p.c proto.c common.c core.c \
+	firmware.c fwvid.c feature.c btcoex.c vendor.c pno.c xtlv.c \
+	commonring.c flowring.c msgbuf.c pcie.c dmi.c \
+	wcc/core.c cyw/core.c bca/core.c \
+	brcmutil/utils.c brcmutil/d11.c)
+WIFI_BRCMF_CFLAGS = $(WIFI_DRV_WARN) -Wno-pointer-sign -fshort-wchar \
+	-I$(WIFI_BRCMF_DIR) -I$(WIFI_BRCMF_DIR)/include \
+	-include $(WIFI_BRCMF_DIR)/brcmf-likeos-config.h
+WIFI_DRV_SRCS += $(WIFI_DRV_brcmfmac_SRCS)
+# compat pieces the driver brought in: struct net_device_ops on the core's
+# device callbacks
+WIFI_COMPAT_SRCS += $(KERNEL_DIR)/dev/nic/wireless/compat/wl_netdev.c
+$(call wifi_objs,$(WIFI_DRV_brcmfmac_SRCS)): WIFI_MODNAME := brcmfmac
+$(call wifi_objs,$(WIFI_DRV_brcmfmac_SRCS)): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_BRCMF_CFLAGS)
+# ---- end of the Broadcom FullMAC driver ----
+
+# ---- net80211, AP mode (ap.c: beacons/templates, stations
+# of hostapd, BSS/queue parameters) and power save (ps.c: AP-side
+# buffering with TIM/PS-Poll/U-APSD, the stack's client power save, SMPS);
+# and the simulated radio driver mac80211_hwsim (kernel/dev/nic/wireless/
+# hwsim, copied, radios on one simulated air in the kernel; created at
+# boot with wifi.hwsim=N, default none) with the compat pieces it brought
+# (wl_netns.c: the per-namespace data of the one network namespace) ----
+WIFI_N80211_SRCS += $(addprefix $(KERNEL_DIR)/net/net80211/, ap.c ps.c)
+$(call wifi_objs,$(KERNEL_DIR)/net/net80211/ap.c \
+	$(KERNEL_DIR)/net/net80211/ps.c): WIFI_MODNAME := net80211
+WIFI_COMPAT_SRCS += $(KERNEL_DIR)/dev/nic/wireless/compat/wl_netns.c
+WIFI_HWSIM_DIR = $(KERNEL_DIR)/dev/nic/wireless/hwsim
+WIFI_DRV_hwsim_SRCS = $(addprefix $(WIFI_HWSIM_DIR)/, \
+	mac80211_hwsim_main.c mac80211_hwsim_nan.c)
+WIFI_DRV_SRCS += $(WIFI_DRV_hwsim_SRCS)
+$(call wifi_objs,$(WIFI_DRV_hwsim_SRCS)): WIFI_MODNAME := mac80211_hwsim
+$(call wifi_objs,$(WIFI_DRV_hwsim_SRCS)): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_DRV_WARN) -I$(WIFI_HWSIM_DIR)
+# ---- end of net80211 AP mode and power save ----
+
+# ---- the MediaTek drivers (kernel/dev/nic/wireless/mediatek/mt76),
+# PCIe only: the common core (mt76), the connac, mt792x and mt76x02
+# libraries and the drivers mt76x0e, mt76x2e, mt7915e, mt7921e (MT7921 and
+# MT7922) and mt7925e.  Not built: USB/SDIO glue, the system-on-chip and
+# router offload parts (soc, WED/NPU), trace points, debugfs
+# (mt76-likeos-nodebugfs.c has the entry points), the mt7915 core dump.
+# Built with mt76-likeos-config.h (the feature switches) force-included.
+# Module names as the drivers' own (wifi.mt7921e.disable_aspm=1,
+# wifi.mt7921_common.disable_clc=1, wifi.mt7915e.enable_6ghz=1 ...).  Compat
+# pieces the drivers brought: page pools for receive rings
+# (wl_page_pool.c); chains of received frames are the core's frag_list.
+# Firmware: res/firmware/wifi.list ----
+WIFI_COMPAT_SRCS += $(addprefix $(KERNEL_DIR)/dev/nic/wireless/compat/, \
+	wl_page_pool.c)
+WIFI_MT76_DIR = $(KERNEL_DIR)/dev/nic/wireless/mediatek/mt76
+WIFI_DRV_mt76_SRCS = $(addprefix $(WIFI_MT76_DIR)/, \
+	mmio.c util.c dma.c mac80211.c eeprom.c tx.c agg-rx.c mcu.c wed.c \
+	scan.c channel.c pci.c testmode.c mt76-likeos-nodebugfs.c)
+WIFI_DRV_mt76_connac_lib_SRCS = $(addprefix $(WIFI_MT76_DIR)/, \
+	mt76_connac_mcu.c mt76_connac_mac.c mt76_connac3_mac.c)
+WIFI_DRV_mt792x_lib_SRCS = $(addprefix $(WIFI_MT76_DIR)/, \
+	mt792x_core.c mt792x_mac.c mt792x_dma.c mt792x_acpi_sar.c)
+WIFI_DRV_mt76x02_lib_SRCS = $(addprefix $(WIFI_MT76_DIR)/, \
+	mt76x02_util.c mt76x02_mac.c mt76x02_mcu.c mt76x02_eeprom.c \
+	mt76x02_phy.c mt76x02_mmio.c mt76x02_txrx.c mt76x02_dfs.c \
+	mt76x02_beacon.c)
+WIFI_DRV_mt76x0_common_SRCS = $(addprefix $(WIFI_MT76_DIR)/mt76x0/, \
+	init.c main.c eeprom.c phy.c)
+WIFI_DRV_mt76x0e_SRCS = $(addprefix $(WIFI_MT76_DIR)/mt76x0/, \
+	pci.c pci_mcu.c)
+WIFI_DRV_mt76x2_common_SRCS = $(addprefix $(WIFI_MT76_DIR)/mt76x2/, \
+	eeprom.c mac.c init.c phy.c mcu.c)
+WIFI_DRV_mt76x2e_SRCS = $(addprefix $(WIFI_MT76_DIR)/mt76x2/, \
+	pci.c pci_main.c pci_init.c pci_mcu.c pci_phy.c)
+WIFI_DRV_mt7915e_SRCS = $(addprefix $(WIFI_MT76_DIR)/mt7915/, \
+	pci.c init.c dma.c eeprom.c main.c mcu.c mac.c mmio.c testmode.c)
+WIFI_DRV_mt7921_common_SRCS = $(addprefix $(WIFI_MT76_DIR)/mt7921/, \
+	mac.c mcu.c regd.c main.c init.c testmode.c)
+WIFI_DRV_mt7921e_SRCS = $(addprefix $(WIFI_MT76_DIR)/mt7921/, \
+	pci.c pci_mac.c pci_mcu.c)
+WIFI_DRV_mt7925_common_SRCS = $(addprefix $(WIFI_MT76_DIR)/mt7925/, \
+	mac.c mcu.c regd.c main.c init.c nan.c testmode.c)
+WIFI_DRV_mt7925e_SRCS = $(addprefix $(WIFI_MT76_DIR)/mt7925/, \
+	pci.c pci_mac.c pci_mcu.c)
+WIFI_MT76_CFLAGS = $(WIFI_DRV_WARN) -Wno-pointer-sign \
+	-Wno-address-of-packed-member -I$(WIFI_MT76_DIR) \
+	-include $(WIFI_MT76_DIR)/mt76-likeos-config.h
+WIFI_MT76_MODS = mt76 mt76_connac_lib mt792x_lib mt76x02_lib \
+	mt76x0_common mt76x0e mt76x2_common mt76x2e mt7915e \
+	mt7921_common mt7921e mt7925_common mt7925e
+WIFI_DRV_SRCS += $(foreach m,$(WIFI_MT76_MODS),$(WIFI_DRV_$(m)_SRCS))
+$(foreach m,$(WIFI_MT76_MODS),$(eval \
+	$(call wifi_objs,$(WIFI_DRV_$(m)_SRCS)): WIFI_MODNAME := $(m)))
+$(call wifi_objs,$(foreach m,$(WIFI_MT76_MODS),$(WIFI_DRV_$(m)_SRCS))): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_MT76_CFLAGS)
+# ---- end of the MediaTek drivers ----
+
+# ---- the Realtek drivers rtw88 (kernel/dev/nic/wireless/realtek/
+# rtw88: RTL8822BE, RTL8822CE, RTL8821CE, RTL8723DE, RTL8814AE) and rtw89
+# (realtek/rtw89: RTL8851BE, RTL8852AE, RTL8852BE, RTL8852BE-VT,
+# RTL8852CE, RTL8922AE, RTL8922DE), PCIe only (no USB/SDIO glue, no
+# debugfs, LEDs or WoWLAN).  Built with rtw88-likeos-config.h /
+# rtw89-likeos-config.h (the feature switches) force-included.  Module
+# names as the drivers' own (wifi.rtw88_core.debug_mask=, wifi.rtw88_pci.
+# disable_aspm=1, wifi.rtw89_core.disable_ps_mode=1, wifi.rtw89_pci.
+# disable_aspm_l1=1 ...).  Firmware: res/firmware/wifi.list ----
+WIFI_RTW88_DIR = $(KERNEL_DIR)/dev/nic/wireless/realtek/rtw88
+WIFI_DRV_rtw88_core_SRCS = $(addprefix $(WIFI_RTW88_DIR)/, \
+	main.c mac80211.c util.c debug.c tx.c rx.c mac.c phy.c coex.c \
+	efuse.c fw.c ps.c sec.c bf.c sar.c regd.c)
+WIFI_DRV_rtw88_pci_SRCS = $(WIFI_RTW88_DIR)/pci.c
+WIFI_DRV_rtw88_8822b_SRCS = $(addprefix $(WIFI_RTW88_DIR)/, \
+	rtw8822b.c rtw8822b_table.c)
+WIFI_DRV_rtw88_8822be_SRCS = $(WIFI_RTW88_DIR)/rtw8822be.c
+WIFI_DRV_rtw88_8822c_SRCS = $(addprefix $(WIFI_RTW88_DIR)/, \
+	rtw8822c.c rtw8822c_table.c)
+WIFI_DRV_rtw88_8822ce_SRCS = $(WIFI_RTW88_DIR)/rtw8822ce.c
+WIFI_DRV_rtw88_8821c_SRCS = $(addprefix $(WIFI_RTW88_DIR)/, \
+	rtw8821c.c rtw8821c_table.c)
+WIFI_DRV_rtw88_8821ce_SRCS = $(WIFI_RTW88_DIR)/rtw8821ce.c
+WIFI_DRV_rtw88_8723x_SRCS = $(WIFI_RTW88_DIR)/rtw8723x.c
+WIFI_DRV_rtw88_8723d_SRCS = $(addprefix $(WIFI_RTW88_DIR)/, \
+	rtw8723d.c rtw8723d_table.c)
+WIFI_DRV_rtw88_8723de_SRCS = $(WIFI_RTW88_DIR)/rtw8723de.c
+WIFI_DRV_rtw88_8814a_SRCS = $(addprefix $(WIFI_RTW88_DIR)/, \
+	rtw8814a.c rtw8814a_table.c)
+WIFI_DRV_rtw88_8814ae_SRCS = $(WIFI_RTW88_DIR)/rtw8814ae.c
+WIFI_RTW88_MODS = rtw88_core rtw88_pci rtw88_8822b rtw88_8822be \
+	rtw88_8822c rtw88_8822ce rtw88_8821c rtw88_8821ce rtw88_8723x \
+	rtw88_8723d rtw88_8723de rtw88_8814a rtw88_8814ae
+WIFI_RTW88_CFLAGS = $(WIFI_DRV_WARN) -Wno-pointer-sign \
+	-Wno-address-of-packed-member -I$(WIFI_RTW88_DIR) \
+	-include $(WIFI_RTW88_DIR)/rtw88-likeos-config.h
+WIFI_RTW89_DIR = $(KERNEL_DIR)/dev/nic/wireless/realtek/rtw89
+WIFI_DRV_rtw89_core_SRCS = $(addprefix $(WIFI_RTW89_DIR)/, \
+	core.c mac80211.c mac.c mac_be.c phy.c phy_be.c fw.c cam.c efuse.c \
+	efuse_be.c regd.c sar.c coex.c ps.c chan.c ser.c acpi.c util.c \
+	debug.c)
+WIFI_DRV_rtw89_pci_SRCS = $(addprefix $(WIFI_RTW89_DIR)/, pci.c pci_be.c)
+WIFI_DRV_rtw89_8851b_SRCS = $(addprefix $(WIFI_RTW89_DIR)/, \
+	rtw8851b.c rtw8851b_table.c rtw8851b_rfk.c rtw8851b_rfk_table.c)
+WIFI_DRV_rtw89_8851be_SRCS = $(WIFI_RTW89_DIR)/rtw8851be.c
+WIFI_DRV_rtw89_8852a_SRCS = $(addprefix $(WIFI_RTW89_DIR)/, \
+	rtw8852a.c rtw8852a_table.c rtw8852a_rfk.c rtw8852a_rfk_table.c)
+WIFI_DRV_rtw89_8852ae_SRCS = $(WIFI_RTW89_DIR)/rtw8852ae.c
+WIFI_DRV_rtw89_8852b_common_SRCS = $(WIFI_RTW89_DIR)/rtw8852b_common.c
+WIFI_DRV_rtw89_8852b_SRCS = $(addprefix $(WIFI_RTW89_DIR)/, \
+	rtw8852b.c rtw8852b_table.c rtw8852b_rfk.c rtw8852b_rfk_table.c)
+WIFI_DRV_rtw89_8852be_SRCS = $(WIFI_RTW89_DIR)/rtw8852be.c
+WIFI_DRV_rtw89_8852bt_SRCS = $(addprefix $(WIFI_RTW89_DIR)/, \
+	rtw8852bt.c rtw8852bt_rfk.c rtw8852bt_rfk_table.c)
+WIFI_DRV_rtw89_8852bte_SRCS = $(WIFI_RTW89_DIR)/rtw8852bte.c
+WIFI_DRV_rtw89_8852c_SRCS = $(addprefix $(WIFI_RTW89_DIR)/, \
+	rtw8852c.c rtw8852c_table.c rtw8852c_rfk.c rtw8852c_rfk_table.c)
+WIFI_DRV_rtw89_8852ce_SRCS = $(WIFI_RTW89_DIR)/rtw8852ce.c
+WIFI_DRV_rtw89_8922a_SRCS = $(addprefix $(WIFI_RTW89_DIR)/, \
+	rtw8922a.c rtw8922a_rfk.c)
+WIFI_DRV_rtw89_8922ae_SRCS = $(WIFI_RTW89_DIR)/rtw8922ae.c
+WIFI_DRV_rtw89_8922d_SRCS = $(addprefix $(WIFI_RTW89_DIR)/, \
+	rtw8922d.c rtw8922d_rfk.c)
+WIFI_DRV_rtw89_8922de_SRCS = $(WIFI_RTW89_DIR)/rtw8922de.c
+WIFI_RTW89_MODS = rtw89_core rtw89_pci rtw89_8851b rtw89_8851be \
+	rtw89_8852a rtw89_8852ae rtw89_8852b_common rtw89_8852b rtw89_8852be \
+	rtw89_8852bt rtw89_8852bte rtw89_8852c rtw89_8852ce rtw89_8922a \
+	rtw89_8922ae rtw89_8922d rtw89_8922de
+WIFI_RTW89_CFLAGS = $(WIFI_DRV_WARN) -Wno-pointer-sign \
+	-Wno-address-of-packed-member -I$(WIFI_RTW89_DIR) \
+	-include $(WIFI_RTW89_DIR)/rtw89-likeos-config.h
+WIFI_DRV_SRCS += $(foreach m,$(WIFI_RTW88_MODS) $(WIFI_RTW89_MODS), \
+	$(WIFI_DRV_$(m)_SRCS))
+$(foreach m,$(WIFI_RTW88_MODS) $(WIFI_RTW89_MODS),$(eval \
+	$(call wifi_objs,$(WIFI_DRV_$(m)_SRCS)): WIFI_MODNAME := $(m)))
+$(call wifi_objs,$(foreach m,$(WIFI_RTW88_MODS),$(WIFI_DRV_$(m)_SRCS))): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_RTW88_CFLAGS)
+$(call wifi_objs,$(foreach m,$(WIFI_RTW89_MODS),$(WIFI_DRV_$(m)_SRCS))): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_RTW89_CFLAGS)
+# ---- end of the Realtek drivers rtw88 and rtw89 ----
+
+# ---- the Qualcomm Atheros drivers (kernel/dev/nic/wireless/ath),
+# PCI/PCIe only: the common library (ath), ath5k (802.11abg), ath9k
+# (802.11n: ath9k_hw, ath9k_common, ath9k) and ath10k (802.11ac:
+# ath10k_core, ath10k_pci).  Not built: the on-chip (AHB), USB (ath9k_htc)
+# and SDIO/SNOC variants, debugfs, LEDs, trace points, spectral scan,
+# thermal, core dumps, WoWLAN, TX99, radar detection (the common pattern
+# detector is built, DFS_CERTIFIED is off).  Built with ath-likeos-config.h
+# (the feature switches) force-included.  Module names as the drivers' own
+# (wifi.ath9k.nohwcrypt=1, wifi.ath10k_core.debug_mask=<mask>,
+# wifi.ath10k_pci.irq_mode=1 ...).  Firmware (ath10k only):
+# res/firmware/wifi.list ----
+WIFI_ATH_DIR = $(KERNEL_DIR)/dev/nic/wireless/ath
+WIFI_DRV_ath_SRCS = $(addprefix $(WIFI_ATH_DIR)/, \
+	main.c regd.c hw.c key.c dfs_pattern_detector.c dfs_pri_detector.c \
+	debug.c)
+WIFI_DRV_ath5k_SRCS = $(addprefix $(WIFI_ATH_DIR)/ath5k/, \
+	caps.c initvals.c eeprom.c gpio.c desc.c dma.c qcu.c pcu.c phy.c \
+	reset.c attach.c base.c led.c rfkill.c ani.c sysfs.c mac80211-ops.c \
+	pci.c)
+WIFI_DRV_ath9k_hw_SRCS = $(addprefix $(WIFI_ATH_DIR)/ath9k/, \
+	ar9002_hw.c ar9003_hw.c hw.c ar9003_phy.c ar9002_phy.c ar5008_phy.c \
+	ar9002_calib.c ar9003_calib.c calib.c eeprom.c eeprom_def.c \
+	eeprom_4k.c eeprom_9287.c ani.c mac.c ar9002_mac.c ar9003_mac.c \
+	ar9003_eeprom.c ar9003_paprd.c btcoex.c ar9003_mci.c ar9003_aic.c \
+	ar9003_rtt.c)
+WIFI_DRV_ath9k_common_SRCS = $(addprefix $(WIFI_ATH_DIR)/ath9k/, \
+	common.c common-init.c common-beacon.c)
+WIFI_DRV_ath9k_SRCS = $(addprefix $(WIFI_ATH_DIR)/ath9k/, \
+	beacon.c gpio.c init.c main.c recv.c xmit.c link.c antenna.c \
+	channel.c mci.c pci.c)
+WIFI_DRV_ath10k_core_SRCS = $(addprefix $(WIFI_ATH_DIR)/ath10k/, \
+	mac.c debug.c core.c htc.c htt.c htt_rx.c htt_tx.c txrx.c wmi.c \
+	wmi-tlv.c bmi.c hw.c p2p.c swap.c testmode.c ce.c)
+WIFI_DRV_ath10k_pci_SRCS = $(WIFI_ATH_DIR)/ath10k/pci.c
+WIFI_ATH_MODS = ath ath5k ath9k_hw ath9k_common ath9k ath10k_core \
+	ath10k_pci
+WIFI_ATH_CFLAGS = $(WIFI_DRV_WARN) -Wno-pointer-sign \
+	-Wno-address-of-packed-member -Wno-shift-negative-value \
+	-include $(WIFI_ATH_DIR)/ath-likeos-config.h
+WIFI_DRV_SRCS += $(foreach m,$(WIFI_ATH_MODS),$(WIFI_DRV_$(m)_SRCS))
+$(foreach m,$(WIFI_ATH_MODS),$(eval \
+	$(call wifi_objs,$(WIFI_DRV_$(m)_SRCS)): WIFI_MODNAME := $(m)))
+$(call wifi_objs,$(foreach m,$(WIFI_ATH_MODS),$(WIFI_DRV_$(m)_SRCS))): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_ATH_CFLAGS)
+# ---- end of the Qualcomm Atheros drivers ----
+
+# ---- the older PCI/PCIe drivers.  (1) Realtek rtlwifi
+# (kernel/dev/nic/wireless/realtek/rtlwifi): the core with its own rate
+# control (rtlwifi), the PCI glue (rtl_pci), Bluetooth coexistence
+# (btcoexist), the chip libraries and the PCI chips RTL8192CE, RTL8192SE,
+# RTL8192DE, RTL8723AE, RTL8723BE, RTL8188EE, RTL8192EE, RTL8821AE/8812AE
+# (no USB chips).  (2) Ralink rt2x00 (ralink/rt2x00): rt2x00lib + MMIO/PCI
+# glue, rt2800lib + rt2800mmio, rt2800pci, rt61pci, rt2500pci, rt2400pci
+# (no USB/SoC), with the 93cx6 EEPROM reader (compat/eeprom_93cx6.c).
+# (3) Broadcom b43 (broadcom/b43, PHYs G/N/LP/HT) on its two on-chip
+# buses, PCI hosts only: ssb (broadcom/ssb) and bcma (broadcom/bcma).
+# Each family force-includes its *-likeos-config.h.  Module names as
+# the drivers' own (wifi.rtl8192ce.debug_level=, wifi.rtl8723be.ant_sel=,
+# wifi.rt2800pci.nohwcrypt=1, wifi.b43.hwpctl= ...).  Firmware:
+# res/firmware/wifi.list (b43 firmware is not redistributable) ----
+WIFI_RTL_DIR = $(KERNEL_DIR)/dev/nic/wireless/realtek/rtlwifi
+WIFI_DRV_rtlwifi_SRCS = $(addprefix $(WIFI_RTL_DIR)/, \
+	base.c cam.c core.c debug.c efuse.c ps.c rc.c regd.c stats.c)
+WIFI_DRV_rtl_pci_SRCS = $(WIFI_RTL_DIR)/pci.c
+WIFI_DRV_btcoexist_SRCS = $(addprefix $(WIFI_RTL_DIR)/btcoexist/, \
+	halbtc8192e2ant.c halbtc8723b1ant.c halbtc8723b2ant.c \
+	halbtc8821a1ant.c halbtc8821a2ant.c halbtcoutsrc.c rtl_btc.c)
+WIFI_DRV_rtl8192c_common_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8192c/, \
+	main.c dm_common.c fw_common.c phy_common.c)
+WIFI_DRV_rtl8192d_common_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8192d/, \
+	dm_common.c fw_common.c hw_common.c main.c phy_common.c rf_common.c \
+	trx_common.c)
+WIFI_DRV_rtl8723_common_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8723com/, \
+	main.c dm_common.c fw_common.c phy_common.c)
+WIFI_DRV_rtl8192ce_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8192ce/, \
+	dm.c hw.c led.c phy.c rf.c sw.c table.c trx.c)
+WIFI_DRV_rtl8192se_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8192se/, \
+	dm.c fw.c hw.c led.c phy.c rf.c sw.c table.c trx.c)
+WIFI_DRV_rtl8192de_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8192de/, \
+	dm.c fw.c hw.c led.c phy.c rf.c sw.c table.c trx.c)
+WIFI_DRV_rtl8723ae_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8723ae/, \
+	dm.c fw.c hal_btc.c hal_bt_coexist.c hw.c led.c phy.c pwrseq.c rf.c \
+	sw.c table.c trx.c)
+WIFI_RTL_CHIP_FILES = dm.c fw.c hw.c led.c phy.c pwrseq.c rf.c sw.c \
+	table.c trx.c
+WIFI_DRV_rtl8723be_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8723be/, \
+	$(WIFI_RTL_CHIP_FILES))
+WIFI_DRV_rtl8188ee_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8188ee/, \
+	$(WIFI_RTL_CHIP_FILES))
+WIFI_DRV_rtl8192ee_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8192ee/, \
+	$(WIFI_RTL_CHIP_FILES))
+WIFI_DRV_rtl8821ae_SRCS = $(addprefix $(WIFI_RTL_DIR)/rtl8821ae/, \
+	$(WIFI_RTL_CHIP_FILES))
+WIFI_RTL_MODS = rtlwifi rtl_pci btcoexist rtl8192c_common \
+	rtl8192d_common rtl8723_common rtl8192ce rtl8192se rtl8192de \
+	rtl8723ae rtl8723be rtl8188ee rtl8192ee rtl8821ae
+WIFI_RTL_CFLAGS = $(WIFI_DRV_WARN) -Wno-pointer-sign \
+	-Wno-address-of-packed-member \
+	-include $(WIFI_RTL_DIR)/rtlwifi-likeos-config.h
+WIFI_RT2X_DIR = $(KERNEL_DIR)/dev/nic/wireless/ralink/rt2x00
+WIFI_DRV_eeprom_93cx6_SRCS = \
+	$(KERNEL_DIR)/dev/nic/wireless/compat/eeprom_93cx6.c
+WIFI_DRV_rt2x00lib_SRCS = $(addprefix $(WIFI_RT2X_DIR)/, \
+	rt2x00dev.c rt2x00mac.c rt2x00config.c rt2x00queue.c rt2x00link.c \
+	rt2x00crypto.c rt2x00firmware.c)
+WIFI_DRV_rt2x00mmio_SRCS = $(WIFI_RT2X_DIR)/rt2x00mmio.c
+WIFI_DRV_rt2x00pci_SRCS = $(WIFI_RT2X_DIR)/rt2x00pci.c
+WIFI_DRV_rt2800lib_SRCS = $(WIFI_RT2X_DIR)/rt2800lib.c
+WIFI_DRV_rt2800mmio_SRCS = $(WIFI_RT2X_DIR)/rt2800mmio.c
+WIFI_DRV_rt2800pci_SRCS = $(WIFI_RT2X_DIR)/rt2800pci.c
+WIFI_DRV_rt61pci_SRCS = $(WIFI_RT2X_DIR)/rt61pci.c
+WIFI_DRV_rt2500pci_SRCS = $(WIFI_RT2X_DIR)/rt2500pci.c
+WIFI_DRV_rt2400pci_SRCS = $(WIFI_RT2X_DIR)/rt2400pci.c
+WIFI_RT2X_MODS = eeprom_93cx6 rt2x00lib rt2x00mmio rt2x00pci rt2800lib \
+	rt2800mmio rt2800pci rt61pci rt2500pci rt2400pci
+WIFI_RT2X_CFLAGS = $(WIFI_DRV_WARN) -Wno-pointer-sign \
+	-Wno-address-of-packed-member \
+	-include $(WIFI_RT2X_DIR)/rt2x00-likeos-config.h
+WIFI_BCM_DIR = $(KERNEL_DIR)/dev/nic/wireless/broadcom
+WIFI_DRV_ssb_SRCS = $(addprefix $(WIFI_BCM_DIR)/ssb/, \
+	main.c scan.c sprom.c pci.c pcihost_wrapper.c b43_pci_bridge.c \
+	driver_chipcommon.c driver_chipcommon_pmu.c driver_pcicore.c)
+WIFI_DRV_bcma_SRCS = $(addprefix $(WIFI_BCM_DIR)/bcma/, \
+	main.c scan.c core.c sprom.c driver_chipcommon.c driver_chipcommon_b.c \
+	driver_chipcommon_pmu.c driver_pci.c driver_pcie2.c host_pci.c)
+WIFI_DRV_b43_SRCS = $(addprefix $(WIFI_BCM_DIR)/b43/, \
+	main.c bus.c phy_g.c tables.c lo.c wa.c tables_nphy.c radio_2055.c \
+	radio_2056.c radio_2057.c phy_common.c phy_n.c phy_lp.c \
+	tables_lpphy.c phy_ht.c tables_phy_ht.c radio_2059.c sysfs.c xmit.c \
+	dma.c pio.c rfkill.c ppr.c)
+WIFI_BCM_MODS = ssb bcma b43
+WIFI_BCM_CFLAGS = $(WIFI_DRV_WARN) -Wno-pointer-sign \
+	-Wno-address-of-packed-member \
+	-include $(WIFI_BCM_DIR)/b43/b43-likeos-config.h
+WIFI_DRV_SRCS += $(foreach m,$(WIFI_RTL_MODS) $(WIFI_RT2X_MODS) \
+	$(WIFI_BCM_MODS),$(WIFI_DRV_$(m)_SRCS))
+$(foreach m,$(WIFI_RTL_MODS) $(WIFI_RT2X_MODS) $(WIFI_BCM_MODS),$(eval \
+	$(call wifi_objs,$(WIFI_DRV_$(m)_SRCS)): WIFI_MODNAME := $(m)))
+$(call wifi_objs,$(foreach m,$(WIFI_RTL_MODS),$(WIFI_DRV_$(m)_SRCS))): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_RTL_CFLAGS)
+$(call wifi_objs,$(foreach m,$(WIFI_RT2X_MODS),$(WIFI_DRV_$(m)_SRCS))): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_RT2X_CFLAGS)
+$(call wifi_objs,$(foreach m,$(WIFI_BCM_MODS),$(WIFI_DRV_$(m)_SRCS))): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_BCM_CFLAGS)
+# ---- end of the older PCI/PCIe drivers ----
+
+# ---- the Qualcomm Wi-Fi 6/6E/7 drivers, PCIe only, with the buses
+# they sit on (kernel/dev/nic/wireless/ath): the MHI host stack (mhi:
+# ath/mhi, BHI/BHIe firmware download, state machine, rings), the
+# Qualcomm IPC router as a kernel-internal endpoint (qrtr: ath/qrtr
+# af_qrtr.c + ns.c, the name service; qrtr_mhi: its MHI transport) over
+# the kernel-internal socket layer of the compat (wl_sock.c, never visible
+# to user space), the QMI helpers (qmi_helpers: ath/qmi encoder/decoder +
+# client), ath11k (ath11k, ath11k_pci: QCA6390, WCN6855, QCN9074,
+# QCA2066, QCA6698AQ) and ath12k (ath12k + ath12k_wifi7: WCN7850,
+# QCN9274, QCC2072).  Not built: AHB parts, debugfs, trace points,
+# spectral/CFR, thermal, core dumps, WoWLAN.  Built with
+# ath1x-likeos-config.h force-included.  Module names as the drivers' own
+# (wifi.ath11k.debug_mask=, wifi.ath11k.crypto_mode=1 (software crypto),
+# wifi.ath12k.debug_mask=).  Firmware: res/firmware/wifi.list ----
+WIFI_COMPAT_SRCS += $(KERNEL_DIR)/dev/nic/wireless/compat/wl_sock.c
+WIFI_DRV_mhi_SRCS = $(addprefix $(WIFI_ATH_DIR)/mhi/host/, \
+	init.c main.c pm.c boot.c)
+WIFI_DRV_qrtr_SRCS = $(addprefix $(WIFI_ATH_DIR)/qrtr/, af_qrtr.c ns.c)
+WIFI_DRV_qrtr_mhi_SRCS = $(WIFI_ATH_DIR)/qrtr/mhi.c
+WIFI_DRV_qmi_helpers_SRCS = $(addprefix $(WIFI_ATH_DIR)/qmi/, \
+	qmi_encdec.c qmi_interface.c)
+WIFI_DRV_ath11k_SRCS = $(addprefix $(WIFI_ATH_DIR)/ath11k/, \
+	core.c hal.c hal_tx.c hal_rx.c wmi.c mac.c reg.c htc.c qmi.c dp.c \
+	dp_tx.c dp_rx.c debug.c ce.c peer.c dbring.c hw.c pcic.c fw.c p2p.c \
+	testmode.c)
+WIFI_DRV_ath11k_pci_SRCS = $(addprefix $(WIFI_ATH_DIR)/ath11k/, mhi.c pci.c)
+WIFI_DRV_ath12k_SRCS = $(addprefix $(WIFI_ATH_DIR)/ath12k/, \
+	core.c hal.c wmi.c mac.c reg.c htc.c qmi.c dp.c dp_tx.c dp_rx.c \
+	dp_htt.c dp_peer.c debug.c ce.c peer.c dbring.c mhi.c pci.c dp_mon.c \
+	fw.c p2p.c acpi.c testmode.c)
+WIFI_DRV_ath12k_wifi7_SRCS = $(addprefix $(WIFI_ATH_DIR)/ath12k/wifi7/, \
+	core.c pci.c wmi.c mhi.c ce.c hw.c hal_tx.c hal_rx.c dp_rx.c dp_tx.c \
+	dp.c dp_mon.c hal.c hal_qcn9274.c hal_wcn7850.c hal_qcc2072.c)
+WIFI_ATH1X_MODS = mhi qrtr qrtr_mhi qmi_helpers ath11k ath11k_pci ath12k \
+	ath12k_wifi7
+WIFI_ATH1X_CFLAGS = $(WIFI_DRV_WARN) -Wno-pointer-sign \
+	-Wno-address-of-packed-member \
+	-include $(WIFI_ATH_DIR)/ath1x-likeos-config.h
+WIFI_DRV_SRCS += $(foreach m,$(WIFI_ATH1X_MODS),$(WIFI_DRV_$(m)_SRCS))
+$(foreach m,$(WIFI_ATH1X_MODS),$(eval \
+	$(call wifi_objs,$(WIFI_DRV_$(m)_SRCS)): WIFI_MODNAME := $(m)))
+$(call wifi_objs,$(foreach m,$(WIFI_ATH1X_MODS),$(WIFI_DRV_$(m)_SRCS))): \
+	WIFI_EXTRA_CFLAGS := $(WIFI_ATH1X_CFLAGS)
+# ---- end of the Qualcomm Wi-Fi 6/6E/7 drivers ----
+
+# ---- the other components add their source lists here:
+# WIFI_CRYPTO_SRCS, WIFI_CFG_SRCS, WIFI_N80211_SRCS, and per driver
+# WIFI_DRV_<name>_SRCS appended to WIFI_DRV_SRCS ----
+
+WIFI_SRCS = $(WIFI_COMPAT_SRCS) $(WIFI_CRYPTO_SRCS) $(WIFI_CFG_SRCS) \
+	$(WIFI_N80211_SRCS) $(WIFI_DRV_SRCS)
+WIFI_OBJS = $(call wifi_objs,$(WIFI_SRCS))
+KERNEL_OBJS += $(WIFI_OBJS)
+# ============================== end of WIFI ================================
 # Target files
 KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 BOOTLOADER_EFI = $(BUILD_DIR)/bootloader.efi
@@ -867,6 +1436,9 @@ FIRMWARE_SRC ?= /lib/firmware/i915
 # Fallback for the Intel audio DSP firmware: a file res/firmware/sof.list
 # names that the bundle in res/firmware/intel lacks is taken from here.
 SOF_FIRMWARE_SRC ?= /lib/firmware
+# The wireless drivers' firmware (res/firmware/wifi.list), taken from the
+# build host's package unless res/firmware bundles a file.
+WIFI_FIRMWARE_SRC ?= /lib/firmware
 # Where the host keeps the firmware licence texts (the package documents them
 # separately from the blobs).
 FIRMWARE_LICENSE_DIR ?= $(firstword $(wildcard /usr/share/doc/*-firmware/licenses))
@@ -921,7 +1493,7 @@ ROOT_SBIN_LINKS = mkfs.ext2:mke2fs mkfs.ext3:mke2fs mkfs.ext4:mke2fs \
 	dosfslabel:fatlabel mkfs.ntfs:mkntfs
 ROOT_LIBS = ld-likeos.so libc.so ncurses.so libevent.so libcrypto.so.3 libssl.so.3 \
 	libz.so.1 libnghttp2.so.14 libcurl.so.4 libtestlib.so libcrypt.so libpam.so \
-	libdlbase.so libdlchain.so libaudio.so libudev.so.1
+	libdlbase.so libdlchain.so libaudio.so libudev.so.1 libnetmgr.so
 # Audio tools -> /usr/bin, the audio service -> /usr/sbin
 USR_BIN_AUDIO_PROGS = audioctl audioplay audiotest audioinfo eventsound
 # The device manager's client -> /usr/bin, the device manager (devd) -> /usr/sbin
@@ -930,7 +1502,23 @@ USR_BIN_DEVICE_PROGS = devctl
 # server's touchpad configuration current), and likeos-dm (started by init:
 # the graphical login or a text login on the console).
 USR_SBIN_PROGS = audiod devd smartctl smartd partx addpart delpart resizepart nvme \
-	likeos-input-devices likeos-dm
+	likeos-input-devices likeos-dm $(USR_SBIN_WIFI_PROGS) $(USR_SBIN_NETMGR_PROGS)
+# Wi-Fi (the ports-libnl/-wpa_supplicant/-hostapd/-iw block): the
+# supplicant, hostapd and iw -> /usr/sbin (through USR_SBIN_PROGS), the
+# control clients and the passphrase tool -> /usr/bin.  hostapd runs an
+# access point (the simulated radios of wifi.hwsim=N, a hotspot).
+USR_SBIN_WIFI_PROGS = wpa_supplicant iw hostapd
+USR_BIN_WIFI_PROGS = wpa_cli wpa_passphrase
+USR_BIN_HOSTAPD_PROGS = hostapd_cli
+# Staged with them: OpenSSL's legacy provider (MD4/DES/RC4 for the
+# supplicant) -> /usr/lib/ossl-modules/legacy.so.
+WIFI_PORTS_STAGED = $(BUILD_DIR)/ossl-modules/legacy.so
+# The network manager (the "Network manager (netmgrd)" block): the daemon
+# -> /usr/sbin (through USR_SBIN_PROGS; started by init from inittab), the
+# wifi command -> /usr/bin, its client library libnetmgr.so -> /lib
+# (ROOT_LIBS).
+USR_SBIN_NETMGR_PROGS = netmgrd
+USR_BIN_NETMGR_PROGS = wifi
 # Helpers -> /usr/libexec/<name>
 USR_LIBEXEC_PROGS = likeos-display-save likeos-keyboard-save likeos-session-switch \
 	likeos-lock
@@ -964,6 +1552,19 @@ RES_PREREQS = res/Uni2-Terminus16.psf res/left_ptr res/nanorc \
 	$(wildcard res/firmware/i915/*.bin res/firmware/xe/*.bin) \
 	$(shell find res/firmware/intel -type f 2>/dev/null) \
 	res/firmware/cs42l43.bin res/firmware/LICENCE.sof res/firmware/LICENSE.cirrus \
+	res/firmware/wifi.list res/firmware/LICENCE.iwlwifi_firmware \
+	$(wildcard res/firmware/iwlwifi-*.ucode) \
+	res/firmware/LICENCE.broadcom_bcm43xx res/firmware/LICENCE.cypress \
+	res/firmware/LICENCE.brcmfmac-nvram \
+	res/firmware/LICENCE.mediatek \
+	res/firmware/LICENCE.ralink_a_mediatek_company_firmware \
+	$(shell find res/firmware/mediatek -type f 2>/dev/null) \
+	res/firmware/LICENCE.rtlwifi_firmware.txt \
+	$(shell find res/firmware/rtw88 res/firmware/rtw89 -type f 2>/dev/null) \
+	res/firmware/LICENSE.QualcommAtheros_ath10k \
+	$(shell find res/firmware/ath11k res/firmware/ath12k -type f -o -type l 2>/dev/null) \
+	res/firmware/LICENCE.ralink-firmware.txt \
+	kernel/net/wireless/regdb/LICENSE \
 	$(wildcard res/sounds/likeos/*.wav) \
 	ports/xorg/stage.sh ports/xorg/gtk3/stage.sh \
 	host/gen-cursors.c \
@@ -1013,7 +1614,7 @@ GTK3_TESTCXX = $(BUILD_DIR)/testcxx
 GTK3_BAR_PROGS = $(BUILD_DIR)/datetime $(BUILD_DIR)/load $(BUILD_DIR)/taskbar \
 	$(BUILD_DIR)/likeos-display-settings $(BUILD_DIR)/likeos-settings \
 	$(BUILD_DIR)/likeos-keyboard-settings $(BUILD_DIR)/likeos-volume-agent \
-	$(BUILD_DIR)/likeos-journal-prompt
+	$(BUILD_DIR)/likeos-journal-prompt $(BUILD_DIR)/likeos-network-settings
 # The shell's meson programs (user/bin/shell/<name>/), built like the bar
 # widgets against the GTK3 sysroot and installed into it; see their rule.
 SHELL_MESON_PROGS = gst-likeos-audio likeos-mediaplayer likeos-imageviewer \
@@ -1022,6 +1623,9 @@ SHELL_MESON_STAMPS = $(patsubst %,$(BUILD_DIR)/shell-meson/%.installed,$(SHELL_M
 
 GPT_PREREQS = $(addprefix $(BUILD_DIR)/,$(ROOT_BIN_PROGS) $(ROOT_SBIN_PROGS) $(ROOT_LIBS) $(ROOT_USRLOCAL_BINS)) \
 	$(addprefix $(BUILD_DIR)/,$(USR_BIN_AUDIO_PROGS) $(USR_BIN_DEVICE_PROGS) $(USR_SBIN_PROGS) $(USR_LIBEXEC_PROGS)) \
+	$(addprefix $(BUILD_DIR)/,$(USR_BIN_WIFI_PROGS) $(USR_BIN_HOSTAPD_PROGS)) \
+	$(WIFI_PORTS_STAGED) \
+	$(addprefix $(BUILD_DIR)/,$(USR_BIN_NETMGR_PROGS)) \
 	$(BUILD_DIR)/openssh/bin/ssh \
 	$(BUILD_DIR)/xorg-sysroot/usr/bin/Xorg \
 	$(GTK3_SENTINEL) \
@@ -1119,11 +1723,12 @@ $(BUILD_DIR)/unicode.o: $(KERNEL_DIR)/io/unicode.c | $(BUILD_DIR)
 $(BUILD_DIR)/cursor.o: $(KERNEL_DIR)/io/cursor.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
-# The one file allowed to touch the FPU registers: its SSE blits are the reason
-# the framebuffer keeps up.  Every one of them is wrapped in
+# The framebuffer's SSE blits are the reason it keeps up.  Only those
+# functions are built for SSE2 (a target attribute in fb.c), each wrapped in
 # kernel_fpu_begin()/kernel_fpu_end(), which parks the interrupted task's
-# register file before borrowing it.
-$(BUILD_DIR)/fb.o: KERNEL_CFLAGS += -msse -msse2 -mmmx
+# register file before borrowing it; the rest of fb.c is built without
+# vector code, so nothing outside a section touches the registers.
+$(BUILD_DIR)/fb.o: KERNEL_CFLAGS += $(SIMD_STACK_CFLAGS)
 
 $(BUILD_DIR)/fb.o: $(KERNEL_DIR)/dev/video/fb.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
@@ -1246,6 +1851,9 @@ $(BUILD_DIR)/mutex.o: $(KERNEL_DIR)/ke/mutex.c | $(BUILD_DIR)
 $(BUILD_DIR)/waitq.o: $(KERNEL_DIR)/ke/waitq.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/rcu.o: $(KERNEL_DIR)/ke/rcu.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/cpumask.o: $(KERNEL_DIR)/ke/cpumask.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
@@ -1266,6 +1874,15 @@ $(BUILD_DIR)/blkdev_node.o: $(KERNEL_DIR)/dev/block/blkdev_node.c | $(BUILD_DIR)
 
 $(BUILD_DIR)/firmware.o: $(KERNEL_DIR)/ke/firmware.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/dma.o: $(KERNEL_DIR)/hal/dma.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+# The wireless stack's objects (the WIFI block above).
+$(BUILD_DIR)/w/%.o: %.c | $(BUILD_DIR)
+	@mkdir -p $(@D)
+	$(GCC) $(WIFI_CFLAGS) $(WIFI_EXTRA_CFLAGS) \
+		-DKBUILD_MODNAME='"$(WIFI_MODNAME)"' -c $< -o $@
 
 $(BUILD_DIR)/vmw_drv.o: $(KERNEL_DIR)/dev/video/gpu/vmwgfx/vmw_drv.c $(SCREEN_STAMP) | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
@@ -1337,6 +1954,9 @@ $(BUILD_DIR)/stack_switch.o: $(KERNEL_DIR)/mm/stack_switch.asm | $(BUILD_DIR)
 	nasm -f elf64 $< -o $@
 
 $(BUILD_DIR)/slab.o: $(KERNEL_DIR)/mm/slab.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/page_use.o: $(KERNEL_DIR)/mm/page_use.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/shm.o: $(KERNEL_DIR)/mm/shm.c | $(BUILD_DIR)
@@ -1557,6 +2177,9 @@ $(BUILD_DIR)/netstats.o: $(KERNEL_DIR)/net/stats.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/net_dev.o: $(KERNEL_DIR)/net/dev.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/net_sysfs.o: $(KERNEL_DIR)/net/net_sysfs.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/napi.o: $(KERNEL_DIR)/net/napi.c | $(BUILD_DIR)
@@ -1935,6 +2558,30 @@ $(BUILD_DIR)/devd $(BUILD_DIR)/devctl: $(BUILD_DIR)/%: userland-libc userland-rt
 	$(MAKE) -C user/sbin/devd
 	cp user/sbin/devd/$* $@
 	$(USER_STRIP) --strip-unneeded $@
+
+# ---- Network manager (netmgrd) ---------------------------------------------
+# netmgrd (user/sbin/netmgrd, started by init from inittab): Wi-Fi through
+# wpa_supplicant, its own DHCP client, routes and DNS; libnetmgr
+# (user/lib/libnetmgr), the client library of the wifi command
+# (user/bin/wifi.c) and the desktop; host tests: host/test-netmgr.sh.
+.PHONY: userland-libnetmgr
+userland-libnetmgr: userland-libc
+	$(MAKE) -C user/lib/libnetmgr
+
+$(BUILD_DIR)/libnetmgr.so: userland-libnetmgr | $(BUILD_DIR)
+	cp user/lib/libnetmgr/libnetmgr.so $@
+	$(USER_STRIP) --strip-unneeded $@
+
+$(BUILD_DIR)/netmgrd: userland-libc userland-rtld | $(BUILD_DIR)
+	$(MAKE) -C user/sbin/netmgrd
+	cp user/sbin/netmgrd/netmgrd $@
+	$(USER_STRIP) --strip-unneeded $@
+
+$(BUILD_DIR)/wifi: userland-libc userland-rtld userland-libnetmgr | $(BUILD_DIR)
+	$(MAKE) -C $(USER_DIR) wifi
+	cp $(USER_DIR)/wifi $@
+	$(USER_STRIP) --strip-unneeded $@
+# ---- end of the network manager block --------------------------------------
 
 # The X server's touchpad configuration keeper (started by init from
 # inittab): finds the touchpads through libudev and writes
@@ -2884,6 +3531,55 @@ ports-openssh: userland-libc userland-rtld ports-openssl ports-zlib | $(BUILD_DI
 $(BUILD_DIR)/openssh/bin/ssh: ports-openssh | $(BUILD_DIR)
 	@# built and copied by ports-openssh above
 
+# ======================= Wi-Fi user space (ports) ==========================
+# libnl, wpa_supplicant, hostapd and iw.
+#
+#   ports-libnl           ports/libnl-3.12.0: libnl-3 and libnl-genl-3, static
+#                         archives linked into the three programs below
+#   ports-wpa_supplicant  ports/hostap-2.12: wpa_supplicant (nl80211 driver,
+#                         WPA2/WPA3-SAE/OWE/802.1X, control sockets in
+#                         /var/run/wpa_supplicant), wpa_cli, wpa_passphrase;
+#                         TLS and crypto from ports-openssl
+#   ports-hostapd         the same tree: hostapd (-> /usr/sbin) and hostapd_cli
+#                         (-> /usr/bin), an access point (the simulated
+#                         radios of wifi.hwsim=N, a hotspot)
+#   ports-iw              ports/iw-6.17: iw, the nl80211 command-line tool
+#
+# wpa_supplicant's MSCHAPv2 (MD4, DES) and WPA1-TKIP key unwrapping (RC4)
+# come from OpenSSL's legacy provider: it is staged with the programs as
+# /usr/lib/ossl-modules/legacy.so, the module directory libcrypto.so.3 looks
+# in (WIFI_PORTS_STAGED).  Licences: /usr/share/doc/{libnl,wpa_supplicant,iw}.
+.PHONY: ports-libnl ports-wpa_supplicant ports-hostapd ports-iw
+ports-libnl: userland-libc
+	$(MAKE) -C ports/libnl-3.12.0 -f Makefile.likeos
+
+ports-wpa_supplicant: userland-libc userland-rtld ports-openssl ports-libnl | $(BUILD_DIR)
+	$(MAKE) -C ports/hostap-2.12 -f Makefile.likeos wpa_supplicant
+
+ports-hostapd: userland-libc userland-rtld ports-openssl ports-libnl | $(BUILD_DIR)
+	$(MAKE) -C ports/hostap-2.12 -f Makefile.likeos hostapd
+
+ports-iw: userland-libc userland-rtld ports-libnl
+	$(MAKE) -C ports/iw-6.17 -f Makefile.likeos
+
+$(addprefix $(BUILD_DIR)/,wpa_supplicant $(USR_BIN_WIFI_PROGS)): ports-wpa_supplicant | $(BUILD_DIR)
+	cp ports/hostap-2.12/build/$(notdir $@) $@
+	$(USER_STRIP) --strip-unneeded $@
+
+$(addprefix $(BUILD_DIR)/,hostapd hostapd_cli): ports-hostapd | $(BUILD_DIR)
+	cp ports/hostap-2.12/build/$(notdir $@) $@
+	$(USER_STRIP) --strip-unneeded $@
+
+$(BUILD_DIR)/iw: ports-iw | $(BUILD_DIR)
+	cp ports/iw-6.17/build/iw $@
+	$(USER_STRIP) --strip-unneeded $@
+
+$(BUILD_DIR)/ossl-modules/legacy.so: ports-openssl | $(BUILD_DIR)
+	mkdir -p $(dir $@)
+	cp ports/openssl-3.5.6/providers/legacy.so $@
+	$(USER_STRIP) --strip-unneeded $@
+# ============================ end of Wi-Fi ports ===========================
+
 # --------------------------------------------------------------------------
 # X.Org: the display server, its drivers, the client libraries and a session.
 #
@@ -2936,7 +3632,8 @@ ports-xorg: userland-libc userland-rtld ports-openssl ports-zlib ports-ncurses \
 # Ordered after ports-xorg for the same reason its own manifest is ordered:
 # GTK's X11 backend cannot be configured until the X libraries are installed.
 .PHONY: ports-gtk3
-ports-gtk3: ports-xorg $(BUILD_DIR)/libaudio.so $(BUILD_DIR)/libpam.so | $(BUILD_DIR)
+ports-gtk3: ports-xorg $(BUILD_DIR)/libaudio.so $(BUILD_DIR)/libpam.so \
+	$(BUILD_DIR)/libnetmgr.so | $(BUILD_DIR)
 	@# Checked HERE rather than left to the package that needs it.  GLib is
 	@# the fifth thing this target builds and the first to require a meson
 	@# newer than Ubuntu 24.04 ships, so without this the build spends
@@ -2957,6 +3654,8 @@ ports-gtk3: ports-xorg $(BUILD_DIR)/libaudio.so $(BUILD_DIR)/libpam.so | $(BUILD
 	ports/xorg/gtk3/unpack.sh
 	@# libaudio (headers, library, .pc) for the GStreamer audio sink.
 	ports/xorg/import-libaudio.sh
+	@# libnetmgr (headers, library, .pc) for the desktop's network UI.
+	ports/xorg/import-libnetmgr.sh
 	@# libpam (headers, library) for LightDM.
 	ports/xorg/import-libpam.sh
 	ports/xorg/gtk3/build.sh
@@ -3040,15 +3739,37 @@ $(BUILD_DIR)/load: user/bin/shell/load.c $(PANEL_SRC) $(GTK3_SENTINEL) | $(BUILD
 
 # taskbar also links libaudio, for its volume control and the start-up sound;
 # the GTK3 port imports it into the sysroot, so the sentinel covers it too.
-$(BUILD_DIR)/taskbar: user/bin/shell/taskbar.c $(PANEL_SRC) $(KBDCONF_SRC) $(GTK3_SENTINEL) | $(BUILD_DIR)
+# ---- Wi-Fi desktop: the network UI's link to netmgrd ------------------------
+# The taskbar (tray glyph, the Control Center's Wi-Fi and airplane rows and
+# its Wi-Fi page), Settings (its Network card) and Network settings talk to
+# netmgrd through libnetmgr.  Its headers, library and .pc go into the X
+# sysroot by ports/xorg/import-libnetmgr.sh, which the ports-gtk3 target
+# runs and which each of these runs again before it compiles: it copies only
+# what changed, so it costs nothing and touches nothing that would cause a
+# rebuild -- and a sysroot made before libnetmgr existed gets it too.
+NETMGR_HDRS = user/lib/libnetmgr/include/netmgr/netmgr.h \
+	user/lib/libnetmgr/include/netmgr/proto.h
+NETMGR_IMPORT = LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/import-libnetmgr.sh >/dev/null
+NETMGR_GTK_CFLAGS = $$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/toolchain/likeos-pkg-config --cflags libnetmgr)
+NETMGR_GTK_LIBS = $$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/toolchain/likeos-pkg-config --libs libnetmgr)
+# ---- end of the Wi-Fi desktop block ------------------------------------------
+
+$(BUILD_DIR)/taskbar: user/bin/shell/taskbar.c $(PANEL_SRC) $(KBDCONF_SRC) $(GTK3_SENTINEL) \
+	$(NETMGR_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so
+	$(NETMGR_IMPORT)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --cflags libaudio) \
+		$(NETMGR_GTK_CFLAGS) \
 		-o $@ $< user/bin/shell/panel.c user/bin/shell/keyboard-conf.c \
 		$(GTK3_BAR_LIBS) \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-		   ports/xorg/toolchain/likeos-pkg-config --libs libaudio)
+		   ports/xorg/toolchain/likeos-pkg-config --libs libaudio) \
+		$(NETMGR_GTK_LIBS)
 
 # The session's volume agent: plain C, no GTK -- a devd client (the protocol
 # helpers come from user/sbin/devd) that mounts USB drives for the user and
@@ -3082,10 +3803,24 @@ $(BUILD_DIR)/likeos-journal-prompt: user/bin/shell/journal-prompt.c $(GTK3_SENTI
 		-o $@ $< $(GTK3_BAR_LIBS)
 
 # The Settings window: the cards that open each area's settings.
-$(BUILD_DIR)/likeos-settings: user/bin/shell/settings.c $(KBDCONF_SRC) $(GTK3_SENTINEL) | $(BUILD_DIR)
+# (libnetmgr for the Network card's state.)
+$(BUILD_DIR)/likeos-settings: user/bin/shell/settings.c $(KBDCONF_SRC) $(GTK3_SENTINEL) \
+	$(NETMGR_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so
+	$(NETMGR_IMPORT)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
-		-o $@ $< user/bin/shell/keyboard-conf.c $(GTK3_BAR_LIBS)
+		$(NETMGR_GTK_CFLAGS) \
+		-o $@ $< user/bin/shell/keyboard-conf.c $(GTK3_BAR_LIBS) \
+		$(NETMGR_GTK_LIBS)
+
+# The Network settings window: GTK3, and libnetmgr for netmgrd.
+$(BUILD_DIR)/likeos-network-settings: user/bin/shell/network-settings.c $(GTK3_SENTINEL) \
+	$(NETMGR_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so
+	$(NETMGR_IMPORT)
+	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+		$(NETMGR_GTK_CFLAGS) \
+		-o $@ $< $(GTK3_BAR_LIBS) $(NETMGR_GTK_LIBS)
 
 # The Keyboard settings window: GTK3 for the window, XKB (libX11) for the
 # layout the test field types in; the setting is saved by
@@ -3475,6 +4210,9 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# res/xorg/applications, their icons with the LikeOS icon theme.
 	cp $(BUILD_DIR)/likeos-settings $(EXT4_STAGING)/usr/bin/likeos-settings
 	cp $(BUILD_DIR)/likeos-keyboard-settings $(EXT4_STAGING)/usr/bin/likeos-keyboard-settings
+	# Network settings (Settings' Network card, the Control Center's
+	# Wi-Fi page); its desktop entry comes with res/xorg/applications.
+	cp $(BUILD_DIR)/likeos-network-settings $(EXT4_STAGING)/usr/bin/likeos-network-settings
 	for b in $(USR_LIBEXEC_PROGS); do cp $(BUILD_DIR)/$$b $(EXT4_STAGING)/usr/libexec/$$b; done
 	chmod 4755 $(EXT4_STAGING)/usr/libexec/likeos-display-save
 	# likeos-session-switch: setuid root, asks likeos-dm (above, in
@@ -3521,6 +4259,31 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 		chmod 0755 $(EXT4_STAGING)/usr/bin/$$b; done
 	mkdir -p $(EXT4_STAGING)/media
 	chmod 0755 $(EXT4_STAGING)/media
+	# Wi-Fi: wpa_supplicant, hostapd and iw -> /usr/sbin (above,
+	# USR_SBIN_PROGS), wpa_cli, wpa_passphrase and hostapd_cli -> /usr/bin,
+	# OpenSSL's legacy provider into the module directory libcrypto looks
+	# in, and the licences of libnl (LGPL-2.1), wpa_supplicant and hostapd
+	# (BSD) and iw (ISC).
+	for b in $(USR_BIN_WIFI_PROGS) $(USR_BIN_HOSTAPD_PROGS); do \
+		cp $(BUILD_DIR)/$$b $(EXT4_STAGING)/usr/bin/$$b; \
+		chmod 0755 $(EXT4_STAGING)/usr/bin/$$b; done
+	mkdir -p $(EXT4_STAGING)/usr/lib/ossl-modules
+	cp $(BUILD_DIR)/ossl-modules/legacy.so $(EXT4_STAGING)/usr/lib/ossl-modules/legacy.so
+	chmod 0755 $(EXT4_STAGING)/usr/lib/ossl-modules $(EXT4_STAGING)/usr/lib/ossl-modules/legacy.so
+	mkdir -p $(EXT4_STAGING)/usr/share/doc/libnl $(EXT4_STAGING)/usr/share/doc/wpa_supplicant \
+		$(EXT4_STAGING)/usr/share/doc/hostapd $(EXT4_STAGING)/usr/share/doc/iw
+	install -m 0644 ports/libnl-3.12.0/src/COPYING $(EXT4_STAGING)/usr/share/doc/libnl/COPYING
+	install -m 0644 ports/hostap-2.12/src/wpa_supplicant/COPYING \
+		$(EXT4_STAGING)/usr/share/doc/wpa_supplicant/COPYING
+	install -m 0644 ports/hostap-2.12/src/hostapd/COPYING \
+		$(EXT4_STAGING)/usr/share/doc/hostapd/COPYING
+	install -m 0644 ports/iw-6.17/src/COPYING $(EXT4_STAGING)/usr/share/doc/iw/COPYING
+	# The network manager: netmgrd -> /usr/sbin (above, USR_SBIN_PROGS;
+	# started by init from inittab, it creates /var/run/netmgr,
+	# /var/lib/netmgr and /etc/likeos/wifi (0700) itself), the wifi
+	# command -> /usr/bin, libnetmgr.so -> /lib (ROOT_LIBS).
+	for b in $(USR_BIN_NETMGR_PROGS); do cp $(BUILD_DIR)/$$b $(EXT4_STAGING)/usr/bin/$$b; \
+		chmod 0755 $(EXT4_STAGING)/usr/bin/$$b; done
 	# smartd's configuration: the upstream sample, whose one active line
 	# monitors every device it finds (DEVICESCAN).
 	install -m 0644 ports/smartmontools-7.5/src/smartd.conf $(EXT4_STAGING)/etc/smartd.conf
@@ -3646,6 +4409,73 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 		fi; \
 	done; \
 	echo "firmware: $$n audio DSP files staged ($$missing of the driver's list missing)"
+	# Wireless firmware: every file res/firmware/wifi.list names (the
+	# newest version each driver supports, see the list), from the tree
+	# when bundled there, else from WIFI_FIRMWARE_SRC, decompressed where
+	# the host keeps it compressed (zstd -f also reads through the
+	# package's symbolic links).  Missing files are reported only.
+	cp res/firmware/LICENCE.iwlwifi_firmware $(EXT4_STAGING)/usr/share/doc/firmware/
+	cp res/firmware/LICENCE.broadcom_bcm43xx res/firmware/LICENCE.cypress \
+		res/firmware/LICENCE.brcmfmac-nvram \
+		$(EXT4_STAGING)/usr/share/doc/firmware/
+	cp res/firmware/LICENCE.mediatek \
+		res/firmware/LICENCE.ralink_a_mediatek_company_firmware \
+		$(EXT4_STAGING)/usr/share/doc/firmware/
+	cp res/firmware/LICENCE.rtlwifi_firmware.txt \
+		$(EXT4_STAGING)/usr/share/doc/firmware/
+	cp res/firmware/LICENSE.QualcommAtheros_ath10k \
+		$(EXT4_STAGING)/usr/share/doc/firmware/
+	cp res/firmware/LICENCE.ralink-firmware.txt \
+		$(EXT4_STAGING)/usr/share/doc/firmware/
+	# The regulatory database compiled into the kernel (wireless-regdb).
+	mkdir -p $(EXT4_STAGING)/usr/share/doc/wireless-regdb
+	install -m 0644 kernel/net/wireless/regdb/LICENSE \
+		$(EXT4_STAGING)/usr/share/doc/wireless-regdb/LICENSE
+	# One name per line, read whole: board-specific NVRAM files carry the
+	# board's vendor and product name, spaces included.  A name whose
+	# source is a relative symbolic link to another listed name (WCN6855
+	# hw2.1 -> hw2.0) stays a link (mkfs.ext4 -d and the installer's tar
+	# keep it, the firmware loader follows it), so the blob is in the
+	# image once; a link whose target was not staged is dropped again and
+	# reported missing.
+	@grep -v '^#' res/firmware/wifi.list | grep -v '^$$' | { \
+	n=0; links=0; missing=0; \
+	while IFS= read -r f; do \
+		dst="$(EXT4_STAGING)/lib/firmware/$$f"; \
+		mkdir -p "$$(dirname "$$dst")"; \
+		src=""; sfx=""; \
+		if [ -f "res/firmware/$$f" ]; then src="res/firmware/$$f"; \
+		elif [ -f "$(WIFI_FIRMWARE_SRC)/$$f" ]; then src="$(WIFI_FIRMWARE_SRC)/$$f"; \
+		elif [ -f "$(WIFI_FIRMWARE_SRC)/$$f.zst" ]; then src="$(WIFI_FIRMWARE_SRC)/$$f.zst"; sfx=.zst; fi; \
+		if [ -n "$$src" ] && [ -L "$$src" ]; then \
+			l="$$(readlink "$$src")"; l="$${l%$$sfx}"; \
+			case "$$l" in \
+			/*|"") ;; \
+			*) t="$$(realpath -m -s --relative-to=/fw "/fw/$$(dirname "$$f")/$$l")"; \
+			   case "$$t" in \
+			   ../*|"$$f") ;; \
+			   *) if grep -qxF "$$t" res/firmware/wifi.list; then \
+				ln -sfn "$$l" "$$dst"; links=$$((links+1)); continue; \
+			      fi;; \
+			   esac;; \
+			esac; \
+		fi; \
+		if [ -z "$$src" ]; then \
+			missing=$$((missing+1)); echo "firmware: $$f is neither bundled nor in $(WIFI_FIRMWARE_SRC)"; \
+			continue; \
+		elif [ -z "$$sfx" ]; then \
+			cp -L "$$src" "$$dst"; \
+		else \
+			zstd -q -d -f "$$src" -o "$$dst"; \
+		fi; \
+		n=$$((n+1)); chmod 0644 "$$dst"; \
+	done; \
+	d=$$(find "$(EXT4_STAGING)/lib/firmware" -xtype l | wc -l); \
+	if [ "$$d" -gt 0 ]; then \
+		find "$(EXT4_STAGING)/lib/firmware" -xtype l -printf 'firmware: %P links to a file not staged\n' -delete; \
+		links=$$((links-d)); missing=$$((missing+d)); \
+	fi; \
+	echo "firmware: $$n wireless firmware files and $$links links staged ($$missing of the list missing)"; }
 	# X cursor theme.
 	#
 	# Generated, not committed: the artwork is geometry, so it lives as the
@@ -4029,6 +4859,8 @@ clean:
 	$(MAKE) -C user/lib/libudev clean
 	$(MAKE) -C user/sbin/audiod clean
 	$(MAKE) -C user/sbin/devd clean
+	$(MAKE) -C user/lib/libnetmgr clean
+	$(MAKE) -C user/sbin/netmgrd clean
 	$(MAKE) -C user/sbin/likeos-input-devices clean
 	$(MAKE) -C user/sbin/likeos-dm clean
 	$(MAKE) -C $(USER_DIR) clean
@@ -4055,6 +4887,9 @@ distclean: clean
 	$(MAKE) -C ports/dosfstools-4.2 -f Makefile.likeos distclean
 	$(MAKE) -C ports/exfatprogs-1.4.5 -f Makefile.likeos distclean
 	$(MAKE) -C ports/ntfs-3g-2026.9.28 -f Makefile.likeos distclean
+	$(MAKE) -C ports/libnl-3.12.0 -f Makefile.likeos distclean
+	$(MAKE) -C ports/hostap-2.12 -f Makefile.likeos distclean
+	$(MAKE) -C ports/iw-6.17 -f Makefile.likeos distclean
 	$(MAKE) -C ports/netcat-OpenBSD -f Makefile.likeos clean
 	$(MAKE) -C ports/openssl-3.5.6 -f Makefile.likeos clean
 	$(MAKE) -C ports/curl-8.14.1 -f Makefile.likeos clean
@@ -4587,3 +5422,4 @@ include user/bin/installer/installer.mk
 -include $(wildcard $(BUILD_DIR)/*.d)
 -include $(wildcard $(BUILD_DIR)/acpica/*/*.d)
 -include $(wildcard $(BUILD_DIR)/fs/*/*.d)
+-include $(shell find $(BUILD_DIR)/w -name '*.d' 2>/dev/null)

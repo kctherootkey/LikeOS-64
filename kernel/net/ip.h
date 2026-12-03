@@ -363,6 +363,10 @@ void sock_wake_slots(const uint64_t *bits);
 int dgram_enqueue(net_socket_t *s, sk_buff_t *skb);
 // Wake whoever waits on the socket (after the table lock is dropped).
 void dgram_wake(net_socket_t *s);
+/* Wait (once) for something to read on a datagram socket: 0 to look
+ * again, -EAGAIN (nonblock), -ETIMEDOUT (tick `deadline', 0: none) or
+ * -EINTR (a signal).  Process context, no lock held. */
+int dgram_wait(net_socket_t *s, int nonblock, uint64_t deadline);
 // The next datagram, dequeued (uncharged) or, with peek, held and left
 // queued.  NULL when there is none.  The caller drops its reference.
 sk_buff_t *dgram_dequeue(net_socket_t *s, int peek);

@@ -15,10 +15,13 @@
 #include <kernel/ke/syscall.h>
 #include <kernel/io/console.h>
 #include <kernel/mm/memory.h>
+#include <kernel/mm/page_use.h>
 #include "kstubs.h"
 
 static net_device_t sim_dev;
 static net_socket_t *sock_base; /* &sockets[0] of socket.c */
+static int g_nonlinear; /* the non-linear receive mode (below) */
+static uint64_t g_nl_rng;
 
 /* Which socket a poll queue belongs to (-1: none of ours). */
 int glue_sock_index(struct wait_queue_head *h)
@@ -84,6 +87,8 @@ static int g_init(int inst, const struct ns_cfg *cfg)
 	sim_dev.features = NETIF_F_GRO;
 	if (cfg->gro_off)
 		net_gro_enabled = 0;
+	g_nonlinear = cfg->nonlinear;
+	g_nl_rng = cfg->nl_seed ? cfg->nl_seed : 1;
 	spinlock_init(&sim_dev.lock, "simnic");
 	if (net_register(&sim_dev) < 0)
 		return -1;
@@ -97,17 +102,222 @@ static int g_init(int inst, const struct ns_cfg *cfg)
 	return 0;
 }
 
+/* ---- the non-linear receive mode (ns_cfg.nonlinear) ----
+ * A frame is cut at random places into a linear head (possibly empty),
+ * up to four page fragments (two may share a page) and, every third
+ * frame or so, a frag_list of one or two skbs (themselves with a head and
+ * a fragment); the stack gets it as a driver's skb_add_rx_frag frames
+ * would come.  The pages are page-use registered blocks whose release
+ * frees them (g_nl_pages counts the live ones).  The memory is charged
+ * as a driver that receives a frame into a page charges it: the head's
+ * slot and one 4 KB page per 4 KB of the rest (on the frame's first
+ * fragment).  The split of the rest into several pages and frag_list
+ * members is the mode's own (it exercises the code paths), so it costs
+ * nothing more: a real frame arrives in one receive buffer. */
+uint64_t g_nl_pages; /* live fragment pages */
+uint64_t g_nl_frames; /* frames handed over non-linear */
+
+struct nl_page {
+	struct page_use u;
+	void *mem; /* the allocation the aligned page is in */
+};
+
+static uint32_t nl_rand(uint32_t n)
+{
+	g_nl_rng ^= g_nl_rng << 13;
+	g_nl_rng ^= g_nl_rng >> 7;
+	g_nl_rng ^= g_nl_rng << 17;
+	return n ? (uint32_t)(g_nl_rng % n) : 0;
+}
+
+static void nl_page_release(struct page *page, struct page_use *u)
+{
+	struct nl_page *p = (struct nl_page *)u;
+
+	(void)page;
+	kfree(p->mem);
+	kfree(p);
+	g_nl_pages--;
+}
+
+/* A registered 4 KB page holding `n' bytes of `src' at a random offset;
+ * NULL without memory.  *off gets the offset. */
+static struct page *nl_page(const uint8_t *src, uint32_t n, uint32_t *off)
+{
+	struct nl_page *p = kalloc(sizeof(*p));
+	uint8_t *mem, *pg;
+
+	if (!p)
+		return NULL;
+	mem = kalloc(2 * 4096);
+	if (!mem) {
+		kfree(p);
+		return NULL;
+	}
+	pg = (uint8_t *)(((uintptr_t)mem + 4095) & ~(uintptr_t)4095);
+	*off = n < 4096 ? nl_rand(4096 - n + 1) : 0;
+	mm_memcpy(pg + *off, src, n);
+	p->mem = mem;
+	if (page_use_add(&p->u, (struct page *)pg, 0, 0, nl_page_release,
+			 NULL)) {
+		kfree(mem);
+		kfree(p);
+		return NULL;
+	}
+	g_nl_pages++;
+	return (struct page *)pg;
+}
+
+/* `skb' gets `n' bytes of `src' as up to `maxfrags' page fragments.  0,
+ * or -1 without memory.  The first piece is charged *charge (which is
+ * then used up). */
+static int nl_add_frags(sk_buff_t *skb, const uint8_t *src, uint32_t n,
+			int maxfrags, uint32_t *charge)
+{
+	int nf = maxfrags > 1 ? 1 + (int)nl_rand((uint32_t)maxfrags) : 1;
+	int i = skb_shinfo(skb)->nr_frags;
+
+	while (n) {
+		uint32_t k = nf > 1 ? 1 + nl_rand(n) : n, off;
+		struct page *pg;
+
+		if (k > 4096)
+			k = 4096;
+		if (i == MAX_SKB_FRAGS - 1)
+			k = n <= 4096 ? n : 4096;
+		if (i >= MAX_SKB_FRAGS)
+			return -1;
+		/* sometimes the next piece shares the previous one's page */
+		if (i > 0 && nl_rand(4) == 0) {
+			skb_frag_t *prev = &skb_shinfo(skb)->frags[i - 1];
+			uint32_t end = skb_frag_off(prev) + skb_frag_size(prev);
+
+			if (end + k <= 4096) {
+				pg = skb_frag_page(prev);
+				page_use_get(pg);
+				mm_memcpy((uint8_t *)pg + end, src, k);
+				skb_add_rx_frag(skb, i++, pg, (int)end, (int)k,
+						*charge);
+				*charge = 0;
+				src += k;
+				n -= k;
+				nf--;
+				continue;
+			}
+		}
+		pg = nl_page(src, k, &off);
+		if (!pg)
+			return -1;
+		skb_add_rx_frag(skb, i++, pg, (int)off, (int)k, *charge);
+		*charge = 0;
+		src += k;
+		n -= k;
+		nf--;
+	}
+	return 0;
+}
+
+/* The frame as a non-linear skb; NULL without memory. */
+static sk_buff_t *nl_build(const uint8_t *frame, uint32_t len)
+{
+	uint32_t head = nl_rand(len + 1), rest, list = 0, charge, none = 0;
+	sk_buff_t *skb;
+
+	if (head > 128 && nl_rand(2))
+		head = nl_rand(129); // mostly short heads: headers split too
+	rest = len - head;
+	charge = (rest + 4095) & ~4095u; // the receive buffer's pages
+	if (rest > 1 && nl_rand(3) == 0)
+		list = 1 + nl_rand(rest); // the tail goes to a frag_list
+	/* (skb_alloc_headroom, not the skb_alloc the harness poisons past
+	 * the request: header pulls grow the linear part into its room, as
+	 * in a driver's receive buffer) */
+	skb = skb_alloc_headroom(SKB_HEADROOM, head ? head : 1);
+	if (!skb)
+		return NULL;
+	if (head)
+		mm_memcpy(skb_append(skb, head), frame, head);
+	if (rest - list &&
+	    nl_add_frags(skb, frame + head, rest - list, 4, &charge)) {
+		skb_put(skb);
+		return NULL;
+	}
+	if (list) {
+		const uint8_t *p = frame + len - list;
+		sk_buff_t **tail = &skb_shinfo(skb)->frag_list;
+		int members = list > 1 && nl_rand(2) ? 2 : 1;
+
+		for (int m = 0; m < members; m++) {
+			uint32_t mlen = m == members - 1 ? list :
+							   1 + nl_rand(list - 1);
+			uint32_t mh = nl_rand(mlen + 1);
+			sk_buff_t *ms = skb_alloc_headroom(SKB_HEADROOM,
+							   mh ? mh : 1);
+
+			if (!ms) {
+				skb_put(skb);
+				return NULL;
+			}
+			if (mh)
+				mm_memcpy(skb_append(ms, mh), p, mh);
+			if (mlen - mh &&
+			    nl_add_frags(ms, p + mh, mlen - mh, 2, &none)) {
+				skb_put(ms);
+				skb_put(skb);
+				return NULL;
+			}
+			*tail = ms;
+			tail = &ms->next;
+			skb->len += mlen;
+			skb->data_len += mlen;
+			p += mlen;
+			list -= mlen;
+		}
+	}
+	skb->truesize += charge; // (no fragment took it)
+	g_nl_frames++;
+	return skb;
+}
+
+void glue_nl_set(int on);
+void glue_nl_set(int on)
+{
+	g_nonlinear = on;
+}
+
+static void g_rx_frame(const void *frame, unsigned len)
+{
+	sk_buff_t *skb;
+
+	sim_rx_frames++;
+	if (!g_nonlinear) {
+		net_rx_packet(&sim_dev, frame, (uint16_t)len);
+		return;
+	}
+	/* what net_rx_packet does, with the frame in pieces */
+	sim_dev.rx_packets++;
+	sim_dev.rx_bytes += len;
+	if (!len)
+		return;
+	skb = nl_build(frame, len);
+	if (!skb) {
+		sim_dev.rx_errors++;
+		return;
+	}
+	skb->dev = &sim_dev;
+	if (netif_rx(skb) != NET_RX_SUCCESS)
+		sim_dev.rx_dropped++;
+}
+
 static void g_rx(const void *frame, unsigned len)
 {
-	sim_rx_frames++;
-	net_rx_packet(&sim_dev, frame, (uint16_t)len);
+	g_rx_frame(frame, len);
 	g_pump();
 }
 
 static void g_rx_nopump(const void *frame, unsigned len)
 {
-	sim_rx_frames++;
-	net_rx_packet(&sim_dev, frame, (uint16_t)len);
+	g_rx_frame(frame, len);
 }
 
 static void g_tick(void)

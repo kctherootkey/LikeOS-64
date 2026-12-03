@@ -1,0 +1,18 @@
+Patches applied to the pristine wpa_supplicant-2.12 and hostapd-2.12
+tarballs by ../unpack.sh.
+
+They apply with `patch -p1` from inside each tree (src/wpa_supplicant,
+src/hostapd), in filename order:
+  common/*.patch          to both trees (the shared src/ directory)
+  wpa_supplicant/*.patch  to src/wpa_supplicant only
+  hostapd/*.patch         to src/hostapd only
+Each one starts with a few lines of prose saying what it does and why, then
+the diff.
+
+None so far: both releases build unchanged against the LikeOS C library
+with the options in ../wpa_supplicant.config and ../hostapd.config.  The
+names the release needed and the libc lacked were added to the libc as the
+standard definitions (TIOCOUTQ/TIOCINQ in <sys/ioctl.h>, AF_BRIDGE/
+PF_BRIDGE in <sys/socket.h>).
+
+Copyright (C) 2026 The LikeOS Project

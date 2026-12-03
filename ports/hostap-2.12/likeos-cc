@@ -1,0 +1,83 @@
+#!/bin/sh
+# likeos-cc — the compiler driver the hostap Makefiles run as CC.
+#
+# wpa_supplicant's and hostapd's own Makefiles build the programs (their
+# CONFIG_* options decide which of several hundred objects go in, and that
+# logic stays theirs).  They call $(CC) both to compile and to link, so this
+# wrapper tells the two apart: compiles get the LikeOS libc, OpenSSL and libnl
+# headers in place of the build host's; links become a LikeOS PIE (crt1.o,
+# the user linker script, the LikeOS dynamic linker, libc.so).
+#
+# Link details:
+#   -lrt, -ldl, -lpthread are dropped: clock_gettime, dlopen and the threads
+#     are in libc.so here, and the release asks for them by those names.
+#   The program's own objects and libraries form one --start-group: the
+#     release names libnl as "-lnl-3 -lnl-genl-3", which is the right order
+#     for shared libraries but the wrong one for the static archives this
+#     tree builds (libnl-genl-3 needs libnl-3).
+#   --sysroot points the linker's built-in directories away from the build
+#     host, so a -lfoo LikeOS does not have fails instead of finding the
+#     host's.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+set -e
+
+self=$0
+case "$self" in
+/*) ;;
+*) self=$(pwd)/$self ;;
+esac
+HERE=$(cd "$(dirname "$self")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+
+LIBC="$ROOT/user/lib/libc"
+RTLD="$ROOT/user/lib/rtld"
+LDS="$ROOT/user/bin/user_dyn.lds"
+CRT1="$LIBC/crt1.o"
+OPENSSL="$ROOT/ports/openssl-3.5.6"
+LIBNL="$ROOT/ports/libnl-3.12.0"
+GCC_INC=$(gcc -print-file-name=include)
+
+# -nostdinc: only the LikeOS libc headers and gcc's own (stddef.h, stdarg.h
+# ...) are visible, so a header the libc lacks fails here instead of being
+# taken silently from the build host.
+INCLUDES="-nostdinc \
+  -isystem $LIBC/include \
+  -isystem $OPENSSL/include \
+  -isystem $LIBNL/src/include \
+  -isystem $GCC_INC"
+
+COMPILE_FLAGS="-fPIE -fno-builtin -ffreestanding -mno-red-zone \
+  -fstack-protector-strong -fno-common -D__LIKEOS__ \
+  -Werror=implicit-function-declaration -Werror=implicit-int"
+
+is_link=1
+for a in "$@"; do
+	case "$a" in
+	-c | -E | -S | -M | -MM) is_link=0 ;;
+	esac
+done
+
+if [ "$is_link" = 0 ]; then
+	exec gcc $INCLUDES $COMPILE_FLAGS "$@"
+fi
+
+# Link: drop the libraries that are part of libc.so here.
+for a in "$@"; do
+	shift
+	case "$a" in
+	-lrt | -ldl | -lpthread) ;;
+	*) set -- "$@" "$a" ;;
+	esac
+done
+
+exec gcc $COMPILE_FLAGS \
+	-nostdlib -pie \
+	-Wl,-T,"$LDS" -Wl,--build-id=none -Wl,--hash-style=gnu -Wl,-z,now -Wl,-z,relro \
+	-Wl,-rpath,/lib -Wl,-dynamic-linker,/lib/ld-likeos.so \
+	-Wl,--sysroot="$HERE/build/no-host-libs" \
+	-Wl,-rpath-link,"$LIBC:$RTLD:$ROOT/build" \
+	-L"$LIBNL/build" -L"$LIBC" -L"$RTLD" -L"$ROOT/build" \
+	"$CRT1" -Wl,--start-group "$@" -Wl,--end-group \
+	-lc -l:ld-likeos.so -lgcc

@@ -1,0 +1,16 @@
+# pkg-config metadata for libnetmgr, the LikeOS network manager client
+# library.  @VERSION@ is filled in by ports/xorg/import-libnetmgr.sh.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+prefix=/usr
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: libnetmgr
+Description: LikeOS network manager client library (talks to netmgrd)
+Version: @VERSION@
+Requires:
+Libs: -L${libdir} -lnetmgr
+Cflags: -I${includedir}

@@ -11,6 +11,8 @@ extern int test_quiet;
 extern uint64_t test_kalloc_live, test_kalloc_bytes, test_kalloc_peak;
 extern uint64_t test_softirq_runs[];
 extern uint64_t test_yields;
+extern int test_not_capable; // capable() fails, the ids are 1000
+extern uint64_t test_rcu_gp, test_rcu_cb_run; // host RCU (kstubs.c)
 
 void test_task_init(void);
 void test_alloc_fail(uint64_t nth, uint64_t every);

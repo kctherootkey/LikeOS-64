@@ -89,19 +89,26 @@
 // ============================================================================
 #define TCP_RMEM_MIN 4096
 #define TCP_RMEM_DEFAULT 131072
-#define TCP_RMEM_MAX 6291456
 #define TCP_WMEM_MIN 4096
 #define TCP_WMEM_DEFAULT 16384
-#define TCP_WMEM_MAX 4194304
+/* Memory limits sized from the free memory at boot (tcp_init_mem):
+ *   tcp_mem_low / _pressure / _high: 4.69 %, 6.25 % and 9.38 % of it
+ *     (bytes of skb truesize of every TCP queue together);
+ *   tcp_rmem_max: 1/128 of it, at most 32 MB, at least 128 KB;
+ *   tcp_wmem_max: 1/128 of it, at most 4 MB, at least 64 KB.
+ * One connection so gets at most 1/8 of the pressure threshold.  The
+ * packet buffer pools grow with free memory as well (skb.c
+ * skb_dyn_limit, 3/16 of it), so they hold more than TCP's hard limit. */
+extern uint64_t tcp_mem_low, tcp_mem_pressure, tcp_mem_high;
+extern uint32_t tcp_rmem_max, tcp_wmem_max;
+#define TCP_RMEM_MAX tcp_rmem_max
+#define TCP_WMEM_MAX tcp_wmem_max
 /* Global memory of every TCP queue together (bytes of skb truesize):
  * below LOW nothing is limited, above PRESSURE the buffers stop growing
- * and windows are held, above HIGH new data is refused.  Chosen below
- * what the packet pools can hold at most (skb.h: the static pools plus
- * SKB_DYN_LIMIT, about 76 MB), so TCP backs off before the receive path
- * of the whole machine runs out of buffers. */
-#define TCP_MEM_LOW (24u << 20)
-#define TCP_MEM_PRESSURE (32u << 20)
-#define TCP_MEM_HIGH (48u << 20)
+ * and windows are held, above HIGH new data is refused (see above). */
+#define TCP_MEM_LOW tcp_mem_low
+#define TCP_MEM_PRESSURE tcp_mem_pressure
+#define TCP_MEM_HIGH tcp_mem_high
 #define TCP_MEM_RECLAIM_MS 100 // at most one global reclaim pass per
 #define TCP_SOMAXCONN 4096
 #define TCP_MAX_ORPHANS 16384
@@ -256,8 +263,11 @@ struct tcp_skb_cb {
 #define TCP_SKB_CB(skb) ((struct tcp_skb_cb *)(skb)->cb)
 BUILD_BUG_ON(sizeof(struct tcp_skb_cb) > SKB_CB_SIZE);
 
-// Headroom a segment needs below its payload: TCP + IP + Ethernet.
-#define TCP_MAX_HEADER (60 + 20 + 14 + 2)
+// Headroom a segment needs below its payload: TCP + IP + the largest
+// link layer (a wireless interface's 802.11 header, IV and driver
+// descriptor in front of the frame, LL_MAX_HEADER): the transmit path
+// pushes every header into it without a copy.
+#define TCP_MAX_HEADER (60 + 20 + LL_MAX_HEADER)
 
 // ============================================================================
 // Option parsing

@@ -33,7 +33,7 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 int64_t sys_close(uint64_t fd);
 int64_t sys_connect(uint64_t a1, uint64_t a2, uint64_t a3);
 int64_t sys_debug_dump(void);
-int64_t sys_dhcp_control(uint64_t a1);
+int64_t sys_dhcp_control(uint64_t a1, uint64_t a2);
 int64_t sys_dns_resolve(uint64_t a1, uint64_t a2);
 int64_t sys_dns_resolve_reverse(uint64_t a1, uint64_t a2, uint64_t a3);
 int64_t sys_dup(uint64_t oldfd);
@@ -169,7 +169,8 @@ int64_t sys_pwritev2(uint64_t fd, uint64_t iovp, uint64_t iovcnt,
 int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd,
 		   uint64_t arg);
 int64_t sys_recv(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
-int64_t sys_recvfrom(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+int64_t sys_recvfrom(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+		     uint64_t a6);
 int64_t sys_recvmsg(uint64_t a1, uint64_t a2, uint64_t a3);
 int64_t sys_recvmmsg(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 		     uint64_t a5);
@@ -207,7 +208,8 @@ int64_t sys_send(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 int64_t sys_sendfile(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 int64_t sys_sendmsg(uint64_t a1, uint64_t a2, uint64_t a3);
 int64_t sys_sendmmsg(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
-int64_t sys_sendto(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+int64_t sys_sendto(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+		   uint64_t a6);
 int64_t sys_set_dns_server(uint64_t a1, uint64_t a2);
 int64_t sys_set_robust_list(uint64_t head, uint64_t len);
 int64_t sys_set_tid_address(uint64_t tidptr);

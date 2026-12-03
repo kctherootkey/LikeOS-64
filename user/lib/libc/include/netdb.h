@@ -188,6 +188,9 @@ int dns_query(dns_query_buf_t *buf);
 /* Network info syscall wrappers */
 int net_getinfo(int subcmd, void *buf, int max_entries);
 int dhcp_control(int subcmd);
+/* LikeOS extension: the same for the interface with index `ifindex'
+ * (0: the default device).  -1/EOPNOTSUPP for a wireless interface. */
+int dhcp_control_if(int subcmd, int ifindex);
 int raw_send(int subcmd, uint32_t dst, uint32_t id_seq, uint32_t ttl);
 int raw_recv(int subcmd, void *result, uint32_t param, uint64_t timeout_ms);
 

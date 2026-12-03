@@ -24,7 +24,20 @@ extern "C" {
 #define IFF_NOARP       0x0080
 #define IFF_PROMISC     0x0100
 #define IFF_ALLMULTI     0x0200
+#define IFF_MASTER      0x0400
+#define IFF_SLAVE       0x0800
 #define IFF_MULTICAST   0x1000
+#define IFF_PORTSEL     0x2000
+#define IFF_AUTOMEDIA   0x4000
+#define IFF_DYNAMIC     0x8000
+/* Reported, never set: the carrier is on (IFF_LOWER_UP), the link is
+ * dormant -- up, but waiting for something such as 802.1X authentication
+ * before it carries traffic (IFF_DORMANT), the interface echoes what it
+ * sends (IFF_ECHO).  IFF_RUNNING is the operational state: up and neither
+ * dormant nor without carrier. */
+#define IFF_LOWER_UP    0x10000
+#define IFF_DORMANT     0x20000
+#define IFF_ECHO        0x40000
 
 struct ifreq {
     char ifr_name[IFNAMSIZ];
@@ -38,6 +51,7 @@ struct ifreq {
         int    ifr_ifindex;
         int    ifr_metric;
         int    ifr_mtu;
+        int    ifr_qlen;
     };
 };
 

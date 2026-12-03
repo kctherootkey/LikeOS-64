@@ -53,6 +53,11 @@ struct ns_cfg {
 	unsigned char mac[6];
 	unsigned mtu;
 	int gro_off; /* 1: GRO switched off (net_gro_enabled = 0) */
+	/* 1: every received frame is handed to the stack as a non-linear
+	 * skb -- a random split into a linear head, page fragments and
+	 * (sometimes) a frag_list (TESTNET_NONLINEAR=1) */
+	int nonlinear;
+	unsigned long long nl_seed; /* the split's random stream */
 };
 
 /* ns_ops.counter() indices: the stack's own protocol counters

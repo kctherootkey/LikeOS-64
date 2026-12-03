@@ -605,7 +605,10 @@ static int t_frag_memory(void)
 		NS[0]->rx(f, big_frag(f, 0, 1480, (uint16_t)(0x4000 + i), 0));
 	n0_kt_ipfrag(&q, &mem, &ev, NULL);
 	CHECK(ev > 0, "nothing evicted (mem %llu, %u queues)", mem, q);
-	CHECK(mem <= 64 * 1024 + 4096, "holding %llu bytes", mem);
+	/* the limit is checked before a fragment is queued: at most one
+	 * fragment's memory over it (its slot, and when it came in pieces
+	 * its receive page and a frag_list member's slot) */
+	CHECK(mem <= 64 * 1024 + 16384, "holding %llu bytes", mem);
 	// the newest survive: complete the last one
 	{
 		int s = udp_sock(0, 6003);
@@ -620,7 +623,7 @@ static int t_frag_memory(void)
 	for (unsigned i = 0; i < 3000; i++)
 		NS[0]->rx(f, big_frag(f, 0, 1480, (uint16_t)(0x8000 + i), 0));
 	n0_kt_ipfrag(&q, &mem, &ev, NULL);
-	CHECK(mem <= 4u * 1024 * 1024 + 4096, "holding %llu bytes", mem);
+	CHECK(mem <= 4u * 1024 * 1024 + 16384, "holding %llu bytes", mem);
 	CHECK(q <= 1024, "%u queues", q);
 	return 0;
 }
@@ -1381,12 +1384,18 @@ static int t_udp_rcvbuf(void)
 	uint8_t b[1500];
 
 	setup_x();
-	// the default holds a lot
+	/* the default holds a lot: 60 datagrams of 1 KB in their slots,
+	 * still 30 when each also costs a receive page (a frame received
+	 * in pieces); what does not fit is counted */
+	unsigned long long d0 = MIB("UdpRcvbufErrors");
 	for (int i = 0; i < 60; i++)
 		inject_udp(HX, hx_mac, ME, NULL, 1234, 9100, (unsigned)i, 1000);
 	while (NS[0]->recvfrom(s, b, sizeof(b), 0, NULL, NULL) == 1000)
 		got++;
-	CHECK(got == 60, "default buffer took %d of 60", got);
+	CHECK(got >= 30, "default buffer took %d of 60", got);
+	CHECK(MIB("UdpRcvbufErrors") - d0 == (unsigned long long)(60 - got),
+	      "drops counted %llu, %d lost", MIB("UdpRcvbufErrors") - d0,
+	      60 - got);
 	NS[0]->getsockopt(s, K_SOL_SOCKET, K_SO_RCVBUF, &v, &l);
 	CHECK(v == 212992, "default SO_RCVBUF %d", v);
 	// a small one: doubled, and full quickly

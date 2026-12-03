@@ -1,0 +1,102 @@
+# Makefile.likeos - build libnl 3.12.0 (libnl-3, libnl-genl-3) for LikeOS
+#
+# The tarball is unpacked and patched by unpack.sh into src/; configure is not
+# run.  The source lists are the release's Makefile.am ones
+# (lib_libnl_3_la_SOURCES, lib_libnl_genl_3_la_SOURCES), and config.h in this
+# directory holds the answers configure would have found.
+#
+# Only the two libraries the Wi-Fi programs need are built: libnl-3 (netlink
+# sockets, messages, attributes, callbacks, caches) and libnl-genl-3 (generic
+# netlink: family resolution through the controller, multicast groups).
+# wpa_supplicant, hostapd and iw use nothing else -- libnl-route-3 is linked
+# by wpa_supplicant only for MACsec and dynamic VLANs, both off.
+#
+# The kernel interface headers (netlink, genetlink, rtnetlink ...) come from
+# the LikeOS C library, so the library is built against the same definitions
+# as the kernel's netlink implementation.  The release's own private copies
+# of those headers are searched last (-idirafter) and so only supply what the
+# libc does not have (the MPLS label header).  likeos-compat.h, force-included, names the socket
+# families and getaddrinfo() errors libc lacks (see there).
+#
+# Output, static archives linked into the programs that use them (as the
+# libraries of the disk tool ports are):
+#   build/libnl-3.a        build/libnl-genl-3.a
+# Headers for users: src/include (netlink/netlink.h, netlink/genl/*.h ...).
+#
+# Copyright (C) 2026 The LikeOS Project
+
+CC = gcc
+AR = ar
+
+LIBC_DIR = ../../user/lib/libc
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*.patch)
+S := src
+B := build
+
+GCC_INC := $(shell $(CC) -print-file-name=include)
+
+# -nostdinc: only the LikeOS libc headers and gcc's own (stddef.h, stdarg.h
+# ...) are visible, so a header the libc lacks fails here instead of being
+# taken silently from the build host.  -I. first: the library's "config.h"
+# is the one in this directory.
+CFLAGS = -O2 -nostdlib -nostdinc -fno-builtin -fstack-protector-strong \
+         -mno-red-zone -ffreestanding -fPIE -fno-common \
+         -D__LIKEOS__ \
+         -I. -I$(S)/include -I$(S)/third_party/c-list/src \
+         -isystem $(LIBC_DIR)/include -isystem $(GCC_INC) \
+         -idirafter $(S)/include/linux-private \
+         -include likeos-compat.h
+# A function the libc does not declare is an error, not a guess at its type.
+CFLAGS += -Werror=implicit-function-declaration -Werror=implicit-int
+# The release's extra_cppflags and warn_cppflags.
+CFLAGS += -std=gnu11 -Wall -Wextra -Wdeclaration-after-statement \
+          -Wmissing-prototypes -Wpointer-arith -Wvla -Wno-unused-parameter
+
+NL3_SRCS = lib/addr.c lib/attr.c lib/cache.c lib/cache_mngr.c \
+           lib/cache_mngt.c lib/data.c lib/error.c lib/handlers.c \
+           lib/hash.c lib/hashtable.c lib/mpls.c lib/msg.c lib/nl.c \
+           lib/object.c lib/socket.c lib/utils.c lib/version.c
+GENL_SRCS = lib/genl/ctrl.c lib/genl/family.c lib/genl/genl.c lib/genl/mngt.c
+
+NL3_OBJS = $(addprefix $(B)/,$(NL3_SRCS:.c=.o))
+GENL_OBJS = $(addprefix $(B)/,$(GENL_SRCS:.c=.o))
+
+# Every object depends on every header: the library's headers are shared
+# throughout.  Evaluated in the inner make (`libs'), after unpack.sh ran.
+HDRS = config.h likeos-compat.h $(shell find $(S)/include $(S)/lib \
+	-path '$(S)/include/*-private' -prune -o -name '*.h' -print 2>/dev/null)
+
+all: $(SRC_STAMP)
+	$(MAKE) -f Makefile.likeos libs
+
+libs: $(B)/libnl-3.a $(B)/libnl-genl-3.a
+
+# Re-unpack whenever the tarball or a patch changes.
+$(SRC_STAMP): libnl-3.12.0.tar.gz $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	@touch $@
+
+$(B)/%.o: $(S)/%.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/libnl-3.a: $(NL3_OBJS)
+	rm -f $@
+	$(AR) rcs $@ $^
+
+$(B)/libnl-genl-3.a: $(GENL_OBJS)
+	rm -f $@
+	$(AR) rcs $@ $^
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B)
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+.PHONY: all libs unpack clean distclean
+.SECONDARY:

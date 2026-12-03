@@ -469,10 +469,10 @@ static int64_t syscall_handler_inner(uint64_t num, uint64_t a1, uint64_t a2,
 		return sys_connect(a1, a2, a3);
 
 	case SYS_SENDTO:
-		return sys_sendto(a1, a2, a3, a4, a5);
+		return sys_sendto(a1, a2, a3, a4, a5, a6);
 
 	case SYS_RECVFROM:
-		return sys_recvfrom(a1, a2, a3, a4, a5);
+		return sys_recvfrom(a1, a2, a3, a4, a5, a6);
 
 	case SYS_SEND:
 		return sys_send(a1, a2, a3, a4);
@@ -559,7 +559,7 @@ static int64_t syscall_handler_inner(uint64_t num, uint64_t a1, uint64_t a2,
 		return sys_net_getinfo(a1, a2, a3);
 
 	case SYS_DHCP_CONTROL:
-		return sys_dhcp_control(a1);
+		return sys_dhcp_control(a1, a2);
 
 	case SYS_RAW_SEND:
 		return sys_raw_send(a1, a2, a3, a4, a5);

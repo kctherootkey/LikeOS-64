@@ -15,6 +15,12 @@
  * length carry it into the kernel half. */
 bool validate_user_ptr(uint64_t ptr, size_t len)
 {
+	/* An empty range touches nothing: any address of the user half is
+	 * fine for it, the low guard (NULL) included -- read(fd, NULL, 0)
+	 * and a zero-length datagram from a NULL buffer succeed, as they do
+	 * everywhere. */
+	if (!len)
+		return ptr < UACCESS_USER_LIMIT;
 	return user_range_ok(ptr, (uint64_t)len);
 }
 
@@ -25,11 +31,14 @@ int copy_from_user(void *kernel_dst, const void *user_src, size_t len)
 	/* Destination must be a kernel address, not user space */
 	WARN_ON((uint64_t)kernel_dst < 0x8000000000000000UL &&
 		(uint64_t)kernel_dst >= 0x1000UL);
+	/* Nothing to copy: nothing to fault on, whatever the pointers. */
+	if (len == 0)
+		return 0;
 	if (!validate_user_ptr((uint64_t)user_src, len)) {
 		return -EFAULT;
 	}
-	if (!kernel_dst || len == 0) {
-		return (len == 0) ? 0 : -EFAULT;
+	if (!kernel_dst) {
+		return -EFAULT;
 	}
 
 	/* Same kill-mid-syscall safety net as in copy_to_user — see the long
@@ -59,11 +68,14 @@ int copy_to_user(void *user_dst, const void *kernel_src, size_t len)
 {
 	/* Destination must be a user-space address */
 	WARN_ON((uint64_t)user_dst >= 0x8000000000000000UL);
+	/* Nothing to copy: nothing to fault on, whatever the pointers. */
+	if (len == 0)
+		return 0;
 	if (!validate_user_ptr((uint64_t)user_dst, len)) {
 		return -EFAULT;
 	}
-	if (!kernel_src || len == 0) {
-		return (len == 0) ? 0 : -EFAULT;
+	if (!kernel_src) {
+		return -EFAULT;
 	}
 
 	/* Safety net for the "task was killed mid-syscall" race:

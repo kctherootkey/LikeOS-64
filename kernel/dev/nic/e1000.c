@@ -1241,6 +1241,7 @@ void e1000_init(void)
 		// net_device_t.
 
 		// Register with network subsystem
+		dev->net_dev.pci_parent = dev->pci_dev;
 		net_register(&dev->net_dev);
 		if (!dev->link_up)
 			netif_carrier_off(&dev->net_dev);

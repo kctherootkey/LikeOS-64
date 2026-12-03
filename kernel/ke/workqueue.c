@@ -61,7 +61,7 @@
 #include <kernel/io/console.h>
 #include <kernel/uapi/bug.h>
 
-#define WQ_WORKER_STACK (16u * 1024u)
+#define WQ_WORKER_STACK (32u * 1024u)
 #define WQ_DEFAULT_ACTIVE 4
 /* How long destroy_workqueue waits for its retired threads to be gone
  * before it leaves their stacks behind. */

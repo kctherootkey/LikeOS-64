@@ -58,7 +58,7 @@ static inline uint32_t rx_cpu_id(void)
 
 /* Put `n' on the poll list (it is SCHED and not listed) and raise NET_RX
  * on the receive CPU. */
-static void __napi_schedule(struct napi_struct *n)
+void __napi_schedule(struct napi_struct *n)
 {
 	uint64_t f;
 	int add = 0;
@@ -79,7 +79,7 @@ static void __napi_schedule(struct napi_struct *n)
 		softirq_raise_on(NET_RX_CPU, SOFTIRQ_NET_RX);
 }
 
-static int napi_schedule_prep(struct napi_struct *n)
+int napi_schedule_prep(struct napi_struct *n)
 {
 	uint32_t v, nv;
 
@@ -127,10 +127,29 @@ int napi_complete_done(struct napi_struct *n, int work_done)
 	return 1;
 }
 
+/* The devices' napi lists (dev->napi_list, napi->dev_next). */
+static spinlock_t napi_dev_lock = SPINLOCK_INIT("napi_dev");
+
 void netif_napi_add(net_device_t *dev, struct napi_struct *n,
 		    int (*poll)(struct napi_struct *, int), int weight)
 {
+	uint64_t f;
+
 	BUG_ON(poll == NULL);
+	/* Added again (a driver re-initialising its rings): off the device's
+	 * list first, so the list never loops.  Only the device's list is
+	 * read -- the napi itself may be uninitialised memory here. */
+	if (dev) {
+		spin_lock_irqsave(&napi_dev_lock, &f);
+		for (struct napi_struct **pp = &dev->napi_list; *pp;
+		     pp = &(*pp)->dev_next) {
+			if (*pp == n) {
+				*pp = n->dev_next;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&napi_dev_lock, f);
+	}
 	mm_memset(n, 0, sizeof(*n));
 	n->dev = dev;
 	n->poll = poll;
@@ -140,6 +159,55 @@ void netif_napi_add(net_device_t *dev, struct napi_struct *n,
 	n->weight = weight > 0 ? weight : NAPI_POLL_WEIGHT;
 	// disabled until napi_enable(), like a device that is not up yet
 	n->state = NAPI_STATE_SCHED | NAPI_STATE_DISABLE;
+	if (dev) {
+		spin_lock_irqsave(&napi_dev_lock, &f);
+		n->dev_next = dev->napi_list;
+		__atomic_store_n(&dev->napi_list, n, __ATOMIC_RELEASE);
+		spin_unlock_irqrestore(&napi_dev_lock, f);
+	}
+}
+
+void netif_napi_del(struct napi_struct *n)
+{
+	net_device_t *dev = n->dev;
+	uint64_t f;
+
+	if (!dev)
+		return;
+	spin_lock_irqsave(&napi_dev_lock, &f);
+	for (struct napi_struct **pp = &dev->napi_list; *pp;
+	     pp = &(*pp)->dev_next) {
+		if (*pp == n) {
+			*pp = n->dev_next;
+			break;
+		}
+	}
+	n->dev_next = NULL;
+	spin_unlock_irqrestore(&napi_dev_lock, f);
+	napi_gro_flush(n);
+}
+
+void napi_flush_backlog_dev(net_device_t *dev)
+{
+	sk_buff_t *drop = NULL, *skb, *next;
+	uint64_t f;
+
+	spin_lock_irqsave(&backlog_q.lock, &f);
+	for (skb = backlog_q.head; skb; skb = next) {
+		next = skb->next;
+		if (skb->dev != dev)
+			continue;
+		__skb_unlink(skb, &backlog_q);
+		skb->next = drop;
+		drop = skb;
+	}
+	spin_unlock_irqrestore(&backlog_q.lock, f);
+	for (; drop; drop = next) {
+		next = drop->next;
+		drop->next = drop->prev = NULL;
+		dev->rx_dropped++;
+		skb_put(drop);
+	}
 }
 
 void napi_enable(struct napi_struct *n)
@@ -197,6 +265,9 @@ int netif_receive_skb(sk_buff_t *skb)
 	if (dev == net_get_loopback() || skb->pkt_type == PACKET_LOOPBACK) {
 		skb->protocol = ETH_P_IP;
 		skb->pkt_type = PACKET_LOOPBACK;
+		/* Packet sockets see it too (one load when there are none). */
+		if (__atomic_load_n(&packet_sockets_active, __ATOMIC_RELAXED))
+			packet_rcv_tap_l3(skb);
 		ip_rcv(skb);
 	} else {
 		eth_rcv(skb);
@@ -444,14 +515,19 @@ static inline uint32_t rd32(const uint8_t *p)
 }
 
 /* 1 when `skb' is an IPv4 TCP segment GRO can look at (valid header and
- * transport checksums, no IP options, not a fragment); fills `h'. */
+ * transport checksums, no IP options, not a fragment); fills `h'.  The
+ * headers are made linear (h points into them); the payload may stay in
+ * page fragments. */
 static int gro_parse(sk_buff_t *skb, struct gro_hdr *h)
 {
-	const uint8_t *d = skb->data;
+	const uint8_t *d;
 	uint32_t len = skb->len;
 	uint32_t sum;
 
-	if (len < ETH_HLEN + 40 || rd16(d + 12) != ETH_P_IP)
+	if (len < ETH_HLEN + 40 || !pskb_may_pull(skb, ETH_HLEN + 40))
+		return 0;
+	d = skb->data;
+	if (rd16(d + 12) != ETH_P_IP)
 		return 0;
 	h->ip = d + ETH_HLEN;
 	if (h->ip[0] != 0x45)
@@ -469,6 +545,12 @@ static int gro_parse(sk_buff_t *skb, struct gro_hdr *h)
 	h->tcp_hlen = (uint16_t)((h->tcp[12] >> 4) * 4);
 	if (h->tcp_hlen < 20 || h->tcp_hlen > h->ip_total - 20)
 		return 0;
+	if (!pskb_may_pull(skb, ETH_HLEN + 20u + h->tcp_hlen))
+		return 0;
+	// the pull may have moved the linear part
+	d = skb->data;
+	h->ip = d + ETH_HLEN;
+	h->tcp = h->ip + 20;
 	h->saddr = rd32(h->ip + 12);
 	h->daddr = rd32(h->ip + 16);
 	h->sport = rd16(h->tcp);
@@ -478,12 +560,19 @@ static int gro_parse(sk_buff_t *skb, struct gro_hdr *h)
 	h->payload = (uint16_t)(h->ip_total - 20 - h->tcp_hlen);
 	sum = csum_tcpudp_nofold(h->saddr, h->daddr,
 				 (uint16_t)(h->ip_total - 20), IP_PROTO_TCP,
-				 csum_partial(h->tcp, h->ip_total - 20u, 0));
+				 skb_checksum(skb, ETH_HLEN + 20,
+					      h->ip_total - 20u, 0));
 	if (csum_fold(sum) != 0)
 		return 0; // corrupt: TCP will see (and drop) it
 	// Ethernet padding beyond the datagram
-	if ((uint32_t)h->ip_total + ETH_HLEN < len)
-		skb_trim(skb, (uint32_t)h->ip_total + ETH_HLEN);
+	if ((uint32_t)h->ip_total + ETH_HLEN < len) {
+		if (pskb_trim(skb, (uint32_t)h->ip_total + ETH_HLEN))
+			return 0;
+		// a trim of shared data moves the linear part
+		d = skb->data;
+		h->ip = d + ETH_HLEN;
+		h->tcp = h->ip + 20;
+	}
 	return 1;
 }
 
@@ -586,10 +675,11 @@ void napi_gro_flush(struct napi_struct *n)
 	}
 }
 
-/* Append the payload of the segment `h' describes to the held segment at
- * index i.  Returns 0
- * when there was no memory for a larger buffer (nothing changed). */
-static int gro_merge(struct napi_struct *n, uint32_t i,
+/* Append the payload of segment `skb' (`h' describes it) to the held
+ * segment at index i.  Returns 0 when there was no memory for a larger
+ * buffer (nothing changed).  The merged segment is one linear buffer: the
+ * held one and the payloads are copied in (from page fragments too). */
+static int gro_merge(struct napi_struct *n, uint32_t i, const sk_buff_t *skb,
 		     const struct gro_hdr *h)
 {
 	sk_buff_t *held = n->gro_held[i];
@@ -603,7 +693,11 @@ static int gro_merge(struct napi_struct *n, uint32_t i,
 
 		if (!big)
 			return 0;
-		mm_memcpy(skb_append(big, held->len), held->data, held->len);
+		if (skb_copy_bits(held, 0, skb_append(big, held->len),
+				  held->len)) {
+			skb_put(big);
+			return 0;
+		}
 		big->dev = held->dev;
 		big->protocol = held->protocol;
 		big->tstamp_ns = held->tstamp_ns;
@@ -614,8 +708,11 @@ static int gro_merge(struct napi_struct *n, uint32_t i,
 		c = GRO_CB(held);
 		c->big = 1;
 	}
-	mm_memcpy(skb_append(held, h->payload),
-		  h->tcp + h->tcp_hlen, h->payload);
+	if (skb_copy_bits(skb, ETH_HLEN + 20u + h->tcp_hlen,
+			  skb_append(held, h->payload), h->payload)) {
+		skb_trim(held, held->len - h->payload);
+		return 0;
+	}
 	// PSH of any merged segment is carried by the result
 	held->data[ETH_HLEN + 20 + 13] |= (uint8_t)(h->flags & TCP_PSH);
 	c->next_seq = h->seq + h->payload;
@@ -661,7 +758,7 @@ void napi_gro_receive(struct napi_struct *n, sk_buff_t *skb)
 	if (i < n->gro_count) {
 		sk_buff_t *held = n->gro_held[i];
 
-		if (gro_can_merge(held, &h) && gro_merge(n, i, &h)) {
+		if (gro_can_merge(held, &h) && gro_merge(n, i, skb, &h)) {
 			held = n->gro_held[i];
 			skb_put(skb);
 			/* A short or pushed segment ends the run, and so
@@ -674,6 +771,7 @@ void napi_gro_receive(struct napi_struct *n, sk_buff_t *skb)
 			}
 			return;
 		}
+		held = n->gro_held[i]; // (a failed merge may have moved it)
 		gro_remove(n, i);
 		gro_finish(held);
 	}

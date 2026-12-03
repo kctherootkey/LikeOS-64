@@ -905,6 +905,7 @@ void rtl8139_init(void)
 		dev->net_dev.set_rx_mode = rtl8139_set_rx_mode;
 		dev->net_dev.get_stats64 = rtl8139_get_stats64;
 
+		dev->net_dev.pci_parent = dev->pci_dev;
 		net_register(&dev->net_dev);
 
 		// Rings, filter, RX + TX on, the interrupts it handles

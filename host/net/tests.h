@@ -36,7 +36,7 @@ extern struct run_opts g_opts;
 /* every file's table, NULL-name terminated */
 extern const struct test tests_unit[], tests_interop[], tests_script[],
 	tests_fuzz[], tests_bench[], tests_core[], tests_ip[], tests_tcp[],
-	tests_tcp2[];
+	tests_tcp2[], tests_netlink[];
 int tests_collect(const struct test **out, int max);
 /* script mode: one test per .pkt file in host/net/scripts */
 int script_tests_collect(const struct test **out, int max);

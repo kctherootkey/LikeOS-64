@@ -911,8 +911,11 @@ static int tcp_try_coalesce(tcp_conn_t *c, sk_buff_t *to, sk_buff_t *from)
 	if (!(tcb->rxflags & TCPCB_RX_OWN_DATA) || skb_cloned(to) ||
 	    from->len > skb_tailroom(to))
 		return 0;
-	if (from->len)
-		mm_memcpy(skb_append(to, from->len), from->data, from->len);
+	if (from->len &&
+	    skb_copy_bits(from, 0, skb_append(to, from->len), from->len)) {
+		skb_trim(to, to->len - from->len);
+		return 0;
+	}
 	tcb->end_seq = fcb->end_seq;
 	tcb->tcp_flags |= fcb->tcp_flags;
 	tcb->ack_seq = fcb->ack_seq;
@@ -1090,7 +1093,9 @@ static void tcp_collapse_rcv(tcp_conn_t *c)
 			uint32_t k = avail < want ? avail : want;
 
 			if (k) {
-				mm_memcpy(skb_append(n, k), skb->data + off, k);
+				// linear part and page fragments alike
+				(void)skb_copy_bits(skb, off, skb_append(n, k),
+						    k);
 				seq += k;
 				want -= k;
 			}
@@ -1169,7 +1174,7 @@ static int tcp_prune_queue(tcp_conn_t *c, int in_order)
 	TCPX_INC(TCPX_PRUNECALLED);
 	if (c->rmem_alloc >= (uint32_t)c->rcvbuf) {
 		// tcp_clamp_window
-		if (c->rcvbuf < TCP_RMEM_MAX && !(c->userlocks & TCP_RCVBUF_LOCK) &&
+		if ((uint32_t)c->rcvbuf < TCP_RMEM_MAX && !(c->userlocks & TCP_RCVBUF_LOCK) &&
 		    !tcp_under_memory_pressure() &&
 		    tcp_mem_allocated() < TCP_MEM_LOW)
 			c->rcvbuf = (int)tcp_min32(c->rmem_alloc, TCP_RMEM_MAX);
@@ -1236,7 +1241,12 @@ static void tcp_ofo_queue(tcp_conn_t *c)
 		if (before(cb->seq, c->rcv_nxt)) {
 			uint32_t trim = c->rcv_nxt - cb->seq;
 
-			skb_pull(skb, trim < skb->len ? trim : skb->len);
+			/* (into the page fragments too; no memory: the
+			 * segment goes, the peer sends it again) */
+			if (!pskb_pull(skb, trim < skb->len ? trim : skb->len)) {
+				tcp_drop_skb(skb);
+				continue;
+			}
 			cb->seq = c->rcv_nxt;
 		}
 		fin = cb->tcp_flags & TCP_FIN;
@@ -1434,7 +1444,8 @@ out_of_window:
 			TCPX_INC(TCPX_ZEROWINDOWDROP);
 			goto out_of_window;
 		}
-		skb_pull(skb, trim < skb->len ? trim : skb->len);
+		if (!pskb_pull(skb, trim < skb->len ? trim : skb->len))
+			goto out_of_window; // no memory: dropped, resent
 		cb->seq = c->rcv_nxt;
 		goto queue_and_out;
 	}
@@ -1543,7 +1554,8 @@ static void tcp_urg_capture(tcp_conn_t *c)
 
 		if (!before(c->rcv_up, cb->seq) &&
 		    before(c->rcv_up, cb->seq + skb->len)) {
-			c->urgent_byte = skb->data[c->rcv_up - cb->seq];
+			(void)skb_copy_bits(skb, c->rcv_up - cb->seq,
+					    &c->urgent_byte, 1);
 			c->urg_state = TCP_URG_VALID;
 			tcp_poll_notify_key(c, POLLPRI | POLLRDBAND);
 			sched_wake_channel((void *)&c->rx_ready);

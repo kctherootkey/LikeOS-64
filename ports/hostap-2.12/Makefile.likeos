@@ -1,0 +1,90 @@
+# Makefile.likeos - build wpa_supplicant 2.12 and hostapd 2.12 for LikeOS
+#
+# The tarballs are unpacked and patched by unpack.sh into src/wpa_supplicant
+# and src/hostapd.  Unlike most ports here the releases' own Makefiles do the
+# building: which of several hundred objects go into a program follows from
+# the CONFIG_* options through logic that is theirs and stays theirs.  This
+# file gives them
+#   - the configuration (wpa_supplicant.config, hostapd.config -> .config),
+#   - likeos-cc as CC (LikeOS headers and a LikeOS PIE link; see there),
+#   - libnl (ports/libnl-3.12.0, static archives, built first by the
+#     top-level ports-libnl target) through LIBNL_INC,
+#   - OpenSSL (ports/openssl-3.5.6, libssl.so.3 + libcrypto.so.3 in build/),
+# and copies the programs into build/.
+#
+# Targets:
+#   wpa_supplicant   build/wpa_supplicant, build/wpa_cli, build/wpa_passphrase
+#   hostapd          build/hostapd, build/hostapd_cli (a test tool)
+#
+# CFLAGS goes to the release Makefiles through the environment, not the
+# command line: they append to it (CFLAGS += -DCONFIG_...), which a
+# command-line value would silently override.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*/*.patch)
+B := build
+
+HERE := $(abspath .)
+LIBNL := $(abspath ../libnl-3.12.0)
+LIBNL_LIBS := $(LIBNL)/build/libnl-3.a $(LIBNL)/build/libnl-genl-3.a
+
+WPA_DIR := src/wpa_supplicant/wpa_supplicant
+HAPD_DIR := src/hostapd/hostapd
+WPA_PROGS := wpa_supplicant wpa_cli wpa_passphrase
+HAPD_PROGS := hostapd hostapd_cli
+
+# The release's default flags (build.rules) without -g: the programs are
+# stripped on the image anyway.
+export CFLAGS := -MMD -O2 -Wall
+
+SUBMAKE = $(MAKE) CC=$(HERE)/likeos-cc LIBNL_INC=$(LIBNL)/src/include V=1
+
+all: wpa_supplicant hostapd
+
+# Re-unpack whenever a tarball or a patch changes.
+$(SRC_STAMP): wpa_supplicant-2.12.tar.gz hostapd-2.12.tar.gz $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	@touch $@
+
+$(WPA_DIR)/.config: wpa_supplicant.config $(SRC_STAMP)
+	cp $< $@
+
+$(HAPD_DIR)/.config: hostapd.config $(SRC_STAMP)
+	cp $< $@
+
+# The release Makefiles relink only when an object changed; a rebuilt libnl
+# archive or a changed link wrapper has to relink too.
+wpa_supplicant: $(SRC_STAMP) $(WPA_DIR)/.config
+	@for p in $(WPA_PROGS); do \
+		f=$(WPA_DIR)/$$p; \
+		for d in $(LIBNL_LIBS) likeos-cc; do \
+			[ -f $$f ] && [ $$d -nt $$f ] && rm -f $$f; \
+		done; true; \
+	done
+	$(SUBMAKE) -C $(WPA_DIR) $(WPA_PROGS)
+	@mkdir -p $(B)
+	for p in $(WPA_PROGS); do cp $(WPA_DIR)/$$p $(B)/$$p; done
+
+hostapd: $(SRC_STAMP) $(HAPD_DIR)/.config
+	@for p in $(HAPD_PROGS); do \
+		f=$(HAPD_DIR)/$$p; \
+		for d in $(LIBNL_LIBS) likeos-cc; do \
+			[ -f $$f ] && [ $$d -nt $$f ] && rm -f $$f; \
+		done; true; \
+	done
+	$(SUBMAKE) -C $(HAPD_DIR) $(HAPD_PROGS)
+	@mkdir -p $(B)
+	for p in $(HAPD_PROGS); do cp $(HAPD_DIR)/$$p $(B)/$$p; done
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B) src/wpa_supplicant/build src/hostapd/build
+	rm -f $(addprefix $(WPA_DIR)/,$(WPA_PROGS)) $(addprefix $(HAPD_DIR)/,$(HAPD_PROGS))
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+.PHONY: all wpa_supplicant hostapd unpack clean distclean

@@ -169,7 +169,7 @@ static void neigh_probe_prepare(neighbour_t *n, struct neigh_probe_req *r)
 	r->saddr = 0;
 	/* The source address of the packet that waits, so the target can
 	 * answer that conversation (the queued skb starts at the IP header). */
-	if (last && last->len >= 20) {
+	if (last && skb_headlen(last) >= 20) {
 		const uint8_t *ip = last->data;
 
 		r->saddr = ((uint32_t)ip[12] << 24) | ((uint32_t)ip[13] << 16) |
@@ -511,12 +511,12 @@ static int neigh_hh_xmit(neighbour_t *n, sk_buff_t *skb,
 	net_device_t *dev = n->dev;
 	eth_header_t *eh;
 
-	if (skb_headroom(skb) < ETH_HLEN || skb_cloned(skb)) {
-		skb = skb_realloc_headroom(skb, ETH_HLEN);
-		if (!skb) {
-			dev->tx_dropped++;
-			return -1;
-		}
+	/* The link header goes into the headroom, which must be ours alone
+	 * (skb_header_cloned: a clone of a payload-only skb owns it). */
+	if (skb_cow_head(skb, ETH_HLEN)) {
+		dev->tx_dropped++;
+		skb_put(skb);
+		return -1;
 	}
 	skb->network_header = (uint16_t)(skb->data - skb->head);
 	eh = (eth_header_t *)skb_push(skb, ETH_HLEN);
@@ -596,7 +596,7 @@ int neigh_event_send(neighbour_t *n, sk_buff_t *skb)
 				drop = skb;
 				n->tbl->stats.unres_discards++;
 			}
-			if (req.send && skb->len >= 20) {
+			if (req.send && skb_headlen(skb) >= 20) {
 				const uint8_t *ip = skb->data;
 
 				req.saddr = ((uint32_t)ip[12] << 24) |

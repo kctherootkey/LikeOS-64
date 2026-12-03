@@ -906,6 +906,14 @@ void mm_unmap_mmio(uint64_t virt_addr, size_t num_pages);
  * mm_allocate_contiguous_pages(). */
 uint64_t mm_allocate_contiguous_pages_aligned(size_t page_count,
 					      size_t align_pages);
+/* The same, but the whole run lies at or below the physical address
+ * `max_phys' (a device whose DMA mask is narrower than the 4 GB the
+ * ordinary allocation prefers, e.g. 30-bit DMA engines).  First fit from
+ * the bottom of memory; 0 when no such run is free (never served from
+ * above the limit). */
+uint64_t mm_allocate_contiguous_pages_below(size_t page_count,
+					    size_t align_pages,
+					    uint64_t max_phys);
 
 // Device MMIO mapping for PCI/SoC BARs.
 // If the physical range is already covered by the kernel direct map, this

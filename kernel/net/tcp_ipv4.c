@@ -720,9 +720,10 @@ void tcp_v4_send_ack(uint32_t saddr, uint32_t daddr, uint16_t sport,
 // ---------------------------------------------------------------------------
 static int tcp_v4_csum_ok(const sk_buff_t *skb, uint32_t saddr, uint32_t daddr)
 {
+	// over the whole segment, wherever its bytes are
 	uint32_t sum = csum_tcpudp_nofold(saddr, daddr, (uint16_t)skb->len,
 					  IP_PROTO_TCP,
-					  csum_partial(skb->data, skb->len, 0));
+					  skb_checksum(skb, 0, skb->len, 0));
 
 	return csum_fold(sum) == 0;
 }
@@ -791,12 +792,17 @@ int tcp_v4_rcv(sk_buff_t *skb)
 	 * nobody's (and must never draw a reset). */
 	if (ip->rt_type != RTN_LOCAL)
 		goto drop;
-	if (len < sizeof(tcp_header_t))
+	/* The header with its options linear before it is read (the
+	 * payload may stay in page fragments). */
+	if (!pskb_may_pull(skb, sizeof(tcp_header_t)))
 		goto bad;
 	th = skb->data;
 	doff = (uint32_t)(th[12] >> 4) * 4;
 	if (doff < sizeof(tcp_header_t) || doff > len)
 		goto bad;
+	if (!pskb_may_pull(skb, doff))
+		goto bad;
+	th = skb->data;
 	/* The checksum, before anything in the segment is believed. */
 	if (skb->ip_summed != CHECKSUM_UNNECESSARY &&
 	    !tcp_v4_csum_ok(skb, saddr, daddr)) {

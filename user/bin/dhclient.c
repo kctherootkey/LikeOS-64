@@ -234,15 +234,28 @@ int main(int argc, char *argv[])
 		}
 	}
 
+	/* The interface named on the command line (the first one; others
+	 * are not supported); none: the kernel's default device. */
+	const char *ifname = i < argc ? argv[i] : NULL;
+	int ifindex = 0;
+
+	if (ifname) {
+		ifindex = (int)if_nametoindex(ifname);
+		if (ifindex <= 0) {
+			fprintf(stderr, "dhclient: %s: no such interface\n",
+				ifname);
+			return 1;
+		}
+	}
+
 	(void)no_configure;
 	(void)try_once;
-	(void)timeout_secs;
 	(void)server_addr;
 
 	if (release) {
 		if (!quiet)
 			printf("Releasing DHCP lease...\n");
-		int ret = dhcp_control(DHCP_CMD_RELEASE);
+		int ret = dhcp_control_if(DHCP_CMD_RELEASE, ifindex);
 		if (ret < 0) {
 			if (errno == EPERM)
 				fprintf(stderr,
@@ -263,7 +276,7 @@ int main(int argc, char *argv[])
 		if (!quiet)
 			printf("Stopping DHCP client...\n");
 		/* Just release without obtaining a new lease */
-		dhcp_control(DHCP_CMD_RELEASE);
+		dhcp_control_if(DHCP_CMD_RELEASE, ifindex);
 		if (!quiet)
 			printf("DHCP client stopped.\n");
 		return 0;
@@ -274,15 +287,20 @@ int main(int argc, char *argv[])
 		printf("Internet Systems Consortium DHCP Client (LikeOS)\n");
 		printf("Listening on LPF\n");
 		printf("Sending on   LPF\n");
-		printf("DHCPDISCOVER on eth0\n");
+		printf("DHCPDISCOVER on %s\n", ifname ? ifname : "eth0");
 	}
 
-	int ret = dhcp_control(DHCP_CMD_RENEW);
+	int ret = dhcp_control_if(DHCP_CMD_RENEW, ifindex);
 	if (ret < 0) {
 		if (errno == EPERM)
 			fprintf(stderr,
 			    "dhclient: Operation not permitted "
 			    "(only root may configure interfaces)\n");
+		else if (errno == EOPNOTSUPP)
+			fprintf(stderr,
+			    "dhclient: %s: managed by the network manager "
+			    "(Wi-Fi gets its address there)\n",
+			    ifname ? ifname : "default interface");
 		else if (!quiet)
 			fprintf(stderr, "dhclient: DHCP request failed: %s\n",
 			        strerror(errno));
@@ -291,16 +309,20 @@ int main(int argc, char *argv[])
 
 	/* DHCP is asynchronous — wait for the lease to be acquired */
 	int got_lease = 0;
-	for (int attempt = 0; attempt < 50; attempt++) {
-		/* Small delay: yield CPU via a short sleep-like busy wait */
-		for (volatile int d = 0; d < 500000; d++) {
-		}
+	/* up to -timeout seconds (default 10), checked every 200 ms */
+	int attempts = (timeout_secs > 0 ? timeout_secs : 10) * 5;
+
+	for (int attempt = 0; attempt < attempts; attempt++) {
+		usleep(200000);
 
 		net_iface_info_t ifaces[8];
 		int n = net_getinfo(NET_GET_IFACE_INFO, ifaces, 8);
 		for (int j = 0; j < n; j++) {
+			/* the named interface's address; without a name,
+			 * any but the loopback's */
 			if (ifaces[j].ip_addr != 0 &&
-			    !(ifaces[j].flags & IFF_LOOPBACK)) {
+			    !(ifaces[j].flags & IFF_LOOPBACK) &&
+			    (!ifname || strcmp(ifaces[j].name, ifname) == 0)) {
 				got_lease = 1;
 				if (!quiet) {
 					if (verbose) {

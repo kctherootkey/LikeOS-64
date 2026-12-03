@@ -7,7 +7,34 @@
 #include <kernel/mm/slab.h>
 #include <kernel/ke/timer.h>
 #include <kernel/dev/rand/random.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/uapi/bug.h>
+#include <kernel/net/fib.h>
+#include <kernel/net/netdevice.h>
+#include <kernel/ke/workqueue.h>
+
+/* The address listeners run in process context under the rtnl lock; the
+ * client changes addresses from the receive and housekeeping softirqs,
+ * so they hear of it from a work item. */
+static struct work_struct dhcp_addr_work;
+
+static void dhcp_addr_work_fn(struct work_struct *work)
+{
+	(void)work;
+	rtnl_lock();
+	inetaddr_sync();
+	rtnl_unlock();
+}
+
+/* `dev''s address or netmask changed */
+static void dhcp_addr_changed(net_device_t *dev)
+{
+	call_netdevice_notifiers(NETDEV_CHANGEADDR, dev);
+	/* set up by dhcp_init(); the work queues exist once the client
+	 * runs (after boot initialisation) */
+	if (dhcp_addr_work.func && system_wq)
+		queue_work(system_wq, &dhcp_addr_work);
+}
 
 // DHCP Message types
 #define DHCP_DISCOVER 1
@@ -53,6 +80,13 @@
 #define DHCP_STATE_REBINDING 5
 
 static int dhcp_state = DHCP_STATE_IDLE;
+
+/* The metric of the routes a lease installs: wired links are preferred over
+ * wireless ones (fib.h); this client runs on wired devices only. */
+static inline uint32_t dhcp_metric(const net_device_t *dev)
+{
+	return netdev_is_wireless(dev) ? FIB_METRIC_WIRELESS : FIB_METRIC_WIRED;
+}
 static uint32_t dhcp_xid = 0;
 static uint32_t dhcp_server_ip = 0;
 static uint32_t dhcp_offered_ip = 0;
@@ -247,6 +281,8 @@ void dhcp_rx(net_device_t *dev, const uint8_t *data, uint16_t len)
 	// 1 byte of options.
 	if (len < DHCP_FIXED_HDR + 1)
 		return;
+	if (netdev_is_wireless(dev))
+		return; // not ours (user space configures wireless links)
 
 	const dhcp_packet_t *dhcp = (const dhcp_packet_t *)data;
 
@@ -313,8 +349,7 @@ void dhcp_rx(net_device_t *dev, const uint8_t *data, uint16_t len)
 			/* Another address (not a renewal of the same one):
 			 * neighbours and routes of the old one are stale. */
 			if (old_ip != offered || old_mask != subnet)
-				call_netdevice_notifiers(NETDEV_CHANGEADDR,
-							 dev);
+				dhcp_addr_changed(dev);
 			dhcp_state = DHCP_STATE_BOUND;
 			WARN_ON_ONCE(lease ==
 				     0); /* DHCP ACK with zero lease time */
@@ -340,7 +375,8 @@ void dhcp_rx(net_device_t *dev, const uint8_t *data, uint16_t len)
 			// Add routes: connected subnet + default gateway
 			if (subnet != 0) {
 				uint32_t net_addr = offered & subnet;
-				route_add(net_addr, subnet, 0, dev, 0, RTF_UP);
+				route_add(net_addr, subnet, 0, dev, dhcp_metric(dev),
+					  RTF_UP);
 			}
 			// RFC 3442: classless routes (option 121) override option 3
 			// when present.  Each entry: width + dest + gateway.
@@ -370,12 +406,13 @@ void dhcp_rx(net_device_t *dev, const uint8_t *data, uint16_t len)
 					uint32_t mask =
 						w ? (0xFFFFFFFFU << (32 - w)) :
 						    0;
-					route_add(dst, mask, gw, dev, 0,
+					route_add(dst, mask, gw, dev,
+						  dhcp_metric(dev),
 						  RTF_UP | (gw ? RTF_GATEWAY :
 								 0));
 				}
 			} else if (router != 0) {
-				route_add(0, 0, router, dev, 0,
+				route_add(0, 0, router, dev, dhcp_metric(dev),
 					  RTF_UP | RTF_GATEWAY);
 			}
 		} else if (msg_type == DHCP_NAK) {
@@ -393,6 +430,10 @@ void dhcp_rx(net_device_t *dev, const uint8_t *data, uint16_t len)
 // Start DHCP discovery
 int dhcp_discover(net_device_t *dev)
 {
+	/* The kernel client configures the wired default device only;
+	 * a wireless interface gets its address from user space. */
+	if (!dev || netdev_is_wireless(dev))
+		return -EOPNOTSUPP;
 	dhcp_xid = random_u32();
 	dhcp_state = DHCP_STATE_DISCOVERING;
 	dhcp_offered_ip = 0;
@@ -410,6 +451,7 @@ int dhcp_discover(net_device_t *dev)
 
 void dhcp_init(void)
 {
+	INIT_WORK(&dhcp_addr_work, dhcp_addr_work_fn);
 	dhcp_state = DHCP_STATE_IDLE;
 	dhcp_xid = 0;
 	dhcp_offered_ip = 0;
@@ -448,7 +490,7 @@ int dhcp_release(net_device_t *dev)
 	dev->dns_server = 0;
 	dhcp_state = DHCP_STATE_IDLE;
 	dhcp_offered_ip = 0;
-	call_netdevice_notifiers(NETDEV_CHANGEADDR, dev);
+	dhcp_addr_changed(dev);
 
 	kprintf("[DHCP] Released IP lease\n");
 	return 0;
@@ -456,6 +498,8 @@ int dhcp_release(net_device_t *dev)
 
 int dhcp_renew(net_device_t *dev)
 {
+	if (!dev || netdev_is_wireless(dev))
+		return -EOPNOTSUPP;
 	if (dhcp_state != DHCP_STATE_BOUND) {
 		// Not bound - do full discovery
 		return dhcp_discover(dev);
@@ -509,7 +553,7 @@ void dhcp_invalidate(net_device_t *dev)
 	dev->gateway = 0;
 	dev->dns_server = 0;
 	if (had_addr)
-		call_netdevice_notifiers(NETDEV_CHANGEADDR, dev);
+		dhcp_addr_changed(dev);
 
 	dhcp_state = DHCP_STATE_IDLE;
 	dhcp_offered_ip = 0;
@@ -543,7 +587,7 @@ void dhcp_tick(void)
 		// Lease expired — fall back to DISCOVER
 		kprintf("[DHCP] Lease expired, restarting\n");
 		dhcp_bound_dev->ip_addr = 0;
-		call_netdevice_notifiers(NETDEV_CHANGEADDR, dhcp_bound_dev);
+		dhcp_addr_changed(dhcp_bound_dev);
 		dhcp_state = DHCP_STATE_IDLE;
 		dhcp_discover(dhcp_bound_dev);
 		return;

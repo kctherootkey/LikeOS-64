@@ -6,6 +6,8 @@
 #include <kernel/ke/waitq.h>
 #include <kernel/net/net.h>
 #include <kernel/net/ip.h>
+#include <kernel/net/fib.h>
+#include <kernel/ke/uaccess.h>
 #include <kernel/io/console.h>
 #include <kernel/mm/slab.h>
 #include <kernel/ke/syscall.h>
@@ -140,11 +142,42 @@ static uint16_t next_ephemeral_port = 49152;
 // holds that socket's s->lock (the bind path), never the reverse.
 static spinlock_t g_port_alloc_lock = SPINLOCK_INIT("portalloc");
 
+/* A device leaves the registry: sockets forget the multicast memberships
+ * they hold on it (IGMP drops its side, igmp.c), and a socket bound to it
+ * by SO_BINDTODEVICE keeps its index, which no other device gets. */
+static void sock_netdev_event(struct netdev_notifier *nb, unsigned long ev,
+			      net_device_t *dev)
+{
+	(void)nb;
+	if (ev != NETDEV_UNREGISTER)
+		return;
+	for (int i = 0; i < NET_MAX_SOCKETS; i++) {
+		net_socket_t *s = &sockets[i];
+		uint64_t f;
+
+		if (!__atomic_load_n(&s->active, __ATOMIC_ACQUIRE))
+			continue;
+		spin_lock_irqsave(&s->lock, &f);
+		for (int g = 0; g < NET_MAX_MCAST_GROUPS; g++) {
+			if (s->mcast_devs[g] == dev) {
+				s->mcast_devs[g] = NULL;
+				s->mcast_groups[g] = 0;
+			}
+		}
+		spin_unlock_irqrestore(&s->lock, f);
+	}
+}
+
+static struct netdev_notifier sock_notifier = {
+	.fn = sock_netdev_event,
+};
+
 void socket_init(void)
 {
 	for (int i = 0; i < NET_MAX_SOCKETS; i++) {
 		sockets[i].active = 0;
 	}
+	register_netdevice_notifier(&sock_notifier);
 }
 
 // Allocate a free ephemeral port and atomically RESERVE it on `s` by
@@ -261,22 +294,77 @@ void sock_wake_slots(const uint64_t *bits)
 #define SOCK_MIN_SNDBUF 4608
 
 // ============================================================================
+// The other families of this table (struct net_proto_ops, net.h)
+// ============================================================================
+static const struct net_proto_ops *sock_family_ops(int domain)
+{
+	if (domain == AF_NETLINK)
+		return &netlink_proto_ops;
+	if (domain == AF_PACKET)
+		return &packet_proto_ops;
+	return NULL;
+}
+
+net_socket_t *sock_family_get(int sockfd)
+{
+	net_socket_t *s;
+
+	if (sockfd < 0 || sockfd >= NET_MAX_SOCKETS)
+		return NULL;
+	s = &sockets[sockfd];
+	return __atomic_load_n(&s->active, __ATOMIC_ACQUIRE) && s->pops ? s :
+									   NULL;
+}
+
+/* send()/write() and recv()/read() of a family socket: one buffer. */
+static int sock_family_send(net_socket_t *s, const void *buf, size_t len,
+			    int flags)
+{
+	struct iovec iov = { .iov_base = (void *)buf, .iov_len = len };
+	struct msghdr m;
+
+	mm_memset(&m, 0, sizeof(m));
+	m.msg_iov = &iov;
+	m.msg_iovlen = 1;
+	return s->pops->sendmsg(s, &m, flags);
+}
+
+static int sock_family_recv(net_socket_t *s, void *buf, size_t len, int flags)
+{
+	struct iovec iov = { .iov_base = buf, .iov_len = len };
+	struct msghdr m;
+
+	mm_memset(&m, 0, sizeof(m));
+	m.msg_iov = &iov;
+	m.msg_iovlen = 1;
+	return s->pops->recvmsg(s, &m, flags);
+}
+
+// ============================================================================
 // sock_create - Create a new socket
 // Returns socket descriptor (index into socket table) or negative errno
 // ============================================================================
 int sock_create(int domain, int type, int protocol)
 {
-	if (domain != AF_INET)
-		return -EAFNOSUPPORT;
-	if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_RAW)
-		return -ESOCKTNOSUPPORT;
-	/* Raw sockets bypass the transport layer (arbitrary packet crafting), so
-	 * creating one is reserved to the privileged caller. */
-	if (type == SOCK_RAW && !capable())
-		return -EPERM;
+	const struct net_proto_ops *fops = sock_family_ops(domain);
 
-	if (type == SOCK_RAW && (protocol < 0 || protocol > 255))
-		return -EINVAL;
+	if (domain != AF_INET && !fops)
+		return -EAFNOSUPPORT;
+	if (!fops) {
+		if (type != SOCK_STREAM && type != SOCK_DGRAM &&
+		    type != SOCK_RAW)
+			return -ESOCKTNOSUPPORT;
+		/* Raw sockets bypass the transport layer (arbitrary packet
+		 * crafting), so creating one is reserved to the privileged
+		 * caller. */
+		if (type == SOCK_RAW && !capable())
+			return -EPERM;
+
+		if (type == SOCK_RAW && (protocol < 0 || protocol > 255))
+			return -EINVAL;
+	} else if (type != SOCK_RAW && type != SOCK_DGRAM) {
+		return -ESOCKTNOSUPPORT;
+	}
 
 	uint64_t flags;
 	spin_lock_irqsave(&socket_lock, &flags);
@@ -328,6 +416,7 @@ int sock_create(int domain, int type, int protocol)
 			skb_queue_init(&s->err_queue, "sock_errq");
 			s->local_addr.sin_family = AF_INET;
 			s->remote_addr.sin_family = AF_INET;
+			s->pops = fops;
 
 			fd = i;
 			break;
@@ -337,6 +426,18 @@ int sock_create(int domain, int type, int protocol)
 	spin_unlock_irqrestore(&socket_lock, flags);
 	WARN_RATELIMIT(fd < 0, "sock_create: socket table full (%d slots)",
 		       NET_MAX_SOCKETS);
+	if (fd >= 0 && fops) {
+		/* The family sets up its own state; a failure is undone by
+		 * the normal close (its release copes with a half-made
+		 * socket). */
+		int rc = fops->create(&sockets[fd], type, protocol);
+
+		if (rc < 0) {
+			sock_close(fd);
+			return rc;
+		}
+		return fd;
+	}
 	/* A raw socket receives its protocol's datagrams from now on. */
 	if (fd >= 0 && type == SOCK_RAW)
 		raw_hash(&sockets[fd]);
@@ -353,6 +454,8 @@ int sock_bind(int sockfd, const struct sockaddr_in *addr)
 	net_socket_t *s = &sockets[sockfd];
 	if (!s->active)
 		return -EBADF;
+	if (s->pops) // the syscall layer gives a family socket its own address
+		return -EINVAL;
 	/* UDP has its own port space and tables (udp.c). */
 	if (s->type == SOCK_DGRAM)
 		return udp_bind(s, addr);
@@ -728,6 +831,8 @@ int sock_accept(int sockfd, struct sockaddr_in *addr, socklen_t *addrlen)
 	if (sockfd < 0 || sockfd >= NET_MAX_SOCKETS)
 		return -EBADF;
 	net_socket_t *s = &sockets[sockfd];
+	if (s->active && s->pops)
+		return -EOPNOTSUPP;
 	if (!s->active || !s->listening)
 		return -EINVAL;
 	tcp_conn_t *lc = sock_tcp_get(s);
@@ -1073,6 +1178,8 @@ int sock_sendto(int sockfd, const void *buf, size_t len, int flags,
 	net_socket_t *s = &sockets[sockfd];
 	if (!s->active)
 		return -EBADF;
+	if (s->pops) // addressed sends of a family come through its sendmsg
+		return dest_addr ? -EINVAL : sock_family_send(s, buf, len, flags);
 	/* A pending asynchronous error (an ICMP port unreachable on a
 	 * connected datagram socket, ...) is reported once, by the next
 	 * send or receive. */
@@ -1140,7 +1247,7 @@ static int sock_dgram_recv(net_socket_t *s, void *buf, size_t len, int flags,
 		n = skb->len < len ? skb->len : (uint32_t)len;
 		if (n) {
 			smap_disable();
-			mm_memcpy(buf, skb->data, n);
+			(void)skb_copy_bits(skb, 0, buf, n); // n <= len
 			smap_enable();
 		}
 		if (meta) {
@@ -1219,7 +1326,7 @@ static int sock_dgram_recv(net_socket_t *s, void *buf, size_t len, int flags,
 		n = skb->len < len ? skb->len : (uint32_t)len;
 		if (n) {
 			smap_disable();
-			mm_memcpy(buf, skb->data, n);
+			(void)skb_copy_bits(skb, 0, buf, n); // n <= len
 			smap_enable();
 		}
 		if (meta) {
@@ -1257,6 +1364,8 @@ static int sock_recvfrom_ex(int sockfd, void *buf, size_t len, int flags,
 	net_socket_t *s = &sockets[sockfd];
 	if (!s->active)
 		return -EBADF;
+	if (s->pops)
+		return sock_family_recv(s, buf, len, flags);
 
 	if (s->type == SOCK_DGRAM || s->type == SOCK_RAW)
 		return sock_dgram_recv(s, buf, len, flags, src_addr, addrlen,
@@ -1295,6 +1404,9 @@ int sock_send(int sockfd, const void *buf, size_t len, int flags)
 {
 	net_socket_t *s = sock_get(sockfd);
 	int r;
+
+	if (s && s->pops)
+		return sock_family_send(s, buf, len, flags);
 
 	if (s && s->type == SOCK_STREAM)
 		__atomic_store_n(&s->tx_more, (flags & MSG_MORE) ? 1 : 0,
@@ -1531,6 +1643,8 @@ int sock_recv(int sockfd, void *buf, size_t len, int flags)
 	net_socket_t *s = &sockets[sockfd];
 	if (!s->active)
 		return -EBADF;
+	if (s->pops)
+		return sock_family_recv(s, buf, len, flags);
 	int peek = (flags & MSG_PEEK) != 0;
 	int dontwait = (flags & MSG_DONTWAIT) != 0;
 	int waitall = (flags & MSG_WAITALL) != 0;
@@ -1843,7 +1957,9 @@ int sock_close(int sockfd)
 	/* A datagram socket leaves its lookup table, then its queues are
 	 * emptied.  The slot is not reused (sock_create) before `hashed'
 	 * is cleared at the end. */
-	if (s->type == SOCK_DGRAM)
+	if (s->pops)
+		s->pops->release(s); // off the family's tables, its state freed
+	else if (s->type == SOCK_DGRAM)
 		udp_destroy(s);
 	else if (s->type == SOCK_RAW)
 		raw_unhash(s);
@@ -2025,6 +2141,15 @@ int sock_setsockopt(int sockfd, int level, int optname, const void *optval,
 	int ival = 0;
 	if (optval && optlen >= sizeof(int))
 		ival = *(const int *)optval;
+
+	if (s->pops) {
+		int rc = s->pops->setsockopt(s, level, optname, optval, optlen);
+
+		if (rc != SOCK_OPT_GENERIC)
+			return rc;
+		if (level != SOL_SOCKET)
+			return -ENOPROTOOPT;
+	}
 
 	if (level == SOL_SOCKET) {
 		switch (optname) {
@@ -2308,10 +2433,10 @@ int sock_setsockopt(int sockfd, int level, int optname, const void *optval,
 
 			if ((group >> 28) != 0xE)
 				return -EINVAL;
-			/* the interface with that address, or the default
-			 * one (the loopback device on a machine without) */
-			dev = ifa ? ip_dev_by_addr(ifa) :
-				    net_get_default_device();
+			/* the interface with that address, or the one the
+			 * group is routed through (the loopback device on a
+			 * machine without any) */
+			dev = ifa ? ip_dev_by_addr(ifa) : ip_route_dev(group);
 			if (!dev && !ifa)
 				dev = net_get_loopback();
 			if (!dev)
@@ -2468,6 +2593,15 @@ int sock_getsockopt(int sockfd, int level, int optname, void *optval,
 	net_socket_t *s = &sockets[sockfd];
 	if (!s->active)
 		return -EBADF;
+
+	if (s->pops) {
+		int rc = s->pops->getsockopt(s, level, optname, optval, optlen);
+
+		if (rc != SOCK_OPT_GENERIC)
+			return rc;
+		if (level != SOL_SOCKET)
+			return -ENOPROTOOPT;
+	}
 
 	if (level == SOL_SOCKET) {
 		switch (optname) {
@@ -3083,6 +3217,8 @@ int sock_sendmsg(int sockfd, const struct msghdr *msg, int flags)
 	net_socket_t *s = sock_get(sockfd);
 	if (!s)
 		return -EBADF;
+	if (s->pops)
+		return s->pops->sendmsg(s, msg, flags);
 
 	size_t total = 0;
 	for (int i = 0; i < msg->msg_iovlen; i++) {
@@ -3193,6 +3329,8 @@ int sock_recvmsg(int sockfd, struct msghdr *msg, int flags)
 	net_socket_t *s = &sockets[sockfd];
 	if (!s->active)
 		return -EBADF;
+	if (s->pops)
+		return s->pops->recvmsg(s, msg, flags);
 
 	size_t total = 0;
 	for (int i = 0; i < msg->msg_iovlen; i++) {
@@ -3564,6 +3702,7 @@ static int siocmd_is_privileged(unsigned long cmd)
 	case SIOCDARP:
 	case SIOCADDRT:
 	case SIOCDELRT:
+	case SIOCSIFTXQLEN:
 		return 1;
 	default:
 		return 0;
@@ -3576,6 +3715,18 @@ int sock_ioctl_net(int sockfd, unsigned long request, void *argp)
 	 * Reads pass through unchanged. */
 	if (siocmd_is_privileged(request) && !capable())
 		return -EPERM;
+
+	/* A family's own ioctls first (packet sockets: SIOCGSTAMP). */
+	{
+		net_socket_t *fs = sock_family_get(sockfd);
+
+		if (fs && fs->pops->ioctl) {
+			int rc = fs->pops->ioctl(fs, request, argp);
+
+			if (rc != SOCK_OPT_GENERIC)
+				return rc;
+		}
+	}
 
 	/* Handle socket-level ioctls that operate on the socket state itself */
 	if (request == SOCK_FIONBIO) {
@@ -3689,17 +3840,28 @@ static int net_dev_is_loopback(net_device_t *dev)
 	return dev == net_get_loopback();
 }
 
-/* The interface flags user space sees: the kind of interface, and IFF_UP
- * and IFF_RUNNING while it is administratively up (SIOCSIFFLAGS). */
+/* The interface flags user space sees: the kind of interface, IFF_UP
+ * while it is administratively up (SIOCSIFFLAGS), IFF_RUNNING while it is
+ * operationally up, IFF_LOWER_UP with carrier, IFF_DORMANT (dev.c). */
 static uint32_t sock_if_flags(net_device_t *dev)
 {
-	uint32_t f = net_dev_is_loopback(dev) ? IFF_LOOPBACK :
-						IFF_BROADCAST | IFF_MULTICAST;
+	uint32_t f = dev_get_flags(dev);
 
-	if (!dev->core_ready ||
-	    (__atomic_load_n(&dev->flags, __ATOMIC_ACQUIRE) & IFF_UP))
-		f |= IFF_UP | IFF_RUNNING;
+	if (net_dev_is_loopback(dev))
+		f = (f & ~(uint32_t)(IFF_BROADCAST | IFF_MULTICAST)) |
+		    IFF_LOOPBACK;
+	else
+		f |= IFF_BROADCAST | IFF_MULTICAST;
 	return f;
+}
+
+/* The name of an ifreq, copied while user memory is open (the ioctl
+ * layer opened it), NUL-terminated. */
+static void sock_ifr_name(const struct ifreq *ifr, char name[IFNAMSIZ])
+{
+	for (int j = 0; j < IFNAMSIZ; j++)
+		name[j] = ifr->ifr_name[j];
+	name[IFNAMSIZ - 1] = 0;
 }
 
 // ============================================================================
@@ -3713,9 +3875,12 @@ int net_ioctl(unsigned long request, void *argp)
 	switch (request) {
 	case SIOCGIFCONF: {
 		struct ifconf *ifc = (struct ifconf *)argp;
-		int count = net_device_count();
-		int total = count + (net_get_loopback() ? 1 : 0);
+		int count = net_device_count(); // slots to walk (some empty)
+		int total = net_device_live_count() +
+			    (net_get_loopback() ? 1 : 0);
 		int needed = total * (int)sizeof(struct ifreq);
+		/* What fits the buffer, even if a device registers now. */
+		int room = ifc->ifc_len / (int)sizeof(struct ifreq);
 		if (ifc->ifc_len < needed || !ifc->ifc_buf) {
 			ifc->ifc_len = needed;
 			return 0;
@@ -3737,7 +3902,7 @@ int net_ioctl(unsigned long request, void *argp)
 			sin->sin_port = 0;
 			idx++;
 		}
-		for (int i = 0; i < count; i++) {
+		for (int i = 0; i < count && idx < room; i++) {
 			net_device_t *dev = net_get_device(i);
 			if (!dev)
 				continue;
@@ -3762,27 +3927,44 @@ int net_ioctl(unsigned long request, void *argp)
 		struct ifreq *ifr = (struct ifreq *)argp;
 		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
 		if (!dev)
-			return -ENOENT;
+			return -ENODEV;
 		ifr->ifr_flags = (short)sock_if_flags(dev);
 		return 0;
 	}
 
 	case SIOCSIFFLAGS: {
 		/* IFF_UP takes the interface up or down; the other flags are
-		 * accepted and not changed. */
+		 * accepted and not changed.  Under the rtnl lock, which may
+		 * sleep: user memory is closed meanwhile (everything needed
+		 * was copied). */
 		struct ifreq *ifr = (struct ifreq *)argp;
-		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
-		if (!dev)
-			return -ENOENT;
-		(void)dev_change_flags(dev, (uint16_t)ifr->ifr_flags & IFF_UP);
-		return 0;
+		char name[IFNAMSIZ];
+		uint32_t up = (uint16_t)ifr->ifr_flags & IFF_UP;
+		int rc;
+
+		sock_ifr_name(ifr, name);
+		smap_enable();
+		net_device_t *dev = dev_get_by_name(name);
+		if (!dev) {
+			rc = -ENODEV;
+		} else {
+			rtnl_lock();
+			rc = dev_change_flags(dev, up);
+			rtnl_unlock();
+			dev_put(dev);
+			/* The device without a core: accepted, as always. */
+			if (rc == -ENODEV)
+				rc = 0;
+		}
+		smap_disable();
+		return rc;
 	}
 
 	case SIOCGIFADDR: {
 		struct ifreq *ifr = (struct ifreq *)argp;
 		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
 		if (!dev)
-			return -ENOENT;
+			return -ENODEV;
 		struct sockaddr_in *sin = (struct sockaddr_in *)&ifr->ifr_addr;
 		sin->sin_family = AF_INET;
 		sin->sin_addr.s_addr = net_htonl(dev->ip_addr);
@@ -3794,14 +3976,21 @@ int net_ioctl(unsigned long request, void *argp)
 		struct ifreq *ifr = (struct ifreq *)argp;
 		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
 		if (!dev)
-			return -ENOENT;
+			return -ENODEV;
 		struct sockaddr_in *sin = (struct sockaddr_in *)&ifr->ifr_addr;
 		uint32_t addr = net_ntohl(sin->sin_addr.s_addr);
+		/* the rtnl lock may sleep: user memory is closed meanwhile
+		 * (everything needed was read) */
+		smap_enable();
+		rtnl_lock();
 		if (addr != dev->ip_addr) {
 			dev->ip_addr = addr;
 			// neighbours and routes of the old address are stale
 			call_netdevice_notifiers(NETDEV_CHANGEADDR, dev);
+			inetaddr_sync();
 		}
+		rtnl_unlock();
+		smap_disable();
 		return 0;
 	}
 
@@ -3809,7 +3998,7 @@ int net_ioctl(unsigned long request, void *argp)
 		struct ifreq *ifr = (struct ifreq *)argp;
 		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
 		if (!dev)
-			return -ENOENT;
+			return -ENODEV;
 		struct sockaddr_in *sin =
 			(struct sockaddr_in *)&ifr->ifr_netmask;
 		sin->sin_family = AF_INET;
@@ -3822,14 +4011,19 @@ int net_ioctl(unsigned long request, void *argp)
 		struct ifreq *ifr = (struct ifreq *)argp;
 		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
 		if (!dev)
-			return -ENOENT;
+			return -ENODEV;
 		struct sockaddr_in *sin =
 			(struct sockaddr_in *)&ifr->ifr_netmask;
 		uint32_t mask = net_ntohl(sin->sin_addr.s_addr);
+		smap_enable();
+		rtnl_lock();
 		if (mask != dev->netmask) {
 			dev->netmask = mask;
 			call_netdevice_notifiers(NETDEV_CHANGEADDR, dev);
+			inetaddr_sync();
 		}
+		rtnl_unlock();
+		smap_disable();
 		return 0;
 	}
 
@@ -3837,7 +4031,7 @@ int net_ioctl(unsigned long request, void *argp)
 		struct ifreq *ifr = (struct ifreq *)argp;
 		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
 		if (!dev)
-			return -ENOENT;
+			return -ENODEV;
 		struct sockaddr_in *sin =
 			(struct sockaddr_in *)&ifr->ifr_broadaddr;
 		sin->sin_family = AF_INET;
@@ -3853,7 +4047,7 @@ int net_ioctl(unsigned long request, void *argp)
 		struct ifreq *ifr = (struct ifreq *)argp;
 		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
 		if (!dev)
-			return -ENOENT;
+			return -ENODEV;
 		ifr->ifr_mtu = dev->mtu;
 		return 0;
 	}
@@ -3862,7 +4056,7 @@ int net_ioctl(unsigned long request, void *argp)
 		struct ifreq *ifr = (struct ifreq *)argp;
 		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
 		if (!dev)
-			return -ENOENT;
+			return -ENODEV;
 		if (ifr->ifr_mtu < 68 || ifr->ifr_mtu > 9000)
 			return -EINVAL;
 		if (dev->mtu != (uint16_t)ifr->ifr_mtu) {
@@ -3877,7 +4071,7 @@ int net_ioctl(unsigned long request, void *argp)
 		struct ifreq *ifr = (struct ifreq *)argp;
 		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
 		if (!dev)
-			return -ENOENT;
+			return -ENODEV;
 		ifr->ifr_hwaddr.sa_family = 1; // ARPHRD_ETHER
 		for (int j = 0; j < ETH_ALEN; j++)
 			ifr->ifr_hwaddr.sa_data[j] = (char)dev->mac_addr[j];
@@ -3888,32 +4082,68 @@ int net_ioctl(unsigned long request, void *argp)
 		struct ifreq *ifr = (struct ifreq *)argp;
 		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
 		if (!dev)
-			return -ENOENT;
-		if (net_dev_is_loopback(dev)) {
-			ifr->ifr_ifindex = 1; // lo is always index 1
-		} else {
-			for (int i = 0; i < net_device_count(); i++) {
-				if (net_get_device(i) == dev) {
-					ifr->ifr_ifindex = i + 2;
-					break;
-				}
-			}
-		}
+			return -ENODEV;
+		// lo is index 1; the others theirs from registration
+		ifr->ifr_ifindex = net_dev_is_loopback(dev) ? 1 : dev->ifindex;
 		return 0;
 	}
 
 	case SIOCGIFNAME: {
 		struct ifreq *ifr = (struct ifreq *)argp;
-		int idx = ifr->ifr_ifindex - 1;
-		net_device_t *dev = net_get_device(idx);
+		net_device_t *dev = dev_get_by_index(ifr->ifr_ifindex);
 		if (!dev)
-			return -ENOENT;
+			return -ENODEV;
 		for (int j = 0; j < IFNAMSIZ; j++)
 			ifr->ifr_name[j] = 0;
 		const char *n = dev->name;
 		for (int j = 0; n[j] && j < IFNAMSIZ - 1; j++)
 			ifr->ifr_name[j] = n[j];
+		dev_put(dev);
 		return 0;
+	}
+
+	case SIOCGIFTXQLEN: {
+		struct ifreq *ifr = (struct ifreq *)argp;
+		net_device_t *dev = net_find_dev_by_name(ifr->ifr_name);
+		if (!dev)
+			return -ENODEV;
+		ifr->ifr_qlen = (int)dev->tx_queue_len;
+		return 0;
+	}
+
+	case SIOCSIFTXQLEN:
+	case SIOCSIFHWADDR: {
+		/* Under the rtnl lock (may sleep): user memory closed
+		 * meanwhile, the request copied first. */
+		struct ifreq *ifr = (struct ifreq *)argp;
+		char name[IFNAMSIZ];
+		uint8_t hw[ETH_ALEN];
+		uint16_t family = ifr->ifr_hwaddr.sa_family;
+		int qlen = ifr->ifr_qlen;
+		int rc;
+
+		sock_ifr_name(ifr, name);
+		for (int j = 0; j < ETH_ALEN; j++)
+			hw[j] = (uint8_t)ifr->ifr_hwaddr.sa_data[j];
+		smap_enable();
+		net_device_t *dev = dev_get_by_name(name);
+		if (!dev) {
+			rc = -ENODEV;
+		} else {
+			rtnl_lock();
+			if (request == SIOCSIFTXQLEN)
+				rc = qlen < 0 ? -EINVAL :
+						dev_set_tx_queue_len(
+							dev, (uint32_t)qlen);
+			else if (family != ARPHRD_ETHER)
+				rc = -EINVAL;
+			else
+				rc = dev_set_mac_address(dev, hw);
+			rtnl_unlock();
+			dev_put(dev);
+		}
+		smap_disable();
+		return rc;
 	}
 
 	case SIOCGIFMETRIC: {
@@ -3923,7 +4153,6 @@ int net_ioctl(unsigned long request, void *argp)
 	}
 
 	case SIOCSIFMETRIC:
-	case SIOCSIFHWADDR:
 	case SIOCGIFDSTADDR:
 	case SIOCSIFDSTADDR:
 	case SIOCGIFMEM:
@@ -3944,7 +4173,7 @@ int net_ioctl(unsigned long request, void *argp)
 
 	case SIOCGIFCOUNT: {
 		int *countp = (int *)argp;
-		*countp = net_device_count() + (net_get_loopback() ? 1 : 0);
+		*countp = net_device_live_count() + (net_get_loopback() ? 1 : 0);
 		return 0;
 	}
 
@@ -3954,17 +4183,17 @@ int net_ioctl(unsigned long request, void *argp)
 		struct sockaddr_in *sin = (struct sockaddr_in *)&req->arp_pa;
 		uint32_t ip = net_ntohl(sin->sin_addr.s_addr);
 		uint8_t mac[ETH_ALEN];
-		net_device_t *dev = net_get_default_device();
-		if (!dev)
-			return -ENETDOWN;
-		if (arp_resolve(dev, ip, mac) == 0) {
-			for (int j = 0; j < ETH_ALEN; j++)
-				req->arp_ha.sa_data[j] = (char)mac[j];
-			req->arp_ha.sa_family = 1; // ARPHRD_ETHER
-			req->arp_flags = ATF_COM;
-			return 0;
-		}
-		return -ENOENT;
+		net_device_t *dev = ip_route_dev(ip);
+		/* An entry on any device (SIOCSARP puts it on the device the
+		 * address is routed through); else resolve on that device. */
+		if (arp_cache_lookup(ip, mac) != 0 &&
+		    (!dev || arp_resolve(dev, ip, mac) != 0))
+			return dev ? -ENOENT : -ENETDOWN;
+		for (int j = 0; j < ETH_ALEN; j++)
+			req->arp_ha.sa_data[j] = (char)mac[j];
+		req->arp_ha.sa_family = 1; // ARPHRD_ETHER
+		req->arp_flags = ATF_COM;
+		return 0;
 	}
 
 	case SIOCSARP: {
@@ -3989,7 +4218,13 @@ int net_ioctl(unsigned long request, void *argp)
 	}
 
 	// Routing ioctls
-	case SIOCADDRT: {
+	case SIOCADDRT:
+	case SIOCDELRT: {
+		/* rt_metric is the metric plus one (0: none given, metric 0),
+		 * as route(8) passes it; rt_dev names the device (NULL: the
+		 * default device on add, any on delete).  Several routes for
+		 * one prefix may exist with different metrics; the lowest
+		 * is used (Ethernet before Wi-Fi). */
 		if (!argp)
 			return -EFAULT;
 		smap_disable();
@@ -4002,26 +4237,51 @@ int net_ioctl(unsigned long request, void *argp)
 		uint32_t gw_ip = net_ntohl(gw->sin_addr.s_addr);
 		uint32_t netmask = net_ntohl(mask->sin_addr.s_addr);
 		uint16_t flags = (uint16_t)rt->rt_flags;
+		int metric = rt->rt_metric;
+		const char *udev = rt->rt_dev;
 		smap_enable();
 
-		net_device_t *rdev = net_get_default_device();
-		return route_add(dst_ip, netmask, gw_ip, rdev, 0, flags);
-	}
-	case SIOCDELRT: {
-		if (!argp)
-			return -EFAULT;
-		smap_disable();
-		struct rtentry *rt = (struct rtentry *)argp;
-		struct sockaddr_in *dst = (struct sockaddr_in *)&rt->rt_dst;
-		struct sockaddr_in *gw = (struct sockaddr_in *)&rt->rt_gateway;
-		struct sockaddr_in *mask =
-			(struct sockaddr_in *)&rt->rt_genmask;
-		uint32_t dst_ip = net_ntohl(dst->sin_addr.s_addr);
-		uint32_t gw_ip = net_ntohl(gw->sin_addr.s_addr);
-		uint32_t netmask = net_ntohl(mask->sin_addr.s_addr);
-		(void)netmask;
-		smap_enable();
-		return route_del(dst_ip, netmask, gw_ip);
+		net_device_t *rdev = NULL;
+		uint32_t m = metric > 0 ? (uint32_t)(metric - 1) : 0;
+		int rc;
+
+		if (metric < 0)
+			return -EINVAL;
+		if (udev) {
+			char name[IFNAMSIZ];
+			size_t nl = 0;
+
+			mm_memset(name, 0, sizeof(name));
+			rc = user_strnlen(udev, IFNAMSIZ, &nl);
+			if (rc < 0)
+				return rc;
+			if (nl >= IFNAMSIZ)
+				return -EINVAL;
+			if (nl && copy_from_user(name, udev, nl))
+				return -EFAULT;
+			rdev = dev_get_by_name(name);
+			if (!rdev)
+				return -ENODEV;
+		}
+		if (request == SIOCADDRT) {
+			/* Without a device: a gateway route takes the device
+			 * the gateway is reached through (route_add_ex), a
+			 * direct route the default device. */
+			net_device_t *d = rdev ? rdev :
+				(gw_ip && !(flags & RTF_REJECT)) ? NULL :
+				net_get_default_device();
+
+			rc = route_add_ex(dst_ip, netmask, gw_ip, d, m, flags,
+					  1);
+		} else {
+			if (flags & RTF_HOST)
+				netmask = 0xFFFFFFFFu;
+			rc = fib_table_delete_ex(dst_ip, netmask, gw_ip,
+						 metric ? m : FIB_METRIC_ANY,
+						 rdev);
+		}
+		dev_put(rdev);
+		return rc;
 	}
 	case SIOCRTMSG:
 		return -EOPNOTSUPP;

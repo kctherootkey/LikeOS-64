@@ -18,6 +18,7 @@
 #include <kernel/net/fib.h>
 #include <kernel/net/dst.h>
 #include <kernel/net/ip.h>
+#include <kernel/net/tcp.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/syscall.h>
@@ -183,8 +184,20 @@ int kt_skb_clone(void)
 	KT(x && skb_headroom(x) >= 200 && skb_tailroom(x) >= 50 &&
 		   x->len == 200 && x->data[10] == 0x5a,
 	   "copy_expand");
-	x = skb_realloc_headroom(x, 64);
-	KT(x && skb_headroom(x) >= 64, "realloc_headroom keeps a fit skb");
+	{
+		sk_buff_t *y = skb_realloc_headroom(x, 64);
+
+		KT(y && y != x && skb_headroom(y) >= 64 && y->len == x->len &&
+			   y->data[10] == 0x5a && !skb_cloned(x),
+		   "realloc_headroom: a new skb, the original untouched");
+		skb_put(x);
+		x = y;
+		y = skb_realloc_headroom(x, skb_headroom(x) + 300);
+		KT(y && y != x && skb_headroom(y) >= skb_headroom(x) + 300 &&
+			   y->data[10] == 0x5a,
+		   "realloc_headroom with more room");
+		skb_put(y);
+	}
 	skb_put(x);
 	skb_put(c);
 	skb_put(u);
@@ -807,6 +820,51 @@ int kt_napi_budget(void)
 	return 0;
 }
 
+/* napi_schedule() in two steps (napi_schedule_prep + __napi_schedule, the
+ * form drivers use when they mask their interrupt in between: iwlwifi's
+ * MSI and shared-vector handlers), and netif_napi_del() taking a context
+ * off its device's list before the context's memory goes. */
+int kt_napi_prep_del(void)
+{
+	struct kt_napi *k = &kn[0], *pair;
+	net_device_t *dev;
+	int listed = 0;
+
+	mm_memset(k, 0, sizeof(*k));
+	netif_napi_add(NULL, &k->napi, kn_poll, NAPI_POLL_WEIGHT);
+	KT(!napi_schedule_prep(&k->napi), "a disabled napi was claimed");
+	napi_enable(&k->napi);
+	k->left = 10;
+	KT(napi_schedule_prep(&k->napi) == 1, "an idle napi was not claimed");
+	KT(!napi_schedule_prep(&k->napi), "a claimed napi was claimed again");
+	KT(k->napi.state & NAPI_STATE_MISSED,
+	   "the second claim did not ask for another round");
+	__napi_schedule(&k->napi);
+	softirq_drain();
+	KT(k->left == 0 && k->polls == 2 && k->done == 1,
+	   "left %d polls %d done %d", k->left, k->polls, k->done);
+	KT(!(k->napi.state & (NAPI_STATE_SCHED | NAPI_STATE_MISSED)),
+	   "not idle after the polls: state %#x", k->napi.state);
+	napi_disable(&k->napi);
+
+	dev = alloc_netdev(0, "ktn%d", NULL);
+	KT(dev != NULL, "alloc_netdev");
+	pair = kcalloc(2, sizeof(*pair));
+	KT(pair != NULL, "kcalloc");
+	netif_napi_add(dev, &pair[0].napi, kn_poll, NAPI_POLL_WEIGHT);
+	netif_napi_add(dev, &pair[1].napi, kn_poll, NAPI_POLL_WEIGHT);
+	for (struct napi_struct *n = dev->napi_list; n; n = n->dev_next)
+		listed++;
+	KT(listed == 2, "%d contexts on the device", listed);
+	netif_napi_del(&pair[0].napi);
+	netif_napi_del(&pair[1].napi);
+	KT(dev->napi_list == NULL, "a deleted context is still listed");
+	/* free_netdev() walks the list: freed contexts must be off it */
+	kfree(pair);
+	free_netdev(dev);
+	return 0;
+}
+
 /* GRO: a burst of in-order segments of one flow is merged into one; a gap
  * or a flag ends the run; everything reaches the protocol once, in order
  * (here: counted by the merge statistics). */
@@ -1345,6 +1403,28 @@ int kt_if_events(void)
 		   (r.ifr_flags & (IFF_UP | IFF_RUNNING)) ==
 			   (IFF_UP | IFF_RUNNING),
 	   "SIOCGIFFLAGS after up: %x", r.ifr_flags);
+	// an unknown interface name: ENODEV for every request by name
+	{
+		static const unsigned long byname[] = {
+			SIOCGIFFLAGS, SIOCSIFFLAGS, SIOCGIFADDR, SIOCSIFADDR,
+			SIOCGIFNETMASK, SIOCSIFNETMASK, SIOCGIFBRDADDR,
+			SIOCGIFMTU, SIOCSIFMTU, SIOCGIFHWADDR, SIOCGIFINDEX,
+			SIOCGIFTXQLEN, SIOCSIFTXQLEN,
+		};
+
+		for (unsigned k = 0; k < sizeof(byname) / sizeof(byname[0]);
+		     k++) {
+			int rc;
+
+			mm_memset(&r, 0, sizeof(r));
+			r.ifr_mtu = 1400;
+			rc = kt_ifreq(byname[k], "nosuch0", &r);
+			KT(rc == -ENODEV, "ioctl %#lx on an unknown name: %d",
+			   byname[k], rc);
+		}
+	}
+	KT(SIOCDARP == 0x8953 && SIOCGARP == 0x8954 && SIOCSARP == 0x8955,
+	   "ARP ioctl numbers %#x %#x %#x", SIOCDARP, SIOCGARP, SIOCSARP);
 	// carrier loss (netif_carrier_off): NETDEV_CHANGE via linkwatch
 	KT(kt_learned(n1) == 0, "learn");
 	netif_carrier_off(dev);
@@ -1400,6 +1480,161 @@ int kt_route_oif(void)
 	KT(route_del(IP4_ADDR(10, 0, 0, 0), 0xFFFF0000u, 0) == 0 &&
 		   route_del(IP4_ADDR(172, 20, 0, 0), 0xFFFF0000u, 0) == 0,
 	   "route del");
+	return 0;
+}
+
+/* Wired before wireless: the lower metric wins while its device has a
+ * usable link; without carrier (cable pulled) or while dormant the route of
+ * the other device takes over, also over a longer prefix; with no usable
+ * route at all the best of the others is still used. */
+static int route_dev_is(uint32_t daddr, net_device_t *want)
+{
+	struct ip_route rt;
+	int ok;
+
+	if (ip_route_out(daddr, 0, NULL, &rt) != 0)
+		return 0;
+	ok = rt.dev == want;
+	ip_route_put(&rt);
+	return ok;
+}
+
+int kt_route_prio(void)
+{
+	net_device_t *eth = net_get_default_device();
+	uint32_t pfx = IP4_ADDR(10, 77, 0, 0), x = IP4_ADDR(10, 77, 5, 9);
+
+	kd.ip_addr = IP4_ADDR(192, 168, 77, 1);
+	kd.netmask = 0xFFFFFF00u;
+	KT(route_add_ex(pfx, 0xFFFF0000u, 0, eth, FIB_METRIC_WIRED, RTF_UP,
+			1) == 0 &&
+		   route_add_ex(pfx, 0xFFFF0000u, 0, &kd, FIB_METRIC_WIRELESS,
+				RTF_UP, 1) == 0,
+	   "two routes, two metrics");
+	KT(route_dev_is(x, eth), "both links up: the wired route");
+	netif_carrier_off(eth);
+	KT(route_dev_is(x, &kd), "cable pulled: the wireless route");
+	netif_carrier_on(eth);
+	KT(route_dev_is(x, eth), "cable back: the wired route again");
+	netif_dormant_on(eth);
+	KT(route_dev_is(x, &kd), "dormant: the wireless route");
+	netif_dormant_off(eth);
+	// a longer prefix out of a dead device loses to a usable shorter one
+	KT(route_add_ex(IP4_ADDR(10, 77, 5, 0), 0xFFFFFF00u, 0, eth,
+			FIB_METRIC_WIRED, RTF_UP, 1) == 0,
+	   "longer prefix via eth0");
+	KT(route_dev_is(x, eth), "longer prefix wins while usable");
+	netif_carrier_off(eth);
+	KT(route_dev_is(x, &kd), "dead longer prefix: the usable /16");
+	// nothing usable: the longest prefix, lowest metric all the same
+	netif_carrier_off(&kd);
+	KT(route_dev_is(x, eth), "no usable route: the best of the others");
+	netif_carrier_on(&kd);
+	netif_carrier_on(eth);
+	KT(route_del(IP4_ADDR(10, 77, 5, 0), 0xFFFFFF00u, 0) == 0 &&
+		   route_del(pfx, 0xFFFF0000u, 0) == 0 &&
+		   route_del(pfx, 0xFFFF0000u, 0) == 0,
+	   "route del");
+	return 0;
+}
+
+/* Traffic from a sender that names no device (ping, arping, an ARP
+ * lookup, a broadcast, a gateway route added without a device) leaves
+ * through the device the table routes it through -- not the first
+ * registered one, which with the cable out is dead while Wi-Fi carries
+ * the default route. */
+int kt_route_unbound(void)
+{
+	net_device_t *eth = net_get_default_device();
+	uint32_t pfx = IP4_ADDR(10, 78, 0, 0), x = IP4_ADDR(10, 78, 5, 9);
+	uint32_t gw = IP4_ADDR(192, 168, 78, 254);
+	uint8_t pad[8] = { 0 };
+	struct ip_route rt;
+	int sent;
+
+	KT(eth && eth != &kd, "kd is not the first device");
+	kd.ip_addr = IP4_ADDR(192, 168, 78, 1);
+	kd.netmask = 0xFFFFFF00u;
+	KT(route_add_ex(IP4_ADDR(192, 168, 78, 0), 0xFFFFFF00u, 0, &kd,
+			FIB_METRIC_WIRELESS, RTF_UP, 1) == 0,
+	   "kd's subnet");
+	KT(route_add_ex(pfx, 0xFFFF0000u, 0, eth, FIB_METRIC_WIRED, RTF_UP,
+			1) == 0 &&
+		   route_add_ex(pfx, 0xFFFF0000u, 0, &kd, FIB_METRIC_WIRELESS,
+				RTF_UP, 1) == 0,
+	   "a wired and a wireless route");
+	netif_carrier_off(eth);
+	KT(ip_route_dev(x) == &kd, "cable out: the routed device is kd");
+	KT(ip_route_dev(IP4_ADDR(192, 168, 78, 7)) == &kd,
+	   "an address on kd's subnet: kd");
+	// an echo request without a device leaves through kd
+	sent = kd_sent;
+	KT(icmp_send_echo(NULL, x, 0x4242, 1, pad, sizeof(pad), 64) == 0,
+	   "echo sent");
+	softirq_drain();
+	KT(kd_sent > sent, "the echo (or its ARP request) left through kd");
+	// an ARP request for an address routed through kd goes out of kd
+	sent = kd_sent;
+	KT(arp_send_request(ip_route_dev(x), x) == 0, "ARP request");
+	softirq_drain();
+	KT(kd_sent > sent, "the ARP request left through kd");
+	// a gateway route without a device: the gateway's device
+	KT(route_add_ex(IP4_ADDR(10, 79, 0, 0), 0xFFFF0000u, gw, NULL, 0,
+			RTF_UP | RTF_GATEWAY, 1) == 0,
+	   "gateway route without a device");
+	KT(ip_route_dev(IP4_ADDR(10, 79, 1, 1)) == &kd,
+	   "it goes out of the gateway's device");
+	// the limited broadcast without a device: the default route's
+	KT(route_add_ex(0, 0, gw, &kd, FIB_METRIC_WIRELESS,
+			RTF_UP | RTF_GATEWAY, 1) == 0,
+	   "a default route through kd");
+	KT(ip_route_out(0xFFFFFFFFu, 0, NULL, &rt) == 0, "broadcast route");
+	KT(rt.dev == &kd, "broadcast out of the default route's device (%s)",
+	   rt.dev ? rt.dev->name : "none");
+	ip_route_put(&rt);
+	netif_carrier_on(eth);
+	KT(route_del(0, 0, gw) == 0 &&
+		   route_del(IP4_ADDR(10, 79, 0, 0), 0xFFFF0000u, gw) == 0 &&
+		   route_del(pfx, 0xFFFF0000u, 0) == 0 &&
+		   route_del(pfx, 0xFFFF0000u, 0) == 0 &&
+		   route_del(IP4_ADDR(192, 168, 78, 0), 0xFFFFFF00u, 0) == 0,
+	   "route del");
+	kd.ip_addr = 0;
+	kd.netmask = 0;
+	return 0;
+}
+
+/* The TCP memory limits follow the free memory at boot: 4.69/6.25/9.38 %
+ * of it for all of TCP, 1/128 of it per connection (receive at most
+ * 32 MB, send at most 4 MB), with floors for tiny machines. */
+extern uint64_t kstub_free_pages;
+
+static int mem_limits_are(uint64_t pages, uint64_t low, uint64_t pressure,
+			  uint64_t high, uint32_t rmax, uint32_t wmax)
+{
+	kstub_free_pages = pages;
+	tcp_init_mem();
+	return tcp_mem_low == low && tcp_mem_pressure == pressure &&
+	       tcp_mem_high == high && tcp_rmem_max == rmax &&
+	       tcp_wmem_max == wmax;
+}
+
+int kt_tcp_mem_limits(void)
+{
+	uint64_t saved = kstub_free_pages;
+
+	KT(mem_limits_are(131072, 24u << 20, 32u << 20, 48u << 20, 4u << 20,
+			  4u << 20),
+	   "512 MB free: 24/32/48 MB, 4 MB per connection");
+	KT(mem_limits_are(4194304, 768ull << 20, 1024ull << 20,
+			  1536ull << 20, 32u << 20, 4u << 20),
+	   "16 GB free: 768 MB/1 GB/1.5 GB, receive 32 MB, send 4 MB");
+	KT(mem_limits_are(1000, 96u * 4096, 128u * 4096, 192u * 4096, 131072,
+			  65536),
+	   "tiny machine: the floors");
+	KT(mem_limits_are(saved, 24u << 20, 32u << 20, 48u << 20, 4u << 20,
+			  4u << 20),
+	   "restored");
 	return 0;
 }
 

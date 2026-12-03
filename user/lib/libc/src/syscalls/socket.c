@@ -412,7 +412,13 @@ int net_getinfo(int subcmd, void *buf, int max_entries)
 
 int dhcp_control(int subcmd)
 {
-	long ret = syscall1(SYS_DHCP_CONTROL, subcmd);
+	return dhcp_control_if(subcmd, 0);
+}
+
+/* The same for one interface (its index; 0: the default device). */
+int dhcp_control_if(int subcmd, int ifindex)
+{
+	long ret = syscall2(SYS_DHCP_CONTROL, subcmd, ifindex);
 	if (ret < 0) {
 		errno = (int)-ret;
 		return -1;

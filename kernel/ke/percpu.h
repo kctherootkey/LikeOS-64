@@ -248,6 +248,17 @@ static inline percpu_t *this_cpu(void)
 	return get_gs_base();
 }
 
+/* this_cpu() for code that can run before percpu_init(): NULL until the boot
+ * CPU's per-CPU area is in place (GS is whatever the firmware left before
+ * that).  Every other CPU sets its own area up before it runs anything that
+ * could get here (smp.c ap_entry). */
+extern int g_percpu_ready;
+static inline percpu_t *this_cpu_early(void)
+{
+	return __atomic_load_n(&g_percpu_ready, __ATOMIC_ACQUIRE) ? this_cpu() :
+								    NULL;
+}
+
 // Get current CPU ID
 static inline uint32_t this_cpu_id(void)
 {
@@ -330,6 +341,16 @@ static inline int percpu_preempt_count(void)
 			 : "=r"(count)
 			 : "i"(__builtin_offsetof(percpu_t, preempt_count)));
 	return count;
+}
+
+// Close the gate whatever its count (the scheduler's repair after a section
+// slept or was left unbalanced; see sched_gate_check in sched.c)
+static inline void percpu_preempt_reset(void)
+{
+	__asm__ volatile("movl $0, %%gs:%c0"
+			 :
+			 : "i"(__builtin_offsetof(percpu_t, preempt_count))
+			 : "memory");
 }
 
 // Check if preemption is enabled

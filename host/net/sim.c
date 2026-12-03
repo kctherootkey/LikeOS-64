@@ -722,6 +722,9 @@ void sim_init(const struct sim_opts *o)
 
 		memset(&c, 0, sizeof(c));
 		c.gro_off = getenv("TESTNET_GRO_OFF") && atoi(getenv("TESTNET_GRO_OFF"));
+		c.nonlinear = getenv("TESTNET_NONLINEAR") &&
+			      atoi(getenv("TESTNET_NONLINEAR"));
+		c.nl_seed = o->seed * 0x9E3779B97F4A7C15ULL + (unsigned)i + 1;
 		c.ip = inst_ip(i);
 		c.netmask = 0xFFFFFF00u;
 		c.gateway = 0;

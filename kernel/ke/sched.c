@@ -139,66 +139,140 @@ void task_debugreg_clear(task_t *t)
 		task_debugreg_disable();
 }
 
-/* Kernel FPU sections that begin inside a context switch.
+/* Kernel FPU sections.
  *
- * Between a switch publishing `next' as current and handing the registers
- * over (task_fpu_save(prev); task_fpu_restore(next)), the registers in the
- * CPU are prev's, while sched_current() already answers next.  An interrupt
- * in that window that blits with SSE (fb.c) would save prev's registers into
- * NEXT's area and mark it authoritative -- next then resumes with prev's
- * whole register file, control words included.  Such a section keeps what
- * the CPU holds in a per-CPU area instead and puts it back unchanged, never
- * touching either task's image.  Sections nest; interrupts are off while
- * the depth and the area are touched. */
-static uint8_t g_kfpu_switch_area[MAX_CPUS][FPU_STATE_MAX]
+ * A CPU is either inside one kernel FPU section or not; the state is per
+ * CPU (g_kfpu[]), not per task, because what it guards is the register file
+ * of the CPU.  The rules:
+ *
+ *   - Sections do not nest across contexts.  Code that can run in interrupt
+ *     context (the framebuffer blits, the cipher library) asks
+ *     kernel_fpu_usable() first and takes its integer path when the answer is
+ *     no: the code it interrupted keeps live values in the vector registers
+ *     that nothing would save.  That is also why interrupt entry from kernel
+ *     mode saves no vector registers -- no interrupt handler touches them
+ *     unless this CPU is outside a section, and then they hold only the
+ *     task's image, which begin() saves.
+ *   - Entering and leaving are atomic against interrupts (interrupts off
+ *     while the state, the depth and the save area change), and the CPU is
+ *     marked busy before the registers are saved and free only after they
+ *     are restored, so even an NMI in between sees a consistent answer.
+ *   - The preemption gate is raised for the whole section: the kernel's
+ *     vector registers are not part of any saved context, so the section
+ *     must not lose the CPU.  Nothing inside a section may sleep.
+ *   - Where the owner's registers go: the current task's save area, marked
+ *     authoritative (fpu_saved) so the context switch and fork leave it
+ *     alone; or, for a section that begins inside a context switch (between
+ *     publishing `next' as current and handing the registers over, when the
+ *     CPU still holds prev's registers while sched_current() answers next),
+ *     a per-CPU area, so that neither task's image is touched.
+ *
+ * A nested begin() in the same context (a section calling something that
+ * opens its own) only counts; the inner code must not keep values across
+ * the outer section's use, and the outer must not keep values across the
+ * call.  Before the boot CPU's per-CPU area exists (early boot: no GS, one
+ * CPU, interrupts off) slot 0 is used without the gate. */
+enum { KFPU_NONE = 0, KFPU_TASK, KFPU_AREA };
+
+static struct kfpu_cpu {
+	volatile int depth; /* > 0: this CPU is inside a section */
+	int kind;	    /* where the owner's registers went (KFPU_*) */
+	int gated;	    /* the preemption gate was raised by begin() */
+	task_t *owner;	    /* KFPU_TASK: whose save area */
+} g_kfpu[MAX_CPUS];
+static uint8_t g_kfpu_area[MAX_CPUS][FPU_STATE_MAX]
 	__attribute__((aligned(FPU_STATE_ALIGN)));
-static int g_kfpu_switch_depth[MAX_CPUS];
-extern int g_smp_initialized; /* below: the per-CPU areas exist */
+
+/* The per-CPU area only once it exists: before that GS is whatever the
+ * firmware left in it (on a ThinkPad P50 a pointer to nothing -- the first
+ * framebuffer copy of the boot console faulted on it). */
+static inline percpu_t *kfpu_this_cpu(void)
+{
+	return this_cpu_early();
+}
+
+int kernel_fpu_usable(void)
+{
+	percpu_t *c = kfpu_this_cpu();
+
+	return __atomic_load_n(&g_kfpu[c ? c->cpu_id : 0].depth,
+			       __ATOMIC_ACQUIRE) == 0;
+}
 
 void kernel_fpu_begin(void)
 {
-	/* The per-CPU area only once it exists: before that GS is whatever
-	 * the firmware left in it (on a ThinkPad P50 a pointer to nothing --
-	 * the first framebuffer copy of the boot console faulted on it), and
-	 * no context switch can be under way anyway. */
-	percpu_t *c = g_smp_initialized ? this_cpu() : NULL;
-	task_t *t = sched_current();
+	uint64_t f = local_irq_save();
+	percpu_t *c = kfpu_this_cpu();
+	struct kfpu_cpu *k = &g_kfpu[c ? c->cpu_id : 0];
+	task_t *t;
+	int nested_irq = 0;
 
-	if (c && (c->in_context_switch || g_kfpu_switch_depth[c->cpu_id])) {
-		uint64_t f = local_irq_save();
-
-		if (g_kfpu_switch_depth[c->cpu_id]++ == 0)
-			fpu_save(g_kfpu_switch_area[c->cpu_id]);
+	if (k->depth) {
+		/* Same context only (see above); from an interrupt it means a
+		 * caller skipped kernel_fpu_usable(). */
+		k->depth++;
+		nested_irq = c && c->interrupt_nesting > 0;
 		local_irq_restore(f);
+		WARN_ON_ONCE(nested_irq);
 		return;
 	}
-	if (!t || !t->fpu_state)
-		return;
-	if (t->fpu_kdepth++ == 0) {
+	if (c) {
+		percpu_preempt_disable();
+		k->gated = 1;
+	}
+	/* Busy before the save: an NMI from here on keeps its hands off. */
+	__atomic_store_n(&k->depth, 1, __ATOMIC_RELEASE);
+	t = sched_current();
+	if (c && !c->in_context_switch && t && t->fpu_state && !t->fpu_saved) {
 		fpu_save(t->fpu_state);
 		t->fpu_saved = 1;
+		t->fpu_kdepth = 1;
+		k->owner = t;
+		k->kind = KFPU_TASK;
+	} else if (c || t) {
+		fpu_save(g_kfpu_area[c ? c->cpu_id : 0]);
+		k->owner = NULL;
+		k->kind = KFPU_AREA;
+	} else {
+		/* Early boot: no task owns the registers yet. */
+		k->owner = NULL;
+		k->kind = KFPU_NONE;
 	}
+	local_irq_restore(f);
 }
 
 void kernel_fpu_end(void)
 {
-	percpu_t *c = g_smp_initialized ? this_cpu() : NULL; /* as above */
-	task_t *t = sched_current();
+	uint64_t f = local_irq_save();
+	percpu_t *c = kfpu_this_cpu();
+	struct kfpu_cpu *k = &g_kfpu[c ? c->cpu_id : 0];
+	int unbalanced = 0, gated;
 
-	if (c && g_kfpu_switch_depth[c->cpu_id]) {
-		uint64_t f = local_irq_save();
+	if (k->depth == 0) {
+		unbalanced = 1;
+	} else if (k->depth > 1) {
+		k->depth--;
+	} else {
+		if (k->kind == KFPU_TASK) {
+			task_t *t = k->owner;
 
-		if (--g_kfpu_switch_depth[c->cpu_id] == 0)
-			fpu_restore(g_kfpu_switch_area[c->cpu_id]);
-		local_irq_restore(f);
-		return;
+			fpu_restore(t->fpu_state);
+			t->fpu_kdepth = 0;
+			t->fpu_saved = 0;
+		} else if (k->kind == KFPU_AREA) {
+			fpu_restore(g_kfpu_area[c ? c->cpu_id : 0]);
+		}
+		k->owner = NULL;
+		k->kind = KFPU_NONE;
+		gated = k->gated;
+		k->gated = 0;
+		/* Free only after the registers are back. */
+		__atomic_store_n(&k->depth, 0, __ATOMIC_RELEASE);
+		if (gated)
+			percpu_preempt_enable();
 	}
-	if (!t || !t->fpu_state || t->fpu_kdepth == 0)
-		return;
-	if (--t->fpu_kdepth == 0) {
-		fpu_restore(t->fpu_state);
-		t->fpu_saved = 0;
-	}
+	local_irq_restore(f);
+	WARN_ON_ONCE(unbalanced);
 }
 
 /* Put the calling task's FPU, SSE and AVX state back to what a fresh thread
@@ -2269,9 +2343,15 @@ static task_t *sched_add_kthread(task_entry_t entry, void *arg, void *stack_mem,
 	if (!t)
 		return NULL;
 
-	// Set up kernel stack with return to task_trampoline
+	// Set up kernel stack with return to task_trampoline.  The zero slot
+	// stands for the return address a `call' would have pushed: the
+	// trampoline is a C function and is entered by ctx_switch_asm's `ret',
+	// so without it the thread would run every function 8 bytes off the
+	// 16-byte stack alignment the calling convention guarantees (aligned
+	// vector spills in the SIMD code then fault).  It also ends stack walks.
 	uint64_t *sp = (uint64_t *)((uint8_t *)stack_mem + stack_size);
 	sp = (uint64_t *)((uint64_t)sp & ~0xFUL);
+	*(--sp) = 0; // the trampoline's return address (never used)
 	*(--sp) = (uint64_t)task_trampoline;
 	// RFLAGS for ctx_switch_asm's popfq.  IF MUST be set: task_trampoline
 	// never returns to the scheduling function, so it never reaches the
@@ -2466,10 +2546,42 @@ static __attribute__((no_stack_protector)) void __sched_schedule(void);
  * hands its pending items to another worker instead of waiting for this
  * one -- and tells it again once it runs.  A yield or a preemption does
  * not: the worker stays runnable and keeps counting as running. */
+/* A voluntary switch with the preemption gate (percpu.h) raised: the task
+ * went to sleep inside a section that must not sleep (a driver spinlock, an
+ * RCU read section, a kernel FPU section), or an earlier section on this CPU
+ * was left unbalanced (count below zero).  Left alone, the count would keep
+ * this CPU from ever being preempted again -- whatever runs here next
+ * inherits it -- and the section's own release would land on the CPU the
+ * task resumes on.  Report it with the task and the call chain and close the
+ * gate, so the bug costs a message and not the machine. */
+/* ke/stack_guard.c: the message's call chain (bug.h declares it for DEBUG
+ * builds only) */
+extern void bug_report_atomic_sleep(const char *file, int line,
+				    const char *func);
+
+static void sched_gate_check(task_t *me)
+{
+	static int reports;
+	int gate = percpu_preempt_count();
+
+	if (__builtin_expect(gate == 0, 1))
+		return;
+	if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 10) {
+		kprintf("BUG: scheduling while atomic: %s pid=%d, preempt gate %d\n",
+			me && me->comm[0] ? me->comm : "(anon)",
+			me ? me->id : -1, gate);
+		bug_report_atomic_sleep(__FILE__, __LINE__, __func__);
+	}
+	percpu_preempt_reset();
+}
+
 __attribute__((no_stack_protector)) void sched_schedule(void)
 {
 	task_t *me = sched_current();
 	void *worker = me ? me->wq_worker : NULL;
+
+	if (g_smp_initialized)
+		sched_gate_check(me);
 
 	if (worker && me->state != TASK_RUNNING && me->state != TASK_READY)
 		kblockd_worker_sleeping(me);
@@ -7057,7 +7169,7 @@ __attribute__((no_stack_protector)) void sched_preempt(interrupt_frame_t *frame)
 	 * must not lose the CPU now -- a firmware call running on a page
 	 * table that is not any task's.  need_resched is left set, so the
 	 * first interrupt exit after the gate opens switches. */
-	if (cpu->preempt_count)
+	if (cpu->preempt_count > 0)
 		return;
 
 	task_t *cur = cpu->current_task;
@@ -7377,6 +7489,7 @@ void sched_init_ap(uint32_t cpu_id)
 	uint64_t *sp =
 		(uint64_t *)(g_ap_idle_stacks[cpu_id] + KERNEL_STACK_SIZE);
 	sp = (uint64_t *)((uint64_t)sp & ~0xFUL);
+	*(--sp) = 0; // the trampoline's return address: see sched_add_kthread
 	*(--sp) = (uint64_t)task_trampoline;
 	// RFLAGS for ctx_switch_asm's popfq.  IF MUST be set — this is the AP idle
 	// task: task_trampoline calls idle_entry directly (no post-switch sti), and

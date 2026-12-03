@@ -36,7 +36,7 @@
 //       - HV_OEM_BITS LPLU / GBE_DIS cleared (BIOS hands the PHY off with
 //         LPLU=1 on Lenovo P50; without this TX hangs on link-up)
 //       - K1 disabled, KMRN HD_CTRL programmed for negotiated speed
-//       - K1 workaround for LPT-LP / SPT / CNP+ at 100 Mb FD
+//       - K1 / PLL clock workaround for the LPT-LP I218 parts only
 //       - EEE disabled at MAC and PHY (EEER / IPCNFG / EMI 0x8001)
 //       - I82577 PHY config (CRS_ON_TX, downshift=3)
 //       - SPT TX-hang workaround: IOSFPC bit 16, FEXTNVM11.DISABLE_MULR_FIX,
@@ -483,18 +483,16 @@ static enum e1000e_mac_gen e1000e_mac_gen(uint16_t did)
 	}
 }
 
-// The parts that get the post-link 10/100 full-duplex K1 / REQ_PLL_CLK
-// sequence in e1000e_init().  This is the set it was brought up and
-// verified on (ThinkPad P50 SPT I219); it is deliberately an explicit ID
-// list and not a MAC-generation range.
-static int e1000e_has_10_100_k1_pll_quirk(uint16_t did)
+// The I218 parts with the K1 / PLL clock hang workaround at every link
+// change (LPT-LP I218-LM/-V and the I218-LM3/-V3).  No other part gets
+// it: on the I219 (SPT and later) it breaks traffic at 10/100 Mb/s.
+static int e1000e_has_k1_pll_workaround(uint16_t did)
 {
 	switch (did) {
-	case 0x156F:
-	case 0x1570:
-	case 0x15B7:
-	case 0x15B8:
-	case 0x15B9:
+	case 0x155A:
+	case 0x1559:
+	case 0x15A2:
+	case 0x15A3:
 		return 1;
 	default:
 		return 0;
@@ -540,6 +538,8 @@ static inline void e1000e_write(e1000e_dev_t *dev, uint32_t reg, uint32_t val)
 #define E1000_PBECCSTS 0x0100C
 #define E1000_KUMCTRLSTA 0x00034
 #define E1000_FWSM 0x05B54
+#define E1000_STATUS_PCIM_STATE (1u << 30) // MAC in the firmware's DMA-off state
+
 #define E1000_GCR 0x05B00 // PCIe control
 #define E1000_EXTCNF_CTRL 0x00F00
 #define E1000_PHY_CTRL 0x00F10
@@ -596,7 +596,7 @@ static inline void e1000e_write(e1000e_dev_t *dev, uint32_t reg, uint32_t val)
 #define E1000_CTRL_EXT_FORCE_SMBUS (1u << 11)
 #define E1000_CTRL_EXT_DPG_EN (1u << 3)
 #define E1000_CTRL_EXT_DMA_DYN_CLK_EN (1u << 19)
-#define E1000_CTRL_EXT_LPCD (1u << 24)
+#define E1000_CTRL_EXT_LPCD (1u << 2) // LCD (PHY) power cycle done
 #define E1000_CTRL_EXT_RO_DIS (1u << 17)
 
 // STATUS bits (PCH)
@@ -726,9 +726,9 @@ static inline void e1000e_write(e1000e_dev_t *dev, uint32_t reg, uint32_t val)
 #define E1000_EXTCNF_CTRL_OEM_WRITE_ENABLE (1u << 3)
 
 // FEXTNVM6: K1 power-save controls (SPT/CNP/ICP)
-#define E1000_FEXTNVM6_K1_OFF_ENABLE (1u << 24)
+#define E1000_FEXTNVM6_K1_OFF_ENABLE (1u << 31)
 #define E1000_FEXTNVM6_REQ_PLL_CLK (1u << 8)
-#define E1000_FEXTNVM6_ENABLE_K1_ENTRY_CONDITION (1u << 1)
+#define E1000_FEXTNVM6_ENABLE_K1_ENTRY_CONDITION (1u << 9)
 
 // FEXTNVM7
 #define E1000_FEXTNVM7_SIDE_CLK_UNGATE (1u << 2)
@@ -766,8 +766,9 @@ static inline void e1000e_write(e1000e_dev_t *dev, uint32_t reg, uint32_t val)
 
 // PHY_CTRL bits
 #define E1000_PHY_CTRL_GBE_DISABLE (1u << 6)
-#define E1000_PHY_CTRL_NOND0A_LPLU (1u << 3)
-#define E1000_PHY_CTRL_D0A_LPLU (1u << 2)
+#define E1000_PHY_CTRL_NOND0A_GBE_DISABLE (1u << 3)
+#define E1000_PHY_CTRL_NOND0A_LPLU (1u << 2)
+#define E1000_PHY_CTRL_D0A_LPLU (1u << 1)
 
 // Per-link-up configuration of the SPT and later PCH-LAN MACs/PHYs.
 #define E1000_PCIEANACFG 0x00F18 // PCIe analog config (K1-off mirror)
@@ -1190,6 +1191,7 @@ static void e1000e_clear_mac_phy_ctrl_lplu(e1000e_dev_t *dev)
 {
 	uint32_t before = e1000e_read(dev, E1000_PHY_CTRL);
 	uint32_t after = before & ~(E1000_PHY_CTRL_GBE_DISABLE |
+				    E1000_PHY_CTRL_NOND0A_GBE_DISABLE |
 				    E1000_PHY_CTRL_NOND0A_LPLU |
 				    E1000_PHY_CTRL_D0A_LPLU);
 	e1000e_write(dev, E1000_PHY_CTRL, after);
@@ -1586,48 +1588,38 @@ static int e1000e_phy_restart_autoneg(e1000e_dev_t *dev)
 	return (bmsr & MII_BMSR_AN_COMPLETE) ? 0 : -1;
 }
 
-// LANPHYPC takeover sequence for SPT/CNP/TGP+ I218/I219.  On these parts,
-// the PHY's clock and power gate is owned by the Management Engine until the OS driver explicitly
-// takes ownership via CTRL.LANPHYPC_OVERRIDE.  When OVERRIDE=1 the
-// LANPHYPC output pin is driven by VALUE; when VALUE=0 the pin is LOW
-// which the PHY interprets as "power ON".  (VALUE=1 powers the PHY
-// DOWN — getting that wrong manifests as "link LED was on at boot, goes
-// off during driver init and stays off".)
-static void __attribute__((unused))
-e1000e_toggle_lanphypc_pch_lpt(e1000e_dev_t *dev)
+// Power-cycle the integrated PHY through its LANPHYPC line: the PHY
+// configuration counter set to 50 ms, LANPHYPC driven low for a moment
+// under software override, then handed back; on LPT and later the MAC
+// reports the end of the power cycle in CTRL_EXT.LPCD.  Resets all PHY
+// state, including what the management firmware configured while it had
+// the PHY (ULP, wake-up, SMBus routing).  Caller holds the PHY semaphore.
+#define E1000_FEXTNVM3_PHY_CFG_COUNTER_MASK 0x0C000000u
+#define E1000_FEXTNVM3_PHY_CFG_COUNTER_50MSEC 0x08000000u
+
+static void e1000e_toggle_lanphypc_locked(e1000e_dev_t *dev)
 {
-#if E1000E_DBG
-	uint32_t before = e1000e_read(dev, E1000_CTRL);
-	uint32_t mac_reg = before;
-#else
-	uint32_t mac_reg = e1000e_read(dev, E1000_CTRL);
-#endif
+	uint32_t reg = e1000e_read(dev, E1000_FEXTNVM3);
 
-	// Step 1: drop both OVERRIDE and VALUE so we don't glitch the gate
-	//         to "off" while flipping OVERRIDE.
-	mac_reg &= ~E1000_CTRL_LANPHYPC_OVERRIDE;
-	mac_reg &= ~E1000_CTRL_LANPHYPC_VALUE;
-	e1000e_write(dev, E1000_CTRL, mac_reg);
-	(void)e1000e_read(dev, E1000_CTRL); // posting flush
+	reg &= ~E1000_FEXTNVM3_PHY_CFG_COUNTER_MASK;
+	reg |= E1000_FEXTNVM3_PHY_CFG_COUNTER_50MSEC;
+	e1000e_write(dev, E1000_FEXTNVM3, reg);
+
+	reg = e1000e_read(dev, E1000_CTRL);
+	reg |= E1000_CTRL_LANPHYPC_OVERRIDE;
+	reg &= ~E1000_CTRL_LANPHYPC_VALUE;
+	e1000e_write(dev, E1000_CTRL, reg);
+	(void)e1000e_read(dev, E1000_STATUS);
 	e1000e_delay_us(20);
+	reg &= ~E1000_CTRL_LANPHYPC_OVERRIDE;
+	e1000e_write(dev, E1000_CTRL, reg);
+	(void)e1000e_read(dev, E1000_STATUS);
 
-	// Step 2: assert OVERRIDE alone (VALUE stays 0 = drive PHY power ON).
-	mac_reg |= E1000_CTRL_LANPHYPC_OVERRIDE;
-	e1000e_write(dev, E1000_CTRL, mac_reg);
-	(void)e1000e_read(dev, E1000_CTRL); // posting flush
-	e1000e_delay_us(50000); // 50 ms delay
-
-	// Step 3: drop OVERRIDE — deliberately skipped.  On SPT-H the PHY clock
-	//         domain is happiest with OVERRIDE left asserted after the
-	//         50 ms wait so the ME does not perpetually contend for the
-	//         gate input.
-
-#if E1000E_DBG
-	uint32_t after = e1000e_read(dev, E1000_CTRL);
-	e1000e_dbg(
-		"E1000E: LANPHYPC toggled CTRL %08x -> %08x (OVERRIDE=1 VALUE=0 = PHY power ON)\n",
-		before, after);
-#endif
+	for (int i = 0; i <= 20 && !(e1000e_read(dev, E1000_CTRL_EXT) &
+				     E1000_CTRL_EXT_LPCD);
+	     i++)
+		e1000e_delay_us(5000);
+	e1000e_delay_us(30000);
 }
 
 static void e1000e_wait_lan_init_done(e1000e_dev_t *dev)
@@ -1865,13 +1857,12 @@ static void e1000e_pch_lan_init(e1000e_dev_t *dev)
 			"E1000E: CTRL.RST: CTRL_EXT re-set to %08x (DRV_LOAD/PHY_PDEN/BIT22)\n",
 			e1000e_read(dev, E1000_CTRL_EXT));
 
-		// NOTE: do NOT call e1000e_toggle_lanphypc_pch_lpt here on this
-		// ThinkPad P50 / I219-LM: empirically, before the toggle the PHY
-		// is responsive (ID 0x154:0x00a6 readable at MDIO addr 2), and
-		// after asserting CTRL.LANPHYPC_OVERRIDE the PHY goes silent
-		// (every MDIO read returns 0xFFFF).  The toggle is needed
-		// only when the ME left the PHY power-gated; the SPT-H BIOS on
-		// this board does not.
+		// NOTE: no LANPHYPC power cycle here: at boot the PHY is
+		// responsive (ID 0x154:0x00a6 readable at MDIO addr 2), and an
+		// override left asserted silences it (every MDIO read returns
+		// 0xFFFF).  It is needed only when the ME left the PHY
+		// power-gated -- after a boot without a cable, see
+		// e1000e_reinit_work / e1000e_toggle_lanphypc_locked.
 
 		// PCH-LAN post-reset wait: after a full reset, wait until the
 		// hardware finishes the basic LAN/PHY config sequence before
@@ -2432,46 +2423,15 @@ static void e1000e_reset(e1000e_dev_t *dev)
 	(void)e1000e_read(dev, E1000_ICR);
 }
 
-// ============================================================================
-// RX Ring Initialization
-// ============================================================================
-static int e1000e_init_rx(e1000e_dev_t *dev)
+/* The receive ring's registers, receive enable, offloads and interrupt
+ * moderation, for the ring e1000e_init_rx() allocated: at init, and again
+ * when the controller is re-initialised (e1000e_reinit_work). */
+static void e1000e_rx_program(e1000e_dev_t *dev)
 {
-	uint32_t rx_ring_size =
-		sizeof(e1000_rx_desc_legacy_t) * E1000E_NUM_RX_DESC;
-	uint32_t rx_ring_pages = (rx_ring_size + PAGE_SIZE - 1) / PAGE_SIZE;
-
-	uint64_t rx_phys = mm_allocate_contiguous_pages(rx_ring_pages);
-	if (!rx_phys) {
-		kprintf("E1000E: Failed to allocate RX descriptor ring\n");
-		return -1;
-	}
-
-	dev->rx_descs = (e1000_rx_desc_legacy_t *)phys_to_virt(rx_phys);
-	dev->rx_descs_phys = rx_phys;
-	e1000e_make_dma_pages_uncached(rx_phys, rx_ring_pages, "rx-desc");
-
-	for (uint32_t i = 0; i < rx_ring_size / 8; i++)
-		((uint64_t *)dev->rx_descs)[i] = 0;
-
-	for (int i = 0; i < E1000E_NUM_RX_DESC; i++) {
-		uint64_t buf_phys = mm_allocate_physical_page();
-		if (!buf_phys) {
-			kprintf("E1000E: Failed to allocate RX buffer %d\n", i);
-			return -1;
-		}
-		dev->rx_bufs[i] = (uint8_t *)phys_to_virt(buf_phys);
-		dev->rx_bufs_phys[i] = buf_phys;
-		if (!dev->buffers_cached)
-			e1000e_make_dma_pages_uncached(buf_phys, 1, "rx-buf");
-
-		dev->rx_descs[i].buffer_addr = buf_phys;
-		dev->rx_descs[i].status = 0;
-	}
-
-	e1000e_write(dev, E1000_RDBAL, (uint32_t)(rx_phys & 0xFFFFFFFF));
-	e1000e_write(dev, E1000_RDBAH, (uint32_t)(rx_phys >> 32));
-	e1000e_write(dev, E1000_RDLEN, rx_ring_size);
+	e1000e_write(dev, E1000_RDBAL, (uint32_t)(dev->rx_descs_phys & 0xFFFFFFFF));
+	e1000e_write(dev, E1000_RDBAH, (uint32_t)(dev->rx_descs_phys >> 32));
+	e1000e_write(dev, E1000_RDLEN,
+		     sizeof(e1000_rx_desc_legacy_t) * E1000E_NUM_RX_DESC);
 	e1000e_write(dev, E1000_RDH, 0);
 	e1000e_write(dev, E1000_RDT, E1000E_NUM_RX_DESC - 1);
 
@@ -2514,47 +2474,58 @@ static int e1000e_init_rx(e1000e_dev_t *dev)
 
 	dev->rx_tail = E1000E_NUM_RX_DESC - 1;
 	dev->rx_discarding = 0;
-	return 0;
 }
 
 // ============================================================================
-// TX Ring Initialization
+// RX Ring Initialization
 // ============================================================================
-static int e1000e_init_tx(e1000e_dev_t *dev)
+static int e1000e_init_rx(e1000e_dev_t *dev)
 {
-	uint32_t tx_ring_size =
-		sizeof(e1000_tx_desc_legacy_t) * E1000E_NUM_TX_DESC;
-	uint32_t tx_ring_pages = (tx_ring_size + PAGE_SIZE - 1) / PAGE_SIZE;
+	uint32_t rx_ring_size =
+		sizeof(e1000_rx_desc_legacy_t) * E1000E_NUM_RX_DESC;
+	uint32_t rx_ring_pages = (rx_ring_size + PAGE_SIZE - 1) / PAGE_SIZE;
 
-	uint64_t tx_phys = mm_allocate_contiguous_pages(tx_ring_pages);
-	if (!tx_phys) {
-		kprintf("E1000E: Failed to allocate TX descriptor ring\n");
+	uint64_t rx_phys = mm_allocate_contiguous_pages(rx_ring_pages);
+	if (!rx_phys) {
+		kprintf("E1000E: Failed to allocate RX descriptor ring\n");
 		return -1;
 	}
 
-	dev->tx_descs = (e1000_tx_desc_legacy_t *)phys_to_virt(tx_phys);
-	dev->tx_descs_phys = tx_phys;
-	e1000e_make_dma_pages_uncached(tx_phys, tx_ring_pages, "tx-desc");
+	dev->rx_descs = (e1000_rx_desc_legacy_t *)phys_to_virt(rx_phys);
+	dev->rx_descs_phys = rx_phys;
+	e1000e_make_dma_pages_uncached(rx_phys, rx_ring_pages, "rx-desc");
 
-	for (uint32_t i = 0; i < tx_ring_size / 8; i++)
-		((uint64_t *)dev->tx_descs)[i] = 0;
+	for (uint32_t i = 0; i < rx_ring_size / 8; i++)
+		((uint64_t *)dev->rx_descs)[i] = 0;
 
-	for (int i = 0; i < E1000E_NUM_TX_DESC; i++) {
+	for (int i = 0; i < E1000E_NUM_RX_DESC; i++) {
 		uint64_t buf_phys = mm_allocate_physical_page();
 		if (!buf_phys) {
-			kprintf("E1000E: Failed to allocate TX buffer %d\n", i);
+			kprintf("E1000E: Failed to allocate RX buffer %d\n", i);
 			return -1;
 		}
-		dev->tx_bufs[i] = (uint8_t *)phys_to_virt(buf_phys);
-		dev->tx_bufs_phys[i] = buf_phys;
-		dev->tx_stamp[i] = 0;
+		dev->rx_bufs[i] = (uint8_t *)phys_to_virt(buf_phys);
+		dev->rx_bufs_phys[i] = buf_phys;
 		if (!dev->buffers_cached)
-			e1000e_make_dma_pages_uncached(buf_phys, 1, "tx-buf");
+			e1000e_make_dma_pages_uncached(buf_phys, 1, "rx-buf");
+
+		dev->rx_descs[i].buffer_addr = buf_phys;
+		dev->rx_descs[i].status = 0;
 	}
 
-	e1000e_write(dev, E1000_TDBAL, (uint32_t)(tx_phys & 0xFFFFFFFF));
-	e1000e_write(dev, E1000_TDBAH, (uint32_t)(tx_phys >> 32));
-	e1000e_write(dev, E1000_TDLEN, tx_ring_size);
+	e1000e_rx_program(dev);
+	return 0;
+}
+
+/* The transmit ring's registers and transmitter setup, for the ring
+ * e1000e_init_tx() allocated: at init, and again when the controller is
+ * re-initialised (e1000e_reinit_work). */
+static void e1000e_tx_program(e1000e_dev_t *dev)
+{
+	e1000e_write(dev, E1000_TDBAL, (uint32_t)(dev->tx_descs_phys & 0xFFFFFFFF));
+	e1000e_write(dev, E1000_TDBAH, (uint32_t)(dev->tx_descs_phys >> 32));
+	e1000e_write(dev, E1000_TDLEN,
+		     sizeof(e1000_tx_desc_legacy_t) * E1000E_NUM_TX_DESC);
 	e1000e_write(dev, E1000_TDH, 0);
 	e1000e_write(dev, E1000_TDT, 0);
 
@@ -2690,6 +2661,44 @@ static int e1000e_init_tx(e1000e_dev_t *dev)
 
 	dev->tx_tail = 0;
 	dev->tx_clean = 0;
+}
+
+// ============================================================================
+// TX Ring Initialization
+// ============================================================================
+static int e1000e_init_tx(e1000e_dev_t *dev)
+{
+	uint32_t tx_ring_size =
+		sizeof(e1000_tx_desc_legacy_t) * E1000E_NUM_TX_DESC;
+	uint32_t tx_ring_pages = (tx_ring_size + PAGE_SIZE - 1) / PAGE_SIZE;
+
+	uint64_t tx_phys = mm_allocate_contiguous_pages(tx_ring_pages);
+	if (!tx_phys) {
+		kprintf("E1000E: Failed to allocate TX descriptor ring\n");
+		return -1;
+	}
+
+	dev->tx_descs = (e1000_tx_desc_legacy_t *)phys_to_virt(tx_phys);
+	dev->tx_descs_phys = tx_phys;
+	e1000e_make_dma_pages_uncached(tx_phys, tx_ring_pages, "tx-desc");
+
+	for (uint32_t i = 0; i < tx_ring_size / 8; i++)
+		((uint64_t *)dev->tx_descs)[i] = 0;
+
+	for (int i = 0; i < E1000E_NUM_TX_DESC; i++) {
+		uint64_t buf_phys = mm_allocate_physical_page();
+		if (!buf_phys) {
+			kprintf("E1000E: Failed to allocate TX buffer %d\n", i);
+			return -1;
+		}
+		dev->tx_bufs[i] = (uint8_t *)phys_to_virt(buf_phys);
+		dev->tx_bufs_phys[i] = buf_phys;
+		dev->tx_stamp[i] = 0;
+		if (!dev->buffers_cached)
+			e1000e_make_dma_pages_uncached(buf_phys, 1, "tx-buf");
+	}
+
+	e1000e_tx_program(dev);
 	return 0;
 }
 
@@ -2764,7 +2773,8 @@ static int e1000e_xmit(sk_buff_t *skb, net_device_t *ndev)
 	BUG_ON(dev == NULL);
 	BUILD_BUG_ON(sizeof(e1000_rx_desc_legacy_t) != 16);
 	BUILD_BUG_ON(sizeof(e1000_tx_desc_legacy_t) != 16);
-	if (len == 0 || len > E1000E_RX_BUF_SIZE) {
+	if (len == 0 || len > E1000E_RX_BUF_SIZE ||
+	    __atomic_load_n(&dev->reinit_busy, __ATOMIC_ACQUIRE)) {
 		ndev->tx_dropped++;
 		skb_put(skb);
 		return NETDEV_TX_OK;
@@ -2876,38 +2886,6 @@ static void e1000e_tx_ring_reset(e1000e_dev_t *dev)
 	spin_unlock_irqrestore(&dev->tx_lock, txflags);
 }
 
-/* A K1 change takes effect only after the MAC re-syncs its clocks to the
- * Kumeran interface: speed forced (FRCSPD, speed bits clear) with the
- * speed bypass set for a moment, then CTRL and CTRL_EXT restored.  Caller
- * holds the PHY semaphore when it got it (the Kumeran register is shared
- * with the firmware). */
-static void e1000e_configure_k1_locked(e1000e_dev_t *dev, int enable)
-{
-	uint16_t k1 = 0;
-
-	e1000e_kmrn_read(dev, E1000_KMRN_K1_CONFIG_OFFSET, &k1);
-	if (enable)
-		k1 |= E1000_KMRN_K1_ENABLE;
-	else
-		k1 &= ~E1000_KMRN_K1_ENABLE;
-	e1000e_kmrn_write(dev, E1000_KMRN_K1_CONFIG_OFFSET, k1);
-	e1000e_delay_us(20);
-
-	uint32_t ext = e1000e_read(dev, E1000_CTRL_EXT);
-	uint32_t ctrl = e1000e_read(dev, E1000_CTRL);
-	uint32_t forced = (ctrl & ~(E1000_CTRL_SPD_1000 | E1000_CTRL_SPD_100)) |
-			  E1000_CTRL_FRCSPD;
-
-	e1000e_write(dev, E1000_CTRL, forced);
-	e1000e_write(dev, E1000_CTRL_EXT, ext | E1000_CTRL_EXT_SPD_BYPS);
-	(void)e1000e_read(dev, E1000_STATUS);
-	e1000e_delay_us(20);
-	e1000e_write(dev, E1000_CTRL, ctrl);
-	e1000e_write(dev, E1000_CTRL_EXT, ext);
-	(void)e1000e_read(dev, E1000_STATUS);
-	e1000e_delay_us(20);
-}
-
 static uint32_t e1000e_status_speed(uint32_t status)
 {
 	switch ((status >> 6) & 0x3) {
@@ -2920,10 +2898,58 @@ static uint32_t e1000e_status_speed(uint32_t status)
 	}
 }
 
-/* The Kumeran timing for the speed the link came up at, and on the parts
- * this driver was brought up on (ThinkPad P50, SPT I219) K1 per speed at
- * full duplex: on at 1000 Mb/s, off with the PLL clock request held at
- * 10/100.  Run at every link-up -- the speed can differ each time. */
+/* The I218 K1 / PLL clock workaround (e1000e_has_k1_pll_workaround) for
+ * the link state in `status': at 1000 Mb/s the PLL clock request is set
+ * with K1 briefly off; otherwise it is cleared, and older PHYs at 10 Mb/s
+ * or 100 Mb/s half duplex get the in-band link status timeout and K1 entry
+ * latency for that speed.  Caller holds the PHY semaphore. */
+#define I217_INBAND_CTRL E1000E_PHY_REG(770, 18)
+#define I217_INBAND_CTRL_LINK_STAT_TX_TIMEOUT_MASK 0x3F00
+#define I217_INBAND_CTRL_LINK_STAT_TX_TIMEOUT_SHIFT 8
+
+static void e1000e_k1_pll_workaround_locked(e1000e_dev_t *dev,
+					    uint32_t status)
+{
+	uint32_t fx6 = e1000e_read(dev, E1000_FEXTNVM6);
+	int link = (status & E1000_STATUS_LU) != 0;
+	uint16_t k1 = 0, id2 = 0, v;
+
+	if (link && (status & E1000_STATUS_SPEED_MASK) ==
+			    E1000_STATUS_SPEED_1000) {
+		e1000e_kmrn_read(dev, E1000_KMRN_K1_CONFIG_OFFSET, &k1);
+		e1000e_kmrn_write(dev, E1000_KMRN_K1_CONFIG_OFFSET,
+				  (uint16_t)(k1 & ~E1000_KMRN_K1_ENABLE));
+		e1000e_delay_us(10);
+		e1000e_write(dev, E1000_FEXTNVM6,
+			     fx6 | E1000_FEXTNVM6_REQ_PLL_CLK);
+		e1000e_kmrn_write(dev, E1000_KMRN_K1_CONFIG_OFFSET, k1);
+		return;
+	}
+	fx6 &= ~E1000_FEXTNVM6_REQ_PLL_CLK;
+	/* PHY revision: the low 4 bits of PHY identifier 2 (MII reg 3) */
+	if (link && e1000e_phy_read_at(dev, E1000E_PHY_ADDR, 3, &id2) == 0 &&
+	    (id2 & 0xF) <= 5 &&
+	    !((status & E1000_STATUS_SPEED_MASK) == E1000_STATUS_SPEED_100 &&
+	      (status & E1000_STATUS_FD)) &&
+	    e1000e_phy_read_paged_locked(dev, I217_INBAND_CTRL, &v) == 0) {
+		v &= (uint16_t)~I217_INBAND_CTRL_LINK_STAT_TX_TIMEOUT_MASK;
+		if ((status & E1000_STATUS_SPEED_MASK) ==
+		    E1000_STATUS_SPEED_100) {
+			v |= 5 << I217_INBAND_CTRL_LINK_STAT_TX_TIMEOUT_SHIFT;
+			fx6 &= ~E1000_FEXTNVM6_ENABLE_K1_ENTRY_CONDITION;
+		} else {
+			v |= 50 << I217_INBAND_CTRL_LINK_STAT_TX_TIMEOUT_SHIFT;
+			fx6 |= E1000_FEXTNVM6_ENABLE_K1_ENTRY_CONDITION;
+		}
+		if (e1000e_phy_write_paged_locked(dev, I217_INBAND_CTRL, v))
+			return;
+	}
+	e1000e_write(dev, E1000_FEXTNVM6, fx6);
+}
+
+/* The Kumeran timing for the speed the link came up at, and the I218 K1 /
+ * PLL clock workaround.  Run at every link-up -- the speed can differ each
+ * time. */
 static void e1000e_pch_link_timing(e1000e_dev_t *dev, uint32_t status)
 {
 	uint32_t speed = e1000e_status_speed(status);
@@ -2934,17 +2960,8 @@ static void e1000e_pch_link_timing(e1000e_dev_t *dev, uint32_t status)
 	else
 		e1000e_configure_kmrn_for_10_100(dev);
 
-	if (e1000e_has_10_100_k1_pll_quirk(dev->device_id) &&
-	    (status & E1000_STATUS_LU) && (status & E1000_STATUS_FD)) {
-		if (speed == 1000) {
-			e1000e_configure_k1_locked(dev, 1);
-		} else {
-			e1000e_configure_k1_locked(dev, 0);
-			e1000e_write(dev, E1000_FEXTNVM6,
-				     e1000e_read(dev, E1000_FEXTNVM6) |
-					     E1000_FEXTNVM6_REQ_PLL_CLK);
-		}
-	}
+	if (held && e1000e_has_k1_pll_workaround(dev->device_id))
+		e1000e_k1_pll_workaround_locked(dev, status);
 	if (held)
 		e1000e_release_swflag(dev);
 }
@@ -3069,18 +3086,28 @@ static void e1000e_spt_link_up(e1000e_dev_t *dev, uint32_t status)
 	e1000e_write(dev, E1000_CTRL, ctrl);
 }
 
-/* The one place link state changes are acted on.  The LSC interrupt only
- * flags that something changed (link_change_pending) and kicks the
- * watchdog.  Called from the watchdog (CPU 0) and from init, never from
- * hard-IRQ context; concurrent callers skip. */
+static void e1000e_reinit_work(struct work_struct *w);
+
 static void e1000e_link_state_poll(e1000e_dev_t *dev)
 {
 	if (__atomic_exchange_n(&dev->link_busy, 1, __ATOMIC_ACQUIRE))
 		return;
+	if (__atomic_load_n(&dev->reinit_busy, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&dev->link_busy, 0, __ATOMIC_RELEASE);
+		return;
+	}
 
 	uint32_t status = e1000e_read(dev, E1000_STATUS);
 	int now_up = (status & E1000_STATUS_LU) ? 1 : 0;
 	int was_up = dev->link_up;
+
+	/* While our link is down, the management firmware of a PCH-LAN part
+	 * may take the controller over (its DMA-off state); seen at link-up
+	 * too.  The host then gets no received frame once a cable is
+	 * plugged in, so the controller is set up again as at init. */
+	if (!was_up && (status & E1000_STATUS_PCIM_STATE) &&
+	    e1000e_is_pch_lan(dev->device_id))
+		dev->fw_took_over = 1;
 
 	int pending = __atomic_exchange_n(&dev->link_change_pending, 0,
 					  __ATOMIC_ACQ_REL);
@@ -3114,6 +3141,20 @@ static void e1000e_link_state_poll(e1000e_dev_t *dev)
 		e1000e_tx_ring_reset(dev);
 		if (e1000e_mac_gen(dev->device_id) >= E1000E_MAC_PCH_SPT)
 			e1000e_set_ltr(dev, 0, 0);
+		goto out;
+	}
+
+	/* The first link-up after the firmware held the controller: set it
+	 * up again first (in process context: it waits for the link);
+	 * this link-up is then seen again afterwards.  At most once every
+	 * 10 s, should the firmware take it at once again. */
+	if (!was_up && dev->fw_took_over &&
+	    (!dev->reinit_tick ||
+	     timer_ticks() - dev->reinit_tick >= net_ms_to_ticks(10000))) {
+		dev->fw_took_over = 0;
+		dev->reinit_tick = timer_ticks() | 1;
+		__atomic_store_n(&dev->reinit_busy, 1, __ATOMIC_RELEASE);
+		(void)queue_work(system_long_wq, &dev->reinit_work);
 		goto out;
 	}
 
@@ -3268,7 +3309,8 @@ static void e1000e_watchdog(net_device_t *ndev)
 	e1000e_dev_t *dev = (e1000e_dev_t *)ndev->driver_data;
 	uint64_t f;
 
-	if (!dev || !g_e1000e_initialized)
+	if (!dev || !g_e1000e_initialized ||
+	    __atomic_load_n(&dev->reinit_busy, __ATOMIC_ACQUIRE))
 		return;
 	e1000e_link_state_poll(dev);
 	if (__atomic_exchange_n(&dev->rx_mode_pending, 0, __ATOMIC_ACQ_REL))
@@ -3711,6 +3753,241 @@ static int e1000e_map_bar(e1000e_dev_t *dev)
 	return 0;
 }
 
+/* Link, flow control, MAC-PHY interconnect, link wait and receive address
+ * setup after the MAC reset (and on PCH-LAN e1000e_pch_lan_init): at init,
+ * and again when the controller is re-initialised (e1000e_reinit_work).
+ * *pch_timing_status: the STATUS the KMRN/K1 timing was set for. */
+static void e1000e_hw_setup(e1000e_dev_t *dev, uint32_t *pch_timing_status)
+{
+	uint16_t did = dev->device_id;
+
+	// Set link up.  Per 82574 datasheet section 4.6.3.2 (and
+	// confirmed for I217/I218/I219), the recommended config when
+	// using the integrated PHY's auto-negotiation is:
+	//   CTRL.FRCDPLX = 0  (let PHY tell MAC the duplex)
+	//   CTRL.FRCSPD  = 0  (let PHY tell MAC the speed)
+	//   CTRL.ASDE    = 0  (no separate auto-speed-detect needed —
+	//                      datasheet explicitly says ASDE "must be
+	//                      set to 0b in the 82574")
+	//   CTRL.SLU     = 1  (enable MAC↔PHY communication)
+	// The MAC then samples SPEED/FDX from the PHY's internal
+	// SPD_IND/FDX signals on the rising edge of LINK and reflects
+	// them in STATUS.  If we leave ASDE=1, the MAC additionally
+	// tries to time RX_CLK and may latch the wrong frequency
+	// when the PHY's link signal toggles, sending the MAC↔PHY
+	// KMRN bus out of lock and dropping every frame.
+	// Program flow-control registers to canonical IEEE 802.3x values
+	// BEFORE asserting SLU.  The PCH-LAN setup_link path requires FCTTV
+	// / FCRTL / FCRTH / FCAL / FCAH / FCT programming before transmitter
+	// enable.
+	// Chip default leaves FCT=0x80800000 / FCAH=0xC0000008 etc., which
+	// can wedge the MAC's flow-control state machine.  We do not need
+	// RX flow control (FCRTL/FCRTH=0 disables it), but the FCAL/FCAH/FCT
+	// multicast-pause-frame-recogniser must hold the spec values, and
+	// CTRL.RFCE/TFCE must be cleared so the MAC does not gate TX while
+	// waiting for a XON it will never see.
+	e1000e_write(dev, E1000_FCAL,
+		     0x00C28001u); // 802.3x mc address lo
+	e1000e_write(dev, E1000_FCAH,
+		     0x00000100u); // 802.3x mc address hi
+	e1000e_write(dev, E1000_FCT, 0x00008808u); // 802.3x ethertype
+	e1000e_write(dev, E1000_FCTTV, 0x0000FFFFu); // pause-time, full
+	if (e1000e_mac_gen(did) >= E1000E_MAC_PCH_SPT) {
+		/* SPT and later: full flow control requested.  The
+		 * receive thresholds of the 26 KB packet buffer, the
+		 * refresh timer and the PHY's pause time are set here;
+		 * whether pause frames are honoured or sent is decided
+		 * at link-up from the autonegotiation result
+		 * (e1000e_spt_link_up), until then both stay off. */
+		e1000e_write(dev, E1000_FCRTV_PCH, E1000E_FC_PAUSE_TIME);
+		e1000e_write(dev, E1000_FCRTL,
+			     E1000E_PCH_FC_LOW_WATER | E1000_FCRTL_XONE);
+		e1000e_write(dev, E1000_FCRTH, E1000E_PCH_FC_HIGH_WATER);
+		if (e1000e_acquire_swflag(dev) == 0) {
+			(void)e1000e_phy_write_paged_locked(
+				dev, BM_PORT_CTRL_PAUSE,
+				E1000E_FC_PAUSE_TIME);
+			e1000e_release_swflag(dev);
+		}
+	} else {
+		e1000e_write(dev, E1000_FCRTL, 0); // RX flow ctrl off
+		e1000e_write(dev, E1000_FCRTH, 0);
+	}
+
+	uint32_t ctrl = e1000e_read(dev, E1000_CTRL);
+	ctrl &= ~(E1000_CTRL_FRCSPD | (1u << 12) /* FRCDPLX */
+		  | E1000_CTRL_ASDE | E1000_CTRL_PHY_RST |
+		  (1u << 7) // ILOS — spec: must be 0 in normal mode
+		  | (1u
+		     << 20) // ADVD3WUC — D3 wake; not in use, must be 0
+		  | (1u << 27) // RFCE — RX flow control off
+		  | (1u << 28) // TFCE — TX flow control off
+		  | (1u << 30)); // VME — VLAN tagging off
+	ctrl |= E1000_CTRL_SLU;
+	e1000e_write(dev, E1000_CTRL, ctrl);
+	e1000e_dbg(
+		"E1000E: CTRL=%08x (SLU set, FRCSPD/FRCDPLX/ASDE/RFCE/TFCE cleared)\n",
+		e1000e_read(dev, E1000_CTRL));
+
+	// Disable Kumeran K1 power-save on PCH-LAN parts.  Without this
+	// the MAC↔PHY interconnect drops every received frame on
+	// I219-LM at 100 Mbps full-duplex (TPR stays at 0).
+	if (e1000e_is_pch_lan(did)) {
+		e1000e_disable_k1(dev);
+
+		// Restart copper auto-negotiation on the PHY.  The PHY_RST we
+		// asserted in pch_lan_init left the integrated PHY in a state
+		// where its 100BASE-T transmitter is up but no FLPs are on the
+		// wire and BMSR.AN_COMPLETE = 0; the MAC's STATUS.LU bit then
+		// reflects only the cached SMBus link and STATUS.SPEED reads as
+		// 10 Mb/s.  Without a real copper link the MAC PCS never grants
+		// TX, which is exactly the "TDH=0, GPTC=0, descriptor in FIFO"
+		// symptom we observe.
+		(void)e1000e_phy_restart_autoneg(dev);
+
+		// Wait for STATUS.LU to assert AND for the speed bits to latch
+		// before reading STATUS.SPEED for the KMRN configuration.
+		// Reading STATUS immediately after asserting CTRL.SLU returns
+		// the previously-latched speed (typically 10 Mb/s post-reset),
+		// which then mis-times the MAC<->PHY KMRN bus and silently
+		// drops every Tx fetch.  The check_for_link path always gates
+		// speed-dependent KMRN reprogramming on a confirmed link
+		// resolution.
+		//
+		// Poll up to ~2.5 s for link-up; that's the worst-case auto-neg
+		// time the 802.3 spec allows for 10/100/1000BASE-T.  Then add a
+		// 50 ms settle so STATUS.SPEED definitely reflects the resolved
+		// speed before we sample it.
+		{
+			uint32_t status = 0;
+			for (int ms = 0; ms < 2500; ms++) {
+				status = e1000e_read(dev, E1000_STATUS);
+				if (status & E1000_STATUS_LU)
+					break;
+				e1000e_delay_us(1000);
+			}
+			e1000e_delay_us(50000);
+			uint32_t st_spd =
+				e1000e_read(dev, E1000_STATUS);
+			uint32_t spd = (st_spd >> 6) & 0x3;
+			e1000e_dbg(
+				"E1000E: link-resolve STATUS=%08x LU=%u SPEED=%u (%s)\n",
+				st_spd,
+				(st_spd & E1000_STATUS_LU) ? 1 : 0, spd,
+				spd == 0 ? "10Mb/s" :
+				spd == 1 ? "100Mb/s" :
+				spd == 2 ? "1000Mb/s" :
+					   "reserved");
+			(void)spd;
+			// KMRN timing and the P50 K1 quirk for the speed
+			// the link came up at; the link watchdog redoes
+			// it at every later link-up.
+			e1000e_pch_link_timing(dev, st_spd);
+			*pch_timing_status = st_spd;
+		}
+	}
+
+	// Clear STATUS.PHYRA (PHY Reset Asserted).  Per the 82574
+	// datasheet (section 10.2.2.2) this bit is RW and is cleared
+	// by writing 0b to it (NOT W1C as on most other status bits).
+	// The K1-disable sequence above re-asserts PHYRA so we must
+	// clear it again here, after the SLU/CTRL writes have settled.
+	{
+		uint32_t st = e1000e_read(dev, E1000_STATUS);
+		if (st & E1000_STATUS_PHYRA) {
+			e1000e_write(dev, E1000_STATUS,
+				     st & ~E1000_STATUS_PHYRA);
+			// Read back to confirm it actually cleared.
+			st = e1000e_read(dev, E1000_STATUS);
+			if (st & E1000_STATUS_PHYRA) {
+				e1000e_dbg(
+					"E1000E: WARNING PHYRA still set after clear "
+					"(STATUS=%08x) — PHY may still be held in reset\n",
+					st);
+			}
+		}
+	}
+
+	// Clear multicast table
+	for (int m = 0; m < dev->mta_regs; m++)
+		e1000e_write(dev, E1000_MTA + m * 4, 0);
+
+	uint32_t ral = (uint32_t)dev->mac_addr[0] |
+		       ((uint32_t)dev->mac_addr[1] << 8) |
+		       ((uint32_t)dev->mac_addr[2] << 16) |
+		       ((uint32_t)dev->mac_addr[3] << 24);
+	uint32_t rah = (uint32_t)dev->mac_addr[4] |
+		       ((uint32_t)dev->mac_addr[5] << 8) | (1u << 31);
+	e1000e_write(dev, E1000_RAL, ral);
+	e1000e_write(dev, E1000_RAH, rah);
+}
+
+/* Set the controller up again as at init, after the management firmware
+ * held it while the link was down (see e1000e_link_state_poll): wait for
+ * the firmware to let go, then the init sequence -- MAC reset, PCH-LAN
+ * bring-up, link setup and wait, receive address -- and both rings
+ * programmed again with their buffers.  Frames queued for sending are
+ * dropped.  Process context (system_long_wq); the watchdog, the link
+ * poll and the transmit hook stay out while reinit_busy is set. */
+static void e1000e_reinit_work(struct work_struct *w)
+{
+	e1000e_dev_t *dev = &g_e1000e;
+	uint32_t pch_timing_status = 0;
+	uint64_t f;
+
+	(void)w;
+	kprintf("E1000E: the management firmware held the controller while the link was down; setting it up again\n");
+	napi_disable(&dev->napi);
+	for (int i = 0; i < 200 && (e1000e_read(dev, E1000_STATUS) &
+				    E1000_STATUS_PCIM_STATE);
+	     i++)
+		e1000e_delay_us(10000);
+
+	/* The firmware powered the PHY down into its ULP while it had it: a
+	 * full PHY power cycle first, as for a PHY found in that state. */
+	if (e1000e_acquire_swflag(dev) == 0) {
+		e1000e_toggle_lanphypc_locked(dev);
+		e1000e_release_swflag(dev);
+	}
+	e1000e_reset(dev);
+	if (e1000e_is_pch_lan(dev->device_id))
+		e1000e_pch_lan_init(dev);
+	e1000e_hw_setup(dev, &pch_timing_status);
+
+	spin_lock_irqsave(&dev->tx_lock, &f);
+	e1000e_tx_clean_locked(dev);
+	dev->net_dev.tx_dropped += (uint32_t)((dev->tx_tail +
+					      E1000E_NUM_TX_DESC -
+					      dev->tx_clean) %
+					     E1000E_NUM_TX_DESC);
+	for (int i = 0; i < E1000E_NUM_TX_DESC; i++) {
+		volatile e1000_tx_desc_legacy_t *d = &dev->tx_descs[i];
+
+		d->cmd = 0;
+		d->status = 0;
+		d->length = 0;
+		dev->tx_stamp[i] = 0;
+	}
+	for (int i = 0; i < E1000E_NUM_RX_DESC; i++) {
+		volatile e1000_rx_desc_legacy_t *d = &dev->rx_descs[i];
+
+		d->buffer_addr = dev->rx_bufs_phys[i];
+		d->status = 0;
+	}
+	__asm__ volatile("mfence" ::: "memory");
+	e1000e_tx_program(dev);
+	e1000e_rx_program(dev);
+	e1000e_tx_maybe_wake_locked(dev);
+	spin_unlock_irqrestore(&dev->tx_lock, f);
+
+	__atomic_store_n(&dev->rx_mode_pending, 1, __ATOMIC_RELEASE);
+	napi_enable(&dev->napi);
+	e1000e_write(dev, E1000_IMS, E1000E_IMS_ALL);
+	__atomic_store_n(&dev->link_change_pending, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&dev->reinit_busy, 0, __ATOMIC_RELEASE);
+	net_housekeeping_kick();
+}
+
 // ============================================================================
 // Driver Initialization
 // ============================================================================
@@ -3762,165 +4039,7 @@ void e1000e_init(void)
 			dev->mac_addr[0], dev->mac_addr[1], dev->mac_addr[2],
 			dev->mac_addr[3], dev->mac_addr[4], dev->mac_addr[5]);
 
-		// Set link up.  Per 82574 datasheet section 4.6.3.2 (and
-		// confirmed for I217/I218/I219), the recommended config when
-		// using the integrated PHY's auto-negotiation is:
-		//   CTRL.FRCDPLX = 0  (let PHY tell MAC the duplex)
-		//   CTRL.FRCSPD  = 0  (let PHY tell MAC the speed)
-		//   CTRL.ASDE    = 0  (no separate auto-speed-detect needed —
-		//                      datasheet explicitly says ASDE "must be
-		//                      set to 0b in the 82574")
-		//   CTRL.SLU     = 1  (enable MAC↔PHY communication)
-		// The MAC then samples SPEED/FDX from the PHY's internal
-		// SPD_IND/FDX signals on the rising edge of LINK and reflects
-		// them in STATUS.  If we leave ASDE=1, the MAC additionally
-		// tries to time RX_CLK and may latch the wrong frequency
-		// when the PHY's link signal toggles, sending the MAC↔PHY
-		// KMRN bus out of lock and dropping every frame.
-		// Program flow-control registers to canonical IEEE 802.3x values
-		// BEFORE asserting SLU.  The PCH-LAN setup_link path requires FCTTV
-		// / FCRTL / FCRTH / FCAL / FCAH / FCT programming before transmitter
-		// enable.
-		// Chip default leaves FCT=0x80800000 / FCAH=0xC0000008 etc., which
-		// can wedge the MAC's flow-control state machine.  We do not need
-		// RX flow control (FCRTL/FCRTH=0 disables it), but the FCAL/FCAH/FCT
-		// multicast-pause-frame-recogniser must hold the spec values, and
-		// CTRL.RFCE/TFCE must be cleared so the MAC does not gate TX while
-		// waiting for a XON it will never see.
-		e1000e_write(dev, E1000_FCAL,
-			     0x00C28001u); // 802.3x mc address lo
-		e1000e_write(dev, E1000_FCAH,
-			     0x00000100u); // 802.3x mc address hi
-		e1000e_write(dev, E1000_FCT, 0x00008808u); // 802.3x ethertype
-		e1000e_write(dev, E1000_FCTTV, 0x0000FFFFu); // pause-time, full
-		if (e1000e_mac_gen(did) >= E1000E_MAC_PCH_SPT) {
-			/* SPT and later: full flow control requested.  The
-			 * receive thresholds of the 26 KB packet buffer, the
-			 * refresh timer and the PHY's pause time are set here;
-			 * whether pause frames are honoured or sent is decided
-			 * at link-up from the autonegotiation result
-			 * (e1000e_spt_link_up), until then both stay off. */
-			e1000e_write(dev, E1000_FCRTV_PCH, E1000E_FC_PAUSE_TIME);
-			e1000e_write(dev, E1000_FCRTL,
-				     E1000E_PCH_FC_LOW_WATER | E1000_FCRTL_XONE);
-			e1000e_write(dev, E1000_FCRTH, E1000E_PCH_FC_HIGH_WATER);
-			if (e1000e_acquire_swflag(dev) == 0) {
-				(void)e1000e_phy_write_paged_locked(
-					dev, BM_PORT_CTRL_PAUSE,
-					E1000E_FC_PAUSE_TIME);
-				e1000e_release_swflag(dev);
-			}
-		} else {
-			e1000e_write(dev, E1000_FCRTL, 0); // RX flow ctrl off
-			e1000e_write(dev, E1000_FCRTH, 0);
-		}
-
-		uint32_t ctrl = e1000e_read(dev, E1000_CTRL);
-		ctrl &= ~(E1000_CTRL_FRCSPD | (1u << 12) /* FRCDPLX */
-			  | E1000_CTRL_ASDE | E1000_CTRL_PHY_RST |
-			  (1u << 7) // ILOS — spec: must be 0 in normal mode
-			  | (1u
-			     << 20) // ADVD3WUC — D3 wake; not in use, must be 0
-			  | (1u << 27) // RFCE — RX flow control off
-			  | (1u << 28) // TFCE — TX flow control off
-			  | (1u << 30)); // VME — VLAN tagging off
-		ctrl |= E1000_CTRL_SLU;
-		e1000e_write(dev, E1000_CTRL, ctrl);
-		e1000e_dbg(
-			"E1000E: CTRL=%08x (SLU set, FRCSPD/FRCDPLX/ASDE/RFCE/TFCE cleared)\n",
-			e1000e_read(dev, E1000_CTRL));
-
-		// Disable Kumeran K1 power-save on PCH-LAN parts.  Without this
-		// the MAC↔PHY interconnect drops every received frame on
-		// I219-LM at 100 Mbps full-duplex (TPR stays at 0).
-		if (e1000e_is_pch_lan(did)) {
-			e1000e_disable_k1(dev);
-
-			// Restart copper auto-negotiation on the PHY.  The PHY_RST we
-			// asserted in pch_lan_init left the integrated PHY in a state
-			// where its 100BASE-T transmitter is up but no FLPs are on the
-			// wire and BMSR.AN_COMPLETE = 0; the MAC's STATUS.LU bit then
-			// reflects only the cached SMBus link and STATUS.SPEED reads as
-			// 10 Mb/s.  Without a real copper link the MAC PCS never grants
-			// TX, which is exactly the "TDH=0, GPTC=0, descriptor in FIFO"
-			// symptom we observe.
-			(void)e1000e_phy_restart_autoneg(dev);
-
-			// Wait for STATUS.LU to assert AND for the speed bits to latch
-			// before reading STATUS.SPEED for the KMRN configuration.
-			// Reading STATUS immediately after asserting CTRL.SLU returns
-			// the previously-latched speed (typically 10 Mb/s post-reset),
-			// which then mis-times the MAC<->PHY KMRN bus and silently
-			// drops every Tx fetch.  The check_for_link path always gates
-			// speed-dependent KMRN reprogramming on a confirmed link
-			// resolution.
-			//
-			// Poll up to ~2.5 s for link-up; that's the worst-case auto-neg
-			// time the 802.3 spec allows for 10/100/1000BASE-T.  Then add a
-			// 50 ms settle so STATUS.SPEED definitely reflects the resolved
-			// speed before we sample it.
-			{
-				uint32_t status = 0;
-				for (int ms = 0; ms < 2500; ms++) {
-					status = e1000e_read(dev, E1000_STATUS);
-					if (status & E1000_STATUS_LU)
-						break;
-					e1000e_delay_us(1000);
-				}
-				e1000e_delay_us(50000);
-				uint32_t st_spd =
-					e1000e_read(dev, E1000_STATUS);
-				uint32_t spd = (st_spd >> 6) & 0x3;
-				e1000e_dbg(
-					"E1000E: link-resolve STATUS=%08x LU=%u SPEED=%u (%s)\n",
-					st_spd,
-					(st_spd & E1000_STATUS_LU) ? 1 : 0, spd,
-					spd == 0 ? "10Mb/s" :
-					spd == 1 ? "100Mb/s" :
-					spd == 2 ? "1000Mb/s" :
-						   "reserved");
-				(void)spd;
-				// KMRN timing and the P50 K1 quirk for the speed
-				// the link came up at; the link watchdog redoes
-				// it at every later link-up.
-				e1000e_pch_link_timing(dev, st_spd);
-				pch_timing_status = st_spd;
-			}
-		}
-
-		// Clear STATUS.PHYRA (PHY Reset Asserted).  Per the 82574
-		// datasheet (section 10.2.2.2) this bit is RW and is cleared
-		// by writing 0b to it (NOT W1C as on most other status bits).
-		// The K1-disable sequence above re-asserts PHYRA so we must
-		// clear it again here, after the SLU/CTRL writes have settled.
-		{
-			uint32_t st = e1000e_read(dev, E1000_STATUS);
-			if (st & E1000_STATUS_PHYRA) {
-				e1000e_write(dev, E1000_STATUS,
-					     st & ~E1000_STATUS_PHYRA);
-				// Read back to confirm it actually cleared.
-				st = e1000e_read(dev, E1000_STATUS);
-				if (st & E1000_STATUS_PHYRA) {
-					e1000e_dbg(
-						"E1000E: WARNING PHYRA still set after clear "
-						"(STATUS=%08x) — PHY may still be held in reset\n",
-						st);
-				}
-			}
-		}
-
-		// Clear multicast table
-		for (int m = 0; m < dev->mta_regs; m++)
-			e1000e_write(dev, E1000_MTA + m * 4, 0);
-
-		uint32_t ral = (uint32_t)dev->mac_addr[0] |
-			       ((uint32_t)dev->mac_addr[1] << 8) |
-			       ((uint32_t)dev->mac_addr[2] << 16) |
-			       ((uint32_t)dev->mac_addr[3] << 24);
-		uint32_t rah = (uint32_t)dev->mac_addr[4] |
-			       ((uint32_t)dev->mac_addr[5] << 8) | (1u << 31);
-		e1000e_write(dev, E1000_RAL, ral);
-		e1000e_write(dev, E1000_RAH, rah);
+		e1000e_hw_setup(dev, &pch_timing_status);
 
 		if (e1000e_init_rx(dev) < 0)
 			return;
@@ -4051,6 +4170,7 @@ void e1000e_init(void)
 		netif_napi_add(&dev->net_dev, &dev->napi, e1000e_poll,
 			       NAPI_POLL_WEIGHT);
 		napi_enable(&dev->napi);
+		INIT_WORK(&dev->reinit_work, e1000e_reinit_work);
 		g_e1000e_initialized = 1;
 
 		// Wait up to 2 s for link-up.  IMS is still masked here so we
@@ -4122,6 +4242,7 @@ void e1000e_init(void)
 		dev->net_dev.features |= NETIF_F_RXCSUM;
 		dev->stats_tick = timer_ticks();
 
+		dev->net_dev.pci_parent = dev->pci_dev;
 		net_register(&dev->net_dev);
 		if (!dev->link_up)
 			netif_carrier_off(&dev->net_dev);

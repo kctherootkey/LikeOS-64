@@ -1,4 +1,4 @@
-/* TCP tests of the network harness (wave 5: request socks, TIME_WAIT
+/* TCP tests of the network harness (request socks, TIME_WAIT
  * socks, skb queues, memory accounting and auto-tuning, delayed ACKs,
  * window updates, Nagle/cork, PSH placement, SYN cookies, options).
  *
@@ -20,6 +20,8 @@
 extern char n0_kt_msg[256];
 int n0_kt_tcp_sockinfo(int sock, struct kt_tcp_sockinfo *o);
 int n1_kt_tcp_sockinfo(int sock, struct kt_tcp_sockinfo *o);
+void n1_kt_nl_set(int on);
+unsigned long long n1_kt_nl_frames(void);
 unsigned long long n0_kt_tcp_xmib(const char *name);
 unsigned long long n1_kt_tcp_xmib(const char *name);
 unsigned n0_kt_tcp_full_socks(void);
@@ -840,6 +842,11 @@ static int t_psh_last_segment(void)
 	for (int i = 0; i < tapn; i++) {
 		if (tapv[i].inst != 0 || !tapv[i].len)
 			continue;
+		/* a retransmission (a tail loss probe resends the last
+		 * segment, PSH and all, when the receiver delays its ACK
+		 * because its window cannot open) is no new segment */
+		if (segs && (int32_t)(tapv[i].seq + tapv[i].len - end) <= 0)
+			continue;
 		segs++;
 		if (tapv[i].flags & F_PSH) {
 			psh++;
@@ -1039,7 +1046,84 @@ static int t_autotune_bdp(void)
 	CHECK(got == 40000000, "transfer %lld", got);
 	CHECK(rs.rcvbuf > 2 * 1024 * 1024, "rcvbuf only %d", rs.rcvbuf);
 	CHECK(ss.sndbuf > 1024 * 1024, "sndbuf only %d", ss.sndbuf);
-	CHECK(mbps > 50, "only %.1f Mbit/s", mbps);
+	/* The window the receiver may open (its buffer limit follows the
+	 * machine's free memory, and page-charged frames leave less of it
+	 * for data): the transfer must get most of what that window allows
+	 * over the path's round trip. */
+	double cap = (double)rs.window_clamp * 8 / (2.0 * p.delay_ms / 1000) / 1e6;
+	CHECK(mbps > 0.6 * cap || mbps > 50, "only %.1f Mbit/s of %.1f", mbps,
+	      cap);
+	return 0;
+}
+
+/* A receiver whose frames come as a Wi-Fi driver's do -- a head and a
+ * receive page each, about 6 KB of memory for 1448 bytes of payload --
+ * learns that payload:truesize ratio, sizes its window by it, grows its
+ * buffer for the reader, and neither stalls nor crawls: a reader that
+ * keeps up gets the path's rate, one that stops and resumes gets the
+ * rest of the data. */
+static int t_rx_page_truesize(void)
+{
+	int c, s;
+	struct path_cfg p = { 0 };
+	struct kt_tcp_sockinfo rs;
+	static uint8_t buf[300000];
+
+	n1_kt_nl_set(1);
+	p.delay_ms = 10;
+	link_set_both(&p);
+	link_cfg(0)->rate_mbps = 200;
+	link_cfg(1)->rate_mbps = 200;
+	CHECK(tcp_pair(0, 1, 8080, &c, &s, NULL, 5 * SEC) == 0, "pair");
+	simtime_t t0 = now_ns();
+	long long got = transfer(0, c, 1, s, 8, 30000000, 60 * SEC);
+	double secs = (double)(now_ns() - t0) / 1e9;
+	double mbps = (double)got * 8 / secs / 1e6;
+	CHECK(sockinfo(1, s, &rs) == 0, "sockinfo");
+	tlog("%.1f Mbit/s, ratio %u/256, rcvbuf %d window_clamp %u, %llu "
+	     "frames in pieces", mbps, rs.scaling_ratio, rs.rcvbuf,
+	     rs.window_clamp, n1_kt_nl_frames());
+	CHECK(got == 30000000, "transfer %lld", got);
+	CHECK(n1_kt_nl_frames() > 10000, "frames in pieces: %llu",
+	      n1_kt_nl_frames());
+	/* the ratio is the page-charged one, the window follows it */
+	CHECK(rs.scaling_ratio < 100, "ratio %u/256", rs.scaling_ratio);
+	CHECK(rs.rcvbuf > 1024 * 1024, "rcvbuf only %d", rs.rcvbuf);
+	CHECK(mbps > 120, "only %.1f Mbit/s", mbps);
+	/* the reader stops: the buffer fills, the window closes; it reads
+	 * again and gets everything */
+	long long sent = 0;
+
+	pat_fill(9, 0, buf, sizeof(buf));
+	for (int k = 0; k < 100 && sent < (long long)sizeof(buf); k++) {
+		int n = NS[0]->send(c, buf + sent, sizeof(buf) - (size_t)sent, 0);
+
+		if (n > 0)
+			sent += n;
+		sim_run_for(10 * MS);
+	}
+	CHECK(sent > 100000, "sent %lld into a closed window", sent);
+	got = 0;
+	static uint8_t rb[300000];
+	for (int k = 0; k < 1000 && got < sent; k++) {
+		int n = NS[1]->recv(s, rb + got, sizeof(rb) - (size_t)got, 0);
+
+		if (n > 0)
+			got += n;
+		else
+			sim_run_for(5 * MS);
+		if (sent < (long long)sizeof(buf)) {
+			int m = NS[0]->send(c, buf + sent,
+					    sizeof(buf) - (size_t)sent, 0);
+
+			if (m > 0)
+				sent += m;
+		}
+	}
+	CHECK(got == sent && sent == (long long)sizeof(buf),
+	      "read %lld of %lld sent after the stop", got, sent);
+	CHECK(!pat_check(9, 0, rb, sizeof(rb)), "data corrupt");
+	n1_kt_nl_set(0);
 	return 0;
 }
 
@@ -1381,7 +1465,10 @@ static int t_ooo_prune(void)
 	CHECK(sockinfo(0, a, &si) == 0, "sockinfo");
 	tlog("ooo skbs %u rmem %u rcvbuf %d", si.ooo_skbs, si.rmem_alloc,
 	     si.rcvbuf);
-	CHECK(si.rmem_alloc <= (unsigned)si.rcvbuf + 4096,
+	/* admission is checked before a segment is queued: at most one
+	 * segment's memory over the buffer (its slot, and when it came in
+	 * pieces its receive page) */
+	CHECK(si.rmem_alloc <= (unsigned)si.rcvbuf + 16384,
 	      "rmem %u over rcvbuf %d", si.rmem_alloc, si.rcvbuf);
 	CHECK(n0_kt_tcp_xmib("PruneCalled") > 0 ||
 		      n0_kt_tcp_xmib("TCPOFODrop") > 0,
@@ -1495,6 +1582,7 @@ const struct test tests_tcp[] = {
 	T("tcp-nagle-coalesce", t_nagle_coalesce),
 	T("tcp-cork-hold", t_cork_hold),
 	T("tcp-autotune-bdp", t_autotune_bdp),
+	T("tcp-rx-page-truesize", t_rx_page_truesize),
 	T("tcp-rcvbuf-locked", t_rcvbuf_locked),
 	T("tcp-syn-defaults", t_syn_defaults),
 	T("tcp-maxseg", t_maxseg),

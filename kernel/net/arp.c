@@ -186,7 +186,10 @@ static void arp_solicit(neighbour_t *n, uint32_t saddr, int unicast,
 static void arp_error_report(neighbour_t *n, sk_buff_t *skb)
 {
 	(void)n;
-	if (skb->len >= sizeof(ipv4_header_t) + 8) {
+	/* the IP header (options included) and 8 bytes of what follows,
+	 * linear */
+	if (skb->len >= sizeof(ipv4_header_t) + 8 &&
+	    pskb_may_pull(skb, skb->len < 68 ? skb->len : 68)) {
 		const ipv4_header_t *ip = (const ipv4_header_t *)skb->data;
 		uint32_t src = net_ntohl(ip->src_addr);
 		int local = 0;
@@ -200,9 +203,9 @@ static void arp_error_report(neighbour_t *n, sk_buff_t *skb)
 		if (local)
 			icmp_dispatch_error(ICMP_DEST_UNREACH,
 					    ICMP_HOST_UNREACH, skb->data,
-					    (uint16_t)(skb->len > 0xFFFF ?
+					    (uint16_t)(skb_headlen(skb) > 0xFFFF ?
 								0xFFFF :
-								skb->len),
+								skb_headlen(skb)),
 					    0);
 	}
 	skb_put(skb);
@@ -425,6 +428,7 @@ static void arp_netdev_event(struct netdev_notifier *nb, unsigned long ev,
 		neigh_flush_dev(&arp_tbl, dev, 1);
 		break;
 	case NETDEV_DOWN:
+	case NETDEV_UNREGISTER:
 		neigh_flush_dev(&arp_tbl, dev, 0);
 		break;
 	default:
@@ -512,12 +516,7 @@ int arp_queue_pending(net_device_t *dev, uint32_t next_hop_ip, sk_buff_t *skb)
  * address is routed through, else the default device. */
 static net_device_t *arp_admin_dev(uint32_t ip)
 {
-	uint32_t nh = ip;
-	net_device_t *dev = route_lookup(ip, &nh);
-
-	if (!dev || dev == net_get_loopback())
-		dev = net_get_default_device();
-	return dev;
+	return ip_route_dev(ip);
 }
 
 int arp_set_entry(uint32_t ip, const uint8_t mac[ETH_ALEN], int permanent)

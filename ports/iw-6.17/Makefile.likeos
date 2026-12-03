@@ -1,0 +1,75 @@
+# Makefile.likeos - build iw 6.17 for LikeOS
+#
+# The tarball is unpacked and patched by unpack.sh into src/, and the
+# release's own Makefile builds it: every *.c of the release goes into the
+# one program, plus the two files it generates (version.c and
+# nl80211-commands.inc, from its own copy of nl80211.h).  This file gives it
+# the LikeOS headers, libnl (ports/libnl-3.12.0, static archives, built first
+# by the top-level ports-libnl target) instead of pkg-config, and a LikeOS
+# PIE link, and copies the program to build/iw.
+#
+# CFLAGS goes to the release Makefile through the environment, not the
+# command line: it appends its warning flags to it (CFLAGS += ...), which a
+# command-line value would silently override.  LDFLAGS precede the objects
+# on its link line, LIBS follow them.
+#
+# Program (build/), installed to /usr/sbin:  iw
+#
+# Copyright (C) 2026 The LikeOS Project
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*.patch)
+S := src
+B := build
+
+ROOT := $(abspath ../..)
+LIBC_DIR := $(ROOT)/user/lib/libc
+RTLD_DIR := $(ROOT)/user/lib/rtld
+LIBNL := $(abspath ../libnl-3.12.0)
+LIBNL_LIBS := $(LIBNL)/build/libnl-genl-3.a $(LIBNL)/build/libnl-3.a
+
+GCC_INC := $(shell gcc -print-file-name=include)
+LIBGCC := $(shell gcc -print-libgcc-file-name)
+
+# The release's default -O2 (without -g: the program is stripped on the
+# image); -nostdinc: only the LikeOS libc, libnl and gcc's own headers are
+# visible, so a header the libc lacks fails here instead of being taken
+# silently from the build host.  CONFIG_LIBNL30 is what the release's
+# pkg-config probe sets for libnl 3.2 and newer.
+export CFLAGS := -O2 -nostdinc -fno-builtin -ffreestanding -fPIE \
+	-mno-red-zone -fstack-protector-strong -D__LIKEOS__ \
+	-isystem $(LIBC_DIR)/include -isystem $(LIBNL)/src/include \
+	-isystem $(GCC_INC) -DCONFIG_LIBNL30 \
+	-Werror=implicit-int
+
+LDFLAGS = -nostdlib -pie -Wl,-T,$(ROOT)/user/bin/user_dyn.lds \
+	-Wl,--build-id=none -Wl,--hash-style=gnu -Wl,-z,now -Wl,-z,relro \
+	-Wl,-rpath,/lib -Wl,-dynamic-linker,/lib/ld-likeos.so \
+	-L$(LIBC_DIR) -L$(RTLD_DIR) $(LIBC_DIR)/crt1.o
+LIBS = $(LIBNL_LIBS) -lc -l:ld-likeos.so $(LIBGCC)
+
+all: $(SRC_STAMP)
+	@# A rebuilt libnl archive has to relink too.
+	@for d in $(LIBNL_LIBS); do \
+		[ -f $(S)/iw ] && [ $$d -nt $(S)/iw ] && rm -f $(S)/iw; true; \
+	done
+	$(MAKE) -C $(S) NO_PKG_CONFIG=1 CC=gcc V=1 \
+		LDFLAGS="$(LDFLAGS)" LIBS="$(LIBS)" iw
+	@mkdir -p $(B)
+	cp $(S)/iw $(B)/iw
+
+# Re-unpack whenever the tarball or a patch changes.
+$(SRC_STAMP): iw-6.17.tar.xz $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	@touch $@
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B)
+	-[ -d $(S) ] && $(MAKE) -C $(S) clean
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+.PHONY: all unpack clean distclean

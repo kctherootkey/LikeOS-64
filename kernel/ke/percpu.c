@@ -20,6 +20,8 @@ static percpu_t *g_percpu_ptrs[MAX_CPUS] = { 0 };
 
 // Number of CPUs online
 static volatile uint32_t g_cpus_online = 0;
+/* Non-zero once the boot CPU's GS points at its per-CPU area (percpu.h). */
+int g_percpu_ready;
 
 // BSP per-CPU data (statically allocated for bootstrap)
 static percpu_t g_bsp_percpu __attribute__((aligned(4096)));
@@ -56,6 +58,7 @@ __no_stack_protector void percpu_init(void)
 
 	g_percpu_ptrs[0] = &g_bsp_percpu;
 	g_cpus_online = 1;
+	__atomic_store_n(&g_percpu_ready, 1, __ATOMIC_RELEASE);
 
 	smp_dbg("PERCPU: BSP per-CPU data at 0x%lx\n", (uint64_t)&g_bsp_percpu);
 }
