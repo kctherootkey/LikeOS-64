@@ -1,0 +1,6 @@
+# LikeOS -- LikeOS Device Viewer: build options.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+option('tests', type : 'boolean', value : false,
+  description : 'Build the backend tests (meson test)')

@@ -673,6 +673,15 @@ void nvme_remove_dead_ctrl(struct nvme_dev *dev)
  * Reset work
  * ========================================================================== */
 
+/* /sys driver_error lines of the controller's function: the reset (the
+ * first bring-up is one too) failed and the controller was removed, or it
+ * came up without I/O queues.  A later reset that gets them takes the
+ * second back. */
+#define NVME_TEXT_RESET_FAILED \
+	"the controller could not be started or reset and was switched off; its disks are gone"
+#define NVME_TEXT_NO_IO_QUEUES \
+	"the controller runs without I/O queues; its disks cannot be used"
+
 void nvme_reset_work(void *arg)
 {
 	struct nvme_dev *dev = arg;
@@ -748,6 +757,8 @@ void nvme_reset_work(void *arg)
 	 * Without any I/O queue left the controller stays (admin commands
 	 * still work) but its namespaces go. */
 	if (dev->online_queues > 1) {
+		(void)pci_driver_error_clear_text(dev->pdev, "nvme",
+						  NVME_TEXT_NO_IO_QUEUES);
 		nvme_dbbuf_set(dev);
 		nvme_unquiesce_io_queues(&dev->ctrl);
 		nvme_wait_freeze(&dev->ctrl);
@@ -757,6 +768,8 @@ void nvme_reset_work(void *arg)
 	} else {
 		kprintf(NVME_PCI_LOG "%s: IO queues %s\n", dev->ctrl.name,
 			dev->ctrl.tagset ? "lost" : "not created");
+		(void)sysfs_pci_set_driver_error(dev->pdev, "nvme", -EIO,
+						 NVME_TEXT_NO_IO_QUEUES);
 		nvme_mark_namespaces_dead(&dev->ctrl);
 		nvme_unquiesce_io_queues(&dev->ctrl);
 		nvme_remove_namespaces(&dev->ctrl);
@@ -782,6 +795,8 @@ void nvme_reset_work(void *arg)
 	}
 
 	dev->reset_failures = 0;
+	(void)pci_driver_error_clear_text(dev->pdev, "nvme",
+					  NVME_TEXT_RESET_FAILED);
 	nvme_start_ctrl(&dev->ctrl);
 	return;
 
@@ -792,6 +807,8 @@ out:
 	dev->reset_failures++;
 	kprintf(NVME_PCI_LOG "%s: Disabling device after reset failure: %d\n",
 		dev->ctrl.name, result);
+	(void)sysfs_pci_set_driver_error(dev->pdev, "nvme", result,
+					 NVME_TEXT_RESET_FAILED);
 	nvme_remove_dead_ctrl(dev);
 }
 

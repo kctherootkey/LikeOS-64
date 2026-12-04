@@ -176,6 +176,11 @@ void gpiochip_irq_resync_masks(struct gpio_chip *gc);
 
 /* The registered chip of a controller device, or NULL. */
 struct gpio_chip *gpiochip_find_by_acpi_handle(void *handle);
+/* A pin controller driver found its ACPI device (`acpi_handle') and could
+ * not start it: why, for /sys/bus/acpi/devices/<id>/driver_error (driver
+ * "pinctrl").  `text' NULL: worded from `err'.  Any context. */
+void gpiochip_note_probe_failure(void *acpi_handle, int err,
+				 const char *text);
 struct gpio_desc *gpiochip_get_desc(struct gpio_chip *gc,
 				    unsigned int offset);
 struct gpio_desc *gpio_to_desc(unsigned int gpio);

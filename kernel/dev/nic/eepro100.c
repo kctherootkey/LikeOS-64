@@ -18,6 +18,7 @@
 #include <kernel/net/skb.h>
 #include <kernel/dev/nic/nic_util.h>
 #include <kernel/hal/pci.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/interrupt.h>
@@ -782,6 +783,11 @@ static void eepro100_tx_timeout(net_device_t *ndev)
 	__atomic_store_n(&d->reset_pending, 1, __ATOMIC_RELEASE);
 }
 
+/* /sys driver_error when the chip refuses its setup after a reset; a later
+ * restart that works takes it back. */
+#define E100_TEXT_SETUP_FAILED \
+	"the card did not accept its setup after a reset; it no longer sends or receives"
+
 /* Reset and bring the chip up again (a command never completed): the
  * frames in both rings are dropped.  Watchdog context (CPU 0): the poll
  * is not running; tx_lock keeps the transmit hook out. */
@@ -796,8 +802,14 @@ static void e100_restart(eepro100_dev_t *d)
 					   EEPRO100_NUM_TX_DESC);
 	e100_port_reset(d);
 	e100_rings_reset(d);
-	if (e100_hw_setup(d) == 0)
+	if (e100_hw_setup(d) == 0) {
 		e100_ru_start(d);
+		(void)pci_driver_error_clear_text(d->pci_dev, "eepro100",
+						  E100_TEXT_SETUP_FAILED);
+	} else {
+		(void)sysfs_pci_set_driver_error(d->pci_dev, "eepro100", -EIO,
+						 E100_TEXT_SETUP_FAILED);
+	}
 	e100_w8(d, EEPRO100_SCB_ACK, 0xFF);
 	e100_w8(d, EEPRO100_SCB_INTMASK, 0x00);
 	if (netif_queue_stopped(&d->net_dev))
@@ -980,8 +992,12 @@ void eepro100_init(void)
 			}
 		}
 
-		if (e100_map_csr(d) < 0)
+		if (e100_map_csr(d) < 0) {
+			sysfs_pci_set_driver_error(
+				d->pci_dev, "eepro100", -ENOMEM,
+				"the card's register window could not be mapped");
 			return;
+		}
 
 		// Reset the chip into a known state.
 		e100_port_reset(d);
@@ -1001,13 +1017,21 @@ void eepro100_init(void)
 			d->mac_addr[3], d->mac_addr[4], d->mac_addr[5]);
 
 		// Allocate descriptor rings + buffer area.
-		if (e100_alloc_rings(d) < 0)
+		if (e100_alloc_rings(d) < 0) {
+			sysfs_pci_set_driver_error(
+				d->pci_dev, "eepro100", -ENOMEM,
+				"not enough memory below 4 GB for the receive and transmit rings and buffers");
 			return;
+		}
 
 		// CU/RU bases (absolute addresses everywhere), Configure,
 		// Individual Address Setup.
-		if (e100_hw_setup(d) < 0)
+		if (e100_hw_setup(d) < 0) {
+			sysfs_pci_set_driver_error(
+				d->pci_dev, "eepro100", -ETIMEDOUT,
+				"the card did not complete its setup commands in time");
 			return;
+		}
 
 		// Resolve the legacy IRQ via ACPI _PRT (with the bridge-swizzle
 		// dance from e1000.c / pcnet32.c) and program the IOAPIC.  No
@@ -1046,6 +1070,9 @@ void eepro100_init(void)
 					irq);
 			} else {
 				kprintf("eepro100: WARNING: no valid IRQ\n");
+				sysfs_pci_set_driver_error(
+					d->pci_dev, "eepro100", -ENXIO,
+					"no interrupt could be routed to the card; it will not receive packets");
 			}
 		}
 		kprintf("eepro100: Using legacy IRQ %d\n", irq);
@@ -1116,7 +1143,11 @@ void eepro100_init(void)
 		d->link_poll_tick = timer_ticks();
 
 		d->net_dev.pci_parent = d->pci_dev;
-		net_register(&d->net_dev);
+		if (net_register(&d->net_dev) < 0)
+			sysfs_pci_set_driver_error(
+				d->pci_dev, "eepro100", -EIO,
+				"the network interface could not be registered");
+		sysfs_pci_set_driver(d->pci_dev, "eepro100");
 
 		// Hand the RX RFD ring to the chip and unmask SCB interrupts
 		// (bit 0 = Mask-All; the per-event bits are clear too).

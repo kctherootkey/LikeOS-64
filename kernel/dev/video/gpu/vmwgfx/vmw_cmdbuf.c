@@ -8,9 +8,9 @@
 // console driver's commands handed back to the FIFO -- and brought up again
 // on the same slots (vmw_cmdbuf_suspend / vmw_cmdbuf_resume).
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from VMware's code: GPL-2.0 OR MIT
 // Portions Copyright 2015-2023 VMware, Inc., Palo Alto, CA., USA
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/video/gpu/vmwgfx/vmw_gb.h>
 #include <kernel/ke/sched.h>
@@ -166,6 +166,8 @@ int vmw_cmdbuf_bringup(struct vmw_device *v)
 	if (cb_start_context(v, SVGA_CB_CONTEXT_0) != 0) {
 		kprintf("[drm] vmwgfx: command-buffer context would not start; "
 			"using the FIFO\n");
+		(void)sysfs_pci_set_driver_error(vmsvga2_hw_pci(), "vmwgfx", -EIO,
+			"the device's command channel did not start; DirectX-level 3D acceleration is off");
 		goto fail;
 	}
 	v->cb_ready = 1;
@@ -1833,6 +1835,11 @@ int vmw_cmdbuf_suspend(struct vmw_device *v)
  * its state underneath it.  A context that will not start leaves the
  * device on the FIFO, as at bring-up (has_cmdbuf and has_dx cleared), and
  * returns the error.  Process context, nothing submitting. */
+/* /sys driver_error when the channel does not start again after a
+ * resume; the next resume that starts it takes the line back. */
+#define VMW_TEXT_CB_NOT_RESTARTED \
+	"the device's command channel did not start again after a resume; DirectX-level 3D acceleration is off"
+
 int vmw_cmdbuf_resume(struct vmw_device *v)
 {
 	int rc;
@@ -1860,9 +1867,13 @@ int vmw_cmdbuf_resume(struct vmw_device *v)
 	if (rc) {
 		kprintf("[drm] vmwgfx: command-buffer context would not start again (%d); using the FIFO\n",
 			rc);
+		(void)sysfs_pci_set_driver_error(vmsvga2_hw_pci(), "vmwgfx", rc,
+						 VMW_TEXT_CB_NOT_RESTARTED);
 		cb_release_slots(v);
 		return rc;
 	}
+	(void)pci_driver_error_clear_text(vmsvga2_hw_pci(), "vmwgfx",
+					  VMW_TEXT_CB_NOT_RESTARTED);
 	v->cb_ready = 1;
 	g_cmd_channel_dev = v;
 	vmsvga2_set_cmdbuf_owner(1);

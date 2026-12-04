@@ -16,10 +16,10 @@
 // cursor in vmw_cursor.c, fences in vmw_fence.c, the ioctls in vmw_ioctl.c,
 // command submission in vmw_cmdbuf.c.
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from Broadcom's code: GPL-2.0 OR MIT
 // Portions Copyright (c) 2009-2025 Broadcom. All Rights Reserved. The term
 // “Broadcom” refers to Broadcom Inc. and/or its subsidiaries.
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/video/gpu/drm/drm.h>
 #include <kernel/dev/video/gpu/drm/drm_internal.h>
@@ -606,8 +606,17 @@ void vmwgfx_init(void)
 					     "the framebuffer aperture",
 		v->scanout_max_width, v->scanout_max_height,
 		(uint32_t)(v->scanout_max_mem / 1024));
-	if (drm_dev_register(&v->drm, vmw_driver_table(), vmsvga2_hw_pci(), v) != 0)
-		return;
+	{
+		int rc = drm_dev_register(&v->drm, vmw_driver_table(),
+					  vmsvga2_hw_pci(), v);
+
+		if (rc != 0) {
+			(void)sysfs_pci_set_driver_error(vmsvga2_hw_pci(),
+				"vmwgfx", rc,
+				"the display-manager interface could not be registered; 3D acceleration is off");
+			return;
+		}
+	}
 
 	/* Guest-backed objects come AFTER the device is registered: the object
 	 * tables are GEM objects on this same drm_device, and the GEM layer
@@ -621,6 +630,8 @@ void vmwgfx_init(void)
 	 * scan-out changing under a console that is already painting. */
 	if (vmw_gb_init(v) != 0) {
 		kprintf("[drm] vmwgfx: guest-backed object setup failed; 3D off\n");
+		(void)sysfs_pci_set_driver_error(vmsvga2_hw_pci(), "vmwgfx", -EIO,
+			"the graphics memory objects could not be set up; 3D acceleration is off");
 		v->has_gb = 0;
 		v->has_dx = 0;
 		v->has_3d = 0;
@@ -711,8 +722,15 @@ void vmwgfx_init(void)
 	 * A failure is not one: the console keeps whatever it was already
 	 * drawing into, which is the boot framebuffer, and the machine looks
 	 * exactly as it did before this driver existed. */
-	if (drm_console_takeover(&v->drm) != 0)
-		kprintf("[drm] vmwgfx: console stays on the framebuffer\n");
+	{
+		int rc = drm_console_takeover(&v->drm);
+
+		if (rc != 0) {
+			kprintf("[drm] vmwgfx: console stays on the framebuffer\n");
+			(void)sysfs_pci_set_driver_error(vmsvga2_hw_pci(), "vmwgfx",
+				rc, "the console could not be moved onto the display; it stays on the framebuffer");
+		}
+	}
 	/* What is on the screen -- which with guest-memory scan-out is not
 	 * what the mode registers say.  Those keep describing the framebuffer
 	 * aperture the display no longer comes from: on a machine whose

@@ -525,6 +525,26 @@ static int pci_msi_alloc_one(pci_device_t *dev, const struct irq_chip_ops *chip,
  * Allocation
  * ========================================================================== */
 
+/* Copy the allocated vectors' numbers to where /sys reads them
+ * (pci_irq_describe), after every change of irq_type. */
+static void pci_irq_shown_update(pci_device_t *dev)
+{
+	struct pci_dev_priv *pp = pci_priv(dev);
+	unsigned int n = 0;
+
+	if (!pp)
+		return;
+	if (dev->irq_type && dev->irq_vecs)
+		n = dev->nr_irq_vecs;
+	__atomic_add_fetch(&pp->irq_shown_seq, 1, __ATOMIC_ACQ_REL);
+	__atomic_store_n(&pp->irq_shown_type, dev->irq_type, __ATOMIC_RELAXED);
+	__atomic_store_n(&pp->irq_shown_nr, (uint16_t)n, __ATOMIC_RELAXED);
+	for (unsigned int i = 0; i < n && i < PCI_IRQ_INFO_MAX; i++)
+		__atomic_store_n(&pp->irq_shown[i], dev->irq_vecs[i].irq,
+				 __ATOMIC_RELAXED);
+	__atomic_add_fetch(&pp->irq_shown_seq, 1, __ATOMIC_RELEASE);
+}
+
 /* Free the bookkeeping of a failed or finished allocation. */
 static void pci_irq_vecs_release(pci_device_t *dev)
 {
@@ -546,6 +566,7 @@ static void pci_irq_vecs_release(pci_device_t *dev)
 	dev->irq_vecs = NULL;
 	dev->nr_irq_vecs = 0;
 	dev->irq_type = 0;
+	pci_irq_shown_update(dev);
 	if (pp) {
 		kfree(pp->msi_vecdata);
 		pp->msi_vecdata = NULL;
@@ -633,6 +654,7 @@ static int msix_capability_init(pci_device_t *dev, unsigned int nvec,
 	msix_mask_all(dev, tsize);
 	msix_clear_and_set_ctrl(dev, PCI_MSIX_FLAGS_MASKALL, 0);
 	dev->irq_type = PCI_IRQ_MSIX;
+	pci_irq_shown_update(dev);
 	return 0;
 
 out_free:
@@ -753,6 +775,7 @@ static int msi_capability_init(pci_device_t *dev, unsigned int nvec,
 	dev->nr_irq_vecs = (uint16_t)nvec;
 	pci_intx(dev, 0);
 	dev->irq_type = PCI_IRQ_MSI;
+	pci_irq_shown_update(dev);
 	return 0;
 out:
 	kfree(masks);
@@ -865,6 +888,7 @@ static int pci_enable_intx_vector(pci_device_t *dev, struct irq_affinity *affd)
 		cpumask_copy(&dev->irq_vecs[0].affinity, eff);
 	dev->nr_irq_vecs = 1;
 	dev->irq_type = PCI_IRQ_INTX;
+	pci_irq_shown_update(dev);
 	/* INTx stays disabled at the device until a handler is requested
 	 * (the line may be shared with a driver whose handler would not
 	 * claim our level interrupt). */
@@ -1090,4 +1114,98 @@ void pci_msi_dev_removed(pci_device_t *dev)
 		pci_free_irq_vectors(dev);
 	kfree(pp->msix_ctrl_cache);
 	pp->msix_ctrl_cache = NULL;
+}
+
+/* ==========================================================================
+ * What /sys shows
+ * ========================================================================== */
+
+void pci_irq_describe(const pci_device_t *dev, struct pci_irq_info *out)
+{
+	struct pci_dev_priv *pp;
+	uint16_t ctrl = 0;
+
+	__builtin_memset(out, 0, sizeof(*out));
+	if (!dev || __atomic_load_n(&dev->is_removed, __ATOMIC_RELAXED))
+		return;
+	pp = pci_priv(dev);
+
+	/* Vectors the core allocated: the copy made for this, read without
+	 * a lock (retried when it changed meanwhile). */
+	if (pp) {
+		for (int tries = 0; tries < 4; tries++) {
+			uint32_t s1 = __atomic_load_n(&pp->irq_shown_seq,
+						      __ATOMIC_ACQUIRE);
+			int type, nr, gsi;
+
+			if (s1 & 1)
+				continue;
+			type = __atomic_load_n(&pp->irq_shown_type,
+					       __ATOMIC_RELAXED);
+			nr = __atomic_load_n(&pp->irq_shown_nr, __ATOMIC_RELAXED);
+			gsi = __atomic_load_n(&pp->intx_gsi, __ATOMIC_RELAXED);
+			out->n = 0;
+			for (int i = 0; i < nr && i < PCI_IRQ_INFO_MAX; i++)
+				out->num[out->n++] = __atomic_load_n(
+					&pp->irq_shown[i], __ATOMIC_RELAXED);
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			if (__atomic_load_n(&pp->irq_shown_seq,
+					    __ATOMIC_RELAXED) != s1)
+				continue;
+			if (!type || !nr)
+				break;
+			if (type == PCI_IRQ_INTX) {
+				/* the line, as for a driver of its own */
+				out->type = PCI_IRQ_INTX;
+				out->count = 1;
+				out->n = gsi >= 0 ? 1 : 0;
+				out->num[0] = gsi;
+				return;
+			}
+			out->type = type;
+			out->count = nr;
+			return;
+		}
+		__builtin_memset(out, 0, sizeof(*out));
+	}
+
+	/* A message a driver programmed itself (irq_request_msi and the
+	 * like): the capability says whether it is on, and its data word
+	 * carries the vector. */
+	if (dev->msi_cap) {
+		pci_read_config_word(dev, dev->msi_cap + PCI_MSI_FLAGS, &ctrl);
+		if (ctrl != 0xFFFF && (ctrl & PCI_MSI_FLAGS_ENABLE)) {
+			uint16_t data = 0;
+			int count = 1 << ((ctrl & PCI_MSI_FLAGS_QSIZE) >> 4);
+
+			pci_read_config_word(dev,
+					     dev->msi_cap +
+						     ((ctrl & PCI_MSI_FLAGS_64BIT) ?
+							      PCI_MSI_DATA_64 :
+							      PCI_MSI_DATA_32),
+					     &data);
+			out->type = PCI_IRQ_MSI;
+			out->count = count;
+			for (int i = 0; i < count && i < PCI_IRQ_INFO_MAX; i++)
+				out->num[out->n++] = (data & 0xFF) + i;
+			return;
+		}
+	}
+	/* MSI-X a driver enabled by itself: the vectors are in the table, in
+	 * device memory, which is not read from here. */
+	if (dev->msix_cap) {
+		pci_read_config_word(dev, dev->msix_cap + PCI_MSIX_FLAGS, &ctrl);
+		if (ctrl != 0xFFFF && (ctrl & PCI_MSIX_FLAGS_ENABLE)) {
+			out->type = PCI_IRQ_MSIX;
+			return;
+		}
+	}
+	/* The legacy line the firmware assigned. */
+	if (dev->interrupt_pin >= 1 && dev->interrupt_pin <= 4 &&
+	    dev->interrupt_line != 0 && dev->interrupt_line != 0xFF) {
+		out->type = PCI_IRQ_INTX;
+		out->count = 1;
+		out->n = 1;
+		out->num[0] = dev->interrupt_line;
+	}
 }

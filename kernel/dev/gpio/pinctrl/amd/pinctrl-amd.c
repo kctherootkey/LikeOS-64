@@ -43,8 +43,8 @@
 // hardware itself (WAKE_INT_MASTER bit 15): then software debounce is
 // off for it.
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2014, 2015 AMD Corporation; Ken Xue
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/gpio/gpiolib.h>
 #include <kernel/hal/acpi_dev.h>
@@ -879,7 +879,10 @@ void amd_pinctrl_init(void)
 		return;
 	n = acpi_dev_collect_matches(ids, 1, devs, 8);
 	for (int i = 0; i < n; i++) {
-		(void)amd_probe(devs[i]);
+		int rc = amd_probe(devs[i]);
+
+		if (rc < 0)
+			gpiochip_note_probe_failure(devs[i]->handle, rc, NULL);
 		acpi_dev_put(devs[i]);
 	}
 }

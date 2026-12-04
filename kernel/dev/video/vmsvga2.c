@@ -16,12 +16,12 @@
 // See kernel/dev/video/vmsvga2.h for the architecture and locking
 // model overview.
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from Broadcom's code: GPL-2.0 OR MIT
 // Portions Copyright (c) 2009-2025 Broadcom. All Rights Reserved. The term
 // “Broadcom” refers to Broadcom Inc. and/or its subsidiaries.
 // Portions Copyright (c) 2009-2024 Broadcom. All Rights Reserved. The term
 // “Broadcom” refers to Broadcom Inc. and/or its subsidiaries.
+// Copyright (C) 2026 The LikeOS Project
 
 #include "vmsvga2_priv.h"
 #include <kernel/dev/video/fb.h>
@@ -802,8 +802,20 @@ static int vmsvga2_fb_test_mode(uint32_t w, uint32_t h, uint32_t bpp)
 	return 0;
 }
 
+/* For /sys/kernel/display/backend: this driver, while it shows the
+ * console (a failed takeover leaves the backend registered but inactive). */
+static const char *vmsvga2_fb_owner(const pci_device_t **pci)
+{
+	if (!g_svga.active)
+		return NULL;
+	if (pci)
+		*pci = g_svga.pci;
+	return "vmsvga2";
+}
+
 static const struct fbdev_backend vmsvga2_fbdev_backend = {
 	.id = "svga2",
+	.owner = vmsvga2_fb_owner,
 	.get_info = vmsvga2_get_info,
 	.get_phys = vmsvga2_get_fb_phys,
 	.mapped = vmsvga2_fb_mapped,
@@ -1231,12 +1243,18 @@ int vmsvga2_init(void)
 	// BAR0 must be an I/O BAR, BAR1 the framebuffer memory BAR.
 	bar0 = dev->bar[0];
 	bar1 = dev->bar[1];
-	if (WARN_ON(!(bar0 & 1)) || WARN_ON(bar1 & 1))
+	if (WARN_ON(!(bar0 & 1)) || WARN_ON(bar1 & 1)) {
+		(void)sysfs_pci_set_driver_error(dev, "vmsvga2", -ENODEV,
+			"the adapter's address windows are not laid out as expected; the screen stays on the firmware framebuffer");
 		return -1;
+	}
 	g_svga.io_base = (uint16_t)(bar0 & ~0x3U);
 	g_svga.fb_phys = bar1 & ~0xFU;
-	if (WARN_ON(g_svga.io_base == 0 || g_svga.fb_phys == 0))
+	if (WARN_ON(g_svga.io_base == 0 || g_svga.fb_phys == 0)) {
+		(void)sysfs_pci_set_driver_error(dev, "vmsvga2", -ENODEV,
+			"the firmware assigned no address to the adapter; the screen stays on the firmware framebuffer");
 		return -1;
+	}
 
 	// Enable I/O, memory decoding and bus mastering.
 	cmd_reg = pci_cfg_read32(dev->bus, dev->device, dev->function, 0x04);
@@ -1245,6 +1263,8 @@ int vmsvga2_init(void)
 
 	if (svga_negotiate_version() != 0) {
 		kprintf("svga2: version negotiation failed\n");
+		(void)sysfs_pci_set_driver_error(dev, "vmsvga2", -EIO,
+			"the adapter did not accept any known interface version; the screen stays on the firmware framebuffer");
 		return -1;
 	}
 
@@ -1253,6 +1273,8 @@ int vmsvga2_init(void)
 		// not worth supporting on real hosts.
 		kprintf("svga2: device version too old (%u)\n",
 			g_svga.version);
+		(void)sysfs_pci_set_driver_error(dev, "vmsvga2", -EOPNOTSUPP,
+			"the adapter's interface version is too old; the screen stays on the firmware framebuffer");
 		return -1;
 	}
 
@@ -1267,8 +1289,11 @@ int vmsvga2_init(void)
 	g_svga.fb_size = svga_read_reg(SVGA_REG_FB_SIZE);
 	svga_write_reg(SVGA_REG_GUEST_ID, SVGA_GUEST_ID_OTHER);
 
-	if (WARN_ON(g_svga.vram_size == 0))
+	if (WARN_ON(g_svga.vram_size == 0)) {
+		(void)sysfs_pci_set_driver_error(dev, "vmsvga2", -ENODEV,
+			"the adapter reports no graphics memory; the screen stays on the firmware framebuffer");
 		return -1;
+	}
 
 	// CAP2 and the memory limits, once; and the fallback size, from the
 	// mode registers as the firmware left them.
@@ -1306,10 +1331,15 @@ int vmsvga2_init(void)
 		g_svga.bounce_size = SVGA_FIFO_BOUNCE_MIN;
 		g_svga.bounce = kalloc(g_svga.bounce_size);
 	}
-	if (!g_svga.bounce)
+	if (!g_svga.bounce) {
+		(void)sysfs_pci_set_driver_error(dev, "vmsvga2", -ENOMEM,
+			"not enough memory for the adapter's command buffer; the screen stays on the firmware framebuffer");
 		return -1;
+	}
 
 	if (svga_fifo_init() != 0) {
+		(void)sysfs_pci_set_driver_error(dev, "vmsvga2", -EIO,
+			"the adapter's command queue did not start; the screen stays on the firmware framebuffer");
 		kfree(g_svga.bounce);
 		g_svga.bounce = NULL;
 		return -1;
@@ -1323,6 +1353,7 @@ int vmsvga2_init(void)
 	g_svga.next_fence = 0;
 	g_svga.present = 1;
 	g_vmsvga_initialized = 1;
+	sysfs_pci_set_driver(dev, "vmsvga2");
 
 	// Fence-completion interrupts (capability-gated; QEMU: polling).
 	svga_irq_init();
@@ -1460,6 +1491,8 @@ void vmsvga2_setup_boot_mode(void)
 		h = 480;
 		if (svga_mode_reject(w, h, 0)) {
 			kprintf("svga2: no usable mode, staying on GOP\n");
+			(void)sysfs_pci_set_driver_error(g_svga.pci, "vmsvga2",
+				-EINVAL, "no screen size fits the adapter's memory; the screen stays on the firmware framebuffer");
 			return;
 		}
 	}
@@ -1470,6 +1503,8 @@ void vmsvga2_setup_boot_mode(void)
 	if (vmsvga2_set_mode(w, h, 32) != 0) {
 		kprintf("svga2: boot modeset %ux%u failed, staying on GOP\n",
 			w, h);
+		(void)sysfs_pci_set_driver_error(g_svga.pci, "vmsvga2", -EIO,
+			"the screen mode could not be set; the screen stays on the firmware framebuffer");
 		return;
 	}
 	if (WARN_ON_ONCE(vmsvga2_get_info(&fi) != 0))
@@ -1490,6 +1525,8 @@ void vmsvga2_setup_boot_mode(void)
 		svga_mutex_unlock(&svga_modeset_mutex);
 #endif
 		WARN(1, "svga2: console reinit failed, reverting to GOP");
+		(void)sysfs_pci_set_driver_error(g_svga.pci, "vmsvga2", -EIO,
+			"the console could not be moved onto the adapter; the screen stays on the firmware framebuffer");
 		return;
 	}
 	vmsvga2_update_full();

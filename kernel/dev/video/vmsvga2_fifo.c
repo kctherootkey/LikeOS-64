@@ -27,10 +27,10 @@
 //
 // Also the FIFO and fence exports of vmsvga2_hw.h.
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from VMware's code: GPL-2.0 OR MIT
 // Portions Copyright 2009-2023 VMware, Inc., Palo Alto, CA., USA
 // Portions Copyright 2009-2015 VMware, Inc., Palo Alto, CA., USA
+// Copyright (C) 2026 The LikeOS Project
 
 #include "vmsvga2_priv.h"
 #include <kernel/ke/timer.h>
@@ -165,6 +165,11 @@ static int svga_fifo_dead(void)
 #endif
 }
 
+/* /sys driver_error when a broken command queue could not be repaired by
+ * a device reset; a later reset that works takes it back. */
+#define SVGA_TEXT_RESET_FAILED \
+	"the adapter's command queue broke and the adapter could not be reset; the screen may stop updating"
+
 // Report accumulated FIFO errors and attempt recovery.  Must only be called
 // from contexts that may log and sleep (never from the console flush hook
 // path, never from IRQ context).
@@ -217,8 +222,15 @@ void svga_report_errors(void)
 		// FIFO state is toast: rebuild it (vmsvga2_reset re-enters
 		// this function; the flag breaks the recursion).
 		in_recovery = 1;
-		if (vmsvga2_reset() == 0)
+		if (vmsvga2_reset() == 0) {
 			kprintf("svga2: FIFO recovered by device reset\n");
+			(void)pci_driver_error_clear_text(g_svga.pci, "vmsvga2",
+							  SVGA_TEXT_RESET_FAILED);
+		} else {
+			(void)sysfs_pci_set_driver_error(g_svga.pci, "vmsvga2",
+							 -EIO,
+							 SVGA_TEXT_RESET_FAILED);
+		}
 		in_recovery = 0;
 	}
 }

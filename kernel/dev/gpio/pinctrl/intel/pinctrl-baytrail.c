@@ -33,8 +33,8 @@
 // trigger and direct-IRQ bits and the direction/level of every pad
 // (byt_gpio_suspend/resume).
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2012-2013 Intel Corporation
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/gpio/pinctrl/intel/pinctrl-intel.h>
 #include <kernel/hal/acpi_dev.h>
@@ -775,6 +775,8 @@ static int byt_probe_cb(struct acpi_device *adev,
 	if (!mem || (mem->mem.length && mem->mem.length < BYT_DEBOUNCE_REG + 4)) {
 		kprintf("%s: %s: no usable register block\n", bank->name,
 			adev->path);
+		gpiochip_note_probe_failure(adev->handle, -ENODEV,
+			"the firmware gives the GPIO controller no usable register block");
 		acpi_dev_free_resource_list(&res);
 		return 0;
 	}
@@ -783,6 +785,7 @@ static int byt_probe_cb(struct acpi_device *adev,
 	virt = mm_map_device_mmio(mem->mem.start, (size_t)pages);
 	vg = virt ? kcalloc(1, sizeof(*vg)) : NULL;
 	if (!vg) {
+		gpiochip_note_probe_failure(adev->handle, -ENOMEM, NULL);
 		acpi_dev_free_resource_list(&res);
 		return 0;
 	}
@@ -808,6 +811,8 @@ static int byt_probe_cb(struct acpi_device *adev,
 	else
 		vg->chip.irq = NULL;
 	if (gpiochip_add(&vg->chip) != 0) {
+		gpiochip_note_probe_failure(adev->handle, -EBUSY,
+			"the GPIO controller's lines could not be registered");
 		if (vg->parent_irq > 0) {
 			(void)free_irq(vg->parent_irq, vg);
 			irq_free_desc(vg->parent_irq);

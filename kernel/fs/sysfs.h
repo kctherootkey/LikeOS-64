@@ -40,6 +40,48 @@ void sysfs_add_pci(const pci_device_t *d);
  * /sys/bus/pci/drivers/<name>/.  `name' must outlive the call (a driver's
  * static name). */
 int sysfs_pci_set_driver(const pci_device_t *dev, const char *name);
+/* The binding of driver `name' to the function went (the driver let the
+ * device go): its entry under /sys/bus/pci/drivers/<name>/ goes, and so do
+ * the `driver' link and the uevent's DRIVER= value when they name `name'.
+ * driver_error is left as it is.  A later sysfs_pci_set_driver() records
+ * a binding again.  Any context that may take a spinlock. */
+int sysfs_pci_clear_driver(const pci_device_t *dev, const char *name);
+
+/* driver_error, the same one-line format on every bus:
+ *   "<driver> <errno> <text>\n"
+ * driver: the driver's short name (characters other than letters, digits,
+ * '_', '-' and '.' become '_'); errno: negative decimal (a positive one is
+ * negated, 0 becomes -EIO); text: plain ASCII, at most
+ * SYSFS_DRIVER_ERROR_TEXT characters, control characters and anything
+ * outside ASCII turned into blanks -- so never a newline inside. */
+#define SYSFS_DRIVER_ERROR_LEN 176
+#define SYSFS_DRIVER_ERROR_TEXT 120
+/* Format the line into out (cap >= SYSFS_DRIVER_ERROR_LEN); returns its
+ * length.  Any context. */
+int sysfs_driver_error_line(char *out, size_t cap, const char *driver,
+			    int err, const char *text);
+/* Nonzero when `line' is one of `driver''s. */
+int sysfs_driver_error_owned(const char *line, const char *driver);
+/* Nonzero when `line' is one of `driver''s and its text starts with
+ * `text' (as sysfs_driver_error_line() would have written it), whatever
+ * the errno. */
+int sysfs_driver_error_has_text(const char *line, const char *driver,
+				const char *text);
+
+/* A driver found PCI function `dev' and could not start it, or started it
+ * only partly: /sys/bus/pci/devices/<slot>/driver_error.  `driver' is a
+ * static name, `text' is copied.  Last call wins; err == 0 with text NULL
+ * clears -- with a driver name only that driver's line, with driver NULL
+ * whatever is there.  A later sysfs_pci_set_driver() does not clear it.
+ * Any context that may take a spinlock (no allocation, no sleeping). */
+int sysfs_pci_set_driver_error(const pci_device_t *dev, const char *driver,
+			       int err, const char *text);
+/* Clear the function's driver_error only when it is `driver''s and its
+ * text starts with `text' -- for a step that succeeded after it had
+ * failed, so that it takes back its own line and nothing else.  Same
+ * contexts as above. */
+int sysfs_pci_clear_driver_error_prefix(const pci_device_t *dev,
+					const char *driver, const char *text);
 
 /* Path of a PCI function's directory, "/sys/bus/pci/devices/0000:00:0f.0". */
 void sysfs_pci_path(const pci_device_t *dev, char *out, size_t cap);

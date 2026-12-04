@@ -14,6 +14,8 @@
 #include <kernel/uapi/bug.h>
 
 void blk_sysfs_init(void); /* kernel/dev/block/blk_sysfs.c */
+void usb_sysfs_init(void); /* kernel/dev/usb/usb_sysfs.c */
+void acpi_sysfs_init(void); /* kernel/hal/acpi_sysfs.c */
 
 static struct pfs g_sysfs;
 
@@ -84,9 +86,12 @@ static long pci_show_config(struct pfs_node *n, char *buf, long cap)
 static long pci_show_uevent(struct pfs_node *n, char *buf, long cap)
 {
 	const pci_device_t *d = n->arg;
+	/* read once: an unbind clears it under a reader */
+	const char *drv = (const char *)(uintptr_t)__atomic_load_n(
+		&n->parent->arg2, __ATOMIC_ACQUIRE);
 	long p = 0;
 
-	p = pfs_printf(buf, cap, p, "DRIVER=%s\n", (const char *)n->parent->arg2 ? (const char *)n->parent->arg2 : "");
+	p = pfs_printf(buf, cap, p, "DRIVER=%s\n", drv ? drv : "");
 	p = pfs_printf(buf, cap, p, "PCI_CLASS=%X\n",
 		       ((uint32_t)d->class_code << 16) |
 			       ((uint32_t)d->subclass << 8) | d->prog_if);
@@ -121,16 +126,61 @@ static long pci_show_resource(struct pfs_node *n, char *buf, long cap)
 			if (((bar >> 1) & 3) == 2 && i < 5)
 				start |= (uint64_t)d->bar[i + 1] << 32;
 		}
-		/* Sizes are not recorded; report a one-page span so the line
-		 * is well-formed. */
-		if (start)
-			end = start + 0xFFF;
+		/* The size the PCI core measured before a driver bound (never
+		 * measured here: that would pause a live device's decode).  A
+		 * function it never sized (a bridge) gets a one-page span so
+		 * the line stays well-formed. */
+		if (start) {
+			uint64_t len = pci_resource_len(d, i);
+
+			end = start + (len ? len - 1 : 0xFFF);
+		}
 		p = pfs_printf(buf, cap, p, "0x%016llx 0x%016llx 0x%016llx\n",
 			       (unsigned long long)start,
 			       (unsigned long long)end,
 			       (unsigned long long)flags);
 	}
 	return p;
+}
+
+/* The interrupts the function uses now: "msix 3: 300 301 302",
+ * "msi 1: 61", "intx 16" or "none" (pci_irq_describe). */
+static long pci_show_irq(struct pfs_node *n, char *buf, long cap)
+{
+	struct pci_irq_info info;
+	const char *kind;
+	long p = 0;
+
+	pci_irq_describe(n->arg, &info);
+	switch (info.type) {
+	case PCI_IRQ_MSIX:
+		kind = "msix";
+		break;
+	case PCI_IRQ_MSI:
+		kind = "msi";
+		break;
+	case PCI_IRQ_INTX:
+		if (!info.n)
+			return pfs_printf(buf, cap, 0, "intx\n");
+		return pfs_printf(buf, cap, 0, "intx %d\n", info.num[0]);
+	default:
+		return pfs_printf(buf, cap, 0, "none\n");
+	}
+	/* MSI-X a driver enabled on its own: how many vectors it uses is
+	 * not known here. */
+	if (!info.count)
+		return pfs_printf(buf, cap, 0, "%s\n", kind);
+	p = pfs_printf(buf, cap, p, "%s %d:", kind, info.count);
+	for (int i = 0; i < info.n; i++)
+		p = pfs_printf(buf, cap, p, " %d", info.num[i]);
+	return pfs_printf(buf, cap, p, "\n");
+}
+
+/* Why the driver that found the function could not start it (or started
+ * it only partly): one line, or an empty file. */
+static long pci_show_driver_error(struct pfs_node *n, char *buf, long cap)
+{
+	return pci_driver_error_copy(n->arg, buf, cap);
 }
 
 void sysfs_add_pci(const pci_device_t *d)
@@ -163,6 +213,10 @@ void sysfs_add_pci(const pci_device_t *d)
 	pfs_add_file(&g_sysfs, path, pci_show_uevent, (void *)d, 0);
 	ksnprintf(path, sizeof(path), "%s/resource", base);
 	pfs_add_file(&g_sysfs, path, pci_show_resource, (void *)d, 0);
+	ksnprintf(path, sizeof(path), "%s/irq", base);
+	pfs_add_file(&g_sysfs, path, pci_show_irq, (void *)d, 0);
+	ksnprintf(path, sizeof(path), "%s/driver_error", base);
+	pfs_add_file(&g_sysfs, path, pci_show_driver_error, (void *)d, 0);
 	ksnprintf(path, sizeof(path), "%s/subsystem", base);
 	pfs_add_link(&g_sysfs, path, "../../../bus/pci");
 }
@@ -177,18 +231,154 @@ int sysfs_pci_set_driver(const pci_device_t *dev, const char *name)
 	struct pfs_node *dir = pfs_lookup(&g_sysfs, base);
 	if (!dir)
 		return -ENOENT;
-	dir->arg2 = (uint64_t)(uintptr_t)name;
+	__atomic_store_n(&dir->arg2, (uint64_t)(uintptr_t)name,
+			 __ATOMIC_RELEASE);
 	ksnprintf(path, sizeof(path), "bus/pci/drivers/%s", name);
 	if (!pfs_mkdir(&g_sysfs, path))
 		return -ENOMEM;
+	/* Both links may be there from an earlier binding that went
+	 * (sysfs_pci_clear_driver): adding them again brings them back. */
 	ksnprintf(path, sizeof(path), "bus/pci/drivers/%s/%04x:%02x:%02x.%x",
 		  name, dev->segment, dev->bus, dev->device, dev->function);
 	ksnprintf(target, sizeof(target), "/sys/%s", base);
 	pfs_add_link(&g_sysfs, path, target);
+	/* Relative to the device's directory, bus/pci/devices/<slot>. */
 	ksnprintf(path, sizeof(path), "%s/driver", base);
-	ksnprintf(target, sizeof(target), "../../../bus/pci/drivers/%s", name);
+	ksnprintf(target, sizeof(target), "../../drivers/%s", name);
 	pfs_add_link(&g_sysfs, path, target);
 	return 0;
+}
+
+int sysfs_pci_clear_driver(const pci_device_t *dev, const char *name)
+{
+	char base[64], path[128];
+	const char *cur;
+
+	if (!dev || !name)
+		return -EINVAL;
+	pci_relpath(dev, base, sizeof(base));
+	struct pfs_node *dir = pfs_lookup(&g_sysfs, base);
+	if (!dir)
+		return -ENOENT;
+	/* /sys/bus/pci/drivers/<name> itself stays (the driver is still
+	 * there), only this function's entry in it goes. */
+	ksnprintf(path, sizeof(path), "bus/pci/drivers/%s/%04x:%02x:%02x.%x",
+		  name, dev->segment, dev->bus, dev->device, dev->function);
+	(void)pfs_remove(&g_sysfs, path);
+	/* The `driver' link and DRIVER= name the function's driver; they go
+	 * only when that is the one unbinding (another driver that recorded
+	 * itself on the same function later keeps them). */
+	cur = (const char *)(uintptr_t)__atomic_load_n(&dir->arg2,
+						       __ATOMIC_ACQUIRE);
+	if (!cur || (cur != name && kstrcmp(cur, name) != 0))
+		return 0;
+	__atomic_store_n(&dir->arg2, 0, __ATOMIC_RELEASE);
+	ksnprintf(path, sizeof(path), "%s/driver", base);
+	(void)pfs_remove(&g_sysfs, path);
+	return 0;
+}
+
+/* ---- driver_error ---- */
+
+int sysfs_driver_error_line(char *out, size_t cap, const char *driver,
+			    int err, const char *text)
+{
+	char name[32];
+	size_t i = 0;
+	int p, t = 0;
+
+	if (!out || cap < 2)
+		return 0;
+	if (!driver || !*driver)
+		driver = "?";
+	for (; driver[i] && i < sizeof(name) - 1; i++) {
+		char c = driver[i];
+
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		      (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+		      c == '.'))
+			c = '_';
+		name[i] = c;
+	}
+	name[i] = 0;
+	if (err > 0)
+		err = -err;
+	if (err == 0)
+		err = -EIO;
+	p = ksnprintf(out, cap, "%s %d ", name, err);
+	if (p < 0)
+		p = 0;
+	if ((size_t)p > cap - 2)
+		p = (int)(cap - 2);
+	for (; text && text[t] && t < SYSFS_DRIVER_ERROR_TEXT &&
+	       (size_t)p < cap - 2;
+	     t++) {
+		char c = text[t];
+
+		out[p++] = (c < 0x20 || c > 0x7e) ? ' ' : c;
+	}
+	out[p++] = '\n';
+	out[p] = 0;
+	return p;
+}
+
+int sysfs_driver_error_owned(const char *line, const char *driver)
+{
+	char want[SYSFS_DRIVER_ERROR_LEN];
+	size_t k;
+
+	/* compared as written, after the same clean-up */
+	sysfs_driver_error_line(want, sizeof(want), driver, -1, NULL);
+	for (k = 0; want[k] && want[k] != ' '; k++)
+		if (line[k] != want[k])
+			return 0;
+	return line[k] == ' ';
+}
+
+int sysfs_driver_error_has_text(const char *line, const char *driver,
+				const char *text)
+{
+	char want[SYSFS_DRIVER_ERROR_LEN];
+	const char *a = line, *b = want;
+	int sp;
+
+	if (!line || !text || !sysfs_driver_error_owned(line, driver))
+		return 0;
+	/* the text as it would have been stored */
+	sysfs_driver_error_line(want, sizeof(want), driver, -1, text);
+	/* past "<driver> <errno> " in both */
+	for (sp = 0; *a && sp < 2; a++)
+		sp += *a == ' ';
+	for (sp = 0; *b && sp < 2; b++)
+		sp += *b == ' ';
+	while (*b && *b != '\n') {
+		if (*a != *b)
+			return 0;
+		a++;
+		b++;
+	}
+	return 1;
+}
+
+int sysfs_pci_set_driver_error(const pci_device_t *dev, const char *driver,
+			       int err, const char *text)
+{
+	char line[SYSFS_DRIVER_ERROR_LEN];
+
+	if (!dev)
+		return -EINVAL;
+	if (err == 0 && !text)
+		return pci_driver_error_store(dev, NULL, driver);
+	sysfs_driver_error_line(line, sizeof(line), driver, err, text);
+	return pci_driver_error_store(dev, line, NULL);
+}
+
+int sysfs_pci_clear_driver_error_prefix(const pci_device_t *dev,
+					const char *driver, const char *text)
+{
+	if (!dev || !driver || !text)
+		return -EINVAL;
+	return pci_driver_error_clear_prefix(dev, driver, text);
 }
 
 /* ---- character devices ---- */
@@ -459,6 +649,10 @@ void sysfs_init(void)
 	/* /sys/block, /sys/class/block, /sys/dev/block and the disk power
 	 * trigger: directories the block layer fills from its registry. */
 	blk_sysfs_init();
+	/* /sys/bus/usb/devices and /sys/bus/acpi: directories listed from
+	 * the USB controllers' slots and the ACPI namespace. */
+	usb_sysfs_init();
+	acpi_sysfs_init();
 	vfs_register_mount("/sys", pfs_ops(&g_sysfs), "sysfs", &g_sysfs,
 			   /* Shown as the conventional options, but not
 			    * enforced: a program re-executes itself through

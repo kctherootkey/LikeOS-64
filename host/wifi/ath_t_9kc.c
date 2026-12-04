@@ -1116,10 +1116,18 @@ void ath9kt_connect_noba(void)
 		T_EQ(g_agg.aggrs, a0);
 		T_ASSERT(cs_addba_requests() > q0);
 		/* a declined request ends quietly; every one the AP never
-		 * answered is ended by the station with a DELBA (its own
-		 * stop, as initiator) */
-		T_EQ(cs_delba_rx() - d0, modes[i] == CS_ADDBA_SILENT ?
-					 cs_addba_requests() - q0 : 0);
+		 * answered is ended by the station with a DELBA when its
+		 * response timer runs out (its own stop, as initiator) --
+		 * except one still waiting when the connection ends, which
+		 * goes with the station without a DELBA */
+		if (modes[i] == CS_ADDBA_SILENT) {
+			int delbas = cs_delba_rx() - d0;
+			int asked = cs_addba_requests() - q0;
+
+			T_ASSERT(delbas >= asked - 1 && delbas <= asked);
+		} else {
+			T_EQ(cs_delba_rx() - d0, 0);
+		}
 		T_EQ(g_m.errors, 0);
 	}
 	cs_set_addba(CS_ADDBA_ACCEPT);

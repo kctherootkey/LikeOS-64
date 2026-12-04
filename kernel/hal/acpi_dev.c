@@ -2097,6 +2097,45 @@ int acpi_dev_name(void *handle, char *buf, size_t len)
 	return 0;
 }
 
+int acpi_dev_names_copy(struct acpi_dev_name_info **out)
+{
+	struct acpi_dev_name_info *v;
+	int n;
+
+	might_sleep();
+	*out = NULL;
+	if (!acpi_dev_ready())
+		return -ENODEV;
+	names_build_once();
+	for (;;) {
+		mutex_lock(&g_names_lock);
+		n = g_names_built ? g_nnames : -1;
+		mutex_unlock(&g_names_lock);
+		if (n < 0)
+			return -ENOMEM;
+		if (n == 0)
+			return 0;
+		v = kcalloc((size_t)n, sizeof(*v));
+		if (!v)
+			return -ENOMEM;
+		mutex_lock(&g_names_lock);
+		if (!g_names_built || g_nnames != n) {
+			/* the namespace was replaced meanwhile */
+			mutex_unlock(&g_names_lock);
+			kfree(v);
+			continue;
+		}
+		for (int i = 0; i < n; i++) {
+			v[i].handle = g_names[i].handle;
+			kmemcpy(v[i].id, g_names[i].id, sizeof(v[i].id));
+			v[i].instance = g_names[i].instance;
+		}
+		mutex_unlock(&g_names_lock);
+		*out = v;
+		return n;
+	}
+}
+
 /* ==========================================================================
  * Power: resources and D-states
  *

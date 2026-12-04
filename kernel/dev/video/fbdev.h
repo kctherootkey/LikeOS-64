@@ -14,6 +14,7 @@
 #include <kernel/dev/video/fb.h>
 
 struct task;
+struct pci_device;
 
 /* The display driver behind /dev/fb0.
  *
@@ -34,6 +35,9 @@ struct fbdev_backend {
 	int (*set_mode)(uint32_t w, uint32_t h, uint32_t bpp);
 	int (*blank)(int unblank); /* 1 = display on */
 	void (*update_full)(void); /* whole screen changed */
+	/* The driver showing the console through this backend, and its PCI
+	 * function; NULL when it is registered but not on the screen. */
+	const char *(*owner)(const struct pci_device **pci);
 };
 /* Register (or, with NULL, withdraw) the backend. */
 void fbdev_register_backend(const struct fbdev_backend *b);
@@ -103,6 +107,14 @@ int fbdev_boot_saved_size(uint32_t *w, uint32_t *h);
 // /sys/firmware/efi/gop_modes: the sizes the bootloader can set, one
 // "WIDTHxHEIGHT" a line; /sys/kernel/display/saved_size: the saved size,
 // writable by root.  After sysfs_init().
+// /sys/kernel/display/backend: what puts the console on the screen now --
+// "firmware" (the boot framebuffer), a DRM driver's name, "vmsvga2"; and
+// backend_pci: that driver's PCI function, empty for "firmware".
 void fbdev_boot_display_sysfs(void);
+
+// The DRM driver the console is drawn through now and its PCI function,
+// NULL when the console is not on a DRM device (drm_console.c).  Any
+// context.
+const char *drm_console_driver(const struct pci_device **pci);
 
 #endif // _KERNEL_DEV_VIDEO_FBDEV_H_

@@ -13,6 +13,7 @@
 #include <kernel/net/netdevice.h>
 #include <kernel/net/skb.h>
 #include <kernel/hal/pci.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/interrupt.h>
@@ -668,6 +669,11 @@ static void ne2k_tx_timeout(net_device_t *ndev)
 	__atomic_store_n(&dev->reset_pending, 1, __ATOMIC_RELEASE);
 }
 
+/* /sys driver_error when the chip stays in reset after a transmit timeout;
+ * a later reset that works takes it back. */
+#define NE2K_TEXT_RESET_FAILED \
+	"the card did not come out of reset after a transmit timeout; it may no longer work"
+
 // Network housekeeping softirq, CPU 0, ~10 Hz and when kicked.
 static void ne2k_watchdog(net_device_t *ndev)
 {
@@ -694,7 +700,13 @@ static void ne2k_watchdog(net_device_t *ndev)
 		kprintf("NE2K: transmit timed out, resetting the chip\n");
 		dev->net_dev.tx_errors += (dev->tx_len[0] ? 1 : 0) +
 					  (dev->tx_len[1] ? 1 : 0);
-		(void)ne_reset(dev);
+		if (ne_reset(dev) < 0)
+			(void)sysfs_pci_set_driver_error(dev->pci_dev, "ne2k",
+							 -ETIMEDOUT,
+							 NE2K_TEXT_RESET_FAILED);
+		else
+			(void)pci_driver_error_clear_text(dev->pci_dev, "ne2k",
+							  NE2K_TEXT_RESET_FAILED);
 		ne_hw_init(dev);
 		if (netif_queue_stopped(&dev->net_dev))
 			netif_wake_queue(&dev->net_dev);
@@ -754,12 +766,20 @@ void ne2k_init(void)
 			}
 		}
 
-		if (ne_resolve_iobase(dev) < 0)
+		if (ne_resolve_iobase(dev) < 0) {
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "ne2k", -ENODEV,
+				"the card's first register window is not an I/O port range");
 			return;
+		}
 		kprintf("NE2K: I/O base 0x%x\n", dev->io_base);
 
-		if (ne_reset(dev) < 0)
+		if (ne_reset(dev) < 0) {
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "ne2k", -ETIMEDOUT,
+				"the card did not come out of reset");
 			return;
+		}
 
 		ne_read_mac(dev);
 		kprintf("NE2K: MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -808,6 +828,9 @@ void ne2k_init(void)
 					irq);
 			} else {
 				kprintf("NE2K: WARNING: no valid IRQ\n");
+				sysfs_pci_set_driver_error(
+					dev->pci_dev, "ne2k", -ENXIO,
+					"no interrupt could be routed to the card; it will not receive packets");
 			}
 		}
 		kprintf("NE2K: Using legacy IRQ %d\n", irq);
@@ -870,7 +893,11 @@ void ne2k_init(void)
 		dev->net_dev.get_stats64 = ne2k_get_stats64;
 
 		dev->net_dev.pci_parent = dev->pci_dev;
-		net_register(&dev->net_dev);
+		if (net_register(&dev->net_dev) < 0)
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "ne2k", -EIO,
+				"the network interface could not be registered");
+		sysfs_pci_set_driver(dev->pci_dev, "ne2k");
 
 		// Program and start the chip, interrupts on
 		{

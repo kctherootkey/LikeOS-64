@@ -238,8 +238,22 @@ struct device {
 	bool wl_refcounted;
 };
 
-/* Name devices in the firmware loader's messages (wl_late_init). */
+/* Name devices in the firmware loader's messages and keep the firmware
+ * loads' outcome per PCI function (wl_late_init). */
 void wl_device_init(void);
+/* What /sys/bus/pci/devices/<slot>/driver_error says about a driver that
+ * failed after its probe returned (async firmware, start work, interface
+ * up, restart): recorded on the PCI function `dev' sits on, however deep
+ * below it, under the name of the nearest driver on the way (the device's
+ * own, else its parents' up to the function's); nothing for a device not
+ * on a PCI function.  wl_dev_driver_error_fw() adds the name of the
+ * firmware file that could not be loaded, when `err' is -ENOENT and a
+ * load of one failed for the function with no successful load since.
+ * wl_dev_driver_error_clear() takes back that driver's line if its text
+ * starts with `text'.  Any context that may take a spinlock. */
+void wl_dev_driver_error(struct device *dev, int err, const char *text);
+void wl_dev_driver_error_fw(struct device *dev, int err, const char *text);
+void wl_dev_driver_error_clear(struct device *dev, const char *text);
 /* Set up an embedded struct device (devres list, DMA mask 32-bit). */
 void device_initialize(struct device *dev);
 int dev_set_name(struct device *dev, const char *fmt, ...) __printf(2, 3);

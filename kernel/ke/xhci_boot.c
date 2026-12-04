@@ -12,6 +12,7 @@
 #include <kernel/ke/storage.h>
 #include <kernel/ke/timer.h>
 #include <kernel/uapi/bug.h>
+#include <kernel/ke/syscall.h> // errno values
 
 // Boot state tracking
 static int g_init_attempted = 0;
@@ -34,12 +35,16 @@ static int xhci_verify_controller_state(xhci_controller_t *ctrl)
 	uint32_t usbsts = xhci_op_read32(ctrl, XHCI_OP_USBSTS);
 	if (usbsts & XHCI_STS_HCH) {
 		kprintf("[XHCI BOOT] Warning: Controller halted unexpectedly\n");
+		(void)sysfs_pci_set_driver_error(ctrl->pci, "xhci", -EIO,
+			"the controller stopped right after it was started; USB devices on it may not work");
 		return ST_ERR;
 	}
 
 	// Check for HSE (Host System Error) - indicates DMA failure
 	if (usbsts & XHCI_STS_HSE) {
 		kprintf("[XHCI BOOT] Warning: Host System Error (HSE) set - DMA problem!\n");
+		(void)sysfs_pci_set_driver_error(ctrl->pci, "xhci", -EIO,
+			"the controller reported a system error right after it was started; USB devices on it may not work");
 		return ST_ERR;
 	}
 
@@ -48,6 +53,8 @@ static int xhci_verify_controller_state(xhci_controller_t *ctrl)
 	if (dcbaap != ctrl->dcbaa_phys) {
 		kprintf("[XHCI BOOT] Warning: DCBAA mismatch (expected 0x%llx, got 0x%llx)\n",
 			ctrl->dcbaa_phys, dcbaap);
+		(void)sysfs_pci_set_driver_error(ctrl->pci, "xhci", -EIO,
+			"the controller does not use the device table set up for it; USB devices on it may not work");
 		return ST_ERR;
 	}
 
@@ -118,6 +125,7 @@ void xhci_boot_init(xhci_boot_state_t *state)
 	}
 
 	state->ctrl = &g_xhci;
+	sysfs_pci_set_driver(xhci_pci, "xhci");
 
 	// Power up all ports - required for VirtualBox and some real hardware
 	xhci_power_ports(&g_xhci);
@@ -150,6 +158,7 @@ void xhci_boot_init(xhci_boot_state_t *state)
 		st = xhci_init(&g_xhci_hid, xhci_pci2);
 		if (st == ST_OK) {
 			state->ctrl_hid = &g_xhci_hid;
+			sysfs_pci_set_driver(xhci_pci2, "xhci");
 			xhci_power_ports(&g_xhci_hid);
 
 			if (xhci_verify_controller_state(&g_xhci_hid) !=

@@ -176,6 +176,8 @@ int gpiochip_add(struct gpio_chip *gc)
 		gc->label ? gc->label : "chip", gc->ngpio, gc->base,
 		gc->base + (int)gc->ngpio - 1, gc->irq ? ", interrupts" : "");
 	acpi_gpiochip_add(gc);
+	if (gc->acpi_handle)
+		(void)acpi_dev_set_driver(gc->acpi_handle, "pinctrl");
 	return 0;
 }
 
@@ -207,6 +209,34 @@ void gpiochip_remove(struct gpio_chip *gc)
 	}
 	kfree(gc->lines);
 	gc->lines = NULL;
+	/* (one controller may register several chips) */
+	if (gc->acpi_handle && !gpiochip_find_by_acpi_handle(gc->acpi_handle))
+		(void)acpi_dev_set_driver(gc->acpi_handle, NULL);
+}
+
+void gpiochip_note_probe_failure(void *acpi_handle, int err,
+				 const char *text)
+{
+	if (!acpi_handle || err >= 0)
+		return;
+	if (!text) {
+		switch (err) {
+		case -ENOMEM:
+			text = "not enough memory, or the registers could not be mapped";
+			break;
+		case -ENODEV:
+		case -ENXIO:
+			text = "the controller's registers are missing or do not answer";
+			break;
+		case -EINVAL:
+			text = "the firmware describes the controller in a way the driver cannot use";
+			break;
+		default:
+			text = "the GPIO controller could not be started";
+			break;
+		}
+	}
+	(void)acpi_dev_set_driver_error(acpi_handle, "pinctrl", err, text);
 }
 
 struct gpio_chip *gpiochip_find_by_acpi_handle(void *handle)

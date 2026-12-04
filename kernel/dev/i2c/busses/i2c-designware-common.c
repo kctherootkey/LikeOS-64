@@ -28,9 +28,10 @@
 // suspend marks the adapter suspended first, so a late transfer fails
 // with -ESHUTDOWN instead of touching a powered-down controller.
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2006 Texas Instruments, 2007 MontaVista Software
 // Inc., 2009 Provigent Ltd., 2011-2016 Intel Corporation
+//
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/i2c/busses/i2c-designware-core.h>
 #include <kernel/dev/i2c/i2c-core.h>
@@ -689,11 +690,26 @@ static void i2c_dw_runtime_suspend(struct dw_i2c_dev *dev)
 	i2c_stat_add(&dev->st.rpm_suspends, 1);
 }
 
+/* /sys driver_error of the controller's ACPI node when it cannot be set
+ * up again after power saving; the next time that works takes it back. */
+#define DW_TEXT_RPM_INIT_FAILED \
+	"the I2C controller could not be set up again after power saving; devices on it may not answer"
+
 static void i2c_dw_runtime_resume(struct dw_i2c_dev *dev)
 {
+	int ret;
+
 	if (dev->glue_resume && !dev->shared_with_punit)
 		dev->glue_resume(dev);
-	(void)i2c_dw_init(dev);
+	ret = i2c_dw_init(dev);
+	if (dev->acpi_dev && ret)
+		(void)acpi_dev_set_driver_error(dev->acpi_dev->handle,
+						"i2c_designware", ret,
+						DW_TEXT_RPM_INIT_FAILED);
+	else if (dev->acpi_dev)
+		(void)acpi_dev_clear_driver_error_text(dev->acpi_dev->handle,
+						       "i2c_designware",
+						       DW_TEXT_RPM_INIT_FAILED);
 	__atomic_store_n(&dev->rpm_suspended, 0, __ATOMIC_RELEASE);
 	i2c_stat_add(&dev->st.rpm_resumes, 1);
 }

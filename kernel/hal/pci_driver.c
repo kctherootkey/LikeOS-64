@@ -62,6 +62,31 @@ const struct pci_device_id *pci_match_id(const struct pci_device_id *ids,
 	return NULL;
 }
 
+/* What a probe() failure most likely means, in words for /sys. */
+static const char *pci_probe_error_text(int rc)
+{
+	switch (rc) {
+	case -ENOMEM:
+		return "not enough memory to start the device";
+	case -ENOENT:
+		return "a firmware file the device needs was not found";
+	case -ETIMEDOUT:
+		return "the device did not answer in time";
+	case -EIO:
+		return "the device reported an error while starting";
+	case -EBUSY:
+		return "the device or one of its resources is in use";
+	case -EOPNOTSUPP:
+		return "this model of the device is not supported";
+	case -EINVAL:
+		return "the device reported a configuration the driver cannot use";
+	case -ENODEV:
+		return "the device could not be used";
+	default:
+		return "the driver could not start the device";
+	}
+}
+
 /* Probe `drv' on `dev' (rescan mutex held, device unbound). */
 static int pci_device_probe(struct pci_driver *drv, pci_device_t *dev)
 {
@@ -92,6 +117,10 @@ static int pci_device_probe(struct pci_driver *drv, pci_device_t *dev)
 		pci_priv(dev)->probe_order = ++g_probe_seq;
 	}
 	pci_dev_unlock(dev);
+	/* The driver matched the function and could not start it. */
+	if (rc < 0)
+		(void)sysfs_pci_set_driver_error(dev, drv->name, rc,
+						 pci_probe_error_text(rc));
 	if (rc == 0) {
 		pci_info(dev, "bound to %s\n", drv->name ? drv->name : "?");
 		/* Every function has its /sys/bus/pci directory (boot-time
@@ -123,6 +152,10 @@ static void pci_device_remove_locked(pci_device_t *dev)
 				 drv->name ? drv->name : "?");
 	}
 	pci_dev_unlock(dev);
+	/* Unbound, whatever the cause (unregistration, removal, a driver
+	 * letting its device go): /sys no longer shows the binding. */
+	if (drv && drv->name)
+		(void)sysfs_pci_clear_driver(dev, drv->name);
 }
 
 void pci_device_release_driver(pci_device_t *dev)

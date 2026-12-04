@@ -81,6 +81,10 @@ static void rtl_fw_do_work(const struct firmware *firmware, void *context,
 		}
 		pr_err("Selected firmware is not available\n");
 		rtlpriv->max_fw_size = 0;
+		/* the radio cannot start without it: /sys says why */
+		if (!is_wow)
+			wl_dev_driver_error_fw(rtlpriv->io.dev, -ENOENT,
+					       "the firmware could not be loaded");
 		goto exit;
 	}
 found_alt:
@@ -93,8 +97,11 @@ found_alt:
 	    firmware->size < sizeof(struct rtlwifi_firmware_header)) {
 		pr_err("Firmware is too %s!\n",
 		       firmware->size > rtlpriv->max_fw_size ? "big" : "small");
-		if (!is_wow)
+		if (!is_wow) {
 			rtlpriv->max_fw_size = 0;
+			wl_dev_driver_error(rtlpriv->io.dev, -EINVAL,
+					    "the firmware file is damaged");
+		}
 		release_firmware(firmware);
 		goto exit;
 	}

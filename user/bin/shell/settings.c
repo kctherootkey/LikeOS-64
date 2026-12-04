@@ -116,6 +116,56 @@ static void network_state(GtkWidget *label)
 	g_object_unref(t);
 }
 
+/* Device Viewer's count of the devices that need attention: its --list
+ * gathers the devices without a window and says so in its first line
+ * ("<host>: 46 devices, 3 without a driver, 1 hidden, 1 with a driver
+ * problem").  Asked on a worker thread, like the network's state. */
+static void devices_state_thread(GTask *t, gpointer src, gpointer data,
+				 GCancellable *c)
+{
+	char *argv[] = { "/usr/bin/likeos-deviceviewer", "--list", NULL };
+	char *out = NULL, *s = NULL;
+	int status = 0, devices, missing, hidden, failed = 0;
+	const char *p;
+
+	(void)src;
+	(void)data;
+	(void)c;
+	if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL, NULL,
+			 NULL, &out, NULL, &status, NULL) &&
+	    g_spawn_check_wait_status(status, NULL) && out &&
+	    (p = strstr(out, ": ")) &&
+	    sscanf(p + 2,
+		   "%d devices, %d without a driver, %d hidden, %d with a "
+		   "driver problem",
+		   &devices, &missing, &hidden, &failed) >= 2) {
+		if (failed == 1)
+			s = g_strdup("1 device with a driver problem");
+		else if (failed > 1)
+			s = g_strdup_printf("%d devices with a driver problem",
+					    failed);
+		else if (missing == 1)
+			s = g_strdup("1 device without a driver");
+		else if (missing > 1)
+			s = g_strdup_printf("%d devices without a driver",
+					    missing);
+		else
+			s = g_strdup_printf("%d devices, all with a driver",
+					    devices);
+	}
+	g_free(out);
+	g_task_return_pointer(t, s, g_free);
+}
+
+static void devices_state(GtkWidget *label)
+{
+	GTask *t = g_task_new(NULL, NULL, network_state_done,
+			      g_object_ref(label));
+
+	g_task_run_in_thread(t, devices_state_thread);
+	g_object_unref(t);
+}
+
 static const struct area {
 	const char *group;	/* the heading it is listed under */
 	const char *icon, *title, *description;
@@ -132,6 +182,11 @@ static const struct area {
 	  "Layouts and input languages",
 	  "keyboard layout language input typing keymap xkb console",
 	  "/usr/bin/likeos-keyboard-settings", keyboard_state, NULL },
+	{ "Devices", "likeos-deviceviewer", "Device Viewer",
+	  "All the hardware in this computer and its drivers",
+	  "devices hardware driver drivers pci usb acpi bluetooth camera "
+	  "battery touchpad unsupported missing unknown",
+	  "/usr/bin/likeos-deviceviewer", NULL, devices_state },
 	{ "Network", "network", "Network",
 	  "Wi-Fi, Ethernet and airplane mode",
 	  "network wifi wi-fi wireless wlan ethernet internet connection "
@@ -353,6 +408,22 @@ static GtkWidget *area_card(guint i)
 	return b;
 }
 
+/* The most the cards may take of the screen's height: what the screen's
+ * work area leaves below the header and the window's frame. */
+static int content_height_cap(void)
+{
+	GdkDisplay *d = gdk_display_get_default();
+	GdkMonitor *m = d ? gdk_display_get_primary_monitor(d) : NULL;
+	GdkRectangle wa;
+
+	if (!m && d)
+		m = gdk_display_get_monitor(d, 0);
+	if (!m)
+		return 600;
+	gdk_monitor_get_workarea(m, &wa);
+	return MAX(wa.height - 200, 300);
+}
+
 static void build_window(void)
 {
 	GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -366,7 +437,8 @@ static void build_window(void)
 	gtk_window_set_title(GTK_WINDOW(S.win), TITLE);
 	gtk_window_set_icon_name(GTK_WINDOW(S.win), "preferences-system");
 	gtk_window_set_position(GTK_WINDOW(S.win), GTK_WIN_POS_CENTER);
-	gtk_window_set_default_size(GTK_WINDOW(S.win), 820, 440);
+	/* As tall as the cards need (see the scrolled window below). */
+	gtk_window_set_default_size(GTK_WINDOW(S.win), 820, -1);
 	add_class(S.win, "st-window");
 	add_class(S.win, "st-hub");
 
@@ -443,6 +515,12 @@ static void build_window(void)
 
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
 				       GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+	/* The window opens showing every card; it scrolls only when the
+	 * screen is too low for them all. */
+	gtk_scrolled_window_set_propagate_natural_height(
+		GTK_SCROLLED_WINDOW(scroll), TRUE);
+	gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),
+						   content_height_cap());
 	gtk_container_add(GTK_CONTAINER(scroll), page);
 	gtk_box_pack_start(GTK_BOX(outer), scroll, TRUE, TRUE, 0);
 	gtk_container_add(GTK_CONTAINER(S.win), outer);

@@ -17,6 +17,7 @@
 #include <kernel/net/netdevice.h>
 #include <kernel/net/skb.h>
 #include <kernel/hal/pci.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/interrupt.h>
@@ -210,11 +211,15 @@ static int pcnet_init_rx(pcnet_dev_t *dev)
 	uint64_t phys = mm_allocate_contiguous_pages(pages);
 	if (!phys) {
 		kprintf("PCnet32: failed to allocate RX ring\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "pcnet32", -ENOMEM,
+					   "not enough memory for the receive descriptor ring");
 		return -1;
 	}
 	if (phys >> 32) {
 		kprintf("PCnet32: ERROR: RX ring phys 0x%lx is above 4GB\n",
 			phys);
+		sysfs_pci_set_driver_error(dev->pci_dev, "pcnet32", -ENOMEM,
+					   "the receive descriptor ring landed above 4 GB, out of the card's reach");
 		return -1;
 	}
 
@@ -225,6 +230,8 @@ static int pcnet_init_rx(pcnet_dev_t *dev)
 		uint64_t bphys = mm_allocate_physical_page();
 		if (!bphys || (bphys >> 32)) {
 			kprintf("PCnet32: bad RX buffer alloc %d\n", i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "pcnet32", -ENOMEM,
+						   "not enough memory below 4 GB for the receive buffers");
 			return -1;
 		}
 		dev->rx_bufs[i] = (uint8_t *)phys_to_virt(bphys);
@@ -241,11 +248,15 @@ static int pcnet_init_tx(pcnet_dev_t *dev)
 	uint64_t phys = mm_allocate_contiguous_pages(pages);
 	if (!phys) {
 		kprintf("PCnet32: failed to allocate TX ring\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "pcnet32", -ENOMEM,
+					   "not enough memory for the transmit descriptor ring");
 		return -1;
 	}
 	if (phys >> 32) {
 		kprintf("PCnet32: ERROR: TX ring phys 0x%lx is above 4GB\n",
 			phys);
+		sysfs_pci_set_driver_error(dev->pci_dev, "pcnet32", -ENOMEM,
+					   "the transmit descriptor ring landed above 4 GB, out of the card's reach");
 		return -1;
 	}
 
@@ -256,6 +267,8 @@ static int pcnet_init_tx(pcnet_dev_t *dev)
 		uint64_t bphys = mm_allocate_physical_page();
 		if (!bphys || (bphys >> 32)) {
 			kprintf("PCnet32: bad TX buffer alloc %d\n", i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "pcnet32", -ENOMEM,
+						   "not enough memory below 4 GB for the transmit buffers");
 			return -1;
 		}
 		dev->tx_bufs[i] = (uint8_t *)phys_to_virt(bphys);
@@ -341,6 +354,8 @@ static int pcnet_init_block(pcnet_dev_t *dev)
 	uint64_t phys = mm_allocate_contiguous_pages(1);
 	if (!phys || (phys >> 32)) {
 		kprintf("PCnet32: failed to allocate init block\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "pcnet32", -ENOMEM,
+					   "not enough memory below 4 GB for the card's setup block");
 		return -1;
 	}
 
@@ -356,7 +371,12 @@ static int pcnet_init_block(pcnet_dev_t *dev)
 	ib->rdra = (uint32_t)dev->rx_descs_phys;
 	ib->tdra = (uint32_t)dev->tx_descs_phys;
 	pcnet_fill_filter(dev);
-	return pcnet_load_init_block(dev);
+	if (pcnet_load_init_block(dev) < 0) {
+		sysfs_pci_set_driver_error(dev->pci_dev, "pcnet32", -ETIMEDOUT,
+					   "the card did not finish loading its setup block");
+		return -1;
+	}
+	return 0;
 }
 
 /* Stop the chip, put both rings back to their start and initialise it
@@ -365,6 +385,11 @@ static int pcnet_init_block(pcnet_dev_t *dev)
  * (the filter is only read at initialisation).  Frames in the rings are
  * dropped.  Watchdog context (CPU 0): the poll is not running; tx_lock
  * keeps the transmit hook out. */
+/* /sys driver_error when the chip does not take its setup after a
+ * restart; a later restart that works takes it back. */
+#define PCNET_TEXT_SETUP_FAILED \
+	"the card did not take its setup after a reset; it no longer sends or receives"
+
 static void pcnet_restart(pcnet_dev_t *dev)
 {
 	uint64_t f;
@@ -378,7 +403,13 @@ static void pcnet_restart(pcnet_dev_t *dev)
 			     PCNET_NUM_TX_DESC);
 	pcnet_rings_reset(dev);
 	pcnet_fill_filter(dev);
-	(void)pcnet_load_init_block(dev);
+	if (pcnet_load_init_block(dev) < 0)
+		(void)sysfs_pci_set_driver_error(dev->pci_dev, "pcnet32",
+						 -ETIMEDOUT,
+						 PCNET_TEXT_SETUP_FAILED);
+	else
+		(void)pci_driver_error_clear_text(dev->pci_dev, "pcnet32",
+						  PCNET_TEXT_SETUP_FAILED);
 	pcnet_write_csr(dev, CSR3, 0);
 	pcnet_write_csr(dev, CSR0, CSR0_STRT | CSR0_INEA);
 	dev->net_dev.tx_errors += dropped;
@@ -815,8 +846,12 @@ void pcnet32_init(void)
 			}
 		}
 
-		if (pcnet_resolve_iobase(dev) < 0)
+		if (pcnet_resolve_iobase(dev) < 0) {
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "pcnet32", -ENODEV,
+				"the card's first register window is not an I/O port range");
 			return;
+		}
 		kprintf("PCnet32: I/O base 0x%x\n", dev->io_base);
 
 		if (pcnet_reset(dev) < 0)
@@ -904,6 +939,9 @@ void pcnet32_init(void)
 					irq);
 			} else {
 				kprintf("PCnet32: WARNING: no valid IRQ\n");
+				sysfs_pci_set_driver_error(
+					dev->pci_dev, "pcnet32", -ENXIO,
+					"no interrupt could be routed to the card; it will not receive packets");
 			}
 		}
 		kprintf("PCnet32: Using legacy IRQ %d\n", irq);
@@ -972,7 +1010,11 @@ void pcnet32_init(void)
 		dev->net_dev.get_stats64 = pcnet_get_stats64;
 
 		dev->net_dev.pci_parent = dev->pci_dev;
-		net_register(&dev->net_dev);
+		if (net_register(&dev->net_dev) < 0)
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "pcnet32", -EIO,
+				"the network interface could not be registered");
+		sysfs_pci_set_driver(dev->pci_dev, "pcnet32");
 
 		// Unmask all interrupts (clear CSR3 mask bits), start the
 		// chip and enable interrupts

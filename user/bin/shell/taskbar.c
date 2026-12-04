@@ -66,6 +66,7 @@
 #include <audio/audio.h>
 #include <cairo-xlib.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <gdk/gdkx.h>
 #include <glib-unix.h>
 #include <ifaddrs.h>
@@ -80,6 +81,7 @@
 #include <signal.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <X11/Xatom.h>
@@ -12594,8 +12596,88 @@ static void load_fallback_css(void)
 	g_free(theme);
 }
 
+/* The taskbar's serious messages, kept where they survive the session:
+ * GLib ends the program right after printing a fatal one, and stderr is
+ * the console under startx -- gone by the time anyone looks.  Each
+ * critical or fatal message is also appended to
+ * ~/.cache/likeos/taskbar-errors.log with the time it happened, without
+ * allocating (the message may be about memory running out). */
+static char g_errlog_path[512];
+
+static void errlog_open_path(void)
+{
+	const char *cache = g_get_user_cache_dir();
+	char dir[400];
+	struct stat st;
+
+	if (!cache || snprintf(dir, sizeof(dir), "%s/likeos", cache) >=
+			      (int)sizeof(dir))
+		return;
+	(void)g_mkdir_with_parents(dir, 0700);
+	snprintf(g_errlog_path, sizeof(g_errlog_path), "%s/taskbar-errors.log",
+		 dir);
+	/* Kept small: an old log makes room for a new one. */
+	if (stat(g_errlog_path, &st) == 0 && st.st_size > 64 * 1024) {
+		char old[520];
+
+		snprintf(old, sizeof(old), "%s.old", g_errlog_path);
+		(void)rename(g_errlog_path, old);
+	}
+}
+
+static GLogWriterOutput errlog_writer(GLogLevelFlags level,
+				      const GLogField *fields, gsize n,
+				      gpointer data)
+{
+	if (g_errlog_path[0] &&
+	    (level & (G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL |
+		      G_LOG_FLAG_FATAL))) {
+		const char *domain = NULL, *msg = NULL;
+		gssize msg_len = -1;
+		int fd;
+
+		for (gsize i = 0; i < n; i++) {
+			if (!strcmp(fields[i].key, "GLIB_DOMAIN"))
+				domain = fields[i].value;
+			else if (!strcmp(fields[i].key, "MESSAGE")) {
+				msg = fields[i].value;
+				msg_len = fields[i].length;
+			}
+		}
+		fd = open(g_errlog_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+			  0600);
+		if (fd >= 0) {
+			char head[160];
+			time_t now = time(NULL);
+			struct tm tm;
+			int hl;
+
+			localtime_r(&now, &tm);
+			hl = snprintf(head, sizeof(head),
+				      "%04d-%02d-%02d %02d:%02d:%02d pid %d %s%s%s: ",
+				      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+				      tm.tm_hour, tm.tm_min, tm.tm_sec, (int)getpid(),
+				      domain ? domain : "", domain ? "-" : "",
+				      (level & (G_LOG_LEVEL_ERROR | G_LOG_FLAG_FATAL)) ?
+					      "ERROR" :
+					      "CRITICAL");
+			if (hl > 0)
+				(void)!write(fd, head, MIN((size_t)hl, sizeof(head) - 1));
+			if (msg)
+				(void)!write(fd, msg,
+					     msg_len >= 0 ? (size_t)msg_len : strlen(msg));
+			(void)!write(fd, "\n", 1);
+			close(fd);
+		}
+	}
+	return g_log_writer_default(level, fields, n, data);
+}
+
 int main(int argc, char **argv)
 {
+	/* Before anything can log: a writer may only be set once, first. */
+	errlog_open_path();
+	g_log_set_writer_func(errlog_writer, NULL, NULL);
 	g_set_prgname("taskbar");
 	gdk_set_program_class("taskbar");
 

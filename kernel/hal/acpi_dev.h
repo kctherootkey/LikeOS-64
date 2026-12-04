@@ -458,6 +458,55 @@ int acpi_dev_name(void *handle, char *buf, size_t len);
  * bookkeeping (state and references) built from the old one. */
 void acpi_dev_forget_namespace(void);
 
+/* Every device that has a name, in the order the names were given:
+ * handle, first id, instance (the name is "<id>:<instance as %02x>").
+ * *out is an allocation of the caller's (kfree); returns the count or
+ * -errno.  May sleep. */
+struct acpi_dev_name_info {
+	void *handle;
+	char id[ACPI_ID_LEN];
+	uint32_t instance;
+};
+int acpi_dev_names_copy(struct acpi_dev_name_info **out);
+
+/* ---- driver bindings (/sys/bus/acpi, kernel/hal/acpi_sysfs.c) ----------- */
+
+/* The device at `handle' is driven by `name' (a static string) from now
+ * on; NULL: no longer.  Call it once the device really works.  0,
+ * -EINVAL, -ENOSPC.  Any context but interrupts. */
+int acpi_dev_set_driver(void *handle, const char *name);
+/* For drivers that know their device only by what it is (the keyboard
+ * controller, the CMOS clock): every present device carrying one of
+ * `ids' (_HID or _CID, a NULL-terminated static list) is driven by
+ * `name' -- with `io_base' nonzero only the one whose first I/O range
+ * starts there.  Resolved against the namespace when /sys/bus/acpi is
+ * first read; a binding by handle takes precedence.  Lock-free, so it
+ * may be called anywhere, even before the scheduler runs.  0 or
+ * -ENOSPC. */
+int acpi_dev_bind_ids(const char *const *ids, uint16_t io_base,
+		      const char *name);
+/* A driver found the device at `handle' and could not start it (or
+ * started it only partly): /sys/bus/acpi/devices/<id>/driver_error, one
+ * line "<driver> <errno> <text>" (the format of sysfs_driver_error_line()
+ * in kernel/fs/sysfs.h).  `driver' static, `text' copied; last call wins;
+ * err 0 with text NULL clears -- only `driver''s line when driver is
+ * given.  A later acpi_dev_set_driver() does not clear it.  Any context
+ * that may take a spinlock (no allocation, no sleeping).  0, -EINVAL,
+ * -ENOSPC. */
+int acpi_dev_set_driver_error(void *handle, const char *driver, int err,
+			      const char *text);
+/* A step that failed before and worked now takes back what it wrote:
+ * `driver''s line at `handle' goes only while its text is still exactly
+ * `text'.  Any context that may take a spinlock. */
+int acpi_dev_clear_driver_error_text(void *handle, const char *driver,
+				     const char *text);
+/* The same for a device known only by its ids (as acpi_dev_bind_ids(),
+ * `ids' a static list): shown on every device carrying one of them that
+ * has no error recorded by handle. */
+int acpi_dev_ids_set_driver_error(const char *const *ids,
+				  const char *driver, int err,
+				  const char *text);
+
 /* ---- power ---------------------------------------------------------------- */
 
 enum acpi_power_state {

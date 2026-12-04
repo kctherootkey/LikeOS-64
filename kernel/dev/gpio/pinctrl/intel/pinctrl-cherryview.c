@@ -32,8 +32,8 @@
 // for the firmware.  A few Chromebooks with hard-wired interrupt numbers
 // keep their whole mask as firmware left it (DMI list below).
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2014 Intel Corporation
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/gpio/pinctrl/intel/pinctrl-intel.h>
 #include <kernel/hal/acpi_dev.h>
@@ -803,6 +803,8 @@ static int chv_probe_cb(struct acpi_device *adev,
 		return 0;
 	mem = acpi_res_find(&res, ACPI_RES_MEM, 0);
 	if (!mem) {
+		gpiochip_note_probe_failure(adev->handle, -ENODEV,
+			"the firmware gives the GPIO controller no register block");
 		acpi_dev_free_resource_list(&res);
 		return 0;
 	}
@@ -811,12 +813,15 @@ static int chv_probe_cb(struct acpi_device *adev,
 	virt = mm_map_device_mmio(mem->mem.start, (size_t)pages);
 	cg = virt ? kcalloc(1, sizeof(*cg)) : NULL;
 	if (!cg) {
+		gpiochip_note_probe_failure(adev->handle, -ENOMEM, NULL);
 		acpi_dev_free_resource_list(&res);
 		return 0;
 	}
 	rc = chv_gpio_setup(cg, comm, (uint8_t *)virt, len);
 	if (rc) {
 		kprintf("%s: register window too small\n", comm->name);
+		gpiochip_note_probe_failure(adev->handle, rc,
+			"the GPIO controller's register window is too small");
 		kfree(cg);
 		acpi_dev_free_resource_list(&res);
 		return 0;
@@ -842,6 +847,8 @@ static int chv_probe_cb(struct acpi_device *adev,
 	else
 		cg->chip.irq = NULL;
 	if (gpiochip_add(&cg->chip) != 0) {
+		gpiochip_note_probe_failure(adev->handle, -EBUSY,
+			"the GPIO controller's lines could not be registered");
 		if (cg->parent_irq > 0) {
 			(void)free_irq(cg->parent_irq, cg);
 			irq_free_desc(cg->parent_irq);
@@ -856,9 +863,12 @@ static int chv_probe_cb(struct acpi_device *adev,
 	rc = acpi_install_mmio_region_handler(adev->handle,
 					      comm->acpi_space_id, cg->regs,
 					      cg->length, &g_chv_lock);
-	if (rc)
+	if (rc) {
 		kprintf("%s: region %#x handler not installed (%d)\n",
 			cg->label, comm->acpi_space_id, rc);
+		gpiochip_note_probe_failure(adev->handle, rc,
+			"the firmware's tables cannot reach the pad registers; some devices may not work");
+	}
 	cg->ctx = kcalloc(comm->npins, sizeof(*cg->ctx));
 	mutex_lock(&g_chv_list_lock);
 	list_add_tail(&cg->node, &g_chv_list);

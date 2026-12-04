@@ -196,8 +196,12 @@ static void mt7925_init_work(struct work_struct *work)
 	int ret;
 
 	ret = mt7925_init_hardware(dev);
-	if (ret)
+	if (ret) {
+		/* bound, but no wireless device: /sys says why */
+		wl_dev_driver_error_fw(dev->mt76.dev, ret,
+				       "the firmware could not be loaded or the chip did not start");
 		return;
+	}
 
 	mt76_set_stream_caps(&dev->mphy, true);
 	mt7925_set_stream_he_eht_caps(&dev->phy);
@@ -206,6 +210,8 @@ static void mt7925_init_work(struct work_struct *work)
 	ret = mt7925_init_mlo_caps(&dev->phy);
 	if (ret) {
 		dev_err(dev->mt76.dev, "MLO init failed\n");
+		wl_dev_driver_error(dev->mt76.dev, ret,
+				    "the device could not be set up after its firmware started");
 		return;
 	}
 
@@ -215,6 +221,8 @@ static void mt7925_init_work(struct work_struct *work)
 				   ARRAY_SIZE(mt76_rates));
 	if (ret) {
 		dev_err(dev->mt76.dev, "register device failed\n");
+		wl_dev_driver_error(dev->mt76.dev, ret,
+				    "the wireless device could not be registered");
 		return;
 	}
 

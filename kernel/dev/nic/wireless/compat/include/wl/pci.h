@@ -163,8 +163,21 @@ struct pci_dev {
 	unsigned int wl_lazy_irq; /* the vector allocated for the marker */
 	struct msi_desc wl_msi_desc; /* irq_get_msi_desc() */
 	struct list_head wl_node;
+	/* The firmware loads made for it since the driver bound (wl_device.c,
+	 * under its own lock): the last file that failed and why, cleared by
+	 * a later successful load; whether any load succeeded. */
+	char wl_fw_failed[64];
+	int wl_fw_err;
+	bool wl_fw_loaded;
 };
 #define to_pci_dev(d) container_of(d, struct pci_dev, dev)
+
+/* The function's firmware record starts afresh (a driver binds); a driver
+ * that bound let the function go on its own: driver_error names the
+ * firmware file that failed, or says the firmware did not start
+ * (wl_device.c). */
+void wl_pci_fw_note_reset(struct pci_dev *pdev);
+void wl_pci_note_given_up(struct pci_dev *pdev, const char *driver);
 
 static inline pci_device_t *wl_pci_to_native(const void *p)
 {

@@ -518,6 +518,7 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/usb.o \
 			  $(BUILD_DIR)/usb_serial.o \
 			  $(BUILD_DIR)/usb_msd.o \
+			  $(BUILD_DIR)/usb_sysfs.o \
 			  $(BUILD_DIR)/usb_hid.o \
 			  $(BUILD_DIR)/ps2.o \
 			  $(BUILD_DIR)/ioapic.o \
@@ -756,7 +757,8 @@ NVME_OBJS = $(BUILD_DIR)/nvme_core.o \
 	    $(BUILD_DIR)/nvme_pci_quirks.o
 KERNEL_OBJS += $(NVME_OBJS)
 
-# ACPI device layer (kernel/hal/acpi_dev.c), generic deferred work and
+# ACPI device layer (kernel/hal/acpi_dev.c) and its /sys/bus/acpi view
+# (kernel/hal/acpi_sysfs.c), generic deferred work and
 # delays (kernel/ke/workqueue.c, delay.c), the GPIO core with its ACPI glue
 # (kernel/dev/gpio) and the GPIO/pin controller drivers (kernel/dev/gpio/
 # pinctrl: Intel community controllers with one table file per SoC or
@@ -765,6 +767,7 @@ KERNEL_OBJS += $(NVME_OBJS)
 # Contracts: acpi_dev.h, workqueue.h, delay.h, gpiolib.h, pinctrl-intel.h,
 # dmi.h.
 GPIO_OBJS = $(BUILD_DIR)/acpi_dev.o \
+	    $(BUILD_DIR)/acpi_sysfs.o \
 	    $(BUILD_DIR)/dmi.o \
 	    $(BUILD_DIR)/dmi_id.o \
 	    $(BUILD_DIR)/workqueue.o \
@@ -1569,6 +1572,8 @@ RES_PREREQS = res/Uni2-Terminus16.psf res/left_ptr res/nanorc \
 	ports/xorg/stage.sh ports/xorg/gtk3/stage.sh \
 	host/gen-cursors.c \
 	res/keyboard/layouts.tsv res/etc/likeos/keyboard.conf \
+	res/hwdata/pci.ids res/hwdata/usb.ids res/hwdata/pnp.ids \
+	res/hwdata/COPYING \
 	host/gen-keymaps.pl host/ckbcomp/ckbcomp \
 	ports/kbd-2.10.0/defkeymap.map \
 	user/bin/tests/apnews-urls.txt
@@ -1605,9 +1610,9 @@ RES_PREREQS = res/Uni2-Terminus16.psf res/left_ptr res/nanorc \
 # (web-greeter), the last package of gtk3/packages.list -- a sentinel left at
 # an earlier package would go on being satisfied by a port that stopped
 # before the packages added after it.
-# (Explorer, the media player, the image viewer, Task Viewer and the
-# GStreamer audio sink are the shell's own programs, built after the port:
-# SHELL_MESON_PROGS.)
+# (Explorer, the media player, the image viewer, Task Viewer, Device
+# Viewer and the GStreamer audio sink are the shell's own programs, built
+# after the port: SHELL_MESON_PROGS.)
 GTK3_SENTINEL = $(BUILD_DIR)/xorg-sysroot/usr/bin/lightdm-webkit2-greeter
 GTK3_TESTCXX = $(BUILD_DIR)/testcxx
 # The desktop bar widgets; built like testcxx, against the GTK3 sysroot.
@@ -1618,7 +1623,7 @@ GTK3_BAR_PROGS = $(BUILD_DIR)/datetime $(BUILD_DIR)/load $(BUILD_DIR)/taskbar \
 # The shell's meson programs (user/bin/shell/<name>/), built like the bar
 # widgets against the GTK3 sysroot and installed into it; see their rule.
 SHELL_MESON_PROGS = gst-likeos-audio likeos-mediaplayer likeos-imageviewer \
-	likeos-explorer likeos-taskviewer
+	likeos-explorer likeos-taskviewer likeos-deviceviewer
 SHELL_MESON_STAMPS = $(patsubst %,$(BUILD_DIR)/shell-meson/%.installed,$(SHELL_MESON_PROGS))
 
 GPT_PREREQS = $(addprefix $(BUILD_DIR)/,$(ROOT_BIN_PROGS) $(ROOT_SBIN_PROGS) $(ROOT_LIBS) $(ROOT_USRLOCAL_BINS)) \
@@ -2033,6 +2038,9 @@ $(BUILD_DIR)/usb_serial.o: $(KERNEL_DIR)/dev/usb/usb_serial.c | $(BUILD_DIR)
 $(BUILD_DIR)/usb_msd.o: $(KERNEL_DIR)/dev/usb/usb_msd.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/usb_sysfs.o: $(KERNEL_DIR)/dev/usb/usb_sysfs.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/usb_hid.o: $(KERNEL_DIR)/dev/hid/usb_hid.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
@@ -2384,6 +2392,9 @@ $(BUILD_DIR)/acpi.o: $(KERNEL_DIR)/hal/acpi.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/acpi_dev.o: $(KERNEL_DIR)/hal/acpi_dev.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/acpi_sysfs.o: $(KERNEL_DIR)/hal/acpi_sysfs.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/dmi.o: $(KERNEL_DIR)/hal/dmi.c | $(BUILD_DIR)
@@ -3864,6 +3875,8 @@ $(BUILD_DIR)/shell-meson/likeos-explorer.installed: \
 	$(call shell_meson_srcs,likeos-explorer)
 $(BUILD_DIR)/shell-meson/likeos-taskviewer.installed: \
 	$(call shell_meson_srcs,likeos-taskviewer)
+$(BUILD_DIR)/shell-meson/likeos-deviceviewer.installed: \
+	$(call shell_meson_srcs,likeos-deviceviewer)
 
 $(BUILD_DIR)/shell-meson/%.installed: $(GTK3_SENTINEL) | $(BUILD_DIR)
 	@mkdir -p $(@D)
@@ -4292,6 +4305,14 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	chmod 0755 $(EXT4_STAGING)/usr/bin/likeos-logout
 	cp res/xorg/xdg-open.sh $(EXT4_STAGING)/usr/bin/xdg-open
 	chmod 0755 $(EXT4_STAGING)/usr/bin/xdg-open
+	# The hardware databases Device Viewer names devices from (PCI and
+	# USB IDs, the manufacturer codes of screens and firmware IDs), and
+	# their licence (GPL-2.0-or-later or BSD-3-Clause; res/hwdata/COPYING).
+	mkdir -p $(EXT4_STAGING)/usr/share/hwdata $(EXT4_STAGING)/usr/share/doc/hwdata
+	install -m 0644 res/hwdata/pci.ids res/hwdata/usb.ids res/hwdata/pnp.ids \
+		$(EXT4_STAGING)/usr/share/hwdata/
+	install -m 0644 res/hwdata/COPYING $(EXT4_STAGING)/usr/share/doc/hwdata/COPYING
+	chmod 0755 $(EXT4_STAGING)/usr/share/hwdata $(EXT4_STAGING)/usr/share/doc/hwdata
 	mkdir -p $(EXT4_STAGING)/usr/share/sounds/likeos
 	cp res/sounds/likeos/*.wav $(EXT4_STAGING)/usr/share/sounds/likeos/
 	chmod 0755 $(EXT4_STAGING)/usr/share/sounds $(EXT4_STAGING)/usr/share/sounds/likeos

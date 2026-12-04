@@ -6,6 +6,7 @@
  * Copyright (C) 2026 The LikeOS Project */
 #include <kernel/ke/completion.h>
 #include <kernel/ke/firmware.h>
+#include <kernel/hal/pci.h>
 #include <kernel/net/net_timer.h>
 
 struct wl_host_percpu wl_host_percpu_area;
@@ -578,4 +579,24 @@ void random_add_entropy(const void *data, size_t len)
 {
 	(void)data;
 	(void)len;
+}
+
+/* ---- /sys driver_error (kernel/fs/sysfs.c): nothing is shown here ---- */
+int sysfs_pci_set_driver_error(const pci_device_t *dev, const char *driver,
+			       int err, const char *text)
+{
+	(void)dev;
+	(void)driver;
+	(void)err;
+	(void)text;
+	return 0;
+}
+
+int sysfs_pci_clear_driver_error_prefix(const pci_device_t *dev,
+					const char *driver, const char *text)
+{
+	(void)dev;
+	(void)driver;
+	(void)text;
+	return 0;
 }

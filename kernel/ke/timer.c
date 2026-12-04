@@ -12,6 +12,8 @@
 #include <kernel/hal/serial.h>
 #include <kernel/fs/pagecache.h>
 #include <kernel/hal/acpi.h>
+#include <kernel/hal/acpi_dev.h>
+#include <kernel/ke/syscall.h> /* errno values */
 #include <kernel/mm/memory.h>
 #include <kernel/hal/lapic.h>
 #include <kernel/dev/rand/random.h>
@@ -404,6 +406,12 @@ static uint64_t datetime_to_epoch(int year, int month, int day, int hour,
  *   2. If CMOS fails (returns 0xFF, timeout, etc.), fall back to
  *      the bootloader's UEFI GetTime value (if available)
  */
+/* The firmware's ids of the CMOS clock, the HPET and the PIT. */
+static const char *const g_rtc_ids[] = { "PNP0B00", "PNP0B01", "PNP0B02",
+					 NULL };
+static const char *const g_hpet_ids[] = { "PNP0103", NULL };
+static const char *const g_pit_ids[] = { "PNP0100", NULL };
+
 static void rtc_read_boot_time(void)
 {
 	uint8_t sec, min, hour, day, month, year, century, ctrl;
@@ -422,6 +430,8 @@ static void rtc_read_boot_time(void)
 	uint8_t raw_sec = cmos_read(RTC_SECONDS);
 	if (reg_a == 0xFF && raw_sec == 0xFF) {
 		kprintf("RTC: CMOS not accessible (0xFF)\n");
+		(void)acpi_dev_ids_set_driver_error(g_rtc_ids, "rtc_cmos", -ENODEV,
+			"the CMOS clock does not answer; the time comes from the firmware");
 		goto try_uefi_fallback;
 	}
 
@@ -444,6 +454,8 @@ static void rtc_read_boot_time(void)
 	if (!rtc_read_consistent(1000, &sec, &min, &hour, &day, &month, &year,
 				 &century, &ctrl)) {
 		kprintf("RTC: timeout reading CMOS\n");
+		(void)acpi_dev_ids_set_driver_error(g_rtc_ids, "rtc_cmos", -ETIMEDOUT,
+			"the CMOS clock stayed busy; the time comes from the firmware");
 		goto try_uefi_fallback;
 	}
 
@@ -451,6 +463,8 @@ static void rtc_read_boot_time(void)
 	if (sec == 0xFF && min == 0xFF && hour == 0xFF && day == 0xFF &&
 	    month == 0xFF && year == 0xFF) {
 		kprintf("RTC: CMOS time registers all 0xFF\n");
+		(void)acpi_dev_ids_set_driver_error(g_rtc_ids, "rtc_cmos", -EIO,
+			"the CMOS clock reads no valid time; the time comes from the firmware");
 		goto try_uefi_fallback;
 	}
 
@@ -483,6 +497,7 @@ static void rtc_read_boot_time(void)
 	g_boot_epoch = datetime_to_epoch(full_year, month, day, hour, min, sec);
 	kprintf("RTC: %d-%02d-%02d %02d:%02d:%02d UTC (epoch=%lu)\n", full_year,
 		month, day, hour, min, sec, (unsigned long)g_boot_epoch);
+	(void)acpi_dev_bind_ids(g_rtc_ids, 0, "rtc_cmos");
 	return;
 
 try_uefi_fallback:
@@ -882,11 +897,15 @@ void timer_init_hpet(void)
 	}
 
 	if (hpet->base_addr_space_id != 0 || hpet->base_address == 0) {
+		(void)acpi_dev_ids_set_driver_error(g_hpet_ids, "hpet", -ENODEV,
+			"the firmware gives the event timer no usable address");
 		return;
 	}
 
 	uint64_t virt = mm_map_device_mmio(hpet->base_address, 1);
 	if (!virt) {
+		(void)acpi_dev_ids_set_driver_error(g_hpet_ids, "hpet", -ENOMEM,
+			"the event timer's registers could not be mapped");
 		return;
 	}
 
@@ -896,6 +915,8 @@ void timer_init_hpet(void)
 	g_hpet_period_fs = (uint32_t)(cap >> 32);
 	if (g_hpet_period_fs == 0) {
 		g_hpet_regs = NULL;
+		(void)acpi_dev_ids_set_driver_error(g_hpet_ids, "hpet", -EIO,
+			"the event timer reports no tick period");
 		return;
 	}
 
@@ -925,6 +946,7 @@ void timer_init_hpet(void)
 	hpet_write_reg(HPET_GEN_CONFIG_OFFSET, cfg | HPET_GEN_CONFIG_ENABLE);
 	g_hpet_start = hpet_read_counter();
 	g_hpet_available = 1;
+	(void)acpi_dev_bind_ids(g_hpet_ids, 0, "hpet");
 
 	kprintf("Timer: HPET at 0x%lx (period %u fs, precise timing enabled)\n",
 		(unsigned long)hpet->base_address, g_hpet_period_fs);
@@ -1457,6 +1479,7 @@ void timer_init(uint32_t frequency_hz)
 
 	kprintf("PIT timer initialized at %u Hz (divisor=%u)\n", frequency_hz,
 		divisor);
+	(void)acpi_dev_bind_ids(g_pit_ids, 0, "pit");
 
 	// Read CMOS RTC (or UEFI fallback) to establish wall-clock boot time
 	rtc_read_boot_time();

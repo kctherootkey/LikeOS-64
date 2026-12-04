@@ -441,6 +441,7 @@ void ieee80211_restart_work(struct work_struct *work)
 	synchronize_net();
 
 	ret = ieee80211_reconfig(local);
+	n80211_report_restart(local, ret);
 	wiphy_unlock(local->hw.wiphy);
 	if (ret)
 		cfg80211_shutdown_all_interfaces(local->hw.wiphy);
@@ -706,7 +707,7 @@ static void ieee80211_ifa_changed(struct inetaddr_notifier *nb,
 	wiphy_unlock(local->hw.wiphy);
 }
 
-int ieee80211_register_hw(struct ieee80211_hw *hw)
+static int n80211_register_hw(struct ieee80211_hw *hw)
 {
 	struct ieee80211_local *local = hw_to_local(hw);
 	struct wiphy *wiphy = hw->wiphy;
@@ -956,6 +957,17 @@ fail_workqueue:
 		local->hw.wiphy->cipher_suites = NULL;
 		local->wiphy_ciphers_allocated = false;
 	}
+	return result;
+}
+
+int ieee80211_register_hw(struct ieee80211_hw *hw)
+{
+	int result = n80211_register_hw(hw);
+
+	/* the same words as the wireless core's (wiphy_register) */
+	if (result)
+		wl_dev_driver_error(hw->wiphy->dev.parent, result,
+				    "the wireless device could not be registered");
 	return result;
 }
 EXPORT_SYMBOL(ieee80211_register_hw);

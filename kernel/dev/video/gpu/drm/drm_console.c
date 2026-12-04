@@ -36,6 +36,7 @@
 #include <kernel/dev/video/gpu/drm/drm_internal.h>
 #include <kernel/dev/video/fb.h>
 #include <kernel/dev/video/fbdev.h>
+#include <kernel/fs/sysfs.h>
 #include <kernel/ke/sched.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/ke/timer.h>
@@ -307,8 +308,14 @@ static void drm_console_worker(void *arg)
  * device that no queued command can take away. */
 static void drm_console_fallback(struct drm_device *dev, const char *why)
 {
+	char text[SYSFS_DRIVER_ERROR_TEXT + 1];
+
 	kprintf("[drm] %s: console display %s; back on the framebuffer\n",
 		dev->drv->name, why);
+	ksnprintf(text, sizeof(text),
+		  "the console display %s; the screen is back on the boot framebuffer",
+		  why);
+	(void)sysfs_pci_set_driver_error(dev->pci, dev->drv->name, -EIO, text);
 	g_con.taken = 0;
 	g_con.suspended = 0;
 	if (g_con.fbdev_registered) {
@@ -654,4 +661,16 @@ void drm_console_resume_pushes(struct drm_device *dev)
 int drm_console_active(const struct drm_device *dev)
 {
 	return g_con.taken && g_con.dev == dev;
+}
+
+const char *drm_console_driver(const pci_device_t **pci)
+{
+	struct drm_device *dev = __atomic_load_n(&g_con.dev, __ATOMIC_ACQUIRE);
+
+	/* The devices are never freed: a stale pointer still names one. */
+	if (!__atomic_load_n(&g_con.taken, __ATOMIC_ACQUIRE) || !dev)
+		return NULL;
+	if (pci)
+		*pci = dev->pci;
+	return dev->drv->name;
 }

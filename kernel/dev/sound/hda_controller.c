@@ -236,6 +236,8 @@ static int hda_check_gone(struct hda_priv *p)
 	c->flags |= HDA_FX_GONE;
 	if (!p->gone_handled) {
 		p->gone_handled = 1;
+		(void)sysfs_pci_set_driver_error(c->pci, "hda", -ENODEV,
+			"the audio controller stopped answering; sound is off");
 		snd_schedule_work(hda_gone_work, p, 0);
 	}
 	return 1;
@@ -2372,6 +2374,8 @@ static int hda_create_card(struct hda_priv *p)
 	rc = snd_card_new("hda", c->pci, &card);
 	if (rc || !card) {
 		snd_info(HDA_DRV, "%s: cannot create the card (%d)\n", c->bus, rc);
+		(void)sysfs_pci_set_driver_error(c->pci, "hda", rc ? rc : -ENOMEM,
+			"the sound card could not be created");
 		return rc ? rc : -ENOMEM;
 	}
 	c->card = card;
@@ -2391,6 +2395,8 @@ static int hda_create_card(struct hda_priv *p)
 	}
 	if (card->npcm == 0) {
 		snd_info(HDA_DRV, "%s: no playable function on any codec\n", c->bus);
+		(void)sysfs_pci_set_driver_error(c->pci, "hda", -ENODEV,
+			"no audio chip on this controller has an output or input the driver can use");
 		c->card = NULL;
 		c->pcm_analog = NULL;
 		snd_card_free(card);
@@ -2402,12 +2408,17 @@ static int hda_create_card(struct hda_priv *p)
 	rc = snd_card_register(card);
 	if (rc) {
 		snd_info(HDA_DRV, "%s: card registration failed (%d)\n", c->bus, rc);
+		(void)sysfs_pci_set_driver_error(c->pci, "hda", rc,
+			"the sound card could not be registered");
 		c->card = NULL;
 		c->pcm_analog = NULL;
 		snd_card_free(card);
 		return rc;
 	}
 	p->card_registered = 1;
+	sysfs_pci_set_driver(c->pci, "hda");
+	/* a card that came up on a later try: what failed before is over */
+	(void)sysfs_pci_set_driver_error(c->pci, "hda", 0, NULL);
 	snd_info(HDA_DRV, "card %d: %s, %s, %d PCM%s\n", card->index, card->name,
 		 card->codec[0] ? card->codec : "no codec name", card->npcm,
 		 card->npcm == 1 ? "" : "s");
@@ -2454,18 +2465,26 @@ static int hda_probe_one(const pci_device_t *pci, const struct hda_pci_id *id)
 	uint16_t gcap;
 	int rc;
 
-	if (g_hda_count >= HDA_MAX_CTRLS)
+	if (g_hda_count >= HDA_MAX_CTRLS) {
+		(void)sysfs_pci_set_driver_error(pci, "hda", -ENOSPC,
+			"too many HD Audio controllers; this one is not used");
 		return -ENOSPC;
+	}
 	if (pci_bar_decode(pci, 0, &bar) != 0 || (bar.flags & PCI_BAR_IO) ||
 	    !bar.base || bar.size < 0x1000) {
 		snd_info(HDA_DRV, "%02x:%02x.%x: no usable register window\n", pci->bus,
 			 pci->device, pci->function);
+		(void)sysfs_pci_set_driver_error(pci, "hda", -ENODEV,
+			"the controller has no usable register window");
 		return -ENODEV;
 	}
 
 	p = kcalloc(1, sizeof(*p));
-	if (!p)
+	if (!p) {
+		(void)sysfs_pci_set_driver_error(pci, "hda", -ENOMEM,
+			"not enough memory to start the controller");
 		return -ENOMEM;
+	}
 	c = &p->c;
 	p->index = g_hda_count;
 	p->analog_addr = -1;
@@ -2502,6 +2521,8 @@ static int hda_probe_one(const pci_device_t *pci, const struct hda_pci_id *id)
 		uint64_t v = mm_map_mmio_flags(c->mmio_phys, p->mmio_pages, MM_MMIO_UC);
 		if (!v) {
 			snd_info(HDA_DRV, "%s: cannot map the registers\n", c->bus);
+			(void)sysfs_pci_set_driver_error(pci, "hda", -ENOMEM,
+				"the controller's registers could not be mapped");
 			kfree(p);
 			return -ENOMEM;
 		}
@@ -2511,6 +2532,8 @@ static int hda_probe_one(const pci_device_t *pci, const struct hda_pci_id *id)
 	gcap = hda_read16(c, HDA_REG_GCAP);
 	if (gcap == 0xffff) {
 		snd_info(HDA_DRV, "%s: registers read all-ones, skipped\n", c->bus);
+		(void)sysfs_pci_set_driver_error(pci, "hda", -ENODEV,
+			"the controller does not answer");
 		hda_teardown(p);
 		kfree(p);
 		return -ENODEV;
@@ -2562,6 +2585,8 @@ static int hda_probe_one(const pci_device_t *pci, const struct hda_pci_id *id)
 	p->posbuf_page = snd_dma_alloc(4096, !c->addr64, 0, &c->posbuf_phys);
 	if (!p->cmdbuf) {
 		snd_info(HDA_DRV, "%s: out of DMA memory\n", c->bus);
+		(void)sysfs_pci_set_driver_error(pci, "hda", -ENOMEM,
+			"not enough memory for the controller's command buffers");
 		rc = -ENOMEM;
 		goto fail;
 	}
@@ -2576,6 +2601,8 @@ static int hda_probe_one(const pci_device_t *pci, const struct hda_pci_id *id)
 	rc = hda_init_chip(p);
 	if (rc) {
 		snd_info(HDA_DRV, "%s: controller reset failed (%d)\n", c->bus, rc);
+		(void)sysfs_pci_set_driver_error(pci, "hda", rc,
+			"the controller did not come out of reset");
 		goto fail;
 	}
 
@@ -2687,6 +2714,10 @@ static void hda_late_one(struct hda_priv *p)
 				 c->bus, found);
 		}
 	}
+
+	if (!c->card && !c->ncodecs)
+		(void)sysfs_pci_set_driver_error(c->pci, "hda", -ENODEV,
+			"no audio chip answered on this controller");
 
 	/* jack polling where the codecs cannot tell us */
 	hda_start_jack_poll(p);

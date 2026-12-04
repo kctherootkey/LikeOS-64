@@ -18,6 +18,7 @@
 #include <kernel/fs/devevent.h>
 #include <kernel/ke/syscall.h> /* errno values */
 #include "kstubs.h"
+#include "../kshim/drverr_stub.h"
 
 /* ------------------------------------------------------------------ */
 /* failure reporting                                                    */

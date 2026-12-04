@@ -60,6 +60,7 @@
 #include <kernel/dev/ata/ahci.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
+#include <kernel/fs/sysfs.h>
 
 /* ==========================================================================
  * Diagnostics
@@ -2549,6 +2550,52 @@ static void ahci_port_make_runnable(struct ahci_port *port)
 	spin_unlock_irqrestore(&port->lock, fl);
 }
 
+/* A device found on one of the controller's ports could not be set up:
+ * a problem of the controller's PCI function, as /sys shows it. */
+static void ahci_port_note_problem(struct ahci_port *port,
+				   const char *where, int err,
+				   const char *what)
+{
+	char text[SYSFS_DRIVER_ERROR_TEXT + 1];
+
+	ksnprintf(text, sizeof(text), "the device on SATA port %s %s", where,
+		  what);
+	(void)sysfs_pci_set_driver_error(port->hba->pci, "ahci", err, text);
+}
+
+void ahci_port_note_disk_off(struct ahci_port *port, const char *devname,
+			     int off)
+{
+	char text[SYSFS_DRIVER_ERROR_TEXT + 1];
+
+	ksnprintf(text, sizeof(text),
+		  "the disk on SATA port %s stopped answering and was switched off",
+		  devname);
+	if (off)
+		(void)sysfs_pci_set_driver_error(port->hba->pci, "ahci", -EIO,
+						 text);
+	else
+		(void)pci_driver_error_clear_text(port->hba->pci, "ahci", text);
+}
+
+/* A port, or the disk on it, that did not come back after a resume; the
+ * next resume that brings it back takes the line back. */
+static void ahci_port_note_resume(struct ahci_port *port, int err,
+				  int disk)
+{
+	char text[SYSFS_DRIVER_ERROR_TEXT + 1];
+
+	ksnprintf(text, sizeof(text),
+		  disk ? "the disk on SATA port %s did not come back after a resume" :
+			 "SATA port %s did not come back after a resume",
+		  port->name);
+	if (err)
+		(void)sysfs_pci_set_driver_error(port->hba->pci, "ahci", err,
+						 text);
+	else
+		(void)pci_driver_error_clear_text(port->hba->pci, "ahci", text);
+}
+
 int ahci_link_attach(struct ahci_link *link, enum ata_class class)
 {
 	struct ahci_port *port;
@@ -2569,6 +2616,8 @@ int ahci_link_attach(struct ahci_link *link, enum ata_class class)
 	default:
 		port_warn(port, "%s: cannot attach a device of class %s",
 			  link->name, ata_class_name(class));
+		ahci_port_note_problem(port, link->name, -EINVAL,
+				       "is of a kind that is not supported");
 		return -EINVAL;
 	}
 	if (WARN_ON(link->dev != NULL))
@@ -2579,6 +2628,8 @@ int ahci_link_attach(struct ahci_link *link, enum ata_class class)
 	if (!dev) {
 		port_warn(port, "%s: out of memory for the device",
 			  link->name);
+		ahci_port_note_problem(port, link->name, -ENOMEM,
+				       "could not be set up: not enough memory");
 		return -ENOMEM;
 	}
 	ahci_link_set_host_limits(link, dev);
@@ -2594,6 +2645,8 @@ int ahci_link_attach(struct ahci_link *link, enum ata_class class)
 	if (rc) {
 		port_warn(port, "%s: device probe failed (%d)", link->name,
 			  rc);
+		ahci_port_note_problem(port, link->name, rc,
+				       "did not answer its identification or setup");
 		if (dev->flags & ATA_DFLAG_REGISTERED)
 			ata_dev_detach(dev);
 		spin_lock_irqsave(&port->lock, &fl);
@@ -2611,6 +2664,7 @@ int ahci_link_attach(struct ahci_link *link, enum ata_class class)
 		(void)ahci_port_set_lpm(port, link,
 					link->is_host ? port->lpm_policy
 						      : link->lpm_policy);
+	ahci_port_note_disk_off(port, dev->name, 0);
 	return 0;
 }
 
@@ -2803,6 +2857,8 @@ static int ahci_port_probe_finish(struct ahci_port *port, int rc,
 	}
 	if (rc) {
 		port_warn(port, "probe failed: device not ready (%d)", rc);
+		ahci_port_note_problem(port, port->name, rc,
+				       "did not become ready after a reset");
 		return rc;
 	}
 
@@ -3577,6 +3633,7 @@ int ahci_port_resume(struct ahci_port *port)
 	rc = ahci_port_init(port);
 	if (rc) {
 		port_warn(port, "resume: port initialisation failed (%d)", rc);
+		ahci_port_note_resume(port, rc, 0);
 		spin_lock_irqsave(&port->lock, &fl);
 		port->state = AHCI_PORT_DISABLED;
 		spin_unlock_irqrestore(&port->lock, fl);
@@ -3586,9 +3643,11 @@ int ahci_port_resume(struct ahci_port *port)
 		return rc;
 	}
 
+	ahci_port_note_resume(port, 0, 0);
 	rc = ahci_port_resume_devices(port);
 	if (rc)
 		port_warn(port, "resume: devices not restored (%d)", rc);
+	ahci_port_note_resume(port, rc, 1);
 
 	/* Restart every queue suspend left stopped. */
 	ahci_port_unquiesce(port, AHCI_QUIESCE_ALL);

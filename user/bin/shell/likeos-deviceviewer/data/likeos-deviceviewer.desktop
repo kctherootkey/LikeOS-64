@@ -1,0 +1,19 @@
+[Desktop Entry]
+# LikeOS Device Viewer: all the hardware in the computer and, for each
+# device, whether a driver runs it (user/bin/shell/likeos-deviceviewer).
+# Settings opens it from its Devices group.  One window per session:
+# starting it again brings the running window forward.
+#
+# Copyright (C) 2026 The LikeOS Project
+Type=Application
+Version=1.0
+Name=Device Viewer
+GenericName=Hardware Overview
+Comment=See all the hardware in this computer and whether a driver runs each device
+Exec=likeos-deviceviewer
+TryExec=likeos-deviceviewer
+Icon=likeos-deviceviewer
+Terminal=false
+StartupNotify=false
+Categories=System;Settings;HardwareSettings;GTK;
+Keywords=device;devices;hardware;driver;drivers;pci;usb;acpi;unsupported;missing;

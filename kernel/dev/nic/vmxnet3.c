@@ -13,6 +13,7 @@
 #include <kernel/net/netdevice.h>
 #include <kernel/net/skb.h>
 #include <kernel/hal/pci.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/interrupt.h>
@@ -89,6 +90,8 @@ static volatile uint8_t *vm_map_bar(const pci_device_t *pd, int bar_idx,
 	uint32_t b = pd->bar[bar_idx];
 	if (b & 1) {
 		kprintf("VMXNET3: BAR%d is I/O port, expected MMIO\n", bar_idx);
+		sysfs_pci_set_driver_error(pd, "vmxnet3", -ENODEV,
+					   "a register window of the card is an I/O port range, not memory");
 		return NULL;
 	}
 	uint64_t phys = b & 0xFFFFFFF0ULL;
@@ -101,6 +104,8 @@ static volatile uint8_t *vm_map_bar(const pci_device_t *pd, int bar_idx,
 	uint64_t virt = mm_map_device_mmio(phys, 1);
 	if (!virt) {
 		kprintf("VMXNET3: cannot map BAR%d\n", bar_idx);
+		sysfs_pci_set_driver_error(pd, "vmxnet3", -ENOMEM,
+					   "a register window of the card could not be mapped");
 		return NULL;
 	}
 	return (volatile uint8_t *)virt;
@@ -756,6 +761,11 @@ static void vmxnet3_set_rx_mode(net_device_t *ndev)
  * Watchdog context (CPU 0, which also runs the poll, so the poll is not
  * running); tx_lock keeps the transmit hook out, the vector stays masked
  * until the device is back. */
+/* /sys driver_error when the device does not come back after a reset; a
+ * later reset that works takes it back. */
+#define VMXNET3_TEXT_NOT_ACTIVATED \
+	"the device could not be activated again after a reset; it no longer sends or receives"
+
 static void vm_reset_device(vmxnet3_dev_t *dev)
 {
 	uint64_t f;
@@ -771,8 +781,14 @@ static void vm_reset_device(vmxnet3_dev_t *dev)
 	dev->txqd->ctrl.txNumDeferred = 0;
 	dev->txqd->ctrl.txThreshold = 1;
 	dev->shared->devRead.intrConf.intrCtrl = 0;
-	if (vm_activate(dev) < 0)
+	if (vm_activate(dev) < 0) {
 		kprintf("VMXNET3: reactivation after reset failed\n");
+		(void)sysfs_pci_set_driver_error(dev->pci_dev, "vmxnet3", -EIO,
+						 VMXNET3_TEXT_NOT_ACTIVATED);
+	} else {
+		(void)pci_driver_error_clear_text(dev->pci_dev, "vmxnet3",
+						  VMXNET3_TEXT_NOT_ACTIVATED);
+	}
 	dev->net_dev.tx_errors += dropped;
 	dev->tx_progress_tick = timer_ticks();
 	if (netif_queue_stopped(&dev->net_dev))
@@ -958,6 +974,9 @@ void vmxnet3_init(void)
 		if (!(vrrs & VMXNET3_VERSION_SELECT)) {
 			kprintf("VMXNET3: revision 1 not supported (VRRS=0x%x)\n",
 				vrrs);
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "vmxnet3", -ENODEV,
+				"the virtual card does not offer device revision 1, the only one supported");
 			return;
 		}
 		vm_w32(dev->bar1, VMXNET3_REG_VRRS, VMXNET3_VERSION_SELECT);
@@ -966,6 +985,9 @@ void vmxnet3_init(void)
 		if (!(uvrs & VMXNET3_UPT_VERSION_SELECT)) {
 			kprintf("VMXNET3: UPT1 not supported (UVRS=0x%x)\n",
 				uvrs);
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "vmxnet3", -ENODEV,
+				"the virtual card does not offer passthrough interface revision 1, the only one supported");
 			return;
 		}
 		vm_w32(dev->bar1, VMXNET3_REG_UVRS, VMXNET3_UPT_VERSION_SELECT);
@@ -983,14 +1005,24 @@ void vmxnet3_init(void)
 
 		if (vm_alloc_rings(dev) < 0) {
 			kprintf("VMXNET3: failed to allocate rings\n");
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "vmxnet3", -ENOMEM,
+				"not enough memory for the receive and transmit rings and buffers");
 			return;
 		}
 		if (vm_setup_shared(dev) < 0) {
 			kprintf("VMXNET3: failed to allocate the shared area\n");
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "vmxnet3", -ENOMEM,
+				"not enough memory for the area shared with the host");
 			return;
 		}
-		if (vm_activate(dev) < 0)
+		if (vm_activate(dev) < 0) {
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "vmxnet3", -EIO,
+				"the host refused to activate the virtual card");
 			return;
+		}
 
 		// ------------------------------------------------------------------
 		// MSI first; legacy INTx with full ACPI _PRT lookup as fallback.
@@ -1040,6 +1072,9 @@ void vmxnet3_init(void)
 						irq);
 				} else {
 					kprintf("VMXNET3: WARNING: no valid IRQ\n");
+					sysfs_pci_set_driver_error(
+						dev->pci_dev, "vmxnet3", -ENXIO,
+						"no interrupt could be routed to the card; it will not receive packets");
 				}
 			}
 			kprintf("VMXNET3: Using legacy IRQ %d\n", irq);
@@ -1119,7 +1154,11 @@ void vmxnet3_init(void)
 		dev->net_dev.features |= NETIF_F_RXCSUM;
 
 		dev->net_dev.pci_parent = dev->pci_dev;
-		net_register(&dev->net_dev);
+		if (net_register(&dev->net_dev) < 0)
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "vmxnet3", -EIO,
+				"the network interface could not be registered");
+		sysfs_pci_set_driver(dev->pci_dev, "vmxnet3");
 		if (!dev->link_up)
 			netif_carrier_off(&dev->net_dev);
 

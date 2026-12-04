@@ -495,6 +495,15 @@ static void cdns_note_result(struct sdw_link *l, int rc)
 			l->dead = 1;
 			sdw_info("link %d stopped answering commands; disabled\n",
 				 l->id);
+			if (l->sdev && l->sdev->pci) {
+				char text[96];
+
+				ksnprintf(text, sizeof(text),
+					  "SoundWire link %d stopped answering; speakers or microphones on it do not work",
+					  l->id);
+				(void)sysfs_pci_set_driver_error(l->sdev->pci, "sof",
+								 -ETIMEDOUT, text);
+			}
 		}
 		break;
 	}

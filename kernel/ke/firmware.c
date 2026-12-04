@@ -78,6 +78,7 @@ void firmware_release(void *data)
  * ========================================================================== */
 
 const char *(*firmware_dev_name_hook)(const struct device *dev);
+void (*firmware_result_hook)(struct device *dev, const char *name, int err);
 
 static const char *fw_dev_name(const struct device *dev)
 {
@@ -108,6 +109,8 @@ static int fw_load(const struct firmware **fwp, const char *name,
 	if (!fw)
 		return -ENOMEM;
 	rc = firmware_request(name, &data, &len);
+	if (dev && firmware_result_hook)
+		firmware_result_hook(dev, name, rc);
 	if (rc) {
 		kfree(fw);
 		if (opts & FW_WARN)

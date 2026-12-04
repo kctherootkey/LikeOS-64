@@ -2564,6 +2564,26 @@ static int b43_one_core_attach(struct b43_bus_dev *dev, struct b43_wl *wl);
 static void b43_one_core_detach(struct b43_bus_dev *dev);
 static int b43_rng_init(struct b43_wl *wl);
 
+/* No usable firmware: the device stays bound without a wireless device,
+ * so /sys says why -- with the proprietary file's problem when there is
+ * one (the firmware most cards need), else the open one's. */
+static void b43_report_fw_failure(struct b43_request_fw_context *ctx, int err)
+{
+	char text[sizeof(ctx->errors[0])];
+	const char *msg = ctx->errors[B43_FWTYPE_PROPRIETARY];
+	size_t n;
+
+	if (!msg[0])
+		msg = ctx->errors[B43_FWTYPE_OPENSOURCE];
+	if (!msg[0])
+		msg = "no usable firmware was found";
+	strscpy(text, msg);
+	n = strlen(text);
+	while (n && (text[n - 1] == '\n' || text[n - 1] == ' '))
+		text[--n] = 0;
+	wl_dev_driver_error(ctx->dev->dev->dev, err, text);
+}
+
 static void b43_request_firmware(struct work_struct *work)
 {
 	struct b43_wl *wl = container_of(work,
@@ -2584,16 +2604,20 @@ static void b43_request_firmware(struct work_struct *work)
 	if (!err)
 		goto start_ieee80211; /* Successfully loaded it. */
 	/* Was fw version known? */
-	if (ctx->fatal_failure)
+	if (ctx->fatal_failure) {
+		b43_report_fw_failure(ctx, err);
 		goto out;
+	}
 
 	/* proprietary fw not found, try open source */
 	ctx->req_type = B43_FWTYPE_OPENSOURCE;
 	err = b43_try_request_fw(ctx);
 	if (!err)
 		goto start_ieee80211; /* Successfully loaded it. */
-	if(ctx->fatal_failure)
+	if(ctx->fatal_failure) {
+		b43_report_fw_failure(ctx, err);
 		goto out;
+	}
 
 	/* Could not find a usable firmware. Print the errors. */
 	for (i = 0; i < B43_NR_FWTYPES; i++) {
@@ -2602,6 +2626,7 @@ static void b43_request_firmware(struct work_struct *work)
 			b43err(dev->wl, "%s", errmsg);
 	}
 	b43_print_fw_helptext(dev->wl, 1);
+	b43_report_fw_failure(ctx, err);
 	goto out;
 
 start_ieee80211:

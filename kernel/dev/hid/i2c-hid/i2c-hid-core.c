@@ -39,12 +39,13 @@
 // locks (trylock), so the thread never waits for a probe or remove of the
 // HID driver.
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2012 Benjamin Tissoires, 2012 Ecole Nationale de l'Aviation Civile, 2012 Red Hat, Inc
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/hid/i2c-hid/i2c-hid.h>
 #include <kernel/dev/hid/core/hid.h>
 #include <kernel/dev/i2c/i2c.h>
+#include <kernel/hal/acpi_dev.h>
 #include <kernel/ke/irq.h>
 #include <kernel/ke/delay.h>
 #include <kernel/ke/mutex.h>
@@ -655,6 +656,27 @@ static int ihid_ratelimit_work(struct i2c_hid *ihid)
 	return first;
 }
 
+/* What /sys shows on the device's ACPI node when recovery fails (its
+ * driver_error line); the next success of the same step takes it back. */
+#define IHID_TEXT_DEAD \
+	"the device kept failing and was switched off until the next resume"
+#define IHID_TEXT_RESET_FAILED \
+	"the device did not come back from a reset after errors"
+
+static void ihid_note(struct i2c_hid *ihid, int err, const char *text)
+{
+	struct i2c_client *client = ihid->client;
+	void *handle = client && client->acpi_dev ? client->acpi_dev->handle :
+						    NULL;
+
+	if (!handle)
+		return;
+	if (err)
+		(void)acpi_dev_set_driver_error(handle, "i2c_hid", err, text);
+	else
+		(void)acpi_dev_clear_driver_error_text(handle, "i2c_hid", text);
+}
+
 /* Room in the window for one more recovery? */
 static int i2c_hid_recovery_allowed(struct i2c_hid *ihid)
 {
@@ -698,9 +720,11 @@ static void i2c_hid_recovery_work(struct work_struct *work)
 		if (do_reset) {
 			/* It keeps failing: leave it alone, its interrupt
 			 * masked, until the next resume. */
-			if (!ihid_test_and_set(ihid, I2C_HID_DEAD))
+			if (!ihid_test_and_set(ihid, I2C_HID_DEAD)) {
 				ihid_err(ihid,
 					 "too many errors, device disabled until the next resume\n");
+				ihid_note(ihid, -EIO, IHID_TEXT_DEAD);
+			}
 			/* RECOVERY_BUSY stays set: nothing more is tried
 			 * until the next resume clears it. */
 		} else {
@@ -727,12 +751,14 @@ static void i2c_hid_recovery_work(struct work_struct *work)
 		if (ret) {
 			ihid_err(ihid, "reset after I/O errors failed: %d\n",
 				 ret);
+			ihid_note(ihid, ret, IHID_TEXT_RESET_FAILED);
 			/* The next errors may try again (within the
 			 * window's budget). */
 			ihid_clear(ihid, I2C_HID_RECOVERY_BUSY);
 			return;
 		}
 		ihid_stat_inc(&ihid->stats.recoveries);
+		ihid_note(ihid, 0, IHID_TEXT_RESET_FAILED);
 		ihid_info(ihid, "device reset, configuring it again\n");
 	} else {
 		ihid_info(ihid, "device reset itself, configuring it again\n");
@@ -1370,6 +1396,8 @@ static int i2c_hid_core_resume(struct i2c_hid *ihid)
 	}
 	if (ret)
 		return ret;
+	/* working again after being given up on */
+	ihid_note(ihid, 0, IHID_TEXT_DEAD);
 	if (!ihid_test(ihid, I2C_HID_ADDED))
 		return 0;
 	return i2c_hid_reset_resume_driver(ihid);
@@ -1490,6 +1518,7 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
 	}
 	ihid->hid = hid;
 	hid->driver_data = client;
+	hid->fw_handle = client->acpi_dev ? client->acpi_dev->handle : NULL;
 	hid->ll_driver = &i2c_hid_ll_driver;
 	hid->bus = BUS_I2C;
 	hid->initial_quirks = quirks;

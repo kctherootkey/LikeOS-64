@@ -1610,6 +1610,35 @@ static void ieee80211_reconfig_stations(struct ieee80211_sub_if_data *sdata)
 	}
 }
 
+#define N80211_START_FAILED \
+	"the firmware could not be started when the Wi-Fi interface was switched on"
+#define N80211_RESTART_FAILED \
+	"the device could not be restarted after its firmware stopped"
+
+void n80211_report_start(struct ieee80211_local *local, int res)
+{
+	struct device *parent = local->hw.wiphy->dev.parent;
+
+	if (res) {
+		wl_dev_driver_error(parent, res, N80211_START_FAILED);
+		return;
+	}
+	/* the radio runs: neither an earlier start nor an earlier restart
+	 * that failed matters any more */
+	wl_dev_driver_error_clear(parent, N80211_START_FAILED);
+	wl_dev_driver_error_clear(parent, N80211_RESTART_FAILED);
+}
+
+void n80211_report_restart(struct ieee80211_local *local, int res)
+{
+	struct device *parent = local->hw.wiphy->dev.parent;
+
+	if (res)
+		wl_dev_driver_error(parent, res, N80211_RESTART_FAILED);
+	else
+		wl_dev_driver_error_clear(parent, N80211_RESTART_FAILED);
+}
+
 int ieee80211_reconfig(struct ieee80211_local *local)
 {
 	struct ieee80211_hw *hw = &local->hw;

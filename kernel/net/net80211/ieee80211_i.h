@@ -1320,6 +1320,11 @@ unsigned long ieee80211_get_vif_queues(struct ieee80211_local *local,
 				       struct ieee80211_sub_if_data *sdata);
 void ieee80211_add_pending_skb(struct ieee80211_local *local, sk_buff_t *skb);
 int ieee80211_reconfig(struct ieee80211_local *local);
+/* What /sys says about the radio's start when an interface comes up and
+ * about a restart after a firmware error: a failure is recorded on the
+ * adapter's PCI function, a later success takes the line back (util.c). */
+void n80211_report_start(struct ieee80211_local *local, int res);
+void n80211_report_restart(struct ieee80211_local *local, int res);
 void ieee80211_stop_device(struct ieee80211_local *local, bool suspend);
 void ieee80211_restart_work(struct work_struct *work);
 void ieee80211_tasklet_handler(struct tasklet_struct *t);

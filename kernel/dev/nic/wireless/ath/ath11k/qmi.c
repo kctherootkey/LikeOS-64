@@ -3205,6 +3205,13 @@ static const struct qmi_ops ath11k_qmi_ops = {
 	.del_server = ath11k_qmi_ops_del_server,
 };
 
+/* Bring-up stopped in the firmware handshake: the device stays bound
+ * without a wireless device, so /sys says why. */
+static void ath11k_qmi_report(struct ath11k_base *ab, int ret, const char *what)
+{
+	wl_dev_driver_error_fw(ab->dev, ret, what);
+}
+
 static void ath11k_qmi_driver_event_work(struct work_struct *work)
 {
 	struct ath11k_qmi *qmi = container_of(work, struct ath11k_qmi,
@@ -3228,8 +3235,11 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 		switch (event->type) {
 		case ATH11K_QMI_EVENT_SERVER_ARRIVE:
 			ret = ath11k_qmi_event_server_arrive(qmi);
-			if (ret < 0)
+			if (ret < 0) {
+				ath11k_qmi_report(ab, ret,
+						  "the firmware did not answer the driver's first requests");
 				set_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
+			}
 			break;
 		case ATH11K_QMI_EVENT_SERVER_EXIT:
 			set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
@@ -3240,12 +3250,17 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 			break;
 		case ATH11K_QMI_EVENT_REQUEST_MEM:
 			ret = ath11k_qmi_event_mem_request(qmi);
-			if (ret < 0)
+			if (ret < 0) {
+				ath11k_qmi_report(ab, ret,
+						  "the firmware's memory request could not be met");
 				set_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
+			}
 			break;
 		case ATH11K_QMI_EVENT_FW_MEM_READY:
 			ret = ath11k_qmi_event_load_bdf(qmi);
 			if (ret < 0) {
+				ath11k_qmi_report(ab, ret,
+						  "the board data could not be loaded");
 				set_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
 				break;
 			}
@@ -3254,6 +3269,8 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 			if (ret < 0) {
 				ath11k_warn(ab,
 					    "failed to send qmi m3 info req: %d\n", ret);
+				ath11k_qmi_report(ab, ret,
+						  "the firmware's m3 image could not be handed over");
 				set_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
 			}
 
@@ -3276,6 +3293,8 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 				clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
 				ret = ath11k_core_qmi_firmware_ready(ab);
 				if (ret) {
+					ath11k_qmi_report(ab, ret,
+							  "the device could not be set up after its firmware started");
 					set_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
 					break;
 				}
@@ -3298,6 +3317,8 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 			if (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags)) {
 				ret = ath11k_core_qmi_firmware_ready(ab);
 				if (ret) {
+					ath11k_qmi_report(ab, ret,
+							  "the device could not be set up after its firmware started");
 					set_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
 					break;
 				}

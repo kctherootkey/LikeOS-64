@@ -18,8 +18,8 @@
 // the caller does not touch the bus.  The last unblock releases it the
 // same way.
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2013-2014 Intel Corporation
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/hal/iosf_mbi.h>
 #include <kernel/hal/pci.h>
@@ -217,6 +217,7 @@ int iosf_mbi_init(void)
 			 * enable. */
 			iosf_mbi_attach(&devs[i],
 					iosf_mbi_pci_ids[k].sem_address);
+			sysfs_pci_set_driver(&devs[i], "iosf_mbi");
 			kprintf("iosf_mbi: %s sideband mailbox at %02x:%02x.%x%s\n",
 				iosf_mbi_pci_ids[k].name, devs[i].bus,
 				devs[i].device, devs[i].function,

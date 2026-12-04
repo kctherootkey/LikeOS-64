@@ -82,6 +82,7 @@
 #include <kernel/net/netdevice.h>
 #include <kernel/net/skb.h>
 #include <kernel/hal/pci.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/interrupt.h>
@@ -2488,6 +2489,8 @@ static int e1000e_init_rx(e1000e_dev_t *dev)
 	uint64_t rx_phys = mm_allocate_contiguous_pages(rx_ring_pages);
 	if (!rx_phys) {
 		kprintf("E1000E: Failed to allocate RX descriptor ring\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "e1000e", -ENOMEM,
+					   "not enough memory for the receive descriptor ring");
 		return -1;
 	}
 
@@ -2502,6 +2505,8 @@ static int e1000e_init_rx(e1000e_dev_t *dev)
 		uint64_t buf_phys = mm_allocate_physical_page();
 		if (!buf_phys) {
 			kprintf("E1000E: Failed to allocate RX buffer %d\n", i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "e1000e", -ENOMEM,
+						   "not enough memory for the receive buffers");
 			return -1;
 		}
 		dev->rx_bufs[i] = (uint8_t *)phys_to_virt(buf_phys);
@@ -2675,6 +2680,8 @@ static int e1000e_init_tx(e1000e_dev_t *dev)
 	uint64_t tx_phys = mm_allocate_contiguous_pages(tx_ring_pages);
 	if (!tx_phys) {
 		kprintf("E1000E: Failed to allocate TX descriptor ring\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "e1000e", -ENOMEM,
+					   "not enough memory for the transmit descriptor ring");
 		return -1;
 	}
 
@@ -2689,6 +2696,8 @@ static int e1000e_init_tx(e1000e_dev_t *dev)
 		uint64_t buf_phys = mm_allocate_physical_page();
 		if (!buf_phys) {
 			kprintf("E1000E: Failed to allocate TX buffer %d\n", i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "e1000e", -ENOMEM,
+						   "not enough memory for the transmit buffers");
 			return -1;
 		}
 		dev->tx_bufs[i] = (uint8_t *)phys_to_virt(buf_phys);
@@ -3707,6 +3716,8 @@ static int e1000e_map_bar(e1000e_dev_t *dev)
 
 	if (bar0 & 1) {
 		kprintf("E1000E: BAR0 is I/O port, not MMIO\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "e1000e", -ENODEV,
+					   "the card's register window is an I/O port range, not memory");
 		return -1;
 	}
 
@@ -3746,6 +3757,8 @@ static int e1000e_map_bar(e1000e_dev_t *dev)
 	if (!virt_base) {
 		kprintf("E1000E: Failed to map BAR0 MMIO (phys=%llx, %u pages)\n",
 			(unsigned long long)phys, num_pages);
+		sysfs_pci_set_driver_error(dev->pci_dev, "e1000e", -ENOMEM,
+					   "the card's register window could not be mapped");
 		return -1;
 	}
 
@@ -3929,6 +3942,12 @@ static void e1000e_hw_setup(e1000e_dev_t *dev, uint32_t *pch_timing_status)
  * programmed again with their buffers.  Frames queued for sending are
  * dropped.  Process context (system_long_wq); the watchdog, the link
  * poll and the transmit hook stay out while reinit_busy is set. */
+/* /sys driver_error when the management firmware still holds the
+ * controller as it is set up again; a later set-up where it let go takes
+ * it back. */
+#define E1000E_TEXT_FW_HELD \
+	"the management firmware did not release the controller; the network may not work"
+
 static void e1000e_reinit_work(struct work_struct *w)
 {
 	e1000e_dev_t *dev = &g_e1000e;
@@ -3938,10 +3957,17 @@ static void e1000e_reinit_work(struct work_struct *w)
 	(void)w;
 	kprintf("E1000E: the management firmware held the controller while the link was down; setting it up again\n");
 	napi_disable(&dev->napi);
-	for (int i = 0; i < 200 && (e1000e_read(dev, E1000_STATUS) &
-				    E1000_STATUS_PCIM_STATE);
-	     i++)
+	int waited;
+	for (waited = 0; waited < 200 && (e1000e_read(dev, E1000_STATUS) &
+					  E1000_STATUS_PCIM_STATE);
+	     waited++)
 		e1000e_delay_us(10000);
+	if (waited == 200)
+		(void)sysfs_pci_set_driver_error(dev->pci_dev, "e1000e", -EBUSY,
+						 E1000E_TEXT_FW_HELD);
+	else
+		(void)pci_driver_error_clear_text(dev->pci_dev, "e1000e",
+						  E1000E_TEXT_FW_HELD);
 
 	/* The firmware powered the PHY down into its ULP while it had it: a
 	 * full PHY power cycle first, as for a PHY found in that state. */
@@ -4099,6 +4125,9 @@ void e1000e_init(void)
 					kprintf("E1000E: WARNING: no valid IRQ (line=%d, _PRT failed)\n",
 						dev->pci_dev->interrupt_line);
 					kprintf("E1000E: Interrupts will not work\n");
+					sysfs_pci_set_driver_error(
+						dev->pci_dev, "e1000e", -ENXIO,
+						"no interrupt could be routed to the card; it will not receive packets");
 				}
 			}
 
@@ -4243,7 +4272,11 @@ void e1000e_init(void)
 		dev->stats_tick = timer_ticks();
 
 		dev->net_dev.pci_parent = dev->pci_dev;
-		net_register(&dev->net_dev);
+		if (net_register(&dev->net_dev) < 0)
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "e1000e", -EIO,
+				"the network interface could not be registered");
+		sysfs_pci_set_driver(dev->pci_dev, "e1000e");
 		if (!dev->link_up)
 			netif_carrier_off(&dev->net_dev);
 

@@ -303,6 +303,9 @@ typedef struct __attribute__((aligned(64))) {
 	xhci_ep_ctx_t endpoints[31];
 } xhci_input_ctx_t;
 
+#define USB_SYSFS_MAX_IFACES 16
+#define USB_SYSFS_STR_LEN 64
+
 // USB device structure
 typedef struct usb_device {
 	uint8_t slot_id;
@@ -362,6 +365,28 @@ typedef struct usb_device {
 
 	// Controller back-reference
 	void *controller;
+
+	// What /sys/bus/usb/devices shows (usb_sysfs.c).  All of it is set
+	// while the device is enumerated, before `configured', except the
+	// interface drivers, which the class drivers record under the
+	// controller lock (xhci_usb_iface_set_driver).
+	uint8_t dev_class; // the device descriptor's own class triple
+	uint8_t dev_subclass;
+	uint8_t dev_protocol;
+	uint16_t bcd_device;
+	uint8_t num_ifaces; // configuration 1, alternate setting 0
+	struct usb_iface_info {
+		uint8_t num;
+		uint8_t class_code;
+		uint8_t subclass;
+		uint8_t protocol;
+		const char *driver; // static name of the driver, NULL none
+	} ifaces[USB_SYSFS_MAX_IFACES];
+	// String descriptors, ASCII ("" when the device has none or did
+	// not answer)
+	char manufacturer[USB_SYSFS_STR_LEN];
+	char product[USB_SYSFS_STR_LEN];
+	char serial[USB_SYSFS_STR_LEN];
 } usb_device_t;
 
 // Transfer completion structure for interrupt-driven operation
@@ -430,11 +455,15 @@ typedef struct xhci_controller {
 	// State
 	uint8_t running;
 	uint8_t initialized;
+	// A command found the controller halted and /sys says so; the next
+	// command that finds it running takes that back.
+	uint8_t halt_noted;
 
 	// PCI info (for quirks detection)
 	uint16_t pci_vendor;
 	uint16_t pci_device;
 	uint8_t quirk_resync; // Enable EINT cycle resync (QEMU only)
+	const pci_device_t *pci; // the controller's PCI function
 
 	// Scratchpad
 	uint64_t *scratchpad_array;
@@ -468,6 +497,41 @@ static inline uint64_t xhci_devevent_id(const xhci_controller_t *ctrl,
 /* Publish a device event (DEVICE_EVENT_ADD / _REMOVE) for a USB device,
  * named "<controller + 1>-<root port>".  Any context. */
 void xhci_devevent(xhci_controller_t *ctrl, usb_device_t *dev, uint32_t type);
+
+/* For /sys/bus/usb/devices (usb_sysfs.c).  Controller index 0 is g_xhci,
+ * 1 g_xhci_hid.  Both take the controller lock and never sleep.
+ *
+ * xhci_usb_find: the slot index (0-based) and generation of the configured
+ * device on root port `port', 0, or -ENODEV when there is none.
+ * xhci_usb_snapshot: a copy of that device and the controller's PCI
+ * function, 0, or -ENODEV when the slot no longer holds a configured
+ * device of generation `gen' (unplugged, or the slot reused). */
+int xhci_usb_find(int ctrl_idx, uint8_t port, int *slot_idx, uint32_t *gen);
+int xhci_usb_snapshot(int ctrl_idx, int slot_idx, uint32_t gen,
+		      usb_device_t *out, const pci_device_t **pci);
+/* A class driver took interface `iface' of `dev' (the device of
+ * generation `gen'); `name' static, NULL when it lets go.  Ignored when
+ * the device is gone or replaced.  Process context. */
+void xhci_usb_iface_set_driver(usb_device_t *dev, uint32_t gen, uint8_t iface,
+			       const char *name);
+/* What went wrong on a root port, for /sys/bus/usb/devices (usb_sysfs.c;
+ * controller index as above).  Any context; never sleep or allocate.
+ * usb_sysfs_port_failed: the device connected there could not be set up
+ * (speed XHCI_SPEED_*, 0 unknown; pci the controller's function).
+ * usb_sysfs_port_clear: the port was disconnected, or its device was set
+ * up after all -- what was recorded for it goes.
+ * usb_sysfs_iface_error: interface driver `driver' tried interface
+ * `iface' (-1: the device as a whole) and failed; a second failure of the
+ * same driver on the same interface replaces the first; err 0 with text
+ * NULL removes that driver's line for the interface. */
+void usb_sysfs_port_failed(int ctrl, uint8_t port, uint8_t speed,
+			   const pci_device_t *pci, int err, const char *text);
+void usb_sysfs_port_clear(int ctrl, uint8_t port);
+void usb_sysfs_iface_error(int ctrl, uint8_t port, int iface,
+			   const char *driver, int err, const char *text);
+/* The same for a class driver holding the device (xhci.c). */
+void xhci_usb_iface_error(const usb_device_t *dev, int iface,
+			  const char *driver, int err, const char *text);
 
 // Core functions
 int xhci_init(xhci_controller_t *ctrl, const pci_device_t *dev);

@@ -261,6 +261,7 @@ typedef struct {
 	uint8_t boot_protocol; // Using boot protocol (vs report protocol)
 	usbhid_mouse_layout_t mouse_layout; // Report Protocol mouse layout
 	uint8_t needs_resubmit; // Transfer completed, needs re-arm
+	uint8_t arm_error_noted; // first arming failed; /sys says so
 
 	// Pending interrupt transfer
 	xhci_transfer_t xfer; // Transfer completion tracking

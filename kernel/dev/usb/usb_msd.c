@@ -292,8 +292,11 @@ static void msd_host_fail(usb_msd_host_t *h, const char *why)
 		return;
 	/* Not attached again while it stays plugged in (the I/O mutex is
 	 * held or the attach owns the host: the device is still ours). */
-	if (h->usb_dev)
+	if (h->usb_dev) {
 		h->usb_dev->msd_attempts = MSD_ATTACH_ATTEMPTS;
+		xhci_usb_iface_error(h->usb_dev, h->iface, "usb-storage", -EIO,
+				     "the device stopped answering and was given up; plug it in again");
+	}
 	h->failed = 1;
 	h->gone = 1;
 	__asm__ volatile("" ::: "memory");
@@ -2571,6 +2574,9 @@ static int msd_attach(xhci_controller_t *ctrl, usb_device_t *dev, uint32_t gen,
 		kprintf(MSD_LOG "port %u: no free slot (%d USB storage devices "
 			"attached already)\n",
 			dev->port, USB_MSD_MAX_HOSTS);
+	if (st == ST_BUSY)
+		xhci_usb_iface_error(dev, dev->msd_iface, "usb-storage",
+				     -ENOSPC, "too many USB storage devices are attached");
 	if (st != ST_OK)
 		return st;
 	msd_host_setup_slot(h);
@@ -2617,10 +2623,13 @@ static int msd_attach(xhci_controller_t *ctrl, usb_device_t *dev, uint32_t gen,
 		st = msd_host_dead(h) ? ST_NO_DEVICE :
 		     deferred	      ? ST_AGAIN :
 					ST_IO;
-		if (st == ST_IO)
+		if (st == ST_IO) {
 			kprintf(MSD_LOG "port %u: device %04x:%04x does not answer "
 				"as a SCSI disk\n",
 				h->port, h->vendor_id, h->product_id);
+			xhci_usb_iface_error(dev, dev->msd_iface, "usb-storage",
+					     -EIO, "the device does not answer as a disk");
+		}
 		msd_host_put(h);
 		return st;
 	}
@@ -2659,6 +2668,9 @@ static int msd_attach(xhci_controller_t *ctrl, usb_device_t *dev, uint32_t gen,
 			} else {
 				kprintf(MSD_LOG "%s: not registered\n",
 					msd->name);
+				xhci_usb_iface_error(dev, dev->msd_iface,
+						     "usb-storage", rc,
+						     "the disk could not be registered");
 			}
 		}
 	}
@@ -2677,6 +2689,10 @@ static int msd_attach(xhci_controller_t *ctrl, usb_device_t *dev, uint32_t gen,
 		msd_host_detach(h);
 		return ST_NO_DEVICE;
 	}
+	/* (ignored when the device has gone, or the slot holds another
+	 * device by now) */
+	xhci_usb_iface_set_driver(dev, gen, h->iface, "usb-storage");
+	xhci_usb_iface_error(dev, h->iface, "usb-storage", 0, NULL);
 	if (h->worker)
 		sched_wake_channel_once((void *)&h->rq_wait, 1);
 	return ST_OK;

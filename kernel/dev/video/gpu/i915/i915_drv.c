@@ -333,6 +333,8 @@ static int i915_resume(struct drm_device *dev)
 	rc = i915_uncore_init(i915);
 	if (rc) {
 		kprintf("[drm] i915: forcewake did not answer after resume\n");
+		(void)sysfs_pci_set_driver_error(i915->pci, "i915", rc,
+						 I915_TEXT_RESUME_NO_WAKE);
 		return rc;
 	}
 	i915_lmem_resume(i915);
@@ -341,8 +343,15 @@ static int i915_resume(struct drm_device *dev)
 	i915_irq_resume(i915);
 	rc = intel_legacy_display_active(i915) ? intel_legacy_display_resume(i915) :
 						      intel_display_resume(i915);
-	if (rc)
+	if (rc) {
+		(void)sysfs_pci_set_driver_error(i915->pci, "i915", rc,
+						 I915_TEXT_RESUME_NO_DISPLAY);
 		return rc;
+	}
+	(void)pci_driver_error_clear_text(i915->pci, "i915",
+					  I915_TEXT_RESUME_NO_WAKE);
+	(void)pci_driver_error_clear_text(i915->pci, "i915",
+					  I915_TEXT_RESUME_NO_DISPLAY);
 	intel_audio_resume(i915); /* display audio's power references again */
 	if (i915->nengines) {
 		i915_engines_resume(i915);
@@ -374,6 +383,8 @@ static int i915_late_init(struct drm_device *dev)
 			i915->gt_ready = 1;
 			if (i915_guc_submission_enable(i915) != 0 || i915_gt_golden_init(i915) != 0) {
 				kprintf("[drm] i915: no engine executed its first batch through the GuC; rendering disabled\n");
+				(void)sysfs_pci_set_driver_error(i915->pci, "i915", -EIO,
+					"the graphics engines did not run their first commands; 3D acceleration is off");
 				i915->gt_ready = 0;
 				i915_engines_fini(i915);
 			} else {
@@ -382,6 +393,10 @@ static int i915_late_init(struct drm_device *dev)
 				i915_guc_ads_update_golden(i915);
 				i915_gt_lmem_ready(i915);
 			}
+		} else if ((i915->info->flags & I915_INFO_GUC_MANDATORY) && i915->guc.loaded) {
+			/* the firmware runs, the engines did not come up */
+			(void)sysfs_pci_set_driver_error(i915->pci, "i915", -EIO,
+				"the graphics engines could not be set up; 3D acceleration is off");
 		}
 	} else {
 		i915_uc_firmware_describe(i915);
@@ -591,6 +606,8 @@ static int i915_init_device(void)
 	if (!id) {
 		kprintf("[drm] i915: unknown Intel display device %04x; keeping the boot framebuffer\n",
 			pci->device_id);
+		(void)sysfs_pci_set_driver_error(pci, "i915", -ENODEV,
+			"unknown Intel graphics device; the screen stays on the firmware framebuffer");
 		return -ENODEV;
 	}
 	mm_memset(i915, 0, sizeof(*i915));
@@ -609,6 +626,8 @@ static int i915_init_device(void)
 		kprintf("[drm] i915: %s (%s, generation %u, %04x) is not driven; keeping the boot framebuffer\n",
 			id->name, i915->info->name, i915->info->gen,
 			pci->device_id);
+		(void)sysfs_pci_set_driver_error(pci, "i915", -ENODEV,
+			"this graphics generation is not supported; the screen stays on the firmware framebuffer");
 		return -ENODEV;
 	}
 	kprintf("[drm] i915: %s (%s GT%u, generation %u.%u, %04x rev %02x)\n",
@@ -620,12 +639,17 @@ static int i915_init_device(void)
 	 * on the generation before Broadwell. */
 	if (i915_is_legacy(i915)) {
 		rc = i915_legacy_mmio_map(i915);
-		if (rc)
+		if (rc) {
+			(void)sysfs_pci_set_driver_error(pci, "i915", rc,
+				"the register window could not be mapped; the screen stays on the firmware framebuffer");
 			return rc;
+		}
 	} else {
 		if (pci_bar_decode(pci, 0, &i915->bar_mmio) != 0 ||
 		    (i915->bar_mmio.flags & PCI_BAR_IO)) {
 			kprintf("[drm] i915: no register window (BAR0)\n");
+			(void)sysfs_pci_set_driver_error(pci, "i915", -ENODEV,
+				"the device has no register window; the screen stays on the firmware framebuffer");
 			return -ENODEV;
 		}
 		if (pci_bar_decode(pci, 2, &i915->bar_aperture) != 0)
@@ -645,12 +669,16 @@ static int i915_init_device(void)
 		i915->mmio_size = i915->bar_mmio.size / 2;
 		if (i915->mmio_size < (2u << 20)) {
 			kprintf("[drm] i915: register window too small\n");
+			(void)sysfs_pci_set_driver_error(pci, "i915", -ENODEV,
+				"the register window is too small; the screen stays on the firmware framebuffer");
 			return -ENODEV;
 		}
 		i915->mmio_virt = mm_map_mmio_flags(i915->bar_mmio.base,
 						    i915->mmio_size / 4096, MM_MMIO_UC);
 		if (!i915->mmio_virt) {
 			kprintf("[drm] i915: cannot map the registers\n");
+			(void)sysfs_pci_set_driver_error(pci, "i915", -ENOMEM,
+				"the registers could not be mapped; the screen stays on the firmware framebuffer");
 			return -ENOMEM;
 		}
 	}
@@ -666,6 +694,8 @@ static int i915_init_device(void)
 	rc = i915_uncore_init(i915);
 	if (rc) {
 		kprintf("[drm] i915: forcewake did not answer; keeping the boot framebuffer\n");
+		(void)sysfs_pci_set_driver_error(pci, "i915", rc,
+			"the graphics core did not wake up; the screen stays on the firmware framebuffer");
 		i915_teardown(i915);
 		return rc;
 	}
@@ -688,12 +718,16 @@ static int i915_init_device(void)
 
 	rc = i915_gtt_probe(i915);
 	if (rc) {
+		(void)sysfs_pci_set_driver_error(pci, "i915", rc,
+			"the graphics memory table could not be set up; the screen stays on the firmware framebuffer");
 		i915_teardown(i915);
 		return rc;
 	}
 	rc = i915_lmem_probe(i915);
 	if (rc) {
 		kprintf("[drm] i915: local memory not usable (%d); keeping the boot framebuffer\n", rc);
+		(void)sysfs_pci_set_driver_error(pci, "i915", rc,
+			"the card's own memory is not usable; the screen stays on the firmware framebuffer");
 		i915_teardown(i915);
 		return rc;
 	}
@@ -702,6 +736,8 @@ static int i915_init_device(void)
 	rc = drm_dev_register(&i915->drm, i915_driver_for(i915), pci, i915);
 	if (rc) {
 		kprintf("[drm] i915: device registration failed (%d)\n", rc);
+		(void)sysfs_pci_set_driver_error(pci, "i915", rc,
+			"the device could not be registered; the screen stays on the firmware framebuffer");
 		i915_teardown(i915);
 		return rc;
 	}
@@ -717,6 +753,8 @@ static int i915_init_device(void)
 	if (rc) {
 		kprintf("[drm] i915: display not brought up (%d); console stays on the boot framebuffer\n",
 			rc);
+		(void)sysfs_pci_set_driver_error(pci, "i915", rc,
+			"the display did not come up; the screen stays on the firmware framebuffer");
 		return 0;
 	}
 	/* Display audio (HDMI/DP through the HD Audio display codec): the
@@ -726,10 +764,16 @@ static int i915_init_device(void)
 	/* The console onto the panel's own mode.  The core refuses when the
 	 * first connector has no modes; a refusal or a verify failure puts
 	 * the boot framebuffer back (drm_console.c). */
-	if (i915->drm.nconn && i915->drm.conn[0].nmodes)
-		(void)drm_console_takeover(&i915->drm);
-	else
+	if (i915->drm.nconn && i915->drm.conn[0].nmodes) {
+		rc = drm_console_takeover(&i915->drm);
+		if (rc)
+			(void)sysfs_pci_set_driver_error(pci, "i915", rc,
+				"the console could not be moved onto the display; the screen stays on the firmware framebuffer");
+	} else {
 		kprintf("[drm] i915: no modes on the first connector; console stays on the boot framebuffer\n");
+		(void)sysfs_pci_set_driver_error(pci, "i915", -ENODEV,
+			"no screen modes on the first output; the screen stays on the firmware framebuffer");
+	}
 
 	/* The GT: engines up, one batch each.  Failure leaves the device a
 	 * display-only one (the render node answers ENODEV). */
@@ -742,6 +786,8 @@ static int i915_init_device(void)
 		/* the display is driven; the GT is not (rendering off) */
 		kprintf("[drm] i915: %s: graphics IP %u.%02u is not driven; display only, rendering disabled\n",
 			i915->info->name, i915->gt_ip / 100, i915->gt_ip % 100);
+		(void)sysfs_pci_set_driver_error(pci, "i915", -EOPNOTSUPP,
+			"3D acceleration is not supported on this graphics model; display only");
 	} else if (i915->info->flags & I915_INFO_GUC_MANDATORY) {
 		/* the GT waits for the firmware, which needs the root
 		 * filesystem: the late-init hook brings it up */
@@ -752,11 +798,16 @@ static int i915_init_device(void)
 		i915->gt_ready = 1;
 		if (i915_gt_golden_init(i915) != 0) {
 			kprintf("[drm] i915: no engine executed its first batch; rendering disabled\n");
+			(void)sysfs_pci_set_driver_error(pci, "i915", -EIO,
+				"the graphics engines did not run their first commands; 3D acceleration is off");
 			i915->gt_ready = 0;
 			i915_engines_fini(i915);
 		} else {
 			i915_gt_lmem_ready(i915);
 		}
+	} else {
+		(void)sysfs_pci_set_driver_error(pci, "i915", -EIO,
+			"the graphics engines could not be set up; 3D acceleration is off");
 	}
 	return 0;
 }

@@ -576,6 +576,7 @@ int ieee80211_do_open(struct wireless_dev *wdev, bool coming_up)
 
 	if (local->open_count == 0) {
 		res = drv_start(local);
+		n80211_report_start(local, res);
 		if (res)
 			return res;
 	}

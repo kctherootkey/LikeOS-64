@@ -90,6 +90,7 @@ void h_print_stack(void);
 #define ENODATA 61
 #define EPROTO 71
 #define EOVERFLOW 75
+#define EILSEQ 84
 #define EOPNOTSUPP 95
 #define ETIMEDOUT 110
 #define EREMOTEIO 121

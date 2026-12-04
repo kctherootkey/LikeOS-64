@@ -137,8 +137,12 @@ static void mt7921_init_work(struct work_struct *work)
 	int ret;
 
 	ret = mt7921_init_hardware(dev);
-	if (ret)
+	if (ret) {
+		/* bound, but no wireless device: /sys says why */
+		wl_dev_driver_error_fw(dev->mt76.dev, ret,
+				       "the firmware could not be loaded or the chip did not start");
 		return;
+	}
 
 	mt76_set_stream_caps(&dev->mphy, true);
 	mt7921_set_stream_he_caps(&dev->phy);
@@ -148,6 +152,8 @@ static void mt7921_init_work(struct work_struct *work)
 				   ARRAY_SIZE(mt76_rates));
 	if (ret) {
 		dev_err(dev->mt76.dev, "register device failed\n");
+		wl_dev_driver_error(dev->mt76.dev, ret,
+				    "the wireless device could not be registered");
 		return;
 	}
 

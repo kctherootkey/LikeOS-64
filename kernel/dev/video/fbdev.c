@@ -529,10 +529,49 @@ static long fbdev_store_saved_size(struct pfs_node *n, const char *buf,
 	return len;
 }
 
+/* Who puts the console on the screen now: the DRM driver it was moved
+ * onto, else the framebuffer driver behind /dev/fb0 while it shows it,
+ * else the boot framebuffer. */
+static const char *fbdev_display_driver(const pci_device_t **pci)
+{
+	const struct fbdev_backend *b = __atomic_load_n(&g_backend,
+							__ATOMIC_ACQUIRE);
+	const char *name;
+
+	*pci = NULL;
+	name = drm_console_driver(pci);
+	if (name)
+		return name;
+	if (b && b->owner) {
+		name = b->owner(pci);
+		if (name)
+			return name;
+	}
+	*pci = NULL;
+	return "firmware";
+}
+
+static long fbdev_show_backend(struct pfs_node *n, char *buf, long cap)
+{
+	const pci_device_t *pci;
+	const char *name = fbdev_display_driver(&pci);
+
+	if (!n->arg2)
+		return pfs_printf(buf, cap, 0, "%s\n", name);
+	if (!pci)
+		return 0;
+	return pfs_printf(buf, cap, 0, "%04x:%02x:%02x.%x\n", pci->segment,
+			  pci->bus, pci->device, pci->function);
+}
+
 void fbdev_boot_display_sysfs(void)
 {
 	sysfs_add_attr("firmware/efi", "gop_modes", fbdev_show_gop_modes, NULL,
 		       NULL, 0);
 	sysfs_add_attr("kernel/display", "saved_size", fbdev_show_saved_size,
 		       fbdev_store_saved_size, NULL, 0);
+	sysfs_add_attr("kernel/display", "backend", fbdev_show_backend, NULL,
+		       NULL, 0);
+	sysfs_add_attr("kernel/display", "backend_pci", fbdev_show_backend,
+		       NULL, NULL, 1);
 }

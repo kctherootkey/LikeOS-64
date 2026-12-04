@@ -333,6 +333,8 @@ static int sof_take_controller(struct sof_host *h)
 	rc = sof_hda_enum_caps(h);
 	if (rc) {
 		sof_log(h, "no processing-pipe capability: no usable DSP\n");
+		(void)sysfs_pci_set_driver_error(h->s.pci, "sof", rc,
+			"the audio DSP offers no processing pipes; it cannot be used");
 		return rc;
 	}
 	h->addr64 = (sof_hda_r16(h, SOF_HDA_GCAP) & SOF_HDA_GCAP_64OK) ? 1 : 0;
@@ -343,8 +345,11 @@ static int sof_take_controller(struct sof_host *h)
 		h->nstreams = h->num_iss + h->num_oss;
 	}
 	rc = sof_hda_init_chip(h);
-	if (rc)
+	if (rc) {
+		(void)sysfs_pci_set_driver_error(h->s.pci, "sof", rc,
+			"the audio controller did not come out of reset");
 		return rc;
+	}
 	h->taken = 1;
 	return 0;
 }
@@ -392,8 +397,11 @@ static int sof_probe_one(const pci_device_t *d, const struct sof_pci_id *id)
 	}
 
 	h = kcalloc(1, sizeof(*h));
-	if (!h)
+	if (!h) {
+		(void)sysfs_pci_set_driver_error(d, "sof", -ENOMEM,
+			"not enough memory to start the audio DSP");
 		return -ENOMEM;
+	}
 	h->s.pci = d;
 	h->s.platform = id->chip->platform;
 	h->s.irq_vector = -1;
@@ -415,6 +423,8 @@ static int sof_probe_one(const pci_device_t *d, const struct sof_pci_id *id)
 			 &h->bar0_map_size);
 	if (rc) {
 		sof_log(h, "BAR0 unusable (%d)\n", rc);
+		(void)sysfs_pci_set_driver_error(d, "sof", rc,
+			"the controller has no usable register window");
 		goto fail;
 	}
 	rc = sof_map_bar(h, 4, &h->s.dsp, &h->s.dsp_phys, &h->s.dsp_size,
@@ -422,10 +432,14 @@ static int sof_probe_one(const pci_device_t *d, const struct sof_pci_id *id)
 	if (rc) {
 		sof_log(h, "no DSP register BAR (%d): DSP disabled by firmware?\n",
 			rc);
+		(void)sysfs_pci_set_driver_error(d, "sof", rc,
+			"the audio DSP's registers are missing; the firmware may have disabled the DSP");
 		goto fail;
 	}
 	if (sof_hda_r32(h, SOF_HDA_GCAP) == 0xffffffffu) {
 		sof_log(h, "controller does not respond\n");
+		(void)sysfs_pci_set_driver_error(d, "sof", -ENODEV,
+			"the audio controller does not answer");
 		rc = -ENODEV;
 		goto fail;
 	}
@@ -467,6 +481,8 @@ static int sof_probe_one(const pci_device_t *d, const struct sof_pci_id *id)
 		rc = sof_finish_takeover(h);
 		if (rc) {
 			sof_log(h, "controller setup failed: %d\n", rc);
+			(void)sysfs_pci_set_driver_error(d, "sof", rc,
+				"the audio controller's streams could not be set up");
 			sof_hda_stop_chip(h);
 			goto fail;
 		}
@@ -512,8 +528,10 @@ int sof_probe_all(void)
 				id->chip->generation, id->decline_reason);
 			continue;
 		}
-		if (sof_probe_one(d, id) > 0)
+		if (sof_probe_one(d, id) > 0) {
+			sysfs_pci_set_driver(d, "sof");
 			found++;
+		}
 	}
 	/* the cards appear when sof_late_init() booted the DSPs */
 	(void)found;
@@ -748,6 +766,10 @@ static void sof_boot_run(void *arg)
 		if (rc) {
 			sof_log(h, "no firmware (%d); the HDA driver keeps the device\n",
 				rc);
+			(void)sysfs_pci_set_driver_error(h->s.pci, "sof", rc,
+				rc == -ENOENT ?
+				"the audio DSP firmware file was not found; the HD Audio driver keeps the device" :
+				"the audio DSP firmware could not be read; the HD Audio driver keeps the device");
 			h->boot_state = SOF_BOOT_FAILED;
 			h->boot_error = rc;
 			return;
@@ -756,14 +778,20 @@ static void sof_boot_run(void *arg)
 		if (rc) {
 			sof_log(h, "the HDA driver did not release the device (%d)\n",
 				rc);
+			(void)sysfs_pci_set_driver_error(h->s.pci, "sof", rc,
+				"the HD Audio driver did not hand the device over");
 			h->boot_state = SOF_BOOT_FAILED;
 			h->boot_error = rc;
 			return;
 		}
 		h->hda_release_pending = 0;
 		rc = sof_take_controller(h);
-		if (rc == 0)
+		if (rc == 0) {
 			rc = sof_finish_takeover(h);
+			if (rc)
+				(void)sysfs_pci_set_driver_error(h->s.pci, "sof", rc,
+					"the audio controller's streams could not be set up");
+		}
 		if (rc) {
 			sof_log(h, "taking the controller over failed: %d\n", rc);
 			h->boot_state = SOF_BOOT_FAILED;
@@ -779,12 +807,17 @@ static void sof_boot_run(void *arg)
 	rc = sof_fw_boot(h);
 	if (rc) {
 		sof_log(h, "DSP boot failed: %d\n", rc);
+		(void)sysfs_pci_set_driver_error(h->s.pci, "sof", rc,
+			rc == -ENOENT ? "the audio DSP firmware file was not found" :
+					"the audio DSP did not start its firmware");
 		return;
 	}
 
 	rc = sof_load_topologies(h);
 	if (rc) {
 		sof_log(h, "no usable topology: no sound card\n");
+		(void)sysfs_pci_set_driver_error(h->s.pci, "sof", rc,
+			"no audio topology file could be loaded; no sound card");
 		h->boot_state = SOF_BOOT_FAILED;
 		h->boot_error = rc;
 		return;
@@ -794,6 +827,8 @@ static void sof_boot_run(void *arg)
 		rc = sdw_intel_init(&h->s);
 		if (rc) {
 			sof_log(h, "SoundWire bring-up failed: %d\n", rc);
+			(void)sysfs_pci_set_driver_error(h->s.pci, "sof", rc,
+				"the SoundWire links did not come up; speakers and microphones on them do not work");
 		} else {
 			h->sdw_up = 1;
 			sof_dsp_sdw_int_enable(h, 1);
@@ -803,6 +838,8 @@ static void sof_boot_run(void *arg)
 	rc = sof_card_create(h);
 	if (rc) {
 		sof_log(h, "no sound card: %d\n", rc);
+		(void)sysfs_pci_set_driver_error(h->s.pci, "sof", rc,
+			"the sound card could not be created");
 		h->boot_state = SOF_BOOT_FAILED;
 		h->boot_error = rc;
 		return;

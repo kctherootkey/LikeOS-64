@@ -1099,7 +1099,14 @@ typedef struct {
     UINT32  desc_size;          /* group descriptor size (32 or 64)            */
     UINT64  gdt_block;          /* first block of the group descriptor table   */
     UINT8  *scratch;            /* one ext4-block scratch buffer               */
-    UINT8  *node;               /* one ext4-block extent-node buffer           */
+    /* The last few block-map blocks read (extent tree nodes, indirect
+     * blocks): a large file's map is walked once per extent, and every
+     * walk passes the same nodes -- read from the device once each, not
+     * once per lookup (a USB stick answers every read slowly). */
+#define E4_NCACHE 4
+    UINT8  *ncache[E4_NCACHE];
+    UINT64  ncache_blk[E4_NCACHE];  /* block in the slot, 0 = empty        */
+    UINT32  ncache_next;            /* the slot to reuse next              */
 } e4_ctx;
 
 /* Read `count` device sectors starting at device LBA `lba`. */
@@ -1111,6 +1118,21 @@ static EFI_STATUS e4_read_dev(e4_ctx *c, UINT64 lba, UINT32 count, VOID *buf) {
 /* Read one ext4 filesystem block (block_size bytes) into buf. */
 static EFI_STATUS e4_read_block(e4_ctx *c, UINT64 fsblock, VOID *buf) {
     return e4_read_dev(c, fsblock * c->spb, c->spb, buf);
+}
+
+/* A block of the block map (an extent node, an indirect block), from the
+ * cache when it was read before.  The pointer stays valid until E4_NCACHE
+ * further map blocks have been read -- more than one walk ever needs. */
+static const UINT8 *e4_read_node(e4_ctx *c, UINT64 fsblock) {
+    for (UINT32 i = 0; i < E4_NCACHE; i++)
+        if (c->ncache_blk[i] == fsblock && fsblock != 0)
+            return c->ncache[i];
+    UINT32 slot = c->ncache_next;
+    c->ncache_next = (slot + 1) % E4_NCACHE;
+    c->ncache_blk[slot] = 0;
+    if (EFI_ERROR(e4_read_block(c, fsblock, c->ncache[slot]))) return NULL;
+    c->ncache_blk[slot] = fsblock;
+    return c->ncache[slot];
 }
 
 /* Read an inode's raw bytes (inode_size) into out. */
@@ -1140,9 +1162,15 @@ static EFI_STATUS e4_read_inode(e4_ctx *c, UINT32 ino, UINT8 *out) {
 }
 
 /* Map a file logical block index to a physical block number (0 == hole). */
-static UINT64 e4_bmap(e4_ctx *c, const UINT8 *inode, UINT64 lidx) {
+/* The device block holding logical block `lidx' of the file (0: a hole),
+ * and in *contig (when not NULL) how many blocks from there on follow it
+ * on the device without a gap -- the rest of its extent. */
+static UINT64 e4_bmap_run(e4_ctx *c, const UINT8 *inode, UINT64 lidx,
+                          UINT64 *contig) {
     UINT32 flags = e4_rd32(inode + 32);
     const UINT8 *iblock = inode + 40;       /* i_block[15] (60 bytes) */
+
+    if (contig) *contig = 1;
 
     if (flags & E4_EXTENTS_FL) {
         UINT8 nodebuf[60];
@@ -1162,6 +1190,8 @@ static UINT64 e4_bmap(e4_ctx *c, const UINT8 *inode, UINT64 lidx) {
                     if (lidx >= ee_block && lidx < (UINT64)ee_block + len) {
                         UINT64 start = (UINT64)e4_rd32(ex + 8)
                                      | ((UINT64)e4_rd16(ex + 6) << 32);
+                        if (contig)
+                            *contig = (UINT64)ee_block + len - lidx;
                         return start + (lidx - ee_block);
                     }
                 }
@@ -1180,8 +1210,8 @@ static UINT64 e4_bmap(e4_ctx *c, const UINT8 *inode, UINT64 lidx) {
             }
             if (!found) return 0;
             UINT64 child = (UINT64)child_lo | ((UINT64)child_hi << 32);
-            if (EFI_ERROR(e4_read_block(c, child, c->node))) return 0;
-            node = c->node;
+            node = e4_read_node(c, child);
+            if (!node) return 0;
         }
     }
 
@@ -1193,20 +1223,27 @@ static UINT64 e4_bmap(e4_ctx *c, const UINT8 *inode, UINT64 lidx) {
     if (lidx < ppb) {                   /* single indirect */
         UINT64 ind = e4_rd32(iblock + 12 * 4);
         if (!ind) return 0;
-        if (EFI_ERROR(e4_read_block(c, ind, c->node))) return 0;
-        return e4_rd32(c->node + lidx * 4);
+        const UINT8 *blk = e4_read_node(c, ind);
+        if (!blk) return 0;
+        return e4_rd32(blk + lidx * 4);
     }
     lidx -= ppb;
     if (lidx < (UINT64)ppb * ppb) {     /* double indirect */
         UINT64 dind = e4_rd32(iblock + 13 * 4);
         if (!dind) return 0;
-        if (EFI_ERROR(e4_read_block(c, dind, c->node))) return 0;
-        UINT64 mid = e4_rd32(c->node + (lidx / ppb) * 4);
+        const UINT8 *blk = e4_read_node(c, dind);
+        if (!blk) return 0;
+        UINT64 mid = e4_rd32(blk + (lidx / ppb) * 4);
         if (!mid) return 0;
-        if (EFI_ERROR(e4_read_block(c, mid, c->node))) return 0;
-        return e4_rd32(c->node + (lidx % ppb) * 4);
+        blk = e4_read_node(c, mid);
+        if (!blk) return 0;
+        return e4_rd32(blk + (lidx % ppb) * 4);
     }
     return 0;                           /* triple indirect: not needed for boot */
+}
+
+static UINT64 e4_bmap(e4_ctx *c, const UINT8 *inode, UINT64 lidx) {
+    return e4_bmap_run(c, inode, lidx, NULL);
 }
 
 static UINT64 e4_isize(const UINT8 *inode) {
@@ -1270,6 +1307,8 @@ static UINT32 e4_resolve(e4_ctx *c, const char *path, UINT8 *inode_out) {
  * there as well (the root selection reads the UUID and label from it).
  * EFI_NOT_FOUND when there is no ext4 superblock; e4_ctx_close() releases
  * what a successful open allocated. */
+static void e4_ctx_close(e4_ctx *c);
+
 static EFI_STATUS e4_ctx_open(EFI_BLOCK_IO_PROTOCOL *blk, e4_ctx *c, UINT8 *sb_out) {
     if (!blk || !blk->Media || !blk->Media->MediaPresent) return EFI_NO_MEDIA;
     UINT32 dev_bs = blk->Media->BlockSize;
@@ -1319,15 +1358,21 @@ static EFI_STATUS e4_ctx_open(EFI_BLOCK_IO_PROTOCOL *blk, e4_ctx *c, UINT8 *sb_o
     c->spb = c->block_size / c->dev_bs;
     c->gdt_block = (UINT64)first_data + 1;
 
-    /* Allocate the two reusable ext4-block scratch buffers. */
-    c->scratch = NULL; c->node = NULL;
-    if (EFI_ERROR(uefi_call_wrapper(BS->AllocatePool, 3, EfiLoaderData,
-                                    c->block_size, (VOID **)&c->scratch)) ||
-        EFI_ERROR(uefi_call_wrapper(BS->AllocatePool, 3, EfiLoaderData,
-                                    c->block_size, (VOID **)&c->node))) {
-        if (c->scratch) uefi_call_wrapper(BS->FreePool, 1, c->scratch);
-        if (c->node)    uefi_call_wrapper(BS->FreePool, 1, c->node);
-        c->scratch = NULL; c->node = NULL;
+    /* The scratch block and the block-map cache. */
+    c->scratch = NULL;
+    c->ncache_next = 0;
+    for (UINT32 i = 0; i < E4_NCACHE; i++) {
+        c->ncache[i] = NULL;
+        c->ncache_blk[i] = 0;
+    }
+    int ok = !EFI_ERROR(uefi_call_wrapper(BS->AllocatePool, 3, EfiLoaderData,
+                                          c->block_size, (VOID **)&c->scratch));
+    for (UINT32 i = 0; ok && i < E4_NCACHE; i++)
+        ok = !EFI_ERROR(uefi_call_wrapper(BS->AllocatePool, 3, EfiLoaderData,
+                                          c->block_size,
+                                          (VOID **)&c->ncache[i]));
+    if (!ok) {
+        e4_ctx_close(c);
         return EFI_OUT_OF_RESOURCES;
     }
     return EFI_SUCCESS;
@@ -1335,15 +1380,20 @@ static EFI_STATUS e4_ctx_open(EFI_BLOCK_IO_PROTOCOL *blk, e4_ctx *c, UINT8 *sb_o
 
 static void e4_ctx_close(e4_ctx *c) {
     if (c->scratch) uefi_call_wrapper(BS->FreePool, 1, c->scratch);
-    if (c->node)    uefi_call_wrapper(BS->FreePool, 1, c->node);
     c->scratch = NULL;
-    c->node = NULL;
+    for (UINT32 i = 0; i < E4_NCACHE; i++) {
+        if (c->ncache[i]) uefi_call_wrapper(BS->FreePool, 1, c->ncache[i]);
+        c->ncache[i] = NULL;
+        c->ncache_blk[i] = 0;
+    }
 }
 
 /* Load the file at `path' (at most `max_size' bytes) from an opened ext4
- * context into a freshly allocated pool buffer. */
+ * context into a freshly allocated pool buffer.  `label' (NULL: quiet)
+ * names the file in a progress line while a large one is read. */
 static EFI_STATUS e4_load_file(e4_ctx *c, const char *path, UINT64 max_size,
-                               VOID **out_buf, UINTN *out_size) {
+                               VOID **out_buf, UINTN *out_size,
+                               const CHAR16 *label) {
     UINT8 inode[256];
     UINT32 ino = e4_resolve(c, path, inode);
     if (!ino) return EFI_NOT_FOUND;
@@ -1372,29 +1422,49 @@ static EFI_STATUS e4_load_file(e4_ctx *c, const char *path, UINT64 max_size,
     if (EFI_ERROR(uefi_call_wrapper(BS->AllocatePool, 3, EfiLoaderData,
                                     alloc, &kbuf)) || !kbuf)
         return EFI_OUT_OF_RESOURCES;
-    /* Read contiguous physical block runs in a single ReadBlocks call
-     * instead of one transfer per 4 KB block — turns a ~1.3 MB kernel
-     * load from ~300 USB transactions into a handful. */
+    /* The file is read in runs of blocks that lie one after another on the
+     * device, each run with one ReadBlocks call; the block map is asked
+     * once per extent, not once per block.  A run is cut at 1 MB so that
+     * a large file's progress can be shown as it goes. */
+    UINT64 run_cap = (1024 * 1024) / c->block_size;
+    if (run_cap == 0) run_cap = 1;
+    int show = label && size >= 4ull * 1024 * 1024;
+    UINT64 total_tenths = (size * 10 + 512 * 1024) / (1024 * 1024);
     UINT64 b = 0;
     while (b < nblk) {
         UINT8 *dst = (UINT8 *)kbuf + b * c->block_size;
-        UINT64 pbn = e4_bmap(c, inode, b);
+        UINT64 contig = 1;
+        UINT64 pbn = e4_bmap_run(c, inode, b, &contig);
         if (!pbn) {                                  /* sparse hole */
             for (UINT64 z = 0; z < c->block_size; z++) dst[z] = 0;
             b++;
             continue;
         }
-        UINT64 run = 1;
-        while (b + run < nblk && run < 1024) {        /* cap run at 4 MB */
-            if (e4_bmap(c, inode, b + run) != pbn + run) break;
-            run++;
+        UINT64 run = contig;
+        /* The next extent may continue right where this one ends. */
+        while (b + run < nblk && run < run_cap) {
+            UINT64 more = 1;
+            if (e4_bmap_run(c, inode, b + run, &more) != pbn + run) break;
+            run += more;
         }
+        if (run > run_cap) run = run_cap;
+        if (b + run > nblk) run = nblk - b;
         if (EFI_ERROR(e4_read_dev(c, pbn * c->spb, (UINT32)(run * c->spb), dst))) {
+            if (show) Print(L"\r\n");
             uefi_call_wrapper(BS->FreePool, 1, kbuf);
             return EFI_DEVICE_ERROR;
         }
         b += run;
+        if (show) {
+            UINT64 done = b * c->block_size;
+            if (done > size) done = size;
+            UINT64 tenths = (done * 10 + 512 * 1024) / (1024 * 1024);
+            Print(L"\r%s: %lu.%lu of %lu.%lu MB (%lu%%)   ", label,
+                  tenths / 10, tenths % 10, total_tenths / 10,
+                  total_tenths % 10, (done * 100) / size);
+        }
     }
+    if (show) Print(L"\r\n");
     *out_buf = kbuf;
     *out_size = (UINTN)size;
     return EFI_SUCCESS;
@@ -2537,12 +2607,13 @@ static void boot_select_root(void) {
  * (no partition held /boot/kernel.elf when it looked) every ext4 partition
  * is tried in firmware order, as this loader always did. */
 static EFI_STATUS try_load_file_ext4(const char *path, UINT64 max_size,
-                                     VOID **out_buf, UINTN *out_size) {
+                                     VOID **out_buf, UINTN *out_size,
+                                     const CHAR16 *label) {
     if (g_root_blk) {
         e4_ctx c;
         EFI_STATUS st = e4_ctx_open(g_root_blk, &c, NULL);
         if (EFI_ERROR(st)) return st;
-        st = e4_load_file(&c, path, max_size, out_buf, out_size);
+        st = e4_load_file(&c, path, max_size, out_buf, out_size, label);
         e4_ctx_close(&c);
         return st;
     }
@@ -2563,7 +2634,7 @@ static EFI_STATUS try_load_file_ext4(const char *path, UINT64 max_size,
             continue;
         if (EFI_ERROR(e4_ctx_open(blk, &c, NULL)))
             continue;
-        result = e4_load_file(&c, path, max_size, out_buf, out_size);
+        result = e4_load_file(&c, path, max_size, out_buf, out_size, label);
         e4_ctx_close(&c);
     }
 
@@ -2607,7 +2678,7 @@ static BOOLEAN read_saved_resolution(UINT32 *w, UINT32 *h) {
     UINTN size = 0;
     BOOLEAN ok = FALSE;
 
-    if (EFI_ERROR(try_load_file_ext4(DISPLAY_CONF_PATH, 4096, &buf, &size)) || !buf)
+    if (EFI_ERROR(try_load_file_ext4(DISPLAY_CONF_PATH, 4096, &buf, &size, NULL)) || !buf)
         return FALSE;
     const char *p = (const char *)buf, *end = p + size;
     while (p < end && !ok) {
@@ -2891,7 +2962,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     kernel_buffer = NULL;
     kernel_size = 0;
     status = try_load_file_ext4("/boot/kernel.elf", 0x10000000ULL, /* <256MB */
-                                &kernel_buffer, &kernel_size);
+                                &kernel_buffer, &kernel_size,
+                                L"Loading the kernel");
     if (EFI_ERROR(status) || !kernel_buffer) {
         Print(L"ERROR: Could not load /boot/kernel.elf from ext4 root: %r\r\n", status);
         serial_puts("boot: FATAL - ext4 kernel load failed (no FAT fallback)\n");

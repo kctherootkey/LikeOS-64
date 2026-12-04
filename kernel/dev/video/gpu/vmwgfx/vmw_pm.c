@@ -19,12 +19,12 @@
 // Nothing may submit or wait on a fence in between: the DRM core's power
 // gate holds every ioctl, and the object reaper waits behind it too.
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from Broadcom's and VMware's code: GPL-2.0 OR MIT
 // Portions Copyright (c) 2009-2025 Broadcom. All Rights Reserved. The term
 // “Broadcom” refers to Broadcom Inc. and/or its subsidiaries.
 // Portions Copyright 2012-2023 VMware, Inc., Palo Alto, CA., USA
 // Portions Copyright 2015-2023 VMware, Inc., Palo Alto, CA., USA
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/video/gpu/drm/drm.h>
 #include <kernel/dev/video/gpu/drm/drm_internal.h>
@@ -337,6 +337,15 @@ static int vmw_pm_rebuild_objects(struct vmw_device *v)
 	return 0;
 }
 
+/* /sys driver_error lines of the SVGA function for a resume (or an undone
+ * suspend) that did not bring the device back; a resume that works takes
+ * them back. */
+#define VMW_TEXT_NOT_BACK "the graphics device did not come back after a resume"
+#define VMW_TEXT_NOT_RESTORED \
+	"the graphics objects could not be restored after a resume; 3D may not work"
+#define VMW_TEXT_NOT_RESTORED_AFTER_SUSPEND_FAIL \
+	"the device state could not be restored after a failed suspend; 3D may not work"
+
 /* Bring the driver's half back on a running device.  `rebuild': the device
  * lost its objects (or, for an unwound reset suspend, its object tables) and
  * gets them back from what the driver kept. */
@@ -402,9 +411,12 @@ int vmw_pm_suspend(struct drm_device *dev)
 		kprintf("[drm] vmwgfx: the device would not suspend (%d); running on\n",
 			rc);
 		r = vmw_pm_restore(v, reset);
-		if (r)
+		if (r) {
 			kprintf("[drm] vmwgfx: device state not fully restored (%d)\n",
 				r);
+			(void)sysfs_pci_set_driver_error(vmsvga2_hw_pci(), "vmwgfx",
+				r, VMW_TEXT_NOT_RESTORED_AFTER_SUSPEND_FAIL);
+		}
 		/* Nothing will replay the screens for a suspend that did not
 		 * happen: show them again here. */
 		r = dev->drv->atomic_commit ? drm_atomic_replay(dev) :
@@ -433,6 +445,8 @@ int vmw_pm_resume(struct drm_device *dev)
 	rc = vmsvga2_hw_resume(g_vmw_pm.fence_seed);
 	if (rc < 0) {
 		kprintf("[drm] vmwgfx: the device did not come back (%d)\n", rc);
+		(void)sysfs_pci_set_driver_error(vmsvga2_hw_pci(), "vmwgfx", rc,
+						 VMW_TEXT_NOT_BACK);
 		return rc;
 	}
 	if (rc == 1 && !g_vmw_pm.rebuild) {
@@ -441,8 +455,17 @@ int vmw_pm_resume(struct drm_device *dev)
 	}
 
 	rc = vmw_pm_restore(v, g_vmw_pm.rebuild);
-	if (rc)
+	if (rc) {
+		(void)sysfs_pci_set_driver_error(vmsvga2_hw_pci(), "vmwgfx", rc,
+						 VMW_TEXT_NOT_RESTORED);
 		return rc;
+	}
+	(void)pci_driver_error_clear_text(vmsvga2_hw_pci(), "vmwgfx",
+					  VMW_TEXT_NOT_BACK);
+	(void)pci_driver_error_clear_text(vmsvga2_hw_pci(), "vmwgfx",
+					  VMW_TEXT_NOT_RESTORED);
+	(void)pci_driver_error_clear_text(vmsvga2_hw_pci(), "vmwgfx",
+					  VMW_TEXT_NOT_RESTORED_AFTER_SUSPEND_FAIL);
 	g_vmw_pm.rebuild = 0;
 	g_vmw_pm.reset = 0;
 	g_vmw_pm.suspended = 0;

@@ -629,6 +629,8 @@ int ahci_pci_enable(struct ahci_hba *hba)
 		kprintf("[ahci] %s: function %02x:%02x.%u does not answer\n",
 			hba->name, hba->pci->bus, hba->pci->device,
 			hba->pci->function);
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -ENODEV,
+			"the controller does not answer");
 		return -ENODEV;
 	}
 
@@ -643,16 +645,22 @@ int ahci_pci_enable(struct ahci_hba *hba)
 	if (rc != 0) {
 		kprintf("[ahci] %s: no BAR%d (ABAR) -- not usable (%d)\n",
 			hba->name, AHCI_PCI_ABAR, rc);
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -ENODEV,
+			"the controller has no register window");
 		return -ENODEV;
 	}
 	if (bar.flags & PCI_BAR_IO) {
 		kprintf("[ahci] %s: BAR%d is an I/O BAR, not ABAR\n", hba->name,
 			AHCI_PCI_ABAR);
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -ENODEV,
+			"the controller's register window is an I/O port range, not memory");
 		return -ENODEV;
 	}
 	if (bar.base == 0) {
 		kprintf("[ahci] %s: ABAR unassigned by the firmware\n",
 			hba->name);
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -ENODEV,
+			"the firmware assigned no address to the controller's registers");
 		return -ENODEV;
 	}
 	/* The window holds the generic registers and 0x80 bytes per port;
@@ -666,6 +674,8 @@ int ahci_pci_enable(struct ahci_hba *hba)
 	if (bar.size < AHCI_PORT_BASE + AHCI_PORT_SIZE) {
 		kprintf("[ahci] %s: ABAR of 0x%llx bytes cannot hold one port\n",
 			hba->name, (unsigned long long)bar.size);
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -ENODEV,
+			"the controller's register window is too small");
 		return -ENODEV;
 	}
 
@@ -677,6 +687,8 @@ int ahci_pci_enable(struct ahci_hba *hba)
 		kprintf("[ahci] %s: cannot map ABAR 0x%llx (%lu pages)\n",
 			hba->name, (unsigned long long)bar.base,
 			(unsigned long)pages);
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -ENOMEM,
+			"the controller's registers could not be mapped");
 		return -ENOMEM;
 	}
 	hba->mmio_phys = bar.base;
@@ -694,6 +706,8 @@ int ahci_pci_enable(struct ahci_hba *hba)
 	if (!(cmd & AHCI_PCI_CMD_MEM) || !(cmd & AHCI_PCI_CMD_MASTER)) {
 		kprintf("[ahci] %s: memory decode/bus master did not stick (cmd 0x%04x)\n",
 			hba->name, cmd);
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -ENODEV,
+			"memory access and bus mastering could not be switched on");
 		return -ENODEV;
 	}
 	ahci_pci_report_status(hba, "enable");
@@ -709,6 +723,8 @@ int ahci_pci_enable(struct ahci_hba *hba)
 	if (ahci_hba_readl(hba, AHCI_CAP) == 0xFFFFFFFFu &&
 	    ahci_hba_readl(hba, AHCI_GHC) == 0xFFFFFFFFu) {
 		kprintf("[ahci] %s: ABAR reads all ones\n", hba->name);
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -ENODEV,
+			"the controller's registers read all ones; it does not answer");
 		return -ENODEV;
 	}
 

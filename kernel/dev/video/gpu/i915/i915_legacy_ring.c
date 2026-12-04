@@ -20,9 +20,9 @@
 // cannot run a batch whose translations changed under the command
 // streamer, so their batches are copied into a scratch area first.
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from Intel's code: MIT
 // Portions Copyright (C) 2008-2024 Intel Corporation
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/video/gpu/i915/i915_legacy_priv.h>
 #include <kernel/uapi/drm/i915_drm.h>
@@ -1531,6 +1531,12 @@ int i915_legacy_engine_reset(struct i915_engine *e, const char *why)
 		kprintf("[drm] i915: %s cannot be reset; the hung batch is skipped\n", i915->info->name);
 	else if (rc)
 		kprintf("[drm] i915: the reset did not complete (%d)\n", rc);
+	if (rc && rc != -ENODEV)
+		(void)sysfs_pci_set_driver_error(i915->pci, "i915", rc,
+						 I915_TEXT_ENGINE_RESET_FAILED);
+	else if (!rc)
+		(void)pci_driver_error_clear_text(i915->pci, "i915",
+						  I915_TEXT_ENGINE_RESET_FAILED);
 	if (clobbers)
 		i915_legacy_irq_resume(i915);
 	if (clobbers && intel_legacy_display_reset_finish)
@@ -1539,16 +1545,25 @@ int i915_legacy_engine_reset(struct i915_engine *e, const char *why)
 		leg_gt_init_hw(i915);
 		i915_legacy_fences_restore(i915);
 	}
+	int not_restarted = 0;
 	for (int i = 0; i < I915_NUM_ENGINES; i++) {
 		struct i915_engine *x = &i915->engines[i];
 		if (!x->present || (engine_only && x != e))
 			continue;
 		leg_rewind(x, x == e);
-		if (engine_resume(x) != 0)
+		if (engine_resume(x) != 0) {
 			kprintf("[drm] i915: %s: did not restart after the reset\n", x->name);
+			not_restarted = 1;
+		}
 		pending_release(x, 0);
 		poll_notify_wq(&x->wq);
 	}
+	if (not_restarted)
+		(void)sysfs_pci_set_driver_error(i915->pci, "i915", -EIO,
+						 I915_TEXT_ENGINE_NOT_RESTARTED);
+	else
+		(void)pci_driver_error_clear_text(i915->pci, "i915",
+						  I915_TEXT_ENGINE_NOT_RESTARTED);
 	return 0;
 }
 
@@ -1567,8 +1582,14 @@ int i915_legacy_gt_reset_all(struct i915_device *i915)
 	 * are as far as it goes */
 	if (!g_leg.gpu_reset_clobbers_display && leg_gen(i915) >= 3) {
 		rc = leg_hw_reset(i915, GEN6_GRDOM_FULL);
-		if (rc)
+		if (rc) {
 			kprintf("[drm] i915: full GPU reset did not complete\n");
+			(void)sysfs_pci_set_driver_error(i915->pci, "i915", rc,
+							 I915_TEXT_GT_RESET_FAILED);
+		} else {
+			(void)pci_driver_error_clear_text(i915->pci, "i915",
+							  I915_TEXT_GT_RESET_FAILED);
+		}
 	}
 	return rc;
 }

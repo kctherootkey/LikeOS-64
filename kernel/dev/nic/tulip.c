@@ -15,6 +15,7 @@
 #include <kernel/net/netdevice.h>
 #include <kernel/net/skb.h>
 #include <kernel/hal/pci.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/interrupt.h>
@@ -223,6 +224,8 @@ static void tulip_read_mac(tulip_dev_t *dev)
 	}
 	if (sum == 0 || sum == 6 * 0xFF || (dev->mac_addr[0] & 0x01)) {
 		kprintf("Tulip: SROM holds no station address, using fallback\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "tulip", -EIO,
+					   "the card's EEPROM holds no valid MAC address; a fixed fallback address is used");
 		dev->mac_addr[0] = 0x52;
 		dev->mac_addr[1] = 0x54;
 		dev->mac_addr[2] = 0x00;
@@ -301,10 +304,14 @@ static int tulip_init_rx(tulip_dev_t *dev)
 	uint64_t phys = mm_allocate_contiguous_pages(pages);
 	if (!phys) {
 		kprintf("Tulip: failed to allocate RX ring\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "tulip", -ENOMEM,
+					   "not enough memory for the receive descriptor ring");
 		return -1;
 	}
 	if (phys >> 32) {
 		kprintf("Tulip: RX ring phys 0x%lx above 4GB\n", phys);
+		sysfs_pci_set_driver_error(dev->pci_dev, "tulip", -ENOMEM,
+					   "the receive descriptor ring landed above 4 GB, out of the card's reach");
 		return -1;
 	}
 	dev->rx_descs = (tulip_desc_t *)phys_to_virt(phys);
@@ -315,6 +322,8 @@ static int tulip_init_rx(tulip_dev_t *dev)
 		uint64_t bp = mm_allocate_physical_page();
 		if (!bp || (bp >> 32)) {
 			kprintf("Tulip: bad RX buffer alloc %d\n", i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "tulip", -ENOMEM,
+						   "not enough memory below 4 GB for the receive buffers");
 			return -1;
 		}
 		dev->rx_bufs[i] = (uint8_t *)phys_to_virt(bp);
@@ -330,10 +339,14 @@ static int tulip_init_tx(tulip_dev_t *dev)
 	uint64_t phys = mm_allocate_contiguous_pages(pages);
 	if (!phys) {
 		kprintf("Tulip: failed to allocate TX ring\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "tulip", -ENOMEM,
+					   "not enough memory for the transmit descriptor ring");
 		return -1;
 	}
 	if (phys >> 32) {
 		kprintf("Tulip: TX ring phys 0x%lx above 4GB\n", phys);
+		sysfs_pci_set_driver_error(dev->pci_dev, "tulip", -ENOMEM,
+					   "the transmit descriptor ring landed above 4 GB, out of the card's reach");
 		return -1;
 	}
 	dev->tx_descs = (tulip_desc_t *)phys_to_virt(phys);
@@ -344,6 +357,8 @@ static int tulip_init_tx(tulip_dev_t *dev)
 		uint64_t bp = mm_allocate_physical_page();
 		if (!bp || (bp >> 32)) {
 			kprintf("Tulip: bad TX buffer alloc %d\n", i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "tulip", -ENOMEM,
+						   "not enough memory below 4 GB for the transmit buffers");
 			return -1;
 		}
 		dev->tx_bufs[i] = (uint8_t *)phys_to_virt(bp);
@@ -640,6 +655,11 @@ static void tulip_shutdown(net_device_t *ndev)
 	}
 }
 
+/* /sys driver_error when the chip stays in reset after a transmit timeout;
+ * a later reset that works takes it back. */
+#define TULIP_TEXT_RESET_FAILED \
+	"the card did not come out of reset after a transmit timeout; it no longer sends or receives"
+
 // Network housekeeping softirq, CPU 0, ~10 Hz and when kicked.
 static void tulip_watchdog(net_device_t *ndev)
 {
@@ -670,8 +690,15 @@ static void tulip_watchdog(net_device_t *ndev)
 				    dev->tx_dirty) %
 				   TULIP_NUM_TX_DESC);
 		tulip_csr_write(dev, TULIP_CSR7, 0);
-		if (tulip_reset(dev) == 0)
+		if (tulip_reset(dev) == 0) {
 			tulip_hw_start(dev);
+			(void)pci_driver_error_clear_text(dev->pci_dev, "tulip",
+							  TULIP_TEXT_RESET_FAILED);
+		} else {
+			(void)sysfs_pci_set_driver_error(dev->pci_dev, "tulip",
+							 -ETIMEDOUT,
+							 TULIP_TEXT_RESET_FAILED);
+		}
 		if (netif_queue_stopped(&dev->net_dev))
 			netif_wake_queue(&dev->net_dev);
 		spin_unlock_irqrestore(&dev->tx_lock, f);
@@ -856,8 +883,12 @@ void tulip_init(void)
 
 		pci_enable_busmaster_mem(dev->pci_dev);
 
-		if (tulip_resolve_bar(dev) < 0)
+		if (tulip_resolve_bar(dev) < 0) {
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "tulip", -ENOMEM,
+				"the card's register window could not be mapped");
 			return;
+		}
 
 		// If we landed on PMIO BAR0, also enable I/O Space in PCI Command
 		if (!dev->use_mmio) {
@@ -875,8 +906,12 @@ void tulip_init(void)
 			kprintf("Tulip: MMIO base 0x%lx\n", dev->mmio_phys);
 		}
 
-		if (tulip_reset(dev) < 0)
+		if (tulip_reset(dev) < 0) {
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "tulip", -ETIMEDOUT,
+				"the card did not come out of reset");
 			return;
+		}
 
 		tulip_read_mac(dev);
 		kprintf("Tulip: MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -923,6 +958,9 @@ void tulip_init(void)
 					irq);
 			} else {
 				kprintf("Tulip: WARNING: no valid IRQ\n");
+				sysfs_pci_set_driver_error(
+					dev->pci_dev, "tulip", -ENXIO,
+					"no interrupt could be routed to the card; it will not receive packets");
 			}
 		}
 		kprintf("Tulip: Using legacy IRQ %d\n", irq);
@@ -987,7 +1025,11 @@ void tulip_init(void)
 		dev->net_dev.get_stats64 = tulip_get_stats64;
 
 		dev->net_dev.pci_parent = dev->pci_dev;
-		net_register(&dev->net_dev);
+		if (net_register(&dev->net_dev) < 0)
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "tulip", -EIO,
+				"the network interface could not be registered");
+		sysfs_pci_set_driver(dev->pci_dev, "tulip");
 
 		/* Rings, general-purpose port, setup frame, RX + TX on,
 		 * interrupts unmasked. */

@@ -112,6 +112,9 @@ struct pfs_node {
 	long store_max;
 	/* nodes made by a lookup callback are freed when released */
 	int transient;
+	/* A static node taken out of the tree (pfs_remove): lookups and
+	 * listings pass over it, the memory stays. */
+	int gone;
 	uint64_t ino;
 };
 
@@ -148,9 +151,17 @@ struct pfs_node *pfs_add_file_rw(struct pfs *fs, const char *path,
  * arg/arg2, link, list/lookup) are taken from `tmpl' before the node
  * becomes reachable -- what a caller that would otherwise set them on the
  * returned node afterwards, while lookups can already see it, should use.
- * Adding is serialised; nodes are never removed. */
+ * Adding is serialised. */
 struct pfs_node *pfs_add_node(struct pfs *fs, const char *path,
 			      enum pfs_type type, const struct pfs_node *tmpl);
+/* Take the static node at `path' out of the tree: from now on lookups and
+ * directory listings do not find it (nor anything below it).  The node is
+ * not freed -- a walk in progress, an open file or directory on it keeps
+ * a valid node and reads what its callbacks produce -- and adding the same
+ * path again (pfs_add_*, pfs_mkdir) brings that node back with the new
+ * fields.  0, or -ENOENT when there is no such static node.  Any context
+ * that may take a spinlock. */
+int pfs_remove(struct pfs *fs, const char *path);
 /* Make a directory dynamic. */
 void pfs_set_dynamic(struct pfs_node *dir, pfs_list_t list,
 		     pfs_lookup_t lookup);

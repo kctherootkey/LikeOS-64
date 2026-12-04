@@ -21,6 +21,7 @@
 #include <kernel/hal/ioapic.h>
 #include <kernel/ke/sched.h>
 #include <kernel/ke/mutex.h>
+#include <kernel/ke/syscall.h> /* errno values */
 #include <kernel/uapi/bug.h>
 #include <kernel/fs/devevent.h>
 
@@ -900,6 +901,7 @@ int xhci_init(xhci_controller_t *ctrl, const pci_device_t *dev)
 	// Store PCI IDs for quirk detection
 	ctrl->pci_vendor = dev->vendor_id;
 	ctrl->pci_device = dev->device_id;
+	ctrl->pci = dev;
 
 	// Most xHCI controllers (Intel, VMware, VirtualBox) set EINT spuriously,
 	// causing cycle resync to match stale TRBs. Only QEMU needs resync.
@@ -928,6 +930,8 @@ int xhci_init(xhci_controller_t *ctrl, const pci_device_t *dev)
 
 	if (bar0_phys == 0) {
 		kprintf("[XHCI] ERROR: BAR0 not configured\n");
+		(void)sysfs_pci_set_driver_error(dev, "xhci", -ENODEV,
+			"the firmware assigned no address to the controller's registers");
 		return ST_ERR;
 	}
 
@@ -941,6 +945,8 @@ int xhci_init(xhci_controller_t *ctrl, const pci_device_t *dev)
 		if (!mapped) {
 			kprintf("[XHCI] ERROR: Failed to map BAR0 0x%llx into virtual memory\n",
 				(unsigned long long)bar0_phys);
+			(void)sysfs_pci_set_driver_error(dev, "xhci", -ENOMEM,
+				"the controller's registers could not be mapped");
 			return ST_ERR;
 		}
 		ctrl->base = mapped;
@@ -1014,12 +1020,16 @@ int xhci_init(xhci_controller_t *ctrl, const pci_device_t *dev)
 	// Reset controller
 	if (xhci_reset(ctrl) != ST_OK) {
 		kprintf("[XHCI] Reset failed\n");
+		(void)sysfs_pci_set_driver_error(dev, "xhci", -ETIMEDOUT,
+			"the controller did not come out of reset");
 		return ST_ERR;
 	}
 
 	// Wait for controller to be ready after reset (CNR must be 0)
 	if (xhci_wait_ready(ctrl, 100) != ST_OK) {
 		kprintf("[XHCI] Controller not ready after reset\n");
+		(void)sysfs_pci_set_driver_error(dev, "xhci", -ETIMEDOUT,
+			"the controller did not become ready after its reset");
 		return ST_ERR;
 	}
 
@@ -1028,6 +1038,8 @@ int xhci_init(xhci_controller_t *ctrl, const pci_device_t *dev)
 		1, (ctrl->max_slots + 1) * sizeof(uint64_t) + 64);
 	if (!ctrl->dcbaa) {
 		kprintf("[XHCI] Failed to allocate DCBAA\n");
+		(void)sysfs_pci_set_driver_error(dev, "xhci", -ENOMEM,
+			"not enough memory for the controller's device table");
 		return ST_NOMEM;
 	}
 	// Align to 64 bytes
@@ -1049,6 +1061,8 @@ int xhci_init(xhci_controller_t *ctrl, const pci_device_t *dev)
 	ctrl->cmd_ring = xhci_alloc_ring();
 	if (!ctrl->cmd_ring) {
 		kprintf("[XHCI] Failed to allocate command ring\n");
+		(void)sysfs_pci_set_driver_error(dev, "xhci", -ENOMEM,
+			"not enough memory for the controller's command ring");
 		return ST_NOMEM;
 	}
 	ctrl->cmd_ring_phys =
@@ -1072,6 +1086,8 @@ int xhci_init(xhci_controller_t *ctrl, const pci_device_t *dev)
 	ctrl->input_ctx_raw = (uint8_t *)kcalloc_dma(1, input_ctx_size + 64);
 	if (!ctrl->input_ctx_raw) {
 		kprintf("[XHCI] Failed to allocate input context\n");
+		(void)sysfs_pci_set_driver_error(dev, "xhci", -ENOMEM,
+			"not enough memory for the controller's input context");
 		return ST_NOMEM;
 	}
 	uint64_t ictx_addr = (uint64_t)ctrl->input_ctx_raw;
@@ -1181,6 +1197,8 @@ int xhci_init(xhci_controller_t *ctrl, const pci_device_t *dev)
 	// Start controller
 	if (xhci_start(ctrl) != ST_OK) {
 		kprintf("[XHCI] Failed to start controller\n");
+		(void)sysfs_pci_set_driver_error(dev, "xhci", -ETIMEDOUT,
+			"the controller did not start running");
 		return ST_ERR;
 	}
 
@@ -1283,6 +1301,8 @@ static void xhci_setup_scratchpad(xhci_controller_t *ctrl)
 	uint8_t *raw_array = (uint8_t *)kcalloc_dma(1, array_alloc_size);
 	if (!raw_array) {
 		kprintf("[XHCI] Failed to allocate scratchpad array\n");
+		(void)sysfs_pci_set_driver_error(ctrl->pci, "xhci", -ENOMEM,
+			"not enough memory for the controller's scratchpad; it may not work");
 		return;
 	}
 	// Align to page boundary
@@ -1295,6 +1315,8 @@ static void xhci_setup_scratchpad(xhci_controller_t *ctrl)
 
 	if (!ctrl->scratchpad_pages) {
 		kprintf("[XHCI] Failed to allocate scratchpad pages array\n");
+		(void)sysfs_pci_set_driver_error(ctrl->pci, "xhci", -ENOMEM,
+			"not enough memory for the controller's scratchpad; it may not work");
 		return;
 	}
 
@@ -1308,6 +1330,8 @@ static void xhci_setup_scratchpad(xhci_controller_t *ctrl)
 		if (!raw) {
 			kprintf("[XHCI] Failed to allocate scratchpad page %d\n",
 				i);
+			(void)sysfs_pci_set_driver_error(ctrl->pci, "xhci", -ENOMEM,
+				"not enough memory for the controller's scratchpad; it may not work");
 			return;
 		}
 		// Align to page boundary
@@ -1339,6 +1363,8 @@ static void xhci_setup_event_ring(xhci_controller_t *ctrl)
 	ctrl->event_ring = xhci_alloc_ring();
 	if (!ctrl->event_ring) {
 		kprintf("[XHCI] Failed to allocate event ring\n");
+		(void)sysfs_pci_set_driver_error(ctrl->pci, "xhci", -ENOMEM,
+			"not enough memory for the controller's event ring; it will not report anything");
 		return;
 	}
 	ctrl->event_ring_phys =
@@ -1355,6 +1381,8 @@ static void xhci_setup_event_ring(xhci_controller_t *ctrl)
 		1, sizeof(xhci_erst_entry_t) * 2 + 64);
 	if (!ctrl->erst) {
 		kprintf("[XHCI] Failed to allocate ERST\n");
+		(void)sysfs_pci_set_driver_error(ctrl->pci, "xhci", -ENOMEM,
+			"not enough memory for the controller's event ring; it will not report anything");
 		return;
 	}
 	// Align to 64 bytes
@@ -1515,6 +1543,10 @@ static xhci_controller_t *volatile g_cmd_stale_ctrl = NULL;
  * controller's single one. */
 static DEFINE_MUTEX(xhci_cmd_mutex);
 
+/* /sys driver_error of a controller that a command found halted. */
+#define XHCI_TEXT_HALTED \
+	"the USB controller stopped working; devices on it do not answer"
+
 int xhci_send_command(xhci_controller_t *ctrl, uint64_t param, uint32_t status,
 		      uint32_t control)
 {
@@ -1541,13 +1573,25 @@ int xhci_send_command(xhci_controller_t *ctrl, uint64_t param, uint32_t status,
 
 	if (usbsts & XHCI_STS_HCH) {
 		kprintf("[XHCI] ERROR: Controller halted!\n");
+		if (!ctrl->halt_noted) {
+			ctrl->halt_noted = 1;
+			(void)sysfs_pci_set_driver_error(ctrl->pci, "xhci", -EIO,
+				XHCI_TEXT_HALTED);
+		}
 		spin_unlock_irqrestore(&xhci_lock, flags);
 		return ST_ERR;
+	}
+	if (ctrl->halt_noted) {
+		ctrl->halt_noted = 0;
+		(void)pci_driver_error_clear_text(ctrl->pci, "xhci",
+						  XHCI_TEXT_HALTED);
 	}
 
 	// Check for HSE - if set, there was a DMA error
 	if (usbsts & XHCI_STS_HSE) {
 		kprintf("[XHCI] ERROR: HSE set before command!\n");
+		(void)sysfs_pci_set_driver_error(ctrl->pci, "xhci", -EIO,
+			"the USB controller reported a system error (a memory access failed)");
 		xhci_op_write32(ctrl, XHCI_OP_USBSTS, XHCI_STS_HSE);
 		xhci_mb();
 	}
@@ -2025,10 +2069,114 @@ void xhci_devevent(xhci_controller_t *ctrl, usb_device_t *dev, uint32_t type)
 			 dev->vendor_id, dev->product_id, 0, 0, name);
 }
 
+static xhci_controller_t *xhci_usb_ctrl(int ctrl_idx)
+{
+	if (ctrl_idx == 0)
+		return &g_xhci;
+	if (ctrl_idx == 1)
+		return &g_xhci_hid;
+	return NULL;
+}
+
+int xhci_usb_find(int ctrl_idx, uint8_t port, int *slot_idx, uint32_t *gen)
+{
+	xhci_controller_t *ctrl = xhci_usb_ctrl(ctrl_idx);
+	uint64_t flags;
+	int rc = -ENODEV;
+
+	if (!ctrl || !port)
+		return -ENODEV;
+	spin_lock_irqsave(&xhci_lock, &flags);
+	if (ctrl->initialized) {
+		for (int i = 0; i < XHCI_MAX_SLOTS; i++) {
+			usb_device_t *d = &ctrl->devices[i];
+
+			if (!d->configured || d->gone || d->port != port)
+				continue;
+			*slot_idx = i;
+			*gen = d->gen;
+			rc = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&xhci_lock, flags);
+	return rc;
+}
+
+int xhci_usb_snapshot(int ctrl_idx, int slot_idx, uint32_t gen,
+		      usb_device_t *out, const pci_device_t **pci)
+{
+	xhci_controller_t *ctrl = xhci_usb_ctrl(ctrl_idx);
+	uint64_t flags;
+	int rc = -ENODEV;
+
+	if (!ctrl || slot_idx < 0 || slot_idx >= XHCI_MAX_SLOTS)
+		return -ENODEV;
+	spin_lock_irqsave(&xhci_lock, &flags);
+	if (ctrl->initialized) {
+		usb_device_t *d = &ctrl->devices[slot_idx];
+
+		if (d->configured && !d->gone && d->gen == gen) {
+			*out = *d;
+			if (pci)
+				*pci = ctrl->pci;
+			rc = 0;
+		}
+	}
+	spin_unlock_irqrestore(&xhci_lock, flags);
+	return rc;
+}
+
+void xhci_usb_iface_set_driver(usb_device_t *dev, uint32_t gen, uint8_t iface,
+			       const char *name)
+{
+	uint64_t flags;
+
+	if (!dev)
+		return;
+	spin_lock_irqsave(&xhci_lock, &flags);
+	if (!dev->gone && dev->gen == gen) {
+		for (int i = 0; i < dev->num_ifaces && i < USB_SYSFS_MAX_IFACES;
+		     i++) {
+			if (dev->ifaces[i].num == iface) {
+				dev->ifaces[i].driver = name;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&xhci_lock, flags);
+}
+
+void xhci_usb_iface_error(const usb_device_t *dev, int iface,
+			  const char *driver, int err, const char *text)
+{
+	if (!dev || !dev->port)
+		return;
+	usb_sysfs_iface_error(dev->controller == (void *)&g_xhci_hid ? 1 : 0,
+			      dev->port, iface, driver, err, text);
+}
+
+/* The device connected to `port' could not be set up: what /sys shows
+ * for the port until it is unplugged or a later attempt succeeds.  Not
+ * when nothing is connected any more (the attempt failed because the
+ * device went). */
+static void xhci_enum_failed(xhci_controller_t *ctrl, uint8_t port,
+			     uint8_t speed, int err, const char *text)
+{
+	uint32_t portsc = xhci_op_read32(
+		ctrl, XHCI_OP_PORTSC_BASE + (port - 1) * 0x10);
+
+	if (!(portsc & XHCI_PORTSC_CCS))
+		return;
+	usb_sysfs_port_failed(ctrl == &g_xhci_hid ? 1 : 0, port, speed,
+			      ctrl->pci, err, text);
+}
+
 /* Tear down every device on a root port: its drivers first (each stops
  * using the device before this returns), then the slot. */
 static void xhci_port_disconnect(xhci_controller_t *ctrl, uint8_t port)
 {
+	usb_sysfs_port_clear(ctrl == &g_xhci_hid ? 1 : 0, port);
 	for (int i = 0; i < XHCI_MAX_SLOTS; i++) {
 		usb_device_t *dev = &ctrl->devices[i];
 		if (dev->port != port || !dev->configured)
@@ -2513,6 +2661,60 @@ int xhci_address_device(xhci_controller_t *ctrl, uint8_t slot, uint8_t port,
 	return ST_OK;
 }
 
+/* String descriptor `idx' (US English) as ASCII into out; anything that
+ * is not printable ASCII becomes '_'.  The status of the request. */
+static int xhci_read_string(xhci_controller_t *ctrl, usb_device_t *dev,
+			    uint8_t idx, uint8_t *buf, char *out, size_t cap)
+{
+	int st;
+	size_t o = 0;
+
+	out[0] = 0;
+	xhci_memset(buf, 0, 256);
+	st = xhci_control_transfer(ctrl, dev,
+				   USB_RT_D2H | USB_RT_STD | USB_RT_DEV,
+				   USB_REQ_GET_DESCRIPTOR,
+				   (USB_DESC_STRING << 8) | idx, 0x0409, 255,
+				   buf);
+	if (st != ST_OK)
+		return st;
+	if (buf[0] < 2 || buf[1] != USB_DESC_STRING)
+		return ST_OK;
+	for (uint32_t i = 2; i + 1 < buf[0] && o + 1 < cap; i += 2) {
+		uint16_t c = (uint16_t)(buf[i] | (buf[i + 1] << 8));
+
+		if (c == 0)
+			break;
+		out[o++] = (c >= 0x20 && c < 0x7F) ? (char)c : '_';
+	}
+	while (o > 0 && out[o - 1] == ' ')
+		o--;
+	out[o] = 0;
+	return ST_OK;
+}
+
+/* Manufacturer, product and serial number, each asked for once.  A
+ * refusal (stall) only loses that string; a device that does not answer
+ * at all is not asked again, so it costs one timeout at most. */
+static void xhci_read_sysfs_strings(xhci_controller_t *ctrl,
+				    usb_device_t *dev, uint8_t *buf)
+{
+	const uint8_t idx[3] = { dev->str_manufacturer, dev->str_product,
+				 dev->str_serial };
+	char *const out[3] = { dev->manufacturer, dev->product, dev->serial };
+
+	for (int i = 0; i < 3; i++) {
+		int st;
+
+		if (!idx[i])
+			continue;
+		st = xhci_read_string(ctrl, dev, idx[i], buf, out[i],
+				      USB_SYSFS_STR_LEN);
+		if (st == ST_TIMEOUT || st == ST_NO_DEVICE || st == ST_INVALID)
+			break;
+	}
+}
+
 static int xhci_evaluate_context(xhci_controller_t *ctrl, uint8_t slot,
 				 uint16_t max_pkt_ep0);
 
@@ -2520,6 +2722,8 @@ int xhci_enumerate_device(xhci_controller_t *ctrl, uint8_t port)
 {
 	// Reset port
 	if (xhci_port_reset(ctrl, port) != ST_OK) {
+		xhci_enum_failed(ctrl, port, 0, -ETIMEDOUT,
+				 "the port reset did not complete");
 		return ST_ERR;
 	}
 
@@ -2531,6 +2735,8 @@ int xhci_enumerate_device(xhci_controller_t *ctrl, uint8_t port)
 	// Validate speed - must be 1-4 (Full, Low, High, Super)
 	if (speed == 0 || speed > XHCI_SPEED_SUPER) {
 		kprintf("[XHCI] Port %d: Invalid speed %d\n", port, speed);
+		xhci_enum_failed(ctrl, port, 0, -EPROTO,
+				 "the port reported no valid speed after its reset");
 		return ST_ERR;
 	}
 
@@ -2554,6 +2760,8 @@ int xhci_enumerate_device(xhci_controller_t *ctrl, uint8_t port)
 	// Enable slot
 	int slot = xhci_enable_slot(ctrl);
 	if (slot <= 0) {
+		xhci_enum_failed(ctrl, port, speed, -EBUSY,
+				 "the controller gave no free device slot");
 		return ST_ERR; // Slot enable failed
 	}
 
@@ -2562,8 +2770,14 @@ int xhci_enumerate_device(xhci_controller_t *ctrl, uint8_t port)
 		/* Give the slot back: left enabled it would be lost for good,
 		 * and the next attempt (a re-plug) needs one. */
 		xhci_disable_slot(ctrl, (uint8_t)slot);
+		xhci_enum_failed(ctrl, port, speed, -EPROTO,
+				 "the device did not accept an address");
 		return ST_ERR; // Address device failed (no logging to reduce noise)
 	}
+
+	/* Addressed: whatever an earlier attempt on this port left goes;
+	 * the interface drivers below record their failures afresh. */
+	usb_sysfs_port_clear(ctrl == &g_xhci_hid ? 1 : 0, port);
 
 	usb_device_t *dev = &ctrl->devices[slot - 1];
 
@@ -2573,6 +2787,8 @@ int xhci_enumerate_device(xhci_controller_t *ctrl, uint8_t port)
 	if (!raw_buf) {
 		kprintf("[XHCI] Failed to allocate DMA buffer\n");
 		xhci_disable_slot(ctrl, (uint8_t)slot);
+		xhci_enum_failed(ctrl, port, speed, -ENOMEM,
+				 "not enough memory to read the device's descriptors");
 		return ST_NOMEM;
 	}
 	uint8_t *dma_buf = (uint8_t *)(((uint64_t)raw_buf + 4095) & ~4095ULL);
@@ -2618,6 +2834,10 @@ int xhci_enumerate_device(xhci_controller_t *ctrl, uint8_t port)
 		dev->str_manufacturer = desc->manufacturer_str;
 		dev->str_product = desc->product_str;
 		dev->str_serial = desc->serial_str;
+		dev->dev_class = desc->class_code;
+		dev->dev_subclass = desc->subclass;
+		dev->dev_protocol = desc->protocol;
+		dev->bcd_device = desc->device_ver;
 
 		xhci_dbg("Device: VID=%04x PID=%04x Class=%02x/%02x/%02x\n",
 			 dev->vendor_id, dev->product_id, dev->class_code,
@@ -2665,6 +2885,19 @@ int xhci_enumerate_device(xhci_controller_t *ctrl, uint8_t port)
 				xhci_dbg("Interface: %d/%d/%d, EPs=%d\n",
 					 iface->class_code, iface->subclass,
 					 iface->protocol, iface->num_endpoints);
+
+				/* What the interface is, for /sys (the
+				 * default settings only). */
+				if (iface->alt_setting == 0 &&
+				    dev->num_ifaces < USB_SYSFS_MAX_IFACES) {
+					struct usb_iface_info *ii =
+						&dev->ifaces[dev->num_ifaces++];
+
+					ii->num = iface->interface_num;
+					ii->class_code = iface->class_code;
+					ii->subclass = iface->subclass;
+					ii->protocol = iface->protocol;
+				}
 
 				cur_msd = 0;
 				// Check for Mass Storage
@@ -2755,6 +2988,8 @@ int xhci_enumerate_device(xhci_controller_t *ctrl, uint8_t port)
 					  dev->msd_iface, 0, NULL) != ST_OK) {
 			kprintf("[XHCI] Port %d: SET_INTERFACE %u/%u failed\n",
 				port, dev->msd_iface, dev->msd_alt);
+			xhci_usb_iface_error(dev, dev->msd_iface, "usb-storage",
+					     -EIO, "the device did not switch to its Bulk-Only storage setting");
 			dev->msd_iface_valid = 0;
 		}
 	}
@@ -2775,12 +3010,16 @@ int xhci_enumerate_device(xhci_controller_t *ctrl, uint8_t port)
 					    EP_TYPE_BULK_IN,
 					    dev->bulk_in_max_pkt, 0) != ST_OK) {
 			kprintf("[XHCI] Failed to configure bulk IN endpoint\n");
+			xhci_usb_iface_error(dev, -1, "usbcore", -EIO,
+					     "the device's bulk endpoints could not be set up");
 		}
 
 		if (xhci_configure_endpoint(
 			    ctrl, slot, dev->bulk_out_ep, EP_TYPE_BULK_OUT,
 			    dev->bulk_out_max_pkt, 0) != ST_OK) {
 			kprintf("[XHCI] Failed to configure bulk OUT endpoint\n");
+			xhci_usb_iface_error(dev, -1, "usbcore", -EIO,
+					     "the device's bulk endpoints could not be set up");
 		}
 
 		{
@@ -2792,6 +3031,10 @@ int xhci_enumerate_device(xhci_controller_t *ctrl, uint8_t port)
 			(void)usbserial_probe(ctrl, dev, dma_buf, cfg_total);
 		}
 	}
+
+	// The device's names for /sys, read once; a device that does not
+	// answer simply has none
+	xhci_read_sysfs_strings(ctrl, dev, dma_buf);
 
 	// Free DMA buffer (free the raw allocation, not the aligned pointer)
 	kfree_dma(raw_buf);

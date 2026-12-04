@@ -8,6 +8,8 @@
 #include "acpica/include/acpi.h"
 
 #include <kernel/hal/acpi.h>
+#include <kernel/hal/acpi_dev.h>
+#include <kernel/ke/syscall.h> /* errno values */
 #include <kernel/io/console.h>
 #include <kernel/mm/memory.h>
 #include <kernel/ke/interrupt.h>
@@ -420,6 +422,10 @@ static void acpi_ec_init(void)
 
 	if (!ports.data_port || !ports.cmd_port) {
 		acpi_dbg("ACPI EC: no EC found\n");
+		/* a controller the firmware names without its two ports */
+		if (ec_handle)
+			(void)acpi_dev_set_driver_error(ec_handle, "ec", -ENODEV,
+				"the embedded controller's resources name no command and data ports");
 		return;
 	}
 
@@ -448,7 +454,15 @@ static void acpi_ec_init(void)
 		NULL); // No context
 
 	if (ACPI_FAILURE(status)) {
+		static const char *const ec_ids[] = { "PNP0C09", NULL };
+
 		acpi_dbg("ACPI EC: handler install failed (%d)\n", (int)status);
+		if (ec_handle)
+			(void)acpi_dev_set_driver_error(ec_handle, "ec", -EIO,
+				"the embedded controller could not be connected to the firmware's tables");
+		else
+			(void)acpi_dev_ids_set_driver_error(ec_ids, "ec", -EIO,
+				"the embedded controller could not be connected to the firmware's tables");
 		return;
 	}
 
@@ -1030,6 +1044,18 @@ int acpi_init(uint64_t rsdp_hint)
 
 	// The namespace is usable from here on (acpi_dev.c).
 	__atomic_store_n(&g_acpi_namespace_ready, 1, __ATOMIC_RELEASE);
+
+	// The embedded controller is driven once its address space handler
+	// is in (for /sys/bus/acpi; an ECDT without a namespace path names
+	// no device, the namespace's EC is meant then).
+	if (ec_initialized) {
+		static const char *const ec_ids[] = { "PNP0C09", NULL };
+
+		if (ec_device_handle)
+			(void)acpi_dev_set_driver(ec_device_handle, "ec");
+		else
+			(void)acpi_dev_bind_ids(ec_ids, 0, "ec");
+	}
 
 	// Parse MADT for CPU/IOAPIC information
 	acpi_parse_madt();

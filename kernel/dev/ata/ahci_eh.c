@@ -1596,12 +1596,13 @@ static int ahci_eh_comreset(struct ahci_port *port, struct ahci_eh_ctx *c)
 static void ahci_eh_disable_dev(struct ahci_port *port, struct ahci_link *link,
 				struct ata_device *dev, void *arg)
 {
-	(void)port;
 	(void)link;
 	(void)arg;
-	if (!(dev->flags & ATA_DFLAG_DISABLED))
+	if (!(dev->flags & ATA_DFLAG_DISABLED)) {
 		kprintf(AHCI_PFX "%s: device disabled by error handling\n",
 			dev->name);
+		ahci_port_note_disk_off(port, dev->name, 1);
+	}
 	dev->flags |= ATA_DFLAG_DISABLED;
 }
 

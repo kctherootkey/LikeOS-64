@@ -15,8 +15,8 @@
 // (CHPN0001, not HID compatible) and IDEA5002 (high interrupt load,
 // spurious wake-ups).
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2012 Benjamin Tissoires, 2012 Ecole Nationale de l'Aviation Civile, 2012 Red Hat, Inc
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/hid/i2c-hid/i2c-hid.h>
 #include <kernel/dev/hid/core/hid.h>
@@ -175,6 +175,8 @@ static int i2c_hid_acpi_probe(struct i2c_client *client)
 	if (ret) {
 		acpi_dev_put(ihid_acpi->adev);
 		kfree(ihid_acpi);
+	} else {
+		(void)acpi_dev_set_driver(adev->handle, "i2c_hid");
 	}
 	return ret;
 }
@@ -187,6 +189,8 @@ static void i2c_hid_acpi_remove(struct i2c_client *client)
 	 * binding's state: fetch them before the core forgets them. */
 	ihid_acpi = (struct i2c_hid_acpi *)i2c_hid_core_ops(client);
 	i2c_hid_core_remove(client);
+	if (client->acpi_dev)
+		(void)acpi_dev_set_driver(client->acpi_dev->handle, NULL);
 	if (ihid_acpi) {
 		acpi_dev_put(ihid_acpi->adev);
 		kfree(ihid_acpi);

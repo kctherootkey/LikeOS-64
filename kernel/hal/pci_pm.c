@@ -145,23 +145,49 @@ static int pci_power_up(pci_device_t *dev)
 	return need_restore ? 1 : 0;
 }
 
+/* What /sys shows for a bound function that does not come back to D0, or
+ * not after a reset (its driver's driver_error line); a later success of
+ * the same step takes it back. */
+#define PCI_PM_TEXT_NO_D0 "the device did not come back from a low-power state"
+#define PCI_PM_TEXT_NOT_READY "the device did not come back after a reset"
+
+static void pci_pm_note(pci_device_t *dev, int err, const char *text)
+{
+	if (!dev->driver || !dev->driver->name)
+		return;
+	if (err)
+		(void)sysfs_pci_set_driver_error(dev, dev->driver->name, err,
+						 text);
+	else
+		(void)pci_driver_error_clear_text(dev, dev->driver->name, text);
+}
+
 static int pci_set_full_power_state(pci_device_t *dev)
 {
 	uint16_t pmcsr = 0;
 	int ret = pci_power_up(dev);
 
-	if (ret < 0)
+	if (ret < 0) {
+		if (dev->current_state != PCI_D0 &&
+		    !pci_dev_is_disconnected(dev))
+			pci_pm_note(dev, -EIO, PCI_PM_TEXT_NO_D0);
 		return dev->current_state == PCI_D0 ? 0 : ret;
+	}
 	pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr);
 	dev->current_state = pmcsr & PCI_PM_CTRL_STATE_MASK;
 	if (dev->current_state != PCI_D0) {
 		WARN_RATELIMIT(1, "pci %s: refused to change power state from %s to D0",
 			       pci_priv(dev)->name,
 			       pci_power_name(dev->current_state));
-	} else if (ret > 0) {
-		/* D3hot -> D0 may have reset the function internally ("D0
-		 * uninitialised"): at least the BARs must come back. */
-		pci_restore_bars(dev);
+		pci_pm_note(dev, -EIO, PCI_PM_TEXT_NO_D0);
+	} else {
+		if (ret > 0) {
+			/* D3hot -> D0 may have reset the function internally
+			 * ("D0 uninitialised"): at least the BARs must come
+			 * back. */
+			pci_restore_bars(dev);
+		}
+		pci_pm_note(dev, 0, PCI_PM_TEXT_NO_D0);
 	}
 	return 0;
 }
@@ -423,6 +449,7 @@ int pci_dev_wait_ready(pci_device_t *dev, const char *reset_type,
 		if (delay > timeout_ms) {
 			pci_warn(dev, "not ready %dms after %s; giving up\n",
 				 delay - 1, reset_type);
+			pci_pm_note(dev, -ETIMEDOUT, PCI_PM_TEXT_NOT_READY);
 			return -ENOTTY;
 		}
 		if (delay > PCI_RESET_WAIT)
@@ -433,6 +460,7 @@ int pci_dev_wait_ready(pci_device_t *dev, const char *reset_type,
 	}
 	if (delay > PCI_RESET_WAIT)
 		pci_info(dev, "ready %dms after %s\n", delay - 1, reset_type);
+	pci_pm_note(dev, 0, PCI_PM_TEXT_NOT_READY);
 	return 0;
 }
 

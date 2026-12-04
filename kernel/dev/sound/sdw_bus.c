@@ -965,6 +965,24 @@ void sdw_bus_link_started(struct sdw_link *l)
 static void apply_routing(struct sdw_ctx *c);
 static void apply_saved_controls(struct sdw_slave *s);
 
+/* A peripheral whose setup failed for good (err), or that became ready
+ * after all (0): the controller's /sys driver_error line. */
+static void sdw_note_init(struct sdw_slave *s, int err)
+{
+	char text[96];
+
+	if (!s->link || !s->link->sdev || !s->link->sdev->pci)
+		return;
+	ksnprintf(text, sizeof(text),
+		  "the audio chip %s on SoundWire could not be set up", s->name);
+	if (err)
+		(void)sysfs_pci_set_driver_error(s->link->sdev->pci, "sof", err,
+						 text);
+	else
+		(void)pci_driver_error_clear_text(s->link->sdev->pci, "sof",
+						  text);
+}
+
 void sdw_bus_init_pending(struct sdw_ctx *c)
 {
 	if (!c || c->stopping)
@@ -1001,9 +1019,12 @@ void sdw_bus_init_pending(struct sdw_ctx *c)
 							      "");
 				if (s->init_errors < 3)
 					s->needs_init = 1;
+				else
+					sdw_note_init(s, rc);
 				continue;
 			}
 			s->initialized = 1;
+			sdw_note_init(s, 0);
 			sdw_info("%s: %s ready (device %d)\n", s->name,
 				 s->ops->name, s->dev_num);
 			apply_saved_controls(s);

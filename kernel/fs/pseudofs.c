@@ -81,6 +81,10 @@ static struct pfs_node *pfs_child(struct pfs_node *dir, const char *name,
 						  __ATOMIC_ACQUIRE);
 	     c; c = c->sibling) {
 		size_t k = 0;
+
+		/* pairs with the release store that brings it back */
+		if (__atomic_load_n(&c->gone, __ATOMIC_ACQUIRE))
+			continue;
 		while (k < len && c->name[k] == name[k])
 			k++;
 		if (k == len && c->name[k] == 0)
@@ -331,12 +335,15 @@ static struct pfs_node *pfs_lookup_follow(struct pfs *fs, const char *relpath)
 /* Adding to the tree is serialised -- drivers register files from several
  * threads (hotplug, probe work, init) -- while lookups walk the lists
  * without a lock: a node is complete, template applied, before the store
- * that makes it reachable, and nodes are never removed.  One lock for all
- * instances: adding is rare. */
+ * that makes it reachable, and nodes are never unlinked or freed (a
+ * removed one is only marked gone, and adding it again clears the mark
+ * after the new fields are in place).  One lock for all instances: adding
+ * is rare. */
 static spinlock_t g_pfs_add_lock = SPINLOCK_INIT("pfs_add");
 
 /* A static child of `dir' named name[0..len) (no dynamic lookup: the tree
- * being built is the static one).  g_pfs_add_lock. */
+ * being built is the static one), a removed one included.
+ * g_pfs_add_lock. */
 static struct pfs_node *pfs_static_child(struct pfs_node *dir,
 					 const char *name, size_t len)
 {
@@ -425,6 +432,11 @@ static struct pfs_node *pfs_add(struct pfs *fs, const char *path,
 			c = pfs_static_child(dir, tmp, l);
 			if (c && last && tmpl)
 				pfs_apply(c, tmpl);
+			/* A removed node comes back, its new fields
+			 * already in place; so does a removed directory on
+			 * the way to it. */
+			if (c && c->gone)
+				__atomic_store_n(&c->gone, 0, __ATOMIC_RELEASE);
 			if (!c && fresh) {
 				fresh->sibling = dir->children;
 				/* complete before it is reachable */
@@ -510,6 +522,42 @@ struct pfs_node *pfs_add_node(struct pfs *fs, const char *path,
 			      enum pfs_type type, const struct pfs_node *tmpl)
 {
 	return pfs_add(fs, path, type, tmpl);
+}
+
+int pfs_remove(struct pfs *fs, const char *path)
+{
+	struct pfs_node *dir = &fs->root, *c = NULL;
+	const char *p = path;
+	uint64_t fl;
+	int rc = -ENOENT;
+
+	while (*p == '/')
+		p++;
+	if (!*p)
+		return -ENOENT; /* never the root */
+	spin_lock_irqsave(&g_pfs_add_lock, &fl);
+	for (;;) {
+		const char *e = p;
+
+		while (*e && *e != '/')
+			e++;
+		c = pfs_static_child(dir, p, (size_t)(e - p));
+		if (!c || c->gone)
+			break;
+		while (*e == '/')
+			e++;
+		if (!*e) {
+			__atomic_store_n(&c->gone, 1, __ATOMIC_RELEASE);
+			rc = 0;
+			break;
+		}
+		if (c->type != PFS_DIR)
+			break;
+		dir = c;
+		p = e;
+	}
+	spin_unlock_irqrestore(&g_pfs_add_lock, fl);
+	return rc;
 }
 
 void pfs_set_dynamic(struct pfs_node *dir, pfs_list_t list, pfs_lookup_t lookup)
@@ -913,10 +961,10 @@ static unsigned pfs_put_dirent(char *buf, unsigned cap, unsigned *off,
  *   PFS_POS_DYN + k   the dynamic child with key >= k (pfs_list_t)
  *
  * Static children are visited in descending inode order, which is the order
- * of the list (pfs_add prepends, inodes only grow, nothing is removed); a
+ * of the list (pfs_add prepends, inodes only grow, nothing is unlinked); a
  * child added while a listing is under way has a higher inode and is simply
- * not in that listing.  Nothing here counts entries, so nothing shifts when
- * one comes or goes between two calls. */
+ * not in that listing, a removed one is passed over.  Nothing here counts
+ * entries, so nothing shifts when one comes or goes between two calls. */
 #define PFS_POS_STATIC 2ULL
 #define PFS_POS_DYN (1ULL << 32)
 
@@ -953,7 +1001,9 @@ static long pfs_readdir(vfs_file_t *f, void *buf, long bytes)
 			for (struct pfs_node *c = __atomic_load_n(
 				     &dir->children, __ATOMIC_ACQUIRE);
 			     c; c = c->sibling)
-				if (c->ino < bound && (!pick || c->ino > pick->ino))
+				if (c->ino < bound &&
+				    !__atomic_load_n(&c->gone, __ATOMIC_ACQUIRE) &&
+				    (!pick || c->ino > pick->ino))
 					pick = c;
 			if (!pick) {
 				pf->dirpos = PFS_POS_DYN;

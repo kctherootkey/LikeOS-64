@@ -14,6 +14,7 @@
 #include <kernel/net/netdevice.h>
 #include <kernel/net/skb.h>
 #include <kernel/hal/pci.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/interrupt.h>
@@ -246,6 +247,8 @@ static int e1000_init_rx(e1000_dev_t *dev)
 	uint64_t rx_phys = mm_allocate_contiguous_pages(rx_ring_pages);
 	if (!rx_phys) {
 		kprintf("E1000: Failed to allocate RX descriptor ring\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "e1000", -ENOMEM,
+					   "not enough memory for the receive descriptor ring");
 		return -1;
 	}
 
@@ -260,6 +263,8 @@ static int e1000_init_rx(e1000_dev_t *dev)
 		uint64_t buf_phys = mm_allocate_physical_page();
 		if (!buf_phys) {
 			kprintf("E1000: Failed to allocate RX buffer %d\n", i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "e1000", -ENOMEM,
+						   "not enough memory for the receive buffers");
 			return -1;
 		}
 		dev->rx_bufs[i] = (uint8_t *)phys_to_virt(buf_phys);
@@ -333,6 +338,8 @@ static int e1000_init_tx(e1000_dev_t *dev)
 	uint64_t tx_phys = mm_allocate_contiguous_pages(tx_ring_pages);
 	if (!tx_phys) {
 		kprintf("E1000: Failed to allocate TX descriptor ring\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "e1000", -ENOMEM,
+					   "not enough memory for the transmit descriptor ring");
 		return -1;
 	}
 
@@ -347,6 +354,8 @@ static int e1000_init_tx(e1000_dev_t *dev)
 		uint64_t buf_phys = mm_allocate_physical_page();
 		if (!buf_phys) {
 			kprintf("E1000: Failed to allocate TX buffer %d\n", i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "e1000", -ENOMEM,
+						   "not enough memory for the transmit buffers");
 			return -1;
 		}
 		dev->tx_bufs[i] = (uint8_t *)phys_to_virt(buf_phys);
@@ -960,6 +969,8 @@ static int e1000_map_bar(e1000_dev_t *dev)
 
 	if (bar0 & 1) {
 		kprintf("E1000: BAR0 is I/O port, not MMIO\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "e1000", -ENODEV,
+					   "the card's register window is an I/O port range, not memory");
 		return -1;
 	}
 
@@ -982,6 +993,8 @@ static int e1000_map_bar(e1000_dev_t *dev)
 	if (!virt_base) {
 		kprintf("E1000: Failed to map BAR0 MMIO (phys=%llx)\n",
 			(unsigned long long)phys);
+		sysfs_pci_set_driver_error(dev->pci_dev, "e1000", -ENOMEM,
+					   "the card's register window could not be mapped");
 		return -1;
 	}
 	dev->mmio_base = (volatile uint8_t *)virt_base;
@@ -1129,6 +1142,9 @@ void e1000_init(void)
 					kprintf("E1000: WARNING: no valid IRQ (line=%d, _PRT failed)\n",
 						dev->pci_dev->interrupt_line);
 					kprintf("E1000: Interrupts will not work\n");
+					sysfs_pci_set_driver_error(
+						dev->pci_dev, "e1000", -ENXIO,
+						"no interrupt could be routed to the card; it will not receive packets");
 				}
 			}
 
@@ -1242,7 +1258,11 @@ void e1000_init(void)
 
 		// Register with network subsystem
 		dev->net_dev.pci_parent = dev->pci_dev;
-		net_register(&dev->net_dev);
+		if (net_register(&dev->net_dev) < 0)
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "e1000", -EIO,
+				"the network interface could not be registered");
+		sysfs_pci_set_driver(dev->pci_dev, "e1000");
 		if (!dev->link_up)
 			netif_carrier_off(&dev->net_dev);
 

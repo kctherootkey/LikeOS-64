@@ -3,12 +3,12 @@
 // (suspend / resume) with the gate that keeps clients off the hardware
 // meanwhile.
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from Intel's code: HPND-sell-variant
 // Portions Copyright (c) 2016 Intel Corporation
 // SPDX-License-Identifier for the portions derived from the DRM ioctl code: MIT
 // Portions Copyright 1999 Precision Insight, Inc., Cedar Park, Texas.
 // Portions Copyright 2000 VA Linux Systems, Inc., Sunnyvale, California.
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/video/gpu/drm/drm.h>
 #include <kernel/dev/video/gpu/drm/drm_internal.h>
@@ -1325,6 +1325,11 @@ int drm_suspend(struct drm_device *dev)
 	return 0;
 }
 
+/* /sys driver_error of the device whose screens were not shown again
+ * after a resume; the next resume that shows them takes it back. */
+#define DRM_TEXT_NO_DISPLAY_AFTER_RESUME \
+	"the display did not come back after a resume"
+
 int drm_resume(struct drm_device *dev)
 {
 	int rc;
@@ -1346,9 +1351,15 @@ int drm_resume(struct drm_device *dev)
 	 * into the middle of it: the committed state with every active crtc
 	 * as a fresh mode set, or the legacy calls that made it. */
 	rc = dev->drv->atomic_commit ? drm_atomic_replay(dev) : drm_legacy_replay(dev);
-	if (rc)
+	if (rc) {
 		kprintf("[drm] %s: the display did not come back (%d)\n",
 			dev->drv->name, rc);
+		(void)sysfs_pci_set_driver_error(dev->pci, dev->drv->name, rc,
+						 DRM_TEXT_NO_DISPLAY_AFTER_RESUME);
+	} else {
+		(void)pci_driver_error_clear_text(dev->pci, dev->drv->name,
+						  DRM_TEXT_NO_DISPLAY_AFTER_RESUME);
+	}
 	/* the console's pushes resume; its mode was part of the replay
 	 * when it owns the screen, so no second mode set */
 	drm_console_resume_pushes(dev);

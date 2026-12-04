@@ -45,6 +45,7 @@
 #include <kernel/ke/sched.h>
 #include <kernel/uapi/bug.h>
 #include <kernel/fs/devevent.h>
+#include <kernel/ke/syscall.h> /* errno values */
 
 // Debug output control
 #define USBHID_DEBUG 0
@@ -1442,6 +1443,10 @@ int usbhid_probe(xhci_controller_t *ctrl, usb_device_t *dev,
 					if (g_hid_device_count >=
 					    USBHID_MAX_DEVICES) {
 						kprintf("[USBHID] Maximum HID devices reached\n");
+						xhci_usb_iface_error(dev,
+							cur_iface->interface_num,
+							"usbhid", -ENOSPC,
+							"too many keyboards and mice are connected");
 						break;
 					}
 
@@ -1547,6 +1552,10 @@ int usbhid_probe(xhci_controller_t *ctrl, usb_device_t *dev,
 						kprintf("[USBHID] No interrupt IN endpoint found for HID interface %d\n",
 							cur_iface
 								->interface_num);
+						xhci_usb_iface_error(dev,
+							cur_iface->interface_num,
+							"usbhid", -ENODEV,
+							"the interface has no endpoint to report input on");
 						hid_memset(
 							hdev, 0,
 							sizeof(usbhid_device_t));
@@ -1557,6 +1566,10 @@ int usbhid_probe(xhci_controller_t *ctrl, usb_device_t *dev,
 					// Allocate DMA report buffer
 					if (hid_alloc_report_buffer(hdev) !=
 					    ST_OK) {
+						xhci_usb_iface_error(dev,
+							cur_iface->interface_num,
+							"usbhid", -ENOMEM,
+							"not enough memory for the input report buffer");
 						hid_memset(
 							hdev, 0,
 							sizeof(usbhid_device_t));
@@ -1625,6 +1638,10 @@ int usbhid_probe(xhci_controller_t *ctrl, usb_device_t *dev,
 					if (st != ST_OK) {
 						kprintf("[USBHID] Failed to setup interrupt endpoint: %d\n",
 							st);
+						xhci_usb_iface_error(dev,
+							hdev->interface_num,
+							"usbhid", -EIO,
+							"the input endpoint could not be set up");
 						hid_memset(
 							hdev, 0,
 							sizeof(usbhid_device_t));
@@ -1636,12 +1653,21 @@ int usbhid_probe(xhci_controller_t *ctrl, usb_device_t *dev,
 					hdev->active = 1;
 					hdev->configured = 1;
 					g_hid_device_count++;
+					xhci_usb_iface_set_driver(
+						dev, dev->gen,
+						hdev->interface_num,
+						"usbhid");
 
 					// Submit initial interrupt IN transfer
 					st = hid_submit_interrupt_in(hdev);
 					if (st != ST_OK) {
 						kprintf("[USBHID] Failed to submit initial interrupt transfer: %d\n",
 							st);
+						xhci_usb_iface_error(dev,
+							hdev->interface_num,
+							"usbhid", -EIO,
+							"the first input request could not be queued; the device may not respond");
+						hdev->arm_error_noted = 1;
 						// Device is configured but first transfer failed; poll will retry
 					}
 
@@ -1813,7 +1839,13 @@ void usbhid_poll(void)
 
 		// Re-arm if nothing is pending (initial submit failure or lost transfer)
 		if (!hdev->xfer_pending && !hdev->needs_resubmit) {
-			hid_submit_interrupt_in(hdev);
+			if (hid_submit_interrupt_in(hdev) == ST_OK &&
+			    hdev->arm_error_noted) {
+				hdev->arm_error_noted = 0;
+				xhci_usb_iface_error(hdev->usb_dev,
+						     hdev->interface_num,
+						     "usbhid", 0, NULL);
+			}
 		}
 	}
 }

@@ -8,9 +8,9 @@
 // engines in a fuse register, and gives all compute slices to the first
 // of them where there are several (the CCS mode).
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from Intel's code: MIT
 // Portions Copyright (C) 2014-2024 Intel Corporation
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/video/gpu/i915/i915_drv.h>
 #include <kernel/dev/video/gpu/i915/i915_reg.h>
@@ -519,8 +519,14 @@ int i915_gt_reset_all(struct i915_device *i915)
 	if (!rc && i915->has_media_gt)
 		rc = gdrst(i915, I915_MEDIA_GT_BASE, GEN11_GRDOM_FULL);
 	i915_fw_put(i915, I915_FW_ALL);
-	if (rc)
+	if (rc) {
 		kprintf("[drm] i915: full GPU reset did not complete\n");
+		(void)sysfs_pci_set_driver_error(i915->pci, "i915", rc,
+						 I915_TEXT_GT_RESET_FAILED);
+	} else {
+		(void)pci_driver_error_clear_text(i915->pci, "i915",
+						  I915_TEXT_GT_RESET_FAILED);
+	}
 	return rc;
 }
 
@@ -1140,20 +1146,30 @@ int i915_engine_reset(struct i915_engine *e, const char *why)
 	struct i915_engine *sfc_locked = NULL;
 	if (i915->info->gen >= 11)
 		sfc_locked = sfc_lock(e, &dom);
+	int reset_rc = 0;
 	if (i915->info->gen >= 11) {
-		(void)gdrst(i915, e->gsi_offset, dom);
+		reset_rc = gdrst(i915, e->gsi_offset, dom);
 	} else {
+		int t;
 		i915_write32_fw(i915, GEN6_GDRST, dom);
-		for (int t = 0; t < 5000; t++) {
+		for (t = 0; t < 5000; t++) {
 			if (!(i915_read32_fw(i915, GEN6_GDRST) & dom))
 				break;
 			lapic_delay_us(10);
 		}
+		if (t == 5000)
+			reset_rc = -ETIMEDOUT;
 	}
 	if (sfc_locked)
 		sfc_unlock(sfc_locked);
 	i915_write32(i915, RING_RESET_CTL(base), I915_MASKED_DISABLE(RESET_CTL_REQUEST_RESET));
 	i915_fw_put(i915, I915_FW_ALL);
+	if (reset_rc)
+		(void)sysfs_pci_set_driver_error(i915->pci, "i915", reset_rc,
+						 I915_TEXT_ENGINE_RESET_FAILED);
+	else
+		(void)pci_driver_error_clear_text(i915->pci, "i915",
+						  I915_TEXT_ENGINE_RESET_FAILED);
 
 	/* Everything in flight is lost: the requests fail, their contexts
 	 * are marked, and the hardware starts over. */

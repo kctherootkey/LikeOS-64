@@ -154,12 +154,16 @@ struct ahci_hba *ahci_hba_alloc(const pci_device_t *pci,
 	if (g_ahci_nr_hbas >= AHCI_MAX_HBAS) {
 		kprintf("[ahci] more than %d controllers: %02x:%02x.%u ignored\n",
 			AHCI_MAX_HBAS, pci->bus, pci->device, pci->function);
+		(void)sysfs_pci_set_driver_error(pci, "ahci", -ENOSPC,
+			"too many SATA controllers; this one is not used");
 		return NULL;
 	}
 	hba = kcalloc(1, sizeof(*hba));
 	if (!hba) {
 		kprintf("[ahci] out of memory for the controller at %02x:%02x.%u\n",
 			pci->bus, pci->device, pci->function);
+		(void)sysfs_pci_set_driver_error(pci, "ahci", -ENOMEM,
+			"not enough memory to start the controller");
 		return NULL;
 	}
 	idx = g_ahci_nr_hbas;
@@ -812,15 +816,21 @@ int ahci_hba_init(struct ahci_hba *hba)
 	 * ports stopped only after AE is set.  A controller that refuses is
 	 * tried once more by the reset below. */
 	rc = ahci_hba_enable_ahci(hba);
-	if (rc == -ENODEV)
+	if (rc == -ENODEV) {
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", rc,
+			"the controller did not switch to AHCI mode");
 		return rc;
+	}
 
 	ahci_hba_save_initial_config(hba);
 
 	/* 1. The firmware lets go. */
 	rc = ahci_hba_bios_handoff(hba);
-	if (rc == -ENODEV)
+	if (rc == -ENODEV) {
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", rc,
+			"the firmware did not hand the controller over");
 		return rc;
+	}
 
 	/* 2. Whatever it left running stops. */
 	ahci_hba_irq_disable(hba);
@@ -830,6 +840,8 @@ int ahci_hba_init(struct ahci_hba *hba)
 	/* 3. Reset. */
 	rc = ahci_hba_reset(hba);
 	if (rc) {
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", rc,
+			"the controller did not come out of reset");
 		ahci_hba_set_state(hba, AHCI_HBA_DEAD);
 		return rc;
 	}
@@ -885,6 +897,8 @@ int ahci_hba_init(struct ahci_hba *hba)
 	}
 	if (ordinal == 0) {
 		kprintf("[ahci] %s: no usable port\n", hba->name);
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -ENODEV,
+			"none of the controller's SATA ports could be set up");
 		return -ENODEV;
 	}
 
@@ -1314,6 +1328,8 @@ static void ahci_hba_give_up(struct ahci_hba *hba)
 
 	kprintf("[ahci] %s: controller recovery failed -- disabling it\n",
 		hba->name);
+	(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -EIO,
+		"the SATA controller could not be recovered after an error and was switched off; its disks are gone");
 	ahci_hba_set_state(hba, AHCI_HBA_DEAD);
 	ahci_hba_irq_disable(hba);
 	hrtimer_cancel(&hba->poll_timer);
@@ -1625,6 +1641,8 @@ int ahci_hba_resume(struct ahci_hba *hba)
 	if (pci_cfg_read16(hba->pci, 0x00) == 0xFFFF) {
 		kprintf("[ahci] %s: the PCI function did not come back\n",
 			hba->name);
+		(void)sysfs_pci_set_driver_error(hba->pci, "ahci", -ENODEV,
+			"the SATA controller did not come back after a resume");
 		ahci_hba_set_state(hba, AHCI_HBA_DEAD);
 		return -ENODEV;
 	}
@@ -1764,6 +1782,7 @@ void ahci_late_init(void)
 	for (int idx = 0; idx < g_ahci_nr_hbas; idx++) {
 		struct ahci_hba *hba = ahci_hba_get(idx);
 		uint64_t fl;
+		int krc;
 
 		if (!hba || hba->state == AHCI_HBA_DEAD || !hba->mmio)
 			continue;
@@ -1787,9 +1806,13 @@ void ahci_late_init(void)
 						  1000ULL);
 
 		/* 2. The worker. */
-		if (ahci_kahci_start(hba) != 0)
+		krc = ahci_kahci_start(hba);
+		if (krc != 0) {
 			kprintf("[ahci] %s: running without kahci: no error recovery, no hot-plug\n",
 				hba->name);
+			(void)sysfs_pci_set_driver_error(hba->pci, "ahci", krc,
+				"the error-recovery worker did not start; no error recovery and no hot-plug");
+		}
 		ahci_hba_set_state(hba, AHCI_HBA_RUNNING);
 
 		/* 3. Anything that finished between the last boot poll and

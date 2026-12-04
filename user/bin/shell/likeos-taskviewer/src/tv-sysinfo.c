@@ -1405,6 +1405,30 @@ static void sample_disks(TvSysinfo *s, gint64 mono)
 
 /* ---- network ---- */
 
+
+#ifdef __LIKEOS__
+/* Whether an interface carries traffic: switched on is not enough -- an
+ * Ethernet port without a cable or a Wi-Fi adapter with no network is up
+ * but not connected.  The kernel's RFC 2863 state says it: "up" only with
+ * a link (and, on Wi-Fi, once the network has let the station in).
+ * Without that file, the link flag. */
+static gboolean iface_connected(const char *name, unsigned int flags)
+{
+	char *path = g_strdup_printf("/sys/class/net/%s/operstate", name);
+	char *state = NULL;
+	gboolean up;
+
+	if (g_file_get_contents(path, &state, NULL, NULL)) {
+		up = g_str_has_prefix(g_strstrip(state), "up");
+	} else {
+		up = (flags & IFF_UP) && (flags & IFF_RUNNING);
+	}
+	g_free(state);
+	g_free(path);
+	return up;
+}
+#endif
+
 static void sample_nets(TvSysinfo *s, gint64 mono)
 {
 	GArray *now = g_array_new(FALSE, TRUE, sizeof(NetPrev));
@@ -1439,7 +1463,7 @@ static void sample_nets(TvSysinfo *s, gint64 mono)
 				   f->mac[1], f->mac[2], f->mac[3], f->mac[4],
 				   f->mac[5]);
 			net.wireless = g_str_has_prefix(f->name, "wl");
-			net.up = (f->flags & IFF_UP) != 0;
+			net.up = iface_connected(f->name, f->flags);
 			g_strlcpy(np.name, f->name, sizeof(np.name));
 			np.rx = f->rx_bytes;
 			np.tx = f->tx_bytes;

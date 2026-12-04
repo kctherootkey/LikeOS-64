@@ -23,8 +23,8 @@
 // controller's Interrupt resource) is demultiplexed from INT_STAT &
 // INT_ENABLE.  Pins the firmware reserved for ACPI cannot be interrupts.
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2012-2019 Intel Corporation
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/gpio/pinctrl/intel/pinctrl-intel.h>
 #include <kernel/hal/acpi_dev.h>
@@ -781,8 +781,13 @@ void lp_gpio_init(void)
 		return;
 	n = acpi_dev_collect_matches(ids, 1, devs, 4);
 	for (int i = 0; i < n; i++) {
-		if (!gpiochip_find_by_acpi_handle(devs[i]->handle))
-			(void)lp_gpio_probe(devs[i]);
+		if (!gpiochip_find_by_acpi_handle(devs[i]->handle)) {
+			int rc = lp_gpio_probe(devs[i]);
+
+			if (rc < 0)
+				gpiochip_note_probe_failure(devs[i]->handle,
+							    rc, NULL);
+		}
 		acpi_dev_put(devs[i]);
 	}
 }

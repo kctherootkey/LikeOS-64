@@ -10,6 +10,8 @@
 #include <kernel/dev/hid/ps2.h>
 #include <kernel/ke/interrupt.h>
 #include <kernel/hal/ioapic.h>
+#include <kernel/hal/acpi_dev.h>
+#include <kernel/ke/syscall.h> /* errno values */
 #include <kernel/uapi/bug.h>
 
 #define PS2_DATA 0x60
@@ -38,6 +40,20 @@
 
 /* ps2_init() found a controller and set it up. */
 static int g_ps2_present;
+
+/* The firmware's ids of a keyboard on the controller's first port. */
+static const char *const g_ps2_kbd_ids[] = {
+	"PNP0300", "PNP0301", "PNP0302", "PNP0303", "PNP0304", "PNP0305",
+	"PNP0306", "PNP0309", "PNP030A", "PNP030B", "PNP0320", "PNP0343",
+	"PNP0344", "PNP0345", NULL,
+};
+
+/* The controller could not be set up: shown on the keyboard's ACPI node,
+ * where the firmware describes one. */
+static void ps2_note_failure(int err, const char *text)
+{
+	(void)acpi_dev_ids_set_driver_error(g_ps2_kbd_ids, "i8042", err, text);
+}
 
 static inline void udelay50(void)
 {
@@ -113,6 +129,7 @@ int ps2_init(void)
 	uint8_t status = inb(PS2_STATUS);
 	if (status == 0xFF) {
 		kprintf("PS2: no controller found\n");
+		ps2_note_failure(-ENODEV, "no keyboard controller answers at its ports");
 		return -1;
 	}
 	WARN_ON_ONCE(
@@ -124,12 +141,16 @@ int ps2_init(void)
 	uint8_t ctr[2];
 	int n = 0;
 	do {
-		if (n >= 10)
+		if (n >= 10) {
+			ps2_note_failure(-EIO, "the keyboard controller gives no stable configuration");
 			return -1;
+		}
 		if (n != 0)
 			udelay50();
-		if (i8042_command(&ctr[n % 2], CMD_CTL_RCTR))
+		if (i8042_command(&ctr[n % 2], CMD_CTL_RCTR)) {
+			ps2_note_failure(-ETIMEDOUT, "the keyboard controller did not answer");
 			return -1;
+		}
 		n++;
 	} while (n < 2 || ctr[0] != ctr[1]);
 
@@ -140,8 +161,10 @@ int ps2_init(void)
 	i8042_ctr |= (CTR_KBDDIS | CTR_AUXDIS);
 	i8042_ctr &= ~(CTR_KBDINT | CTR_AUXINT);
 	i8042_ctr |= CTR_XLATE;
-	if (i8042_command(&i8042_ctr, CMD_CTL_WCTR))
+	if (i8042_command(&i8042_ctr, CMD_CTL_WCTR)) {
+		ps2_note_failure(-ETIMEDOUT, "the keyboard controller did not accept its configuration");
 		return -1;
+	}
 
 	i8042_flush();
 
@@ -152,8 +175,10 @@ int ps2_init(void)
 	i8042_ctr |= CTR_KBDINT;
 	i8042_ctr |= CTR_AUXDIS;
 	i8042_ctr &= ~CTR_AUXINT;
-	if (i8042_command(&i8042_ctr, CMD_CTL_WCTR))
+	if (i8042_command(&i8042_ctr, CMD_CTL_WCTR)) {
+		ps2_note_failure(-ETIMEDOUT, "the keyboard controller did not accept its configuration");
 		return -1;
+	}
 
 	// IOAPIC routing for keyboard and mouse
 	if (ioapic_configure_legacy_irq(1, KBD_VECTOR, IOAPIC_POLARITY_HIGH,
@@ -174,6 +199,7 @@ int ps2_init(void)
 
 	kprintf("PS2: initialized (CTR=0x%02x)\n", i8042_ctr);
 	g_ps2_present = 1;
+	(void)acpi_dev_bind_ids(g_ps2_kbd_ids, 0, "i8042");
 	return 0;
 }
 

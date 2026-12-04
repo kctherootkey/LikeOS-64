@@ -20264,6 +20264,58 @@ static void test_inotify(void)
 /* ======================================================================
  * /sys and /proc
  * ====================================================================== */
+
+/* A driver_error file: empty, or lines "[<iface> ]<driver> -<errno> <text>"
+ * (the interface field only where `iface' says so), each ending in '\n'. */
+static int sysfs_driver_error_ok(const char *buf, ssize_t n, int iface)
+{
+	ssize_t i = 0;
+
+	if (n < 0)
+		return 0;
+	while (i < n) {
+		ssize_t e = i;
+		int f = 0, field_start = 1;
+
+		while (e < n && buf[e] != '\n')
+			e++;
+		if (e == n)
+			return 0; /* last line unterminated */
+		/* the leading fields, separated by single blanks */
+		for (ssize_t k = i; k < e && f < 2 + iface; k++) {
+			if (buf[k] == ' ') {
+				if (field_start)
+					return 0;
+				f++;
+				field_start = 1;
+				continue;
+			}
+			if (f == 1 + iface && field_start && buf[k] != '-')
+				return 0; /* the errno is negative */
+			field_start = 0;
+		}
+		if (f < 2 + iface)
+			return 0;
+		for (ssize_t k = i; k < e; k++)
+			if ((unsigned char)buf[k] < 0x20 || (unsigned char)buf[k] > 0x7e)
+				return 0;
+		i = e + 1;
+	}
+	return 1;
+}
+
+static ssize_t sysfs_read_file(const char *path, char *buf, size_t cap)
+{
+	int fd = open(path, O_RDONLY);
+	ssize_t n = fd >= 0 ? read(fd, buf, cap - 1) : -1;
+
+	if (fd >= 0)
+		close(fd);
+	if (n >= 0)
+		buf[n] = 0;
+	return n;
+}
+
 static void test_sysfs_procfs(void)
 {
 	printf("\n[TEST] /sys and /proc\n");
@@ -20311,7 +20363,181 @@ static void test_sysfs_procfs(void)
 			buf[n] = 0;
 		test_result("uevent names PCI_SLOT_NAME",
 			    n > 0 && strstr(buf, "PCI_SLOT_NAME=") != NULL);
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/irq", first);
+		fd = open(path, O_RDONLY);
+		n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+		if (fd >= 0)
+			close(fd);
+		if (n > 0)
+			buf[n] = 0;
+		test_result("irq file says msi/msix/intx/none",
+			    n > 0 && (strncmp(buf, "msi", 3) == 0 ||
+				      strncmp(buf, "intx", 4) == 0 ||
+				      strcmp(buf, "none\n") == 0));
 	}
+	/* driver_error: on every function, empty or one well-formed line */
+	{
+		int all_ok = npci > 0, lines = 0;
+
+		d = opendir("/sys/bus/pci/devices");
+		if (d) {
+			struct dirent *de;
+			while ((de = readdir(d)) != NULL) {
+				char path[128];
+				ssize_t n;
+
+				if (de->d_name[0] == '.')
+					continue;
+				snprintf(path, sizeof(path),
+					 "/sys/bus/pci/devices/%s/driver_error",
+					 de->d_name);
+				n = sysfs_read_file(path, buf, sizeof(buf));
+				if (!sysfs_driver_error_ok(buf, n, 0) ||
+				    (n > 0 && strchr(buf, '\n') != buf + n - 1))
+					all_ok = 0;
+				if (n > 0)
+					lines++;
+			}
+			closedir(d);
+		} else {
+			all_ok = 0;
+		}
+		test_result("PCI driver_error empty or one <driver> <errno> <text> line",
+			    all_ok);
+		if (lines)
+			printf("  (%d PCI function(s) report a driver failure)\n", lines);
+	}
+	/* what drives the screen */
+	{
+		char pcibuf[64];
+		ssize_t n = sysfs_read_file("/sys/kernel/display/backend", buf,
+					    sizeof(buf));
+		ssize_t np = sysfs_read_file("/sys/kernel/display/backend_pci",
+					     pcibuf, sizeof(pcibuf));
+
+		test_result("/sys/kernel/display/backend names one owner",
+			    n > 1 && buf[n - 1] == '\n' &&
+				    strchr(buf, '\n') == buf + n - 1);
+		test_result("backend_pci is empty for firmware, an address otherwise",
+			    np >= 0 &&
+				    (strcmp(buf, "firmware\n") == 0 ?
+					     np == 0 :
+					     (np == 13 && pcibuf[4] == ':' &&
+					      pcibuf[7] == ':' && pcibuf[10] == '.')));
+	}
+
+	/* USB devices: <bus>-<port> directories (there may be none) */
+	test_result("/sys/bus/usb/devices exists",
+		    stat("/sys/bus/usb/devices", &st) == 0 && S_ISDIR(st.st_mode));
+	first[0] = 0;
+	d = opendir("/sys/bus/usb/devices");
+	if (d) {
+		struct dirent *de;
+		while ((de = readdir(d)) != NULL) {
+			if (de->d_name[0] == '.')
+				continue;
+			if (!first[0])
+				snprintf(first, sizeof(first), "%s", de->d_name);
+		}
+		closedir(d);
+	}
+	if (first[0]) {
+		char path[128];
+		int bus = 0, port = 0;
+		char c = 0;
+		test_result("USB device named <bus>-<port>",
+			    sscanf(first, "%d-%d%c", &bus, &port, &c) == 2 &&
+				    bus >= 1 && port >= 1);
+		snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/state", first);
+		ssize_t sn = sysfs_read_file(path, buf, sizeof(buf));
+		int failed = sn > 0 && strcmp(buf, "failed\n") == 0;
+		test_result("USB state is configured or failed",
+			    failed || (sn > 0 && strcmp(buf, "configured\n") == 0));
+		snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/driver_error", first);
+		sn = sysfs_read_file(path, buf, sizeof(buf));
+		test_result("USB driver_error lines are <iface> <driver> <errno> <text>",
+			    sysfs_driver_error_ok(buf, sn, 1) && (!failed || sn > 0));
+		if (failed)
+			goto usb_done;
+		snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idVendor", first);
+		int fd = open(path, O_RDONLY);
+		ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+		if (fd >= 0)
+			close(fd);
+		if (n > 0)
+			buf[n] = 0;
+		test_result("idVendor is four hex digits",
+			    n == 5 && strspn(buf, "0123456789abcdef") == 4 &&
+				    buf[4] == '\n');
+		snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/speed", first);
+		fd = open(path, O_RDONLY);
+		n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+		if (fd >= 0)
+			close(fd);
+		test_result("speed readable", n > 1);
+		snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/interfaces", first);
+		fd = open(path, O_RDONLY);
+		n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+		if (fd >= 0)
+			close(fd);
+		if (n > 0)
+			buf[n] = 0;
+		unsigned num = 0, cls = 0, sub = 0, proto = 0;
+		char drv[32];
+		test_result("interfaces lines are <num> <class> <sub> <proto> <driver>",
+			    n == 0 || (n > 0 && sscanf(buf, "%u %x %x %x %31s", &num,
+						      &cls, &sub, &proto, drv) == 5));
+	usb_done:;
+	}
+
+	/* ACPI devices: <HID>:<NN> directories */
+	test_result("/sys/bus/acpi/devices exists",
+		    stat("/sys/bus/acpi/devices", &st) == 0 && S_ISDIR(st.st_mode));
+	first[0] = 0;
+	d = opendir("/sys/bus/acpi/devices");
+	if (d) {
+		struct dirent *de;
+		while ((de = readdir(d)) != NULL) {
+			if (de->d_name[0] == '.')
+				continue;
+			if (!first[0])
+				snprintf(first, sizeof(first), "%s", de->d_name);
+		}
+		closedir(d);
+	}
+	if (first[0]) {
+		char path[128];
+		test_result("ACPI device named <HID>:<NN>", strchr(first, ':') != NULL);
+		snprintf(path, sizeof(path), "/sys/bus/acpi/devices/%s/hid", first);
+		int fd = open(path, O_RDONLY);
+		ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+		if (fd >= 0)
+			close(fd);
+		if (n > 0)
+			buf[n] = 0;
+		test_result("hid is the name's id",
+			    n > 1 && strncmp(buf, first, (size_t)(n - 1)) == 0 &&
+				    first[n - 1] == ':');
+		snprintf(path, sizeof(path), "/sys/bus/acpi/devices/%s/status", first);
+		fd = open(path, O_RDONLY);
+		n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+		if (fd >= 0)
+			close(fd);
+		test_result("status reads as 0x..", n > 2 && buf[0] == '0' && buf[1] == 'x');
+		snprintf(path, sizeof(path), "/sys/bus/acpi/devices/%s/path", first);
+		fd = open(path, O_RDONLY);
+		n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+		if (fd >= 0)
+			close(fd);
+		test_result("path is a namespace path", n > 1 && buf[0] == '\\');
+		snprintf(path, sizeof(path), "/sys/bus/acpi/devices/%s/driver_error", first);
+		n = sysfs_read_file(path, buf, sizeof(buf));
+		test_result("ACPI driver_error empty or one <driver> <errno> <text> line",
+			    sysfs_driver_error_ok(buf, n, 0) &&
+				    (n == 0 || strchr(buf, '\n') == buf + n - 1));
+	}
+	test_result("/sys/bus/acpi/drivers exists",
+		    stat("/sys/bus/acpi/drivers", &st) == 0 && S_ISDIR(st.st_mode));
 
 	/* /proc */
 	test_result("/proc/self/exe is a symlink",

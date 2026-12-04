@@ -711,6 +711,105 @@ void pci_name(const pci_device_t *dev, char *out, size_t cap)
 		  dev->device, dev->function);
 }
 
+/* ---- driver_error ---- */
+
+static spinlock_t g_pci_drverr_lock = SPINLOCK_INIT("pci_drverr");
+
+/* The private record of `dev', also when `dev' is a copy of the table
+ * entry a driver made for itself. */
+static struct pci_dev_priv *pci_priv_of_any(const pci_device_t *dev)
+{
+	struct pci_dev_priv *pp = pci_priv(dev);
+
+	if (!pp && dev) {
+		const pci_device_t *t = pci_get_domain_bus_and_slot(
+			dev->segment, dev->bus,
+			(uint8_t)PCI_DEVFN(dev->device, dev->function));
+
+		pp = t ? pci_priv(t) : NULL;
+	}
+	return pp;
+}
+
+int pci_driver_error_store(const pci_device_t *dev, const char *line,
+			   const char *owner)
+{
+	struct pci_dev_priv *pp = pci_priv_of_any(dev);
+	uint64_t fl;
+
+	BUILD_BUG_ON(PCI_DRIVER_ERROR_LEN != SYSFS_DRIVER_ERROR_LEN);
+	if (!pp)
+		return -ENODEV;
+	spin_lock_irqsave(&g_pci_drverr_lock, &fl);
+	if (line) {
+		kstrncpy(pp->driver_error, line, sizeof(pp->driver_error) - 1);
+		pp->driver_error[sizeof(pp->driver_error) - 1] = 0;
+	} else if (!owner || sysfs_driver_error_owned(pp->driver_error, owner)) {
+		pp->driver_error[0] = 0;
+	}
+	spin_unlock_irqrestore(&g_pci_drverr_lock, fl);
+	return 0;
+}
+
+int pci_driver_error_clear_prefix(const pci_device_t *dev,
+				  const char *driver, const char *text)
+{
+	struct pci_dev_priv *pp = pci_priv_of_any(dev);
+	uint64_t fl;
+
+	if (!pp)
+		return -ENODEV;
+	spin_lock_irqsave(&g_pci_drverr_lock, &fl);
+	if (sysfs_driver_error_has_text(pp->driver_error, driver, text))
+		pp->driver_error[0] = 0;
+	spin_unlock_irqrestore(&g_pci_drverr_lock, fl);
+	return 0;
+}
+
+/* The text of a driver_error line: what follows "<driver> <errno> ". */
+static const char *drverr_text(const char *line)
+{
+	for (int spaces = 0; *line && spaces < 2; line++)
+		if (*line == ' ')
+			spaces++;
+	return line;
+}
+
+int pci_driver_error_clear_text(const pci_device_t *dev, const char *driver,
+				const char *text)
+{
+	struct pci_dev_priv *pp = dev ? pci_priv_of_any(dev) : NULL;
+	char want[PCI_DRIVER_ERROR_LEN];
+	uint64_t fl;
+
+	if (!pp || !driver || !text)
+		return -EINVAL;
+	sysfs_driver_error_line(want, sizeof(want), driver, -EIO, text);
+	spin_lock_irqsave(&g_pci_drverr_lock, &fl);
+	if (sysfs_driver_error_owned(pp->driver_error, driver) &&
+	    !kstrcmp(drverr_text(pp->driver_error), drverr_text(want)))
+		pp->driver_error[0] = 0;
+	spin_unlock_irqrestore(&g_pci_drverr_lock, fl);
+	return 0;
+}
+
+long pci_driver_error_copy(const pci_device_t *dev, char *buf, long cap)
+{
+	struct pci_dev_priv *pp = pci_priv_of_any(dev);
+	uint64_t fl;
+	long n = 0;
+
+	if (!pp || cap <= 0)
+		return 0;
+	spin_lock_irqsave(&g_pci_drverr_lock, &fl);
+	while (n < cap && pp->driver_error[n]) {
+		buf[n] = pp->driver_error[n];
+		n++;
+	}
+	spin_unlock_irqrestore(&g_pci_drverr_lock, fl);
+	return n;
+}
+
 void pci_dev_lock(pci_device_t *dev)
 {
 	struct pci_dev_priv *pp = pci_priv(dev);

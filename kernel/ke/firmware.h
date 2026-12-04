@@ -50,6 +50,12 @@ struct firmware {
 
 /* A device-name hook for messages (set by the compat layer; NULL: none). */
 extern const char *(*firmware_dev_name_hook)(const struct device *dev);
+/* Told the outcome of every load of the conventional interface made for a
+ * device (`dev' not NULL): the file's name and 0 or the -errno.  Set by the
+ * compat layer, which keeps the last failure per device; NULL: none.  Runs
+ * in the requester's context (process context). */
+extern void (*firmware_result_hook)(struct device *dev, const char *name,
+				    int err);
 
 /* Load `name': 0 with *fw set, or -errno with *fw NULL.  Logs a failure.
  * May sleep. */

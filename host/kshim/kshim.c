@@ -7,6 +7,7 @@
  * Copyright (C) 2026 The LikeOS Project */
 #include <kernel/ke/hrtimer.h>
 #include <kernel/ke/delay.h>
+#include "drverr_stub.h"
 
 __thread uint64_t t_irqflag;
 __thread int t_spins_held;

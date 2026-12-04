@@ -17,6 +17,7 @@
 #include <kernel/net/skb.h>
 #include <kernel/ke/irq.h>
 #include <kernel/hal/pci.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/interrupt.h>
@@ -166,6 +167,8 @@ static int igb_init_rx(igb_dev_t *dev)
 	uint64_t phys = mm_allocate_contiguous_pages(ring_pages);
 	if (!phys) {
 		kprintf("IGB: Failed to allocate RX ring\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "igb", -ENOMEM,
+					   "not enough memory for the receive descriptor ring");
 		return -1;
 	}
 	dev->rx_descs = (igb_rx_desc_t *)phys_to_virt(phys);
@@ -179,6 +182,8 @@ static int igb_init_rx(igb_dev_t *dev)
 		uint64_t bp = mm_allocate_physical_page();
 		if (!bp) {
 			kprintf("IGB: Failed to allocate RX buffer %d\n", i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "igb", -ENOMEM,
+						   "not enough memory for the receive buffers");
 			return -1;
 		}
 		dev->rx_bufs[i] = (uint8_t *)phys_to_virt(bp);
@@ -248,6 +253,8 @@ static int igb_init_tx(igb_dev_t *dev)
 	uint64_t phys = mm_allocate_contiguous_pages(ring_pages);
 	if (!phys) {
 		kprintf("IGB: Failed to allocate TX ring\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "igb", -ENOMEM,
+					   "not enough memory for the transmit descriptor ring");
 		return -1;
 	}
 	dev->tx_descs = (igb_adv_tx_desc_t *)phys_to_virt(phys);
@@ -260,6 +267,8 @@ static int igb_init_tx(igb_dev_t *dev)
 		uint64_t bp = mm_allocate_physical_page();
 		if (!bp) {
 			kprintf("IGB: Failed to allocate TX buffer %d\n", i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "igb", -ENOMEM,
+						   "not enough memory for the transmit buffers");
 			return -1;
 		}
 		dev->tx_bufs[i] = (uint8_t *)phys_to_virt(bp);
@@ -889,6 +898,8 @@ static int igb_map_bar(igb_dev_t *dev)
 	uint32_t bar0 = dev->pci_dev->bar[0];
 	if (bar0 & 1) {
 		kprintf("IGB: BAR0 is I/O port, not MMIO\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "igb", -ENODEV,
+					   "the card's register window is an I/O port range, not memory");
 		return -1;
 	}
 	uint64_t phys = bar0 & 0xFFFFFFF0ULL;
@@ -904,6 +915,8 @@ static int igb_map_bar(igb_dev_t *dev)
 	uint64_t virt_base = mm_map_device_mmio(phys, num_pages);
 	if (!virt_base) {
 		kprintf("IGB: Failed to map BAR0 MMIO\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "igb", -ENOMEM,
+					   "the card's register window could not be mapped");
 		return -1;
 	}
 	dev->mmio_base = (volatile uint8_t *)virt_base;
@@ -1029,6 +1042,9 @@ void igb_init(void)
 						irq);
 				} else {
 					kprintf("IGB: WARNING: no valid IRQ\n");
+					sysfs_pci_set_driver_error(
+						dev->pci_dev, "igb", -ENXIO,
+						"no interrupt could be routed to the card; it will not receive packets");
 				}
 			}
 			kprintf("IGB: Using legacy IRQ %d\n", irq);
@@ -1117,7 +1133,11 @@ void igb_init(void)
 		dev->stats_tick = timer_ticks();
 
 		dev->net_dev.pci_parent = dev->pci_dev;
-		net_register(&dev->net_dev);
+		if (net_register(&dev->net_dev) < 0)
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "igb", -EIO,
+				"the network interface could not be registered");
+		sysfs_pci_set_driver(dev->pci_dev, "igb");
 		if (!dev->link_up)
 			netif_carrier_off(&dev->net_dev);
 		igb_write(dev, IGB_IMS, IGB_IMS_ALL);

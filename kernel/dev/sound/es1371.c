@@ -2524,12 +2524,17 @@ static int es_probe_one(const pci_device_t *pci, const struct es_model *m,
 	    (bar.size && bar.size < ES_IO_SIZE)) {
 		snd_info(ES_DRV, "%02x:%02x.%x: no usable I/O BAR\n", pci->bus,
 			 pci->device, pci->function);
+		(void)sysfs_pci_set_driver_error(pci, "es1371", -ENODEV,
+			"the card has no usable I/O port window");
 		return -ENODEV;
 	}
 
 	es = (struct es_card *)kalloc(sizeof(*es));
-	if (!es)
+	if (!es) {
+		(void)sysfs_pci_set_driver_error(pci, "es1371", -ENOMEM,
+			"not enough memory to start the card");
 		return -ENOMEM;
+	}
 	kmemset(es, 0, sizeof(*es));
 	es->pci = pci;
 	es->model = m;
@@ -2567,6 +2572,8 @@ static int es_probe_one(const pci_device_t *pci, const struct es_model *m,
 		pci_cfg_write8(pci, 0x0d, 64);
 
 	if (!es_check_alive(es)) {
+		(void)sysfs_pci_set_driver_error(pci, "es1371", -ENODEV,
+			"the card does not answer");
 		es->port = 0;
 		es_release(es);
 		return -ENODEV;
@@ -2583,6 +2590,8 @@ static int es_probe_one(const pci_device_t *pci, const struct es_model *m,
 	if (es_is1370(es)) {
 		es->phantom = snd_dma_alloc(4096, 1, 1, &es->phantom_phys);
 		if (!es->phantom) {
+			(void)sysfs_pci_set_driver_error(pci, "es1371", -ENOMEM,
+				"not enough memory below 4 GB for the card's DMA buffer");
 			es_release(es);
 			return -ENOMEM;
 		}
@@ -2598,6 +2607,8 @@ static int es_probe_one(const pci_device_t *pci, const struct es_model *m,
 			es->codec_ok = 0;
 			ksnprintf(es->codec_name, sizeof(es->codec_name),
 				  "none");
+			(void)sysfs_pci_set_driver_error(pci, "es1371", rc,
+				"no audio codec answered; nothing will be audible");
 		}
 	}
 
@@ -2605,6 +2616,8 @@ static int es_probe_one(const pci_device_t *pci, const struct es_model *m,
 	if (rc || !es->card) {
 		snd_info(ES_DRV, "%s: snd_card_new failed (%d)\n",
 			 es->chip_label, rc);
+		(void)sysfs_pci_set_driver_error(pci, "es1371",
+			rc ? rc : -ENOMEM, "the sound card could not be created");
 		es->card = NULL;
 		es_release(es);
 		return rc ? rc : -ENOMEM;
@@ -2621,6 +2634,8 @@ static int es_probe_one(const pci_device_t *pci, const struct es_model *m,
 	if (rc || !es->pcm_main) {
 		snd_info(ES_DRV, "%s: snd_pcm_new failed (%d)\n",
 			 es->chip_label, rc);
+		(void)sysfs_pci_set_driver_error(pci, "es1371",
+			rc ? rc : -ENOMEM, "the card's playback device could not be created");
 		es_release(es);
 		return rc ? rc : -ENOMEM;
 	}
@@ -2655,6 +2670,8 @@ static int es_probe_one(const pci_device_t *pci, const struct es_model *m,
 	if (rc) {
 		snd_info(ES_DRV, "%s: snd_card_register failed (%d)\n",
 			 es->chip_label, rc);
+		(void)sysfs_pci_set_driver_error(pci, "es1371", rc,
+			"the sound card could not be registered");
 		es_release(es);
 		return rc;
 	}
@@ -2690,8 +2707,10 @@ int es1371_probe_all(void)
 		m = es_match(p, rev);
 		if (!m)
 			continue;
-		if (es_probe_one(p, m, rev) == 0)
+		if (es_probe_one(p, m, rev) == 0) {
+			sysfs_pci_set_driver(p, "es1371");
 			found++;
+		}
 	}
 	return found;
 }

@@ -588,6 +588,15 @@ const struct pci_device_id *pci_match_id(const struct pci_device_id *ids,
 	return NULL;
 }
 
+/* The binding as /sys records it (kernel/fs/sysfs.c): not shown here,
+ * only checked. */
+int sysfs_pci_set_driver(const pci_device_t *dev, const char *name)
+{
+	if (!dev || !name || !*name)
+		h_abort();
+	return 0;
+}
+
 int pci_register_driver(struct pci_driver *drv)
 {
 	for (int i = 0; i < g_npci; i++) {

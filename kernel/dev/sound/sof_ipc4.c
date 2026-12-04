@@ -92,6 +92,11 @@ void sof_ipc4_init_host(struct sof_host *h)
 		h->rx_buf = kcalloc(1, SOF_IPC4_MAILBOX_SIZE);
 }
 
+/* /sys driver_error of a DSP whose firmware crashed (nothing restarts
+ * it). */
+#define SOF_TEXT_DSP_CRASHED \
+	"the audio DSP firmware crashed; sound is off until the next boot"
+
 /* Forget any transaction state (before a (re)boot). */
 void sof_ipc4_reset(struct sof_host *h)
 {
@@ -463,6 +468,8 @@ int sof_ipc4_service(struct sof_host *h)
 		h->boot_state = SOF_BOOT_CRASHED;
 		kprintf("[snd] sof: %s: DSP firmware reported an exception\n",
 			h->id->tag);
+		(void)sysfs_pci_set_driver_error(h->s.pci, "sof", -EIO,
+						 SOF_TEXT_DSP_CRASHED);
 		if (snd_schedule_work(sof_panic_work, h, 0) < 0)
 			h->panic_dumped = 0; /* dumped on the next diag */
 	}
@@ -663,6 +670,8 @@ static int sof_ipc_tx(struct sof_host *h, uint32_t primary, uint32_t ext,
 		if (sof_dsp_rom_status(h) & SOF_FSR_HALTED) {
 			h->crashed = 1;
 			h->boot_state = SOF_BOOT_CRASHED;
+			(void)sysfs_pci_set_driver_error(h->s.pci, "sof", -EIO,
+							 SOF_TEXT_DSP_CRASHED);
 			snd_schedule_work(sof_panic_work, h, 0);
 		}
 		sof_ipc_release(h);

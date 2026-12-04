@@ -3514,12 +3514,16 @@ static void ath10k_core_register_work(struct work_struct *work)
 	status = ath10k_core_probe_fw(ar);
 	if (status) {
 		ath10k_err(ar, "could not probe fw (%d)\n", status);
+		wl_dev_driver_error_fw(ar->dev, status,
+				       "the firmware could not be loaded or did not start");
 		goto err;
 	}
 
 	status = ath10k_mac_register(ar);
 	if (status) {
 		ath10k_err(ar, "could not register to mac80211 (%d)\n", status);
+		wl_dev_driver_error(ar->dev, status,
+				    "the wireless device could not be registered");
 		goto err_release_fw;
 	}
 
@@ -3567,6 +3571,8 @@ err_debug_destroy:
 err_unregister_coredump:
 	ath10k_coredump_unregister(ar);
 err_unregister_mac:
+	wl_dev_driver_error(ar->dev, status,
+			    "the device could not be set up after its firmware started");
 	ath10k_mac_unregister(ar);
 err_release_fw:
 	ath10k_core_free_firmware_files(ar);

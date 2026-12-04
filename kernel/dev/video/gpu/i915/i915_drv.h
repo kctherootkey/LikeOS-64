@@ -28,6 +28,23 @@
 			kprintf(__VA_ARGS__);                                  \
 	} while (0)
 
+/* What /sys shows for the GPU function when a step after probe failed
+ * (driver_error); the next success of the same step takes its line back. */
+#define I915_TEXT_ENGINE_RESET_FAILED \
+	"the graphics engine hung and could not be reset; 3D may not work"
+#define I915_TEXT_ENGINE_NOT_RESTARTED \
+	"a graphics engine did not restart after a hang; 3D may not work"
+#define I915_TEXT_GT_RESET_FAILED \
+	"the graphics core could not be reset; 3D may not work"
+#define I915_TEXT_GUC_ENGINE_RESET_FAILED \
+	"the graphics firmware could not reset a hung engine; 3D may not work"
+#define I915_TEXT_GUC_CRASHED \
+	"the graphics firmware crashed; 3D may stop working"
+#define I915_TEXT_RESUME_NO_WAKE \
+	"the graphics core did not wake up after a resume"
+#define I915_TEXT_RESUME_NO_DISPLAY \
+	"the display did not come back after a resume"
+
 /* PCH (south display) families, from the ISA bridge's device id. */
 enum i915_pch {
 	I915_PCH_NONE = 0, /* no PCH (discrete parts, some low-power ones) */

@@ -1715,6 +1715,11 @@ void ahci_link_refresh(struct ahci_link *link);
  * device's commands first).  eh_mutex held / boot. */
 int ahci_link_attach(struct ahci_link *link, enum ata_class class);
 void ahci_link_detach(struct ahci_link *link);
+/* The disk `devname' ("ata1.00") stopped answering and error handling
+ * switched it off (off = 1), or a disk on that link was attached again
+ * (off = 0): the controller's /sys driver_error line.  Any context. */
+void ahci_port_note_disk_off(struct ahci_port *port, const char *devname,
+			     int off);
 /* The ABORT rung: stop the engine (CR clear), clear PxSERR and the error
  * bits of PxIS, CLO when BSY/DRQ are stuck, start the engine again.
  * Outstanding commands are lost (the caller fails or requeues them).

@@ -24,8 +24,8 @@
 // is the core's (pinctrl-intel.c), which also checks the layout against
 // the register window before touching anything.
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2021-2023 Intel Corporation
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/gpio/pinctrl/intel/pinctrl-intel.h>
 #include <kernel/hal/acpi_dev.h>
@@ -225,7 +225,10 @@ void intel_platform_pinctrl_init(void)
 		if (rc) {
 			kprintf("intel-pinctrl: %s: no usable layout in _DSD (%d), left alone\n",
 				devs[i]->path, rc);
-		} else if (intel_pinctrl_probe(devs[i], soc, soc) != 0) {
+			gpiochip_note_probe_failure(devs[i]->handle, rc,
+				"the firmware describes no usable pin layout for the GPIO controller");
+		} else if ((rc = intel_pinctrl_probe(devs[i], soc, soc)) != 0) {
+			gpiochip_note_probe_failure(devs[i]->handle, rc, NULL);
 			intel_platform_free_soc_data(soc);
 		}
 		acpi_dev_put(devs[i]);

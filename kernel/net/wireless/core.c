@@ -578,7 +578,7 @@ static int wiphy_verify_bands(struct wiphy *wiphy)
 	return 0;
 }
 
-int wiphy_register(struct wiphy *wiphy)
+static int wiphy_register_checked(struct wiphy *wiphy)
 {
 	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
 	u16 ifmodes = wiphy->interface_modes;
@@ -715,6 +715,18 @@ int wiphy_register(struct wiphy *wiphy)
 		wiphy->bands[NL80211_BAND_6GHZ] ? " 6" : "",
 		wiphy->bands[NL80211_BAND_60GHZ] ? " 60" : "");
 	return 0;
+}
+
+int wiphy_register(struct wiphy *wiphy)
+{
+	int res = wiphy_register_checked(wiphy);
+
+	/* the adapter has no wireless device: /sys says so on its PCI
+	 * function (any driver, full-MAC or through net80211) */
+	if (res)
+		wl_dev_driver_error(wiphy->dev.parent, res,
+				    "the wireless device could not be registered");
+	return res;
 }
 
 void wiphy_unregister(struct wiphy *wiphy)

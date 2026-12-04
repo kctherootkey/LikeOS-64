@@ -83,6 +83,8 @@ int pci_ecam_segment_at(int idx, uint32_t *segment, uint8_t *bus_start,
 
 /* ---- the device table ------------------------------------------------- */
 
+#define PCI_DRIVER_ERROR_LEN 176
+
 /* Core-private state beside each pci_device_t (same index). */
 struct pci_dev_priv {
 	struct mutex dev_lock; /* driver callbacks, resets */
@@ -104,6 +106,12 @@ struct pci_dev_priv {
 	unsigned int msi_hw_vecs; /* MSI messages enabled (power of 2) */
 	int intx_irq; /* INTx descriptor, 0 none */
 	int intx_gsi; /* routed GSI, -1 none */
+	/* The allocated vectors as /sys shows them (pci_irq_describe): a
+	 * copy of their interrupt numbers that is never freed, so a reader
+	 * needs no lock.  irq_shown_seq is odd while the copy changes. */
+	uint32_t irq_shown_seq;
+	uint16_t irq_shown_type, irq_shown_nr;
+	int irq_shown[PCI_IRQ_INFO_MAX];
 	/* Cached BAR decode (pci.c: sized once before a driver binds, kept
 	 * across a restore; g_pci_bars_lock).  bar_bus: the base as the bus sees it
 	 * (differs from bars[].base in a VMD domain). */
@@ -125,6 +133,9 @@ struct pci_dev_priv {
 	uint16_t aspm_lnkctl_orig;
 	int probe_order; /* order in which the driver bound */
 	char name[20];
+	/* /sys driver_error: "<driver> <errno> <text>\n" or "" (pci.c,
+	 * g_pci_drverr_lock). */
+	char driver_error[PCI_DRIVER_ERROR_LEN];
 };
 
 /* pci_save_state() (pci_pm.c). */

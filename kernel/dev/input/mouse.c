@@ -20,6 +20,8 @@
 #include <kernel/dev/input/keyboard.h>
 #include <kernel/dev/input/mousedev.h>
 #include <kernel/dev/hid/ps2.h>
+#include <kernel/hal/acpi_dev.h>
+#include <kernel/ke/syscall.h> /* errno values */
 #include <kernel/ke/workqueue.h>
 #include <kernel/ke/timer.h>
 #include <kernel/uapi/bug.h>
@@ -57,6 +59,14 @@ static int g_vmmouse_seen;
  * then on; the work item disables it in the controller and masks its
  * interrupt.  Under mouse_lock. */
 static int g_aux_present;
+
+/* The firmware's ids of a pointing device on the auxiliary port, and of
+ * VMware's absolute pointer behind it. */
+static const char *const g_ps2_aux_ids[] = {
+	"PNP0F03", "PNP0F0B", "PNP0F0E", "PNP0F12", "PNP0F13", "PNP0F19",
+	"PNP0F1C", NULL,
+};
+static const char *const g_vmmouse_ids[] = { "VMW0003", "VMW0005", NULL };
 static int g_aux_trackpoint;
 static uint8_t g_aux_id;
 static int g_aux_off;
@@ -990,8 +1000,12 @@ static void mouse_vmmouse_drain_locked(void)
 			return;
 		if (rc < 0) {
 			vmmouse_disable();
-			if (vmmouse_enable() != 0)
+			if (vmmouse_enable() != 0) {
 				g_vmmouse_active = 0;
+				(void)acpi_dev_ids_set_driver_error(g_vmmouse_ids,
+					"vmmouse", -EIO,
+					"the host's absolute pointer stopped working; the relative pointer is used");
+			}
 			return;
 		}
 		g_vmmouse_seen = 1;
@@ -1230,6 +1244,16 @@ void mouse_init(void)
 		if (g_vmmouse_active)
 			kprintf("Mouse: VMware absolute pointer\n");
 	}
+	if (g_aux_present)
+		(void)acpi_dev_bind_ids(g_ps2_aux_ids, 0, "i8042");
+	else
+		(void)acpi_dev_ids_set_driver_error(g_ps2_aux_ids, "i8042",
+			-ENODEV, "no pointing device answered on the keyboard controller's auxiliary port");
+	if (g_vmmouse_active)
+		(void)acpi_dev_bind_ids(g_vmmouse_ids, 0, "vmmouse");
+	else
+		(void)acpi_dev_ids_set_driver_error(g_vmmouse_ids, "vmmouse",
+			-EIO, "the host's absolute pointer did not answer; the relative pointer is used");
 
 	/* The I2C touchpad preference starts from what answered on the
 	 * auxiliary port. */

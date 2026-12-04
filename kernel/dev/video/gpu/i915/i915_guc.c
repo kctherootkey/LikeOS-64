@@ -29,9 +29,9 @@
 //
 // Nothing here has run on hardware.
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from Intel's code: MIT
 // Portions Copyright (C) 2014-2025 Intel Corporation
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/video/gpu/i915/i915_drv.h>
 #include <kernel/dev/video/gpu/i915/i915_reg.h>
@@ -2623,11 +2623,15 @@ static void g2h_event(struct i915_device *i915, struct i915_guc *g, uint32_t act
 		g->resets_seen++;
 		kprintf("[drm] i915: %s: engine reset failed (class %u, instance %u, reason %08x)\n",
 			guc_name(g), n >= 1 ? data[0] : 0, n >= 2 ? data[1] : 0, n >= 3 ? data[2] : 0);
+		(void)sysfs_pci_set_driver_error(i915->pci, "i915", -EIO,
+						 I915_TEXT_GUC_ENGINE_RESET_FAILED);
 		break;
 	case GUC_ACTION_NOTIFY_CRASH_DUMP_POSTED:
 	case GUC_ACTION_NOTIFY_EXCEPTION:
 		kprintf("[drm] i915: the %s crashed (%s)\n", guc_name(g),
 			action == GUC_ACTION_NOTIFY_EXCEPTION ? "exception" : "crash dump posted");
+		(void)sysfs_pci_set_driver_error(i915->pci, "i915", -EIO,
+						 I915_TEXT_GUC_CRASHED);
 		break;
 	case GUC_ACTION_NOTIFY_FLUSH_LOG_BUFFER_TO_FILE:
 	case GUC_ACTION_STATE_CAPTURE_NOTIFICATION:
@@ -3490,8 +3494,12 @@ int i915_guc_init(struct i915_device *i915)
 		return 0;
 	guc_setup(i915, g, 0);
 	g->wanted = 1;
-	if (uc_image_open(i915, "GuC", i915->info->guc_fw, &guc_img))
+	if (uc_image_open(i915, "GuC", i915->info->guc_fw, &guc_img)) {
+		if (guc_wants_submission(i915))
+			(void)sysfs_pci_set_driver_error(i915->pci, "i915", -ENOENT,
+				"the graphics firmware file is missing or damaged; 3D acceleration is off");
 		return -ENOENT;
+	}
 	if (i915->info->huc_fw) {
 		/* From 12.55 on the HuC image is the security controller's
 		 * to load and authenticate; the host does not touch it. */
@@ -3507,6 +3515,9 @@ int i915_guc_init(struct i915_device *i915)
 	if (rc) {
 		kprintf("[drm] i915: GuC not loaded (%d)%s\n", rc,
 			guc_wants_submission(i915) ? "; the GT stays off" : "; execution lists carry on");
+		if (guc_wants_submission(i915))
+			(void)sysfs_pci_set_driver_error(i915->pci, "i915", rc,
+				"the graphics firmware did not start; 3D acceleration is off");
 		g->comm = 0;
 		g->loaded = 0;
 		guc_release_objects(g);
@@ -3519,6 +3530,8 @@ int i915_guc_init(struct i915_device *i915)
 		int mrc = guc_bringup(i915, m, &guc_img, NULL, fused);
 		if (mrc) {
 			kprintf("[drm] i915: media GuC not loaded (%d); the video engines stay off\n", mrc);
+			(void)sysfs_pci_set_driver_error(i915->pci, "i915", mrc,
+				"the video engines' firmware did not start; hardware video decoding is off");
 			m->comm = 0;
 			m->loaded = 0;
 			m->wanted = 0;

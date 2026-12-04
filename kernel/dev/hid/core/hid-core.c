@@ -30,6 +30,7 @@
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/syscall.h> /* errno values */
+#include <kernel/hal/acpi_dev.h>
 #include <kernel/ke/timer.h>
 
 // ---------------------------------------------------------------------------
@@ -1730,6 +1731,28 @@ int hid_hw_power(struct hid_device *hdev, int level)
 	return 0;
 }
 
+/* A step after probe that failed on a device with a firmware node (its
+ * /sys/bus/acpi driver_error line under the HID driver's name), or worked
+ * again (err 0: the line with that text goes). */
+#define HID_TEXT_OPEN_FAILED \
+	"the device could not be started when it was first opened"
+#define HID_TEXT_NO_RESUME "the device did not come back after a resume"
+#define HID_TEXT_NO_RESET_RESUME \
+	"the device could not be set up again after a reset"
+
+static void hid_note_step(struct hid_device *hdev, int err, const char *text)
+{
+	if (!hdev->fw_handle || !hdev->driver || !hdev->driver->name)
+		return;
+	if (err)
+		(void)acpi_dev_set_driver_error(hdev->fw_handle,
+						hdev->driver->name, err, text);
+	else
+		(void)acpi_dev_clear_driver_error_text(hdev->fw_handle,
+						       hdev->driver->name,
+						       text);
+}
+
 int hid_hw_open(struct hid_device *hdev)
 {
 	int ret = 0;
@@ -1740,6 +1763,7 @@ int hid_hw_open(struct hid_device *hdev)
 			ret = hdev->ll_driver->open(hdev);
 		if (ret)
 			hdev->ll_open_count--;
+		hid_note_step(hdev, ret, HID_TEXT_OPEN_FAILED);
 		if (hdev->driver && hdev->driver->on_hid_hw_open)
 			hdev->driver->on_hid_hw_open(hdev);
 	}
@@ -2015,6 +2039,13 @@ static int hid_device_probe(struct hid_device *hdev, struct hid_driver *hdrv)
 			hid_printk(hdev, "", "probe with driver %s failed "
 					     "with error %d\n",
 				   hdrv->name, ret);
+		if (ret != -ENODEV && hdev->fw_handle)
+			(void)acpi_dev_set_driver_error(hdev->fw_handle,
+				hdrv->name, ret,
+				"the input driver for this device could not start it");
+	} else if (hdev->fw_handle) {
+		(void)acpi_dev_set_driver_error(hdev->fw_handle, hdrv->name, 0,
+						NULL);
 	}
 	if (!hdev->io_started)
 		mutex_unlock(&hdev->driver_input_lock);
@@ -2239,8 +2270,10 @@ int hid_driver_resume(struct hid_device *hdev)
 	int ret = 0;
 
 	mutex_lock(&hid_bus_lock);
-	if (hdev->driver && hdev->driver->resume)
+	if (hdev->driver && hdev->driver->resume) {
 		ret = hdev->driver->resume(hdev);
+		hid_note_step(hdev, ret, HID_TEXT_NO_RESUME);
+	}
 	mutex_unlock(&hid_bus_lock);
 	return ret;
 }
@@ -2250,8 +2283,10 @@ int hid_driver_reset_resume(struct hid_device *hdev)
 	int ret = 0;
 
 	mutex_lock(&hid_bus_lock);
-	if (hdev->driver && hdev->driver->reset_resume)
+	if (hdev->driver && hdev->driver->reset_resume) {
 		ret = hdev->driver->reset_resume(hdev);
+		hid_note_step(hdev, ret, HID_TEXT_NO_RESET_RESUME);
+	}
 	mutex_unlock(&hid_bus_lock);
 	return ret;
 }

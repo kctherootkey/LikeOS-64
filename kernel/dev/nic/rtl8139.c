@@ -13,6 +13,7 @@
 #include <kernel/net/netdevice.h>
 #include <kernel/net/skb.h>
 #include <kernel/hal/pci.h>
+#include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/interrupt.h>
@@ -154,6 +155,8 @@ static int rtl_init_rx(rtl8139_dev_t *dev)
 	uint64_t phys = mm_allocate_contiguous_pages(pages);
 	if (!phys) {
 		kprintf("RTL8139: failed to allocate RX buffer\n");
+		sysfs_pci_set_driver_error(dev->pci_dev, "rtl8139", -ENOMEM,
+					   "not enough memory for the receive buffer");
 		return -1;
 	}
 
@@ -164,6 +167,8 @@ static int rtl_init_rx(rtl8139_dev_t *dev)
 	if (phys >> 32) {
 		kprintf("RTL8139: ERROR: RX buffer phys 0x%lx is above 4GB\n",
 			phys);
+		sysfs_pci_set_driver_error(dev->pci_dev, "rtl8139", -ENOMEM,
+					   "the receive buffer landed above 4 GB, out of the card's reach");
 		return -1;
 	}
 
@@ -189,11 +194,15 @@ static int rtl_init_tx(rtl8139_dev_t *dev)
 		if (!phys) {
 			kprintf("RTL8139: failed to allocate TX buffer %d\n",
 				i);
+			sysfs_pci_set_driver_error(dev->pci_dev, "rtl8139", -ENOMEM,
+						   "not enough memory for the transmit buffers");
 			return -1;
 		}
 		if (phys >> 32) {
 			kprintf("RTL8139: ERROR: TX buffer phys 0x%lx above 4GB\n",
 				phys);
+			sysfs_pci_set_driver_error(dev->pci_dev, "rtl8139", -ENOMEM,
+						   "a transmit buffer landed above 4 GB, out of the card's reach");
 			return -1;
 		}
 		dev->tx_bufs[i] = (uint8_t *)phys_to_virt(phys);
@@ -455,6 +464,11 @@ static void rtl8139_tx_timeout(net_device_t *ndev)
 /* Restart after a transmit timeout: the chip is reset (its descriptor
  * order starts again at 0) and programmed anew; queued frames are
  * dropped.  Watchdog context (CPU 0): the poll is not running. */
+/* /sys driver_error when the chip stays in reset after a transmit timeout;
+ * a later restart that works takes it back. */
+#define RTL_TEXT_RESET_FAILED \
+	"the card did not come out of reset after a transmit timeout; it may no longer work"
+
 static void rtl_restart(rtl8139_dev_t *dev)
 {
 	uint64_t f;
@@ -463,11 +477,19 @@ static void rtl_restart(rtl8139_dev_t *dev)
 	rtl_write16(dev, RTL_IMR, 0);
 	dev->net_dev.tx_errors += dev->tx_cur - dev->tx_dirty;
 	rtl_write8(dev, RTL_CR, RTL_CR_RST);
-	for (int i = 0; i < 1000; i++) {
+	int i;
+	for (i = 0; i < 1000; i++) {
 		if (!(rtl_read8(dev, RTL_CR) & RTL_CR_RST))
 			break;
 		rtl_delay_us(10);
 	}
+	if (i == 1000)
+		(void)sysfs_pci_set_driver_error(dev->pci_dev, "rtl8139",
+						 -ETIMEDOUT,
+						 RTL_TEXT_RESET_FAILED);
+	else
+		(void)pci_driver_error_clear_text(dev->pci_dev, "rtl8139",
+						  RTL_TEXT_RESET_FAILED);
 	rtl_hw_start(dev);
 	if (netif_queue_stopped(&dev->net_dev))
 		netif_wake_queue(&dev->net_dev);
@@ -763,12 +785,20 @@ void rtl8139_init(void)
 			}
 		}
 
-		if (rtl_resolve_iobase(dev) < 0)
+		if (rtl_resolve_iobase(dev) < 0) {
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "rtl8139", -ENODEV,
+				"the card's first register window is not an I/O port range");
 			return;
+		}
 		kprintf("RTL8139: I/O base 0x%x\n", dev->io_base);
 
-		if (rtl_reset(dev) < 0)
+		if (rtl_reset(dev) < 0) {
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "rtl8139", -ETIMEDOUT,
+				"the card did not come out of reset");
 			return;
+		}
 
 		rtl_read_mac(dev);
 		kprintf("RTL8139: MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -827,6 +857,9 @@ void rtl8139_init(void)
 						irq);
 				} else {
 					kprintf("RTL8139: WARNING: no valid IRQ\n");
+					sysfs_pci_set_driver_error(
+						dev->pci_dev, "rtl8139", -ENXIO,
+						"no interrupt could be routed to the card; it will not receive packets");
 				}
 			}
 			kprintf("RTL8139: Using legacy IRQ %d\n", irq);
@@ -906,7 +939,11 @@ void rtl8139_init(void)
 		dev->net_dev.get_stats64 = rtl8139_get_stats64;
 
 		dev->net_dev.pci_parent = dev->pci_dev;
-		net_register(&dev->net_dev);
+		if (net_register(&dev->net_dev) < 0)
+			sysfs_pci_set_driver_error(
+				dev->pci_dev, "rtl8139", -EIO,
+				"the network interface could not be registered");
+		sysfs_pci_set_driver(dev->pci_dev, "rtl8139");
 
 		// Rings, filter, RX + TX on, the interrupts it handles
 		rtl_hw_start(dev);

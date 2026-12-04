@@ -35,8 +35,8 @@
 // and retries a transfer that lost arbitration (-EAGAIN) up to
 // adapter->retries times while adapter->timeout has not passed.
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 1995-99 Simon G. Vogl, 2013-2017 Wolfram Sang
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/i2c/i2c-core.h>
 #include <kernel/dev/gpio/gpiolib.h>
@@ -644,6 +644,38 @@ int i2c_generic_scl_recovery(struct i2c_adapter *adap)
 	return ret;
 }
 
+/* A controller-level failure after probe (the bus stuck, no resume), on
+ * the controller's ACPI node under the controller driver's name (the
+ * first word of parent_name); err 0 takes the line with that text back. */
+#define I2C_TEXT_BUS_STUCK \
+	"the I2C bus is stuck and could not be freed; devices on it may not answer"
+#define I2C_TEXT_ADAP_NO_RESUME \
+	"the I2C controller did not come back after a resume"
+#define I2C_TEXT_CLIENT_NO_RESUME "the device did not come back after a resume"
+
+static void i2c_adapter_note(struct i2c_adapter *adap, int err,
+			     const char *text)
+{
+	char drv[sizeof(adap->parent_name)];
+	size_t i;
+
+	if (!adap->acpi_handle)
+		return;
+	for (i = 0; i < sizeof(drv) - 1 && adap->parent_name[i] &&
+		    adap->parent_name[i] != ' ';
+	     i++)
+		drv[i] = adap->parent_name[i];
+	drv[i] = 0;
+	if (!i)
+		return;
+	if (err)
+		(void)acpi_dev_set_driver_error(adap->acpi_handle, drv, err,
+						text);
+	else
+		(void)acpi_dev_clear_driver_error_text(adap->acpi_handle, drv,
+						       text);
+}
+
 int i2c_recover_bus(struct i2c_adapter *adap)
 {
 	int ret;
@@ -657,6 +689,7 @@ int i2c_recover_bus(struct i2c_adapter *adap)
 		i2c_log_ratelimited("i2c %s: bus recovery failed (%d)",
 				    adap->dev_name, ret);
 	}
+	i2c_adapter_note(adap, ret, I2C_TEXT_BUS_STUCK);
 	return ret;
 }
 
@@ -957,6 +990,53 @@ static void i2c_device_remove(struct i2c_client *client)
 					 (client->init_flags & I2C_CLIENT_WAKE));
 }
 
+/* What a driver's probe of an ACPI-enumerated client came to, for
+ * /sys/bus/acpi/devices/<node>/driver_error: a failure (a deferral
+ * included -- a client that stays deferred is not working), or, when it
+ * bound, the end of what that driver failed at before. */
+static void i2c_note_probe_result(struct i2c_client *client,
+				  struct i2c_driver *drv, int ret)
+{
+	const char *text;
+
+	if (!ret) {
+		(void)acpi_dev_set_driver_error(client->acpi_dev->handle,
+						drv->name, 0, NULL);
+		return;
+	}
+	switch (ret) {
+	case -EPROBE_DEFER:
+		text = "the device is waiting for another device it depends on";
+		break;
+	case -ENXIO:
+	case -EREMOTEIO:
+		text = "the device did not answer on its bus address";
+		break;
+	case -ETIMEDOUT:
+		text = "the device did not answer in time";
+		break;
+	case -ENOMEM:
+		text = "not enough memory to start the device";
+		break;
+	case -ENOENT:
+		text = "a firmware file or setting the device needs was not found";
+		break;
+	case -EINVAL:
+	case -EPROTO:
+	case -EILSEQ:
+		text = "the device sent data the driver cannot use";
+		break;
+	case -ENODEV:
+		text = "the driver could not use the device";
+		break;
+	default:
+		text = "the driver could not start the device";
+		break;
+	}
+	(void)acpi_dev_set_driver_error(client->acpi_dev->handle, drv->name,
+					ret, text);
+}
+
 /* Bind the first matching driver that accepts the client.  0 bound,
  * -EPROBE_DEFER, -ENODEV (none matched or all refused). */
 static int i2c_try_bind(struct i2c_client *client)
@@ -1007,6 +1087,8 @@ static int i2c_try_bind(struct i2c_client *client)
 		mutex_unlock(&g_i2c_core_lock);
 		wake_up(&g_bind_wq);
 
+		if (client->acpi_dev)
+			i2c_note_probe_result(client, drv, ret);
 		if (!ret) {
 			client->deferred = 0;
 			kprintf("i2c %s: bound to %s, irq %d%s\n",
@@ -1679,6 +1761,14 @@ static void i2c_client_resume(struct i2c_client *client)
 		if (ret)
 			kprintf("i2c %s: resume failed (%d)\n",
 				client->dev_name, ret);
+		if (client->acpi_dev && ret)
+			(void)acpi_dev_set_driver_error(client->acpi_dev->handle,
+				client->driver->name, ret,
+				I2C_TEXT_CLIENT_NO_RESUME);
+		else if (client->acpi_dev)
+			(void)acpi_dev_clear_driver_error_text(
+				client->acpi_dev->handle, client->driver->name,
+				I2C_TEXT_CLIENT_NO_RESUME);
 		client->suspended = 0;
 	}
 	mutex_unlock(&client->bind_lock);
@@ -1703,6 +1793,7 @@ int i2c_pm_resume_all(void)
 			if (ret)
 				kprintf("i2c %s: resume failed (%d)\n",
 					adap->dev_name, ret);
+			i2c_adapter_note(adap, ret, I2C_TEXT_ADAP_NO_RESUME);
 			adap->pm_suspended = 0;
 		}
 	}

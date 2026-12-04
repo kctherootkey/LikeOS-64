@@ -530,6 +530,9 @@ struct hid_device {
 	char parent_path[192];
 	const struct hid_ll_driver *ll_driver;
 	void *driver_data; // the transport's own pointer
+	/* The device's ACPI node (its handle), where /sys records a HID
+	 * driver that failed on it; NULL when it has none. */
+	void *fw_handle;
 	/* HID_QUIRK_* the transport knows the device needs (a machine's
 	 * DMI quirk table, say); OR-ed into every quirk lookup. */
 	unsigned long initial_quirks;

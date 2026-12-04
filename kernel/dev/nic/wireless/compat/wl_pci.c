@@ -181,6 +181,7 @@ static int wl_pci_probe_tramp(pci_device_t *dev, const struct pci_device_id *id)
 	pdev->dev.driver = &drv->driver;
 	if (!pdev->dev.wl_acpi_handle)
 		pdev->dev.wl_acpi_handle = wl_acpi_pci_handle(dev);
+	wl_pci_fw_note_reset(pdev);
 	rc = drv->probe(pdev, id);
 	if (rc) {
 		if (rc != -ENODEV)
@@ -326,11 +327,30 @@ int wl_pci_register_driver(struct wl_pci_driver *drv)
 void pci_device_release_driver(pci_device_t *dev);
 void pci_bus_add_device(pci_device_t *dev);
 
-void wl_pci_unbind(struct pci_dev *pdev)
+/* The text every "gave the device up" line of wl_pci_note_given_up()
+ * starts with. */
+#define WL_PCI_GAVE_UP "the driver gave the device up"
+
+static void wl_pci_release(struct pci_dev *pdev)
 {
-	might_sleep();
 	if (pdev && pdev->native)
 		pci_device_release_driver(pdev->native);
+}
+
+/* A driver lets its own device go after its probe succeeded (a firmware
+ * it could not load, a device that did not come up): the PCI core drops
+ * the binding from /sys, and driver_error says why. */
+void wl_pci_unbind(struct pci_dev *pdev)
+{
+	struct wl_pci_driver *drv;
+
+	might_sleep();
+	if (!pdev || !pdev->native)
+		return;
+	drv = pdev->driver;
+	wl_pci_release(pdev);
+	if (drv && !pdev->driver)
+		wl_pci_note_given_up(pdev, drv->name);
 }
 
 int wl_pci_reprobe(struct pci_dev *pdev)
@@ -340,7 +360,14 @@ int wl_pci_reprobe(struct pci_dev *pdev)
 		return -ENODEV;
 	if (!pdev->native->driver)
 		pci_bus_add_device(pdev->native);
-	return pdev->native->driver ? 0 : -ENODEV;
+	if (!pdev->native->driver)
+		return -ENODEV;
+	/* bound again: the driver has the device after all */
+	if (pdev->driver)
+		(void)sysfs_pci_clear_driver_error_prefix(pdev->native,
+							  pdev->driver->name,
+							  WL_PCI_GAVE_UP);
+	return 0;
 }
 
 void device_release_driver(struct device *dev)
@@ -359,7 +386,8 @@ int device_reprobe(struct device *dev)
 		return wl_bus_reprobe(dev);
 	if (!dev_is_pci(dev))
 		return -ENODEV;
-	wl_pci_unbind(to_pci_dev(dev));
+	/* unbound only to be bound again: not a driver giving up */
+	wl_pci_release(to_pci_dev(dev));
 	return wl_pci_reprobe(to_pci_dev(dev));
 }
 

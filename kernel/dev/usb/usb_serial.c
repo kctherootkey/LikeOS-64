@@ -9,6 +9,7 @@
 #include <kernel/ke/sched.h>
 #include <kernel/dev/usb/usb.h>
 #include <kernel/uapi/bug.h>
+#include <kernel/ke/syscall.h> /* errno values */
 
 #ifndef USB_SERIAL_ENABLED
 
@@ -259,11 +260,15 @@ static int usbserial_probe_pl2303(xhci_controller_t *ctrl, usb_device_t *dev)
 	if (!match.bulk_in_ep || !match.bulk_out_ep) {
 		kprintf("[USBSER] PL2303: missing bulk endpoints (in=%d out=%d)\n",
 			match.bulk_in_ep, match.bulk_out_ep);
+		xhci_usb_iface_error(dev, 0, "usbserial", -ENODEV,
+				     "the adapter has no data endpoints");
 		return ST_UNSUPPORTED;
 	}
 
 	if (!dev->bulk_in_ring || !dev->bulk_out_ring) {
 		kprintf("[USBSER] PL2303: bulk rings not configured\n");
+		xhci_usb_iface_error(dev, 0, "usbserial", -EIO,
+				     "the adapter's data endpoints are not set up");
 		return ST_AGAIN;
 	}
 
@@ -272,6 +277,8 @@ static int usbserial_probe_pl2303(xhci_controller_t *ctrl, usb_device_t *dev)
 
 	if (pl2303_init_device(ctrl, dev) != ST_OK) {
 		kprintf("[USBSER] PL2303: init failed\n");
+		xhci_usb_iface_error(dev, 0, "usbserial", -EIO,
+				     "the adapter did not accept its setup commands");
 		return ST_ERR;
 	}
 
@@ -562,20 +569,51 @@ static void usbserial_activate_fail(void)
 	spin_unlock_irqrestore(&g_usbserial_lock, flags);
 }
 
+/* The interfaces taken, for /sys/bus/usb/devices. */
+static void usbserial_record_claim(usb_device_t *dev,
+				   const usbserial_match_t *match)
+{
+	xhci_usb_iface_set_driver(dev, dev->gen, match->comm_if, "usbserial");
+	if (match->data_if != match->comm_if)
+		xhci_usb_iface_set_driver(dev, dev->gen, match->data_if,
+					  "usbserial");
+}
+
+/* Why an adapter that was found is not used, for /sys/bus/usb/devices. */
+static void usbserial_record_failure(usb_device_t *dev,
+				     const usbserial_match_t *match, int rc)
+{
+	if (rc == ST_EXISTS)
+		xhci_usb_iface_error(dev, match->comm_if, "usbserial", -EBUSY,
+				     "another USB serial adapter is already in use");
+	else
+		xhci_usb_iface_error(dev, match->comm_if, "usbserial", -EIO,
+				     "the adapter went away while it was being set up");
+}
+
 // CDC ACM activation: lock state, do control setup, finish
 static int usbserial_activate(xhci_controller_t *ctrl, usb_device_t *dev,
 			      const usbserial_match_t *match)
 {
 	int rc = usbserial_activate_common(ctrl, dev, match);
-	if (rc != ST_OK)
+	if (rc != ST_OK) {
+		usbserial_record_failure(dev, match, rc);
 		return rc;
+	}
 
 	if (usbserial_send_control_setup(ctrl, dev, match->comm_if) != ST_OK) {
 		usbserial_activate_fail();
+		xhci_usb_iface_error(dev, match->comm_if, "usbserial", -EIO,
+				     "the adapter did not accept its line settings");
 		return ST_ERR;
 	}
 
-	return usbserial_activate_finish(ctrl, dev);
+	rc = usbserial_activate_finish(ctrl, dev);
+	if (rc == ST_OK)
+		usbserial_record_claim(dev, match);
+	else
+		usbserial_record_failure(dev, match, rc);
+	return rc;
 }
 
 // PL2303 activation: lock state, vendor init already done, just finish
@@ -583,11 +621,18 @@ static int usbserial_activate_pl2303(xhci_controller_t *ctrl, usb_device_t *dev,
 				     const usbserial_match_t *match)
 {
 	int rc = usbserial_activate_common(ctrl, dev, match);
-	if (rc != ST_OK)
+	if (rc != ST_OK) {
+		usbserial_record_failure(dev, match, rc);
 		return rc;
+	}
 
 	// PL2303 init was already done in pl2303_init_device before this call
-	return usbserial_activate_finish(ctrl, dev);
+	rc = usbserial_activate_finish(ctrl, dev);
+	if (rc == ST_OK)
+		usbserial_record_claim(dev, match);
+	else
+		usbserial_record_failure(dev, match, rc);
+	return rc;
 }
 
 int usbserial_probe(xhci_controller_t *ctrl, usb_device_t *dev,
@@ -626,6 +671,8 @@ int usbserial_probe(xhci_controller_t *ctrl, usb_device_t *dev,
 	dev->bulk_out_max_pkt = match.bulk_out_max_pkt;
 
 	if (!dev->bulk_in_ring || !dev->bulk_out_ring) {
+		xhci_usb_iface_error(dev, match.data_if, "usbserial", -EIO,
+				     "the adapter's data endpoints are not set up");
 		return ST_AGAIN;
 	}
 

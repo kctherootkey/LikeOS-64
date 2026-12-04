@@ -4020,6 +4020,13 @@ static int ath12k_qmi_event_host_cap(struct ath12k_qmi *qmi)
 	return ret;
 }
 
+/* Bring-up stopped in the firmware handshake: the device stays bound
+ * without a wireless device, so /sys says why. */
+static void ath12k_qmi_report(struct ath12k_base *ab, int ret, const char *what)
+{
+	wl_dev_driver_error_fw(ab->dev, ret, what);
+}
+
 static void ath12k_qmi_driver_event_work(struct work_struct *work)
 {
 	struct ath12k_qmi *qmi = container_of(work, struct ath12k_qmi,
@@ -4041,21 +4048,30 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 		switch (event->type) {
 		case ATH12K_QMI_EVENT_SERVER_ARRIVE:
 			ret = ath12k_qmi_event_server_arrive(qmi);
-			if (ret < 0)
+			if (ret < 0) {
+				ath12k_qmi_report(ab, ret,
+						  "the firmware did not answer the driver's first requests");
 				set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
+			}
 			break;
 		case ATH12K_QMI_EVENT_SERVER_EXIT:
 			set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 			break;
 		case ATH12K_QMI_EVENT_REQUEST_MEM:
 			ret = ath12k_qmi_event_mem_request(qmi);
-			if (ret < 0)
+			if (ret < 0) {
+				ath12k_qmi_report(ab, ret,
+						  "the firmware's memory request could not be met");
 				set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
+			}
 			break;
 		case ATH12K_QMI_EVENT_FW_MEM_READY:
 			ret = ath12k_qmi_event_load_bdf(qmi);
-			if (ret < 0)
+			if (ret < 0) {
+				ath12k_qmi_report(ab, ret,
+						  "the board data or the firmware's m3 image could not be loaded");
 				set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
+			}
 			break;
 		case ATH12K_QMI_EVENT_FW_READY:
 			clear_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
@@ -4074,12 +4090,18 @@ static void ath12k_qmi_driver_event_work(struct work_struct *work)
 			if (!ret)
 				set_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE,
 					&ab->dev_flags);
+			else
+				ath12k_qmi_report(ab, ret,
+						  "the device could not be set up after its firmware started");
 
 			break;
 		case ATH12K_QMI_EVENT_HOST_CAP:
 			ret = ath12k_qmi_event_host_cap(qmi);
-			if (ret < 0)
+			if (ret < 0) {
+				ath12k_qmi_report(ab, ret,
+						  "the firmware did not take the driver's settings");
 				set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
+			}
 			break;
 		default:
 			ath12k_warn(ab, "invalid event type: %d\n", event->type);

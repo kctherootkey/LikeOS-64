@@ -43,8 +43,8 @@
 // it (gpiochip_irq_resync_masks: the saved enables can be older than a
 // mask or unmask done meanwhile).
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2015 Intel Corporation
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/gpio/pinctrl/intel/pinctrl-intel.h>
 #include <kernel/hal/acpi_dev.h>
@@ -1711,8 +1711,14 @@ void intel_pinctrl_init(void)
 			kprintf("intel-pinctrl: %s (%s uid %s): no table for this unit\n",
 				devs[i]->path, devs[i]->hid,
 				devs[i]->has_uid ? devs[i]->uid : "-");
+			gpiochip_note_probe_failure(devs[i]->handle, -ENODEV,
+				"this unit of the GPIO controller is not known to the driver");
 		} else if (!gpiochip_find_by_acpi_handle(devs[i]->handle)) {
-			(void)intel_pinctrl_probe(devs[i], soc, NULL);
+			int rc = intel_pinctrl_probe(devs[i], soc, NULL);
+
+			if (rc < 0)
+				gpiochip_note_probe_failure(devs[i]->handle, rc,
+							    NULL);
 		}
 		acpi_dev_put(devs[i]);
 	}

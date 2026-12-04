@@ -82,10 +82,146 @@ static const char *wl_fw_dev_name(const struct device *dev)
 	return dev_name(dev);
 }
 
-/* Let the firmware loader name devices in its messages. */
+/* ==========================================================================
+ * What /sys says about a driver that failed after its probe
+ * ========================================================================== */
+
+/* The firmware loads' record of every function (struct pci_dev wl_fw_*). */
+static spinlock_t wl_fw_note_lock = SPINLOCK_INIT("wl_fw_note");
+
+/* The PCI function's wrapper `dev' sits on, however deep below it. */
+static struct pci_dev *wl_dev_pci(struct device *dev)
+{
+	while (dev && !dev_is_pci(dev))
+		dev = dev->parent;
+	return dev ? to_pci_dev(dev) : NULL;
+}
+
+/* The nearest driver from `dev' up to its PCI function. */
+static const char *wl_dev_drv_name(struct device *dev)
+{
+	for (; dev; dev = dev->parent) {
+		if (dev->driver && dev->driver->name && dev->driver->name[0])
+			return dev->driver->name;
+		if (dev_is_pci(dev))
+			break;
+	}
+	return "wifi";
+}
+
+static void wl_fw_result(struct device *dev, const char *name, int err)
+{
+	struct pci_dev *pdev = wl_dev_pci(dev);
+	unsigned long flags;
+
+	if (!pdev || !name)
+		return;
+	spin_lock_irqsave(&wl_fw_note_lock, flags);
+	if (err) {
+		strscpy(pdev->wl_fw_failed, name);
+		pdev->wl_fw_err = err;
+	} else {
+		pdev->wl_fw_failed[0] = 0;
+		pdev->wl_fw_err = 0;
+		pdev->wl_fw_loaded = true;
+	}
+	spin_unlock_irqrestore(&wl_fw_note_lock, flags);
+}
+
+/* Copy the function's firmware record; returns the failed load's errno
+ * (0: none failed since the last success, name empty). */
+static int wl_fw_snapshot(struct pci_dev *pdev, char *name, size_t cap,
+			  bool *loaded)
+{
+	unsigned long flags;
+	int err;
+
+	spin_lock_irqsave(&wl_fw_note_lock, flags);
+	strscpy(name, pdev->wl_fw_failed, cap);
+	err = name[0] ? pdev->wl_fw_err : 0;
+	if (loaded)
+		*loaded = pdev->wl_fw_loaded;
+	spin_unlock_irqrestore(&wl_fw_note_lock, flags);
+	return err;
+}
+
+void wl_pci_fw_note_reset(struct pci_dev *pdev)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&wl_fw_note_lock, flags);
+	pdev->wl_fw_failed[0] = 0;
+	pdev->wl_fw_err = 0;
+	pdev->wl_fw_loaded = false;
+	spin_unlock_irqrestore(&wl_fw_note_lock, flags);
+}
+
+void wl_pci_note_given_up(struct pci_dev *pdev, const char *driver)
+{
+	char name[sizeof(pdev->wl_fw_failed)], text[160];
+	bool loaded;
+	int err;
+
+	if (!pdev || !pdev->native)
+		return;
+	err = wl_fw_snapshot(pdev, name, sizeof(name), &loaded);
+	if (err) {
+		snprintf(text, sizeof(text),
+			 "the driver gave the device up: firmware file %s %s",
+			 name, err == -ENOENT ? "was not found" :
+						"could not be loaded");
+	} else if (loaded) {
+		err = -EIO;
+		strscpy(text, "the driver gave the device up: its firmware did not start or stopped");
+	} else {
+		err = -ENODEV;
+		strscpy(text, "the driver gave the device up while starting it");
+	}
+	(void)sysfs_pci_set_driver_error(pdev->native, driver, err, text);
+}
+
+void wl_dev_driver_error(struct device *dev, int err, const char *text)
+{
+	struct pci_dev *pdev = wl_dev_pci(dev);
+
+	if (pdev && pdev->native && text)
+		(void)sysfs_pci_set_driver_error(pdev->native,
+						 wl_dev_drv_name(dev), err,
+						 text);
+}
+
+void wl_dev_driver_error_fw(struct device *dev, int err, const char *text)
+{
+	struct pci_dev *pdev = wl_dev_pci(dev);
+	char name[sizeof(pdev->wl_fw_failed)], line[160];
+
+	if (!pdev || !pdev->native || !text)
+		return;
+	if (err == -ENOENT && wl_fw_snapshot(pdev, name, sizeof(name), NULL)) {
+		snprintf(line, sizeof(line),
+			 "%s: firmware file %s was not found", text, name);
+		text = line;
+	}
+	(void)sysfs_pci_set_driver_error(pdev->native, wl_dev_drv_name(dev),
+					 err, text);
+}
+
+void wl_dev_driver_error_clear(struct device *dev, const char *text)
+{
+	struct pci_dev *pdev = wl_dev_pci(dev);
+
+	if (pdev && pdev->native && text)
+		(void)sysfs_pci_clear_driver_error_prefix(pdev->native,
+							  wl_dev_drv_name(dev),
+							  text);
+}
+
+/* Let the firmware loader name devices in its messages and tell the
+ * outcome of its loads. */
 void wl_device_init(void)
 {
 	firmware_dev_name_hook = wl_fw_dev_name;
+	firmware_result_hook = wl_fw_result;
 }
 
 int wl_device_add(struct device *dev)

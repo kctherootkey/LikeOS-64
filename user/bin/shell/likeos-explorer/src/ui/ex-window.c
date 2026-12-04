@@ -698,6 +698,21 @@ static void window_menu_item(GtkWidget *menu, const char *label,
 	gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
 }
 
+/* A menu shell deactivates itself before it activates the chosen item:
+ * destroyed right then, the item's handler would never run.  Freed once
+ * the main loop is idle again, after the handler. */
+static gboolean window_menu_free(gpointer menu)
+{
+	gtk_widget_destroy(GTK_WIDGET(menu));
+	g_object_unref(menu);
+	return G_SOURCE_REMOVE;
+}
+
+static void window_menu_closed(GtkMenuShell *menu, gpointer data)
+{
+	g_idle_add(window_menu_free, g_object_ref(menu));
+}
+
 /* The window menu a right click on the title row opens, as on the title
  * bar of any window. */
 static void window_menu(ExWindow *w, GdkEventButton *ev)
@@ -716,7 +731,7 @@ static void window_menu(ExWindow *w, GdkEventButton *ev)
 			 w);
 	gtk_widget_show_all(menu);
 	gtk_menu_attach_to_widget(GTK_MENU(menu), w->titlebar, NULL);
-	g_signal_connect(menu, "deactivate", G_CALLBACK(gtk_widget_destroy), NULL);
+	g_signal_connect(menu, "deactivate", G_CALLBACK(window_menu_closed), NULL);
 	gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)ev);
 }
 

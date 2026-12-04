@@ -22,9 +22,9 @@
 // is the adapter's ACPI companion: its children's I2cSerialBus resources
 // name it.
 //
-// Copyright (C) 2026 The LikeOS Project
 // Portions Copyright (C) 2006 Texas Instruments, 2007 MontaVista Software
 // Inc., 2009 Provigent Ltd., 2014-2016 Intel Corporation
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/i2c/busses/i2c-designware-core.h>
 #include <kernel/dev/i2c/i2c-core.h>
@@ -252,6 +252,36 @@ void i2c_dw_remove_lock_support(struct dw_i2c_dev *dev)
 	dev->release_lock = NULL;
 }
 
+/* Why a controller the firmware describes is not used, for
+ * /sys/bus/acpi/devices/<id>/driver_error. */
+static void dw_acpi_note_failure(struct acpi_device *adev, int rc)
+{
+	const char *text;
+
+	switch (rc) {
+	case -ENOSPC:
+		text = "too many I2C controllers; this one is not used";
+		break;
+	case -ENODEV:
+		text = "the I2C controller has no usable register window or does not answer";
+		break;
+	case -ENOMEM:
+		text = "not enough memory, or the registers could not be mapped";
+		break;
+	case -ETIMEDOUT:
+		text = "the I2C controller did not answer in time";
+		break;
+	case -EBUSY:
+		text = "the I2C controller's bus lock could not be taken";
+		break;
+	default:
+		text = "the I2C controller could not be started";
+		break;
+	}
+	(void)acpi_dev_set_driver_error(adev->handle, "i2c_designware", rc,
+					text);
+}
+
 static int dw_acpi_probe_one(struct acpi_device *adev,
 			     const struct dw_acpi_cfg *cfg)
 {
@@ -384,6 +414,7 @@ static int dw_acpi_probe_one(struct acpi_device *adev,
 		goto err;
 	}
 	g_nctrls++;
+	(void)acpi_dev_set_driver(adev->handle, "i2c_designware");
 	/* The P-Unit expects its bus powered: no runtime suspend. */
 	if (!dev->shared_with_punit)
 		i2c_dw_rpm_enable(dev, DW_IC_DEFAULT_AUTOSUSPEND_MS);
@@ -413,10 +444,15 @@ int i2c_dw_platform_init(void)
 		const struct acpi_device_id *id =
 			acpi_match_device_ids(found[i], dw_i2c_acpi_match);
 
-		if (id && id->driver_data < CFG_COUNT &&
-		    !dw_acpi_probe_one(found[i],
-				       &dw_acpi_cfgs[id->driver_data]))
-			ok++;
+		if (id && id->driver_data < CFG_COUNT) {
+			int rc = dw_acpi_probe_one(found[i],
+						   &dw_acpi_cfgs[id->driver_data]);
+
+			if (!rc)
+				ok++;
+			else
+				dw_acpi_note_failure(found[i], rc);
+		}
 		acpi_dev_put(found[i]);
 	}
 	return ok;

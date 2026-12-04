@@ -324,6 +324,16 @@ if [ -f "$SYSROOT/usr/bin/likeos-taskviewer" ]; then
 	staged=$((staged + 1))
 fi
 
+# Device Viewer (user/bin/shell/likeos-deviceviewer, installed into the
+# sysroot like Task Viewer): all the hardware and whether a driver runs each
+# device; Settings opens it.  Its desktop entry and icon arrive like Task
+# Viewer's; the hardware databases it names devices from (/usr/share/hwdata)
+# are staged by the top-level Makefile from res/hwdata.
+if [ -f "$SYSROOT/usr/bin/likeos-deviceviewer" ]; then
+	cp "$SYSROOT/usr/bin/likeos-deviceviewer" "$DEST/usr/bin/likeos-deviceviewer"
+	staged=$((staged + 1))
+fi
+
 # The web browser, the language it embeds (interpreter and compiler both --
 # luakit's configuration IS Lua, so the tools belong beside it), and the
 # database shell for the storage everything above keeps in SQLite.

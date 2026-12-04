@@ -1911,8 +1911,11 @@ static int ich_probe_one(const pci_device_t *pci, const struct ich_id *id)
 	int rc;
 
 	c = kalloc(sizeof(*c));
-	if (!c)
+	if (!c) {
+		(void)sysfs_pci_set_driver_error(pci, "ac97", -ENOMEM,
+			"not enough memory to start the controller");
 		return -ENOMEM;
+	}
 	kmemset(c, 0, sizeof(*c));
 	spinlock_init(&c->lock, "ac97-ich");
 	c->pci = pci;
@@ -1953,6 +1956,8 @@ static int ich_probe_one(const pci_device_t *pci, const struct ich_id *id)
 		snd_info(DRV, "%s at %02x:%02x.%u: register windows not "
 			      "usable (%d)\n",
 			 id->name, pci->bus, pci->device, pci->function, rc);
+		(void)sysfs_pci_set_driver_error(pci, "ac97", rc,
+			"the controller's register windows are not usable");
 		kfree(c);
 		return rc;
 	}
@@ -1965,6 +1970,8 @@ static int ich_probe_one(const pci_device_t *pci, const struct ich_id *id)
 	c->bdl_area = snd_dma_alloc(4096, 1, 0, &c->bdl_phys);
 	if (!c->bdl_area || c->bdl_phys + 4096 > 0x100000000ull) {
 		snd_info(DRV, "no DMA memory for the descriptor lists\n");
+		(void)sysfs_pci_set_driver_error(pci, "ac97", -ENOMEM,
+			"not enough memory below 4 GB for the controller's transfer lists");
 		rc = -ENOMEM;
 		goto fail;
 	}
@@ -1974,6 +1981,8 @@ static int ich_probe_one(const pci_device_t *pci, const struct ich_id *id)
 	rc = ich_chip_init(c);
 	if (rc == -ENODEV) {
 		snd_info(DRV, "%s: controller does not respond\n", id->name);
+		(void)sysfs_pci_set_driver_error(pci, "ac97", rc,
+			"the controller does not respond");
 		goto fail;
 	}
 	if (rc)
@@ -1984,6 +1993,8 @@ static int ich_probe_one(const pci_device_t *pci, const struct ich_id *id)
 	rc = ich_attach_codec(c);
 	if (rc) {
 		snd_info(DRV, "%s: no usable audio codec (%d)\n", id->name, rc);
+		(void)sysfs_pci_set_driver_error(pci, "ac97", rc,
+			"no usable audio chip answered on the controller");
 		goto fail;
 	}
 
@@ -1994,6 +2005,8 @@ static int ich_probe_one(const pci_device_t *pci, const struct ich_id *id)
 	if (rc || !card) {
 		if (!rc)
 			rc = -ENOMEM;
+		(void)sysfs_pci_set_driver_error(pci, "ac97", rc,
+			"the sound card could not be created");
 		goto fail;
 	}
 	c->card = card;
@@ -2031,6 +2044,8 @@ static int ich_probe_one(const pci_device_t *pci, const struct ich_id *id)
 	return 0;
 
 fail_card:
+	(void)sysfs_pci_set_driver_error(pci, "ac97", rc,
+		"the sound card could not be registered");
 	c->irq_armed = 0;
 	snd_card_free(card);
 	c->card = 0;
@@ -2066,8 +2081,10 @@ int ac97_probe_all(void)
 		 * neighbouring function with the same register model) */
 		if (devs[i].class_code != 0x04)
 			continue;
-		if (ich_probe_one(&devs[i], id) == 0)
+		if (ich_probe_one(&devs[i], id) == 0) {
+			sysfs_pci_set_driver(&devs[i], "ac97");
 			cards++;
+		}
 	}
 	return cards;
 }

@@ -364,6 +364,54 @@ int pci_msi_vec_count(const pci_device_t *dev);
 void pci_msix_mask_vector(pci_device_t *dev, unsigned int nr);
 void pci_msix_unmask_vector(pci_device_t *dev, unsigned int nr);
 
+/* The interrupts a function uses now, for /sys (the `irq' attribute).
+ * `type' is PCI_IRQ_MSIX, PCI_IRQ_MSI, PCI_IRQ_INTX or 0 (none);
+ * `count' the vectors in use (0 when the core cannot tell: MSI-X a driver
+ * enabled by itself); `num' the first `n' of them -- interrupt numbers
+ * for vectors the core allocated, CPU vectors for an MSI message a driver
+ * programmed itself, the line for INTx.  Reads only what the core
+ * recorded and the capability registers; any context but interrupts. */
+#define PCI_IRQ_INFO_MAX 32
+struct pci_irq_info {
+	int type;
+	int count;
+	int n;
+	int num[PCI_IRQ_INFO_MAX];
+};
+void pci_irq_describe(const pci_device_t *dev, struct pci_irq_info *out);
+
+/* kernel/fs/sysfs.c (declared in kernel/fs/sysfs.h as well): record the
+ * driver that took a function, for drivers that find their device
+ * themselves instead of registering a struct pci_driver.  Call it once
+ * the device is really taken; `name' is the driver's static name. */
+int sysfs_pci_set_driver(const pci_device_t *dev, const char *name);
+/* kernel/fs/sysfs.c (also in sysfs.h): a driver found the function but
+ * could not start it, or started it only partly.  See sysfs.h. */
+int sysfs_pci_set_driver_error(const pci_device_t *dev, const char *driver,
+			       int err, const char *text);
+int sysfs_pci_clear_driver_error_prefix(const pci_device_t *dev,
+					const char *driver, const char *text);
+/* The binding a driver recorded went (sysfs.h). */
+int sysfs_pci_clear_driver(const pci_device_t *dev, const char *name);
+/* The slot behind a function's driver_error file (pci.c): store `line'
+ * (a finished line, see sysfs_driver_error_line()), or with line NULL
+ * clear it -- only when the stored line is `owner''s if owner is given.
+ * A copy of a table entry finds the entry by its address.  Any context. */
+int pci_driver_error_store(const pci_device_t *dev, const char *line,
+			   const char *owner);
+/* A step that failed before and worked now takes back what it wrote:
+ * `driver''s line goes only while its text is still exactly `text' (the
+ * line of another step of the same driver stays).  Any context. */
+int pci_driver_error_clear_text(const pci_device_t *dev, const char *driver,
+				const char *text);
+/* The same for a family of lines: `driver''s line goes when its text
+ * starts with `text' (sysfs_driver_error_has_text()).  Any context. */
+int pci_driver_error_clear_prefix(const pci_device_t *dev,
+				  const char *driver, const char *text);
+/* Copy the stored line into buf (at most cap bytes, not terminated);
+ * returns its length, 0 when there is none. */
+long pci_driver_error_copy(const pci_device_t *dev, char *buf, long cap);
+
 /* ---- power management and reset ------------------------------------------ */
 /* Power states are PCI_D0 .. PCI_D3cold, PCI_UNKNOWN (pci_regs.h). */
 typedef int pci_power_t;
