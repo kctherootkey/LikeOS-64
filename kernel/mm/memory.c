@@ -3109,9 +3109,11 @@ int64_t mm_msync(uint64_t start, uint64_t end, int flags)
 	might_sleep();
 	if (!mm)
 		return -EFAULT;
-	mm_write_lock(&mm->mmap_lock);
+	mm = mm_owner_lock(cur, true);
+	if (!mm)
+		return -EFAULT;
 	ret = mm_msync_collect(mm, start, end, flags, &head, &unmapped);
-	mm_write_unlock(&mm->mmap_lock);
+	mm_owner_unlock(mm, true);
 
 	/* The written pages, through the file's own write path. */
 	for (e = head; e; e = e->next) {
@@ -3301,6 +3303,19 @@ bool mm_regions_clone(task_t *dst, const task_t *src)
  * pointers in unused slots and all, and referencing those would be as wrong as
  * releasing them.
  */
+static bool mm_regions_clone_ref_locked(task_t *dst, task_t *src)
+{
+	bool ok = mm_regions_clone(dst, src);
+
+	if (ok) {
+		for (uint32_t i = 0; i < dst->mmap_capacity; i++) {
+			if (dst->mmap_regions[i].in_use)
+				mm_region_ref_hold(&dst->mmap_regions[i]);
+		}
+	}
+	return ok;
+}
+
 bool mm_regions_clone_ref(task_t *dst, task_t *src)
 {
 	bool ok;
@@ -3309,14 +3324,25 @@ bool mm_regions_clone_ref(task_t *dst, task_t *src)
 		return false;
 
 	mm_read_lock(&src->mmap_lock);
-	ok = mm_regions_clone(dst, src);
-	if (ok) {
-		for (uint32_t i = 0; i < dst->mmap_capacity; i++) {
-			if (dst->mmap_regions[i].in_use)
-				mm_region_ref_hold(&dst->mmap_regions[i]);
-		}
-	}
+	ok = mm_regions_clone_ref_locked(dst, src);
 	mm_read_unlock(&src->mmap_lock);
+	return ok;
+}
+
+/* The same, from the bookkeeping `t' uses, found under its lock
+ * (mm_owner_lock()). */
+bool mm_regions_clone_ref_of(task_t *dst, task_t *t)
+{
+	task_t *src;
+	bool ok;
+
+	if (!dst || !t)
+		return false;
+	src = mm_owner_lock(t, false);
+	if (!src)
+		return false;
+	ok = mm_regions_clone_ref_locked(dst, src);
+	mm_owner_unlock(src, false);
 	return ok;
 }
 
@@ -5719,14 +5745,69 @@ bool mm_mark_page_cow(uint64_t virtual_addr)
  *
  * The reference draws the same line: a fault arriving where the handler may
  * not sleep is failed outright rather than resolved without mmap_lock. */
-static bool mm_fault_lock(task_t *mm)
+static bool mm_fault_lock(task_t *cur, task_t **out)
 {
-	if (!mm)
-		return false;
-	if (unlikely(irqs_disabled()))
-		return mm_read_trylock(&mm->mmap_lock);
-	mm_read_lock(&mm->mmap_lock);
-	return true;
+	for (;;) {
+		task_t *mm = task_mm_owner(cur);
+
+		if (!mm)
+			return false;
+		if (unlikely(irqs_disabled())) {
+			if (!mm_read_trylock(&mm->mmap_lock))
+				return false;
+		} else {
+			mm_read_lock(&mm->mmap_lock);
+		}
+		/* Looked up again under the lock: see mm_owner_lock(). */
+		if (task_mm_owner(cur) == mm) {
+			*out = mm;
+			return true;
+		}
+		mm_read_unlock(&mm->mmap_lock);
+	}
+}
+
+task_t *mm_owner_lock(task_t *t, bool write)
+{
+	for (;;) {
+		task_t *mm = task_mm_owner(t);
+
+		if (!mm)
+			return NULL;
+		if (write)
+			mm_write_lock(&mm->mmap_lock);
+		else
+			mm_read_lock(&mm->mmap_lock);
+		if (task_mm_owner(t) == mm)
+			return mm;
+		mm_owner_unlock(mm, write);
+	}
+}
+
+void mm_owner_relock(task_t *t, task_t **mm, bool write)
+{
+	for (;;) {
+		if (write)
+			mm_write_lock(&(*mm)->mmap_lock);
+		else
+			mm_read_lock(&(*mm)->mmap_lock);
+		task_t *now = task_mm_owner(t);
+
+		if (now == *mm || !now)
+			return;
+		mm_owner_unlock(*mm, write);
+		*mm = now;
+	}
+}
+
+void mm_owner_unlock(task_t *owner, bool write)
+{
+	if (!owner)
+		return;
+	if (write)
+		mm_write_unlock(&owner->mmap_lock);
+	else
+		mm_read_unlock(&owner->mmap_lock);
 }
 
 static void mm_fault_unlock(task_t *mm, bool locked)
@@ -6334,7 +6415,7 @@ static bool mm_cow_fault_locked(uint64_t fault_addr)
 bool mm_handle_cow_fault(uint64_t fault_addr)
 {
 	task_t *cur = sched_current();
-	task_t *mm = task_mm_owner(cur);
+	task_t *mm = NULL;
 
 	/* Stall detector, not a fix: one write to a private page must cost
 	 * microseconds.  The two phases are timed apart because they fail
@@ -6348,7 +6429,7 @@ bool mm_handle_cow_fault(uint64_t fault_addr)
 	 * scheduler, not this kernel, so only a stall no amount of host load
 	 * explains is worth a report. */
 	uint64_t t0 = timer_get_precise_us();
-	bool locked = mm_fault_lock(mm);
+	bool locked = mm_fault_lock(cur, &mm);
 	uint64_t t1, t2;
 	bool ret;
 
@@ -6808,8 +6889,8 @@ static int mm_demand_fault_locked(uint64_t fault_addr, int from_kernel_mode)
 int mm_handle_demand_fault(uint64_t fault_addr, int from_kernel_mode)
 {
 	task_t *cur = sched_current();
-	task_t *mm = task_mm_owner(cur);
-	bool locked = mm_fault_lock(mm);
+	task_t *mm = NULL;
+	bool locked = mm_fault_lock(cur, &mm);
 	int ret;
 
 	/* Same bargain as the COW path: a refused fault is one access
@@ -6839,6 +6920,34 @@ bool mm_populate_in(task_t *mm, uint64_t vaddr)
 		return true;
 
 	return mm_demand_fault_mm(mm, page, 1) != 0;
+}
+
+/* May the current task's kernel write `len' bytes at user address `addr'
+ * without taking a fault?  For the writes an exiting thread makes to its own
+ * memory (clear_child_tid, robust futexes): a fault there cannot be turned
+ * into an error -- there is nothing to return it to -- and is taken as a
+ * fatal kernel fault on a user address, which re-entered the exit already
+ * under way and parked the thread half-way through it.  With interrupts on,
+ * a page not yet there or still shared copy-on-write is resolved first, the
+ * way any syscall prepares a user buffer; with them off nothing can be
+ * resolved, and the answer is just what the page tables say now. */
+bool mm_user_write_ready(uint64_t addr, uint64_t len)
+{
+	if (!len || addr + len < addr || addr + len > 0x0000800000000000ULL)
+		return false;
+	if (!irqs_disabled())
+		mm_prefault_user_range(addr, len, 1);
+	if (!mm_user_addr_mapped(addr, len))
+		return false;
+	for (uint64_t p = addr & ~0xFFFULL; p < addr + len; p += PAGE_SIZE) {
+		uint64_t *pte = mm_get_page_table(p, false);
+
+		/* No 4 KB entry for a mapped address: a large page, which is
+		 * never copy-on-write here. */
+		if (pte && (!(*pte & PAGE_WRITABLE) || (*pte & PAGE_COW)))
+			return false;
+	}
+	return true;
 }
 
 void mm_prefault_user_range(uint64_t addr, uint64_t len, int for_write)

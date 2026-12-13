@@ -10,9 +10,10 @@
 // drives that hold nothing the running system uses.
 //
 // One poll loop: device events, the listening socket, the connections and
-// the pipes of running formats.  Requests are handled one after another in
-// the loop; only formatting (and clearing a volume whose format was
-// cancelled) runs in a child process.
+// the pipes of running formats and of the lvm command that activates
+// volume groups (lvm.c).  Requests are handled one after another in the
+// loop; only formatting (and clearing a volume whose format was cancelled)
+// and lvm run in child processes.
 //
 // Copyright (C) 2026 The LikeOS Project
 
@@ -107,7 +108,7 @@ static void usage(void)
 	exit(2);
 }
 
-#define MAX_POLL (2 + DEVD_MAX_CLIENTS + 2 * DEVD_MAX_JOBS)
+#define MAX_POLL (2 + DEVD_MAX_CLIENTS + 2 * DEVD_MAX_JOBS + 1)
 
 int main(int argc, char **argv)
 {
@@ -139,6 +140,10 @@ int main(int argc, char **argv)
 	efd = events_open();
 	if (media_setup() < 0)
 		log_warn("cannot prepare " DEVD_MEDIA "; mounting will fail");
+	/* the volume groups whose physical volumes are there now: one look
+	 * at everything, asked for before the first scan finds them */
+	lvm_init(DEVD_LVM_PATH, DEVD_LVM_TIMEOUT_MS, DEVD_LVM_GRACE_MS);
+	lvm_queue_all();
 	tab_rescan(NULL, 1);
 	lfd = clients_listen(DEVD_SOCKET_PATH);
 	if (lfd < 0) {
@@ -154,7 +159,8 @@ int main(int argc, char **argv)
 	while (!g_term) {
 		struct pollfd pfd[MAX_POLL];
 		struct client *cl[DEVD_MAX_CLIENTS];
-		int n = 0, ncl = 0, i_ev = -1, i_l, fmt0, nfmt, timeout;
+		int n = 0, ncl = 0, i_ev = -1, i_l, fmt0, nfmt, lvm0, nlvm;
+		int timeout;
 		uint64_t now;
 
 		i_l = n;
@@ -188,6 +194,9 @@ int main(int argc, char **argv)
 		fmt0 = n;
 		nfmt = format_pollfds(pfd + n, MAX_POLL - n);
 		n += nfmt;
+		lvm0 = n;
+		nlvm = lvm_pollfds(pfd + n, MAX_POLL - n);
+		n += nlvm;
 		now = now_ms();
 		if (timeout < 0) {
 			timeout = next_scan > now ? (int)(next_scan - now) : 0;
@@ -200,6 +209,10 @@ int main(int argc, char **argv)
 
 			if (ft >= 0 && ft < timeout)
 				timeout = ft;
+			/* the next lvm command, or one's time limit */
+			ft = lvm_timeout(now);
+			if (ft >= 0 && ft < timeout)
+				timeout = ft;
 		}
 
 		if (poll(pfd, (nfds_t)n, timeout) < 0 && errno != EINTR) {
@@ -210,8 +223,11 @@ int main(int argc, char **argv)
 			break;
 		/* SIGCHLD may have come just before poll(): always look */
 		g_child = 0;
+		if (nlvm)
+			lvm_handle(pfd + lvm0, nlvm);
 		format_reap();
 		format_tick(now_ms());
+		lvm_tick(now_ms());
 		if (i_ev >= 0 && (pfd[i_ev].revents & (POLLERR | POLLNVAL))) {
 			log_warn(DEVD_EVENTS_PATH " failed; looking at "
 				 "/sys/block every %d s instead",
@@ -264,6 +280,7 @@ int main(int argc, char **argv)
 
 	log_info("stopping");
 	format_kill_all();
+	lvm_stop();
 	clients_close_all();
 	close(lfd);
 	unlink(DEVD_SOCKET_PATH);

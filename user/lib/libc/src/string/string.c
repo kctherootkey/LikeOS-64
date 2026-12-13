@@ -94,6 +94,22 @@ void *memchr(const void *s, int c, size_t n)
 	return NULL;
 }
 
+/* Copy bytes from src to dest until the first byte equal to (unsigned
+ * char)c has been copied or n bytes have been: a pointer just past that
+ * byte in dest, or NULL when it was not among the n (POSIX). */
+void *memccpy(void *restrict dest, const void *restrict src, int c, size_t n)
+{
+	unsigned char *d = dest;
+	const unsigned char *s = src;
+	unsigned char ch = (unsigned char)c;
+
+	while (n--) {
+		if ((*d++ = *s++) == ch)
+			return d;
+	}
+	return NULL;
+}
+
 size_t strlen(const char *s)
 {
 	size_t len = 0;

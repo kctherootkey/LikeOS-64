@@ -145,7 +145,8 @@ int blk_disk_resume(struct gendisk *disk);
 /* Take one of the queue's request slots for `req' (nr_requests; for
  * anything but a read at most async_depth of them), waiting for one when
  * the caller may sleep; a caller that cannot sleep takes one beyond the
- * limit.  0, or -ENODEV when the queue is dying (no slot taken). */
+ * limit.  0, -ENODEV when the queue is dying, or -EAGAIN for a
+ * BLK_REQ_NOWAIT request when no slot is free (no slot taken). */
 int blk_queue_get_sched_tag(struct blk_queue *q, struct blk_request *req);
 /* Wait until there is room under nr_requests (may sleep).  0, or -ENODEV
  * when the queue is dying. */

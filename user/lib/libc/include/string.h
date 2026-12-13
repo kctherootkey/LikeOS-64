@@ -17,6 +17,9 @@ void* memmove(void* dest, const void* src, size_t n);
 void* memset(void* s, int c, size_t n);
 int memcmp(const void* s1, const void* s2, size_t n);
 void* memchr(const void* s, int c, size_t n);
+/* Copy up to and including the first byte c (at most n): just past it in
+ * dest, or NULL. */
+void* memccpy(void* __restrict dest, const void* __restrict src, int c, size_t n);
 
 // String functions
 size_t strlen(const char* s);

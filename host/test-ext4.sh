@@ -313,6 +313,29 @@ t_journal() {
 	fi
 }
 
+# ---- directory block checksums ----------------------------------------------
+t_dircsum() {
+	local B SAN KF
+	B=$(dirname "$BIN")
+	SAN="-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+	KF="-std=gnu11 -O1 -g -fno-strict-aliasing -ffreestanding -nostdinc -fno-builtin -I.
+	    -D__LIKEOS__ -D__LIKEOS_KERNEL__ -DCRASH_VERBOSE=1 -DDEBUG=1 -U__linux__
+	    -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Wno-sign-compare
+	    -Wno-discarded-qualifiers -Werror=implicit-function-declaration
+	    $SAN -include host/test-fs-prelude.h"
+	# leaf, htree root (with the leaf tail indexing leaves behind) and
+	# interior node, each verified and each caught when damaged
+	if gcc $KF -c host/test-ext4-dircsum.c -o "$W/dircsum.o" > "$W/dircsum.out" 2>&1 &&
+	   gcc $SAN -o "$W/test-ext4-dircsum" "$W/dircsum.o" \
+		$(ls "$B"/*.o | grep -v '/ext4_[^/]*\.o$\|/test-fs-main\.o$') >> "$W/dircsum.out" 2>&1 &&
+	   capped 60 "$W/test-ext4-dircsum" >> "$W/dircsum.out" 2>&1; then
+		ok dircsum
+	else
+		sed 's/^/    /' "$W/dircsum.out" | tail -20
+		bad dircsum
+	fi
+}
+
 # ---- locks ------------------------------------------------------------------
 t_locks() {
 	local B SAN KF
@@ -1248,12 +1271,13 @@ EOF2
 
 case $WHAT in
 all)
-	t_sector; t_idle; t_journal; t_locks; t_handles; t_regress
+	t_sector; t_idle; t_journal; t_locks; t_dircsum; t_handles; t_regress
 	t_matrix; t_powercut; t_statfs; t_fuzz 150 ;;
 sector) t_sector ;;
 idle) t_idle ;;
 journal) t_journal ;;
 locks) t_locks ;;
+dircsum) t_dircsum ;;
 handles) t_handles ;;
 regress) t_regress ;;
 badblk) t_badblk ;;
@@ -1262,7 +1286,7 @@ statfs) t_statfs ;;
 matrix) t_matrix ;;
 powercut) t_powercut ;;
 fuzz) t_fuzz "${2:-300}" ;;
-*) echo "usage: host/test-ext4.sh [all|sector|idle|journal|locks|handles|regress|badblk|errors|statfs|matrix|powercut|fuzz [N]]" >&2; exit 2 ;;
+*) echo "usage: host/test-ext4.sh [all|sector|idle|journal|locks|dircsum|handles|regress|badblk|errors|statfs|matrix|powercut|fuzz [N]]" >&2; exit 2 ;;
 esac
 echo "test-ext4: $PASS passed, $FAIL failed${FAILS:+ (}${FAILS# }${FAILS:+)}"
 [ $FAIL = 0 ]

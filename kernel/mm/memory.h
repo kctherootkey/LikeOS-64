@@ -227,6 +227,7 @@ int mm_dirty_clean_mappings(struct mm_dirty_walk *w);
  * buffer might overlap a file-backed lazy mapping — but it is cheap and
  * called unconditionally from the read/write/send/recv entry points. */
 void mm_prefault_user_range(uint64_t addr, uint64_t len, int for_write);
+bool mm_user_write_ready(uint64_t addr, uint64_t len);
 
 /* Map `file' into the calling process from kernel context (a driver
  * answering an ioctl with an address): mmap(2) semantics with no address
@@ -730,6 +731,7 @@ bool mm_regions_clone(struct task *dst, const struct task *src);
 /* Clone a region table AND take its file references as one locked step.  Use
  * this from fork: see the definition for why the two cannot be separated. */
 bool mm_regions_clone_ref(struct task *dst, struct task *src);
+bool mm_regions_clone_ref_of(struct task *dst, struct task *t);
 void mm_merge_mmap_regions(struct task *task);
 /* Coalesce one freshly installed region with the neighbours it abuts.  Call
  * after every successful mmap: without it the region table only ever grows,
@@ -1011,28 +1013,36 @@ void mm_mark_guard_page(uint64_t virt_addr);
  */
 /* Same, but the result lands in `var' and control continues (for callers
  * with work to do after the lock is dropped). */
-#define RUN_WRITE_LOCKED_RET(var, call)              \
-	do {                                         \
-		task_t *__cur = sched_current();     \
-		task_t *__mm = task_mm_owner(__cur); \
-		if (!__mm)                           \
-			return -EFAULT;              \
-		mm_write_lock(&__mm->mmap_lock);     \
-		(var) = (call);                      \
-		mm_write_unlock(&__mm->mmap_lock);   \
+/* The task whose address-space bookkeeping `t' uses (task_mm_owner()), with
+ * its mmap_lock held for reading or writing.  Which task that is can change
+ * while the lock is waited for -- a vfork child's lender execs and hands the
+ * old bookkeeping on (elf_loader.c) -- so it is looked up again under the lock
+ * and the lock retaken until the two agree; under the lock it stays put.
+ * NULL for a task without one. */
+struct task *mm_owner_lock(struct task *t, bool write);
+void mm_owner_unlock(struct task *owner, bool write);
+/* For a caller that already looked the owner up (*mm, from task_mm_owner(t)):
+ * lock it, and move *mm along until the lock is on the one `t' still uses. */
+void mm_owner_relock(struct task *t, struct task **mm, bool write);
+
+#define RUN_WRITE_LOCKED_RET(var, call)                         \
+	do {                                                    \
+		task_t *__mm = mm_owner_lock(sched_current(), true); \
+		if (!__mm)                                      \
+			return -EFAULT;                         \
+		(var) = (call);                                 \
+		mm_owner_unlock(__mm, true);                    \
 	} while (0)
 
-#define RUN_WRITE_LOCKED(call)                       \
-	do {                                         \
-		task_t *__cur = sched_current();     \
-		task_t *__mm = task_mm_owner(__cur); \
-		int64_t __ret;                       \
-		if (!__mm)                           \
-			return -EFAULT;              \
-		mm_write_lock(&__mm->mmap_lock);     \
-		__ret = (call);                      \
-		mm_write_unlock(&__mm->mmap_lock);   \
-		return __ret;                        \
+#define RUN_WRITE_LOCKED(call)                                  \
+	do {                                                    \
+		task_t *__mm = mm_owner_lock(sched_current(), true); \
+		int64_t __ret;                                  \
+		if (!__mm)                                      \
+			return -EFAULT;                         \
+		__ret = (call);                                 \
+		mm_owner_unlock(__mm, true);                    \
+		return __ret;                                   \
 	} while (0)
 
 #endif // _KERNEL_MEMORY_H_

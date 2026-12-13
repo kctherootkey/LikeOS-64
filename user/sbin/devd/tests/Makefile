@@ -17,7 +17,7 @@ HOSTCFLAGS = -std=gnu11 -O1 -g -D_GNU_SOURCE -Wall -Wextra -Werror \
 
 UNITS = $(SRC_DIR)/devproto.c $(SRC_DIR)/names.c $(SRC_DIR)/probe.c \
 	$(SRC_DIR)/fstab.c $(SRC_DIR)/policy.c $(SRC_DIR)/auth.c \
-	$(SRC_DIR)/util.c
+	$(SRC_DIR)/util.c $(SRC_DIR)/dm.c $(SRC_DIR)/lvm.c
 
 all: $(OUT)/test_devd
 

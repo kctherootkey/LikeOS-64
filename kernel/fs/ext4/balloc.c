@@ -17,18 +17,18 @@
  * the start of the group plus whichever of its own bitmaps / inode table
  * blocks fall inside it.
  *
- * Only the classic layout is described: the descriptor table right behind
- * the superblock (no meta_bg), superblock copies in the groups sparse_super
- * names or in every group (no sparse_super2).  The UNINIT flags are honoured
- * on file systems with group descriptor checksums (metadata_csum or
- * gdt_csum) and that layout (ext4_uninit_honoured); on any other the bitmaps
- * on disk are used as they are. */
+ * Every layout is described: the descriptor table right behind the
+ * superblock, or with meta_bg one descriptor block per meta group (in its
+ * first, second and last group) past the first s_first_meta_bg blocks;
+ * superblock copies in the groups sparse_super names, in the (at most two)
+ * groups sparse_super2 names, or in every group.  The UNINIT flags are
+ * honoured on file systems with group descriptor checksums (metadata_csum
+ * or gdt_csum: ext4_uninit_honoured); on any other the bitmaps on disk are
+ * used as they are. */
 
 int ext4_uninit_honoured(const ext4_fs_t *fs)
 {
-	return fs->has_gd_csum &&
-	       !(fs->feature_incompat & EXT4_FEATURE_INCOMPAT_META_BG) &&
-	       !(fs->feature_compat & EXT4_FEATURE_COMPAT_SPARSE_SUPER2);
+	return fs->has_gd_csum;
 }
 
 unsigned long ext4_group_first_block(const ext4_fs_t *fs, unsigned g)
@@ -78,7 +78,7 @@ static int ext4_is_power_of(unsigned a, unsigned b)
 /* Does group `g` carry a superblock (the primary or a backup)?  sparse_super:
  * groups 0, 1 and the powers of 3, 5 and 7; sparse_super2: group 0 and the
  * (at most two) groups the superblock names; neither: every group. */
-static int ext4_bg_has_super(const ext4_fs_t *fs, unsigned g)
+int ext4_bg_has_super(const ext4_fs_t *fs, unsigned g)
 {
 	if (g == 0)
 		return 1;
@@ -94,14 +94,46 @@ static int ext4_bg_has_super(const ext4_fs_t *fs, unsigned g)
 	       ext4_is_power_of(g, 7);
 }
 
-/* Blocks at the very start of group `g` taken by its superblock copy, its GDT
- * copy and the reserved GDT blocks (online-resize headroom, which follows
- * every GDT copy). */
+/* Blocks at the very start of group `g` taken by its superblock copy, its
+ * descriptor blocks and the reserved descriptor blocks (online-resize
+ * headroom, which follows every copy of a whole table).  A group of a meta
+ * group (meta_bg) holds at most the one descriptor block of its meta
+ * group. */
 static unsigned ext4_num_base_meta_blocks(const ext4_fs_t *fs, unsigned g)
 {
-	if (!ext4_bg_has_super(fs, g))
-		return 0;
-	return 1 + ext4_gdt_blocks(fs) + fs->sb_copy.s_reserved_gdt_blocks;
+	unsigned long per_block = fs->block_size / fs->desc_size;
+	unsigned num = (unsigned)ext4_bg_has_super(fs, g);
+
+	if (!(fs->feature_incompat & EXT4_FEATURE_INCOMPAT_META_BG) ||
+	    g / per_block < fs->sb_copy.s_first_meta_bg) {
+		if (num)
+			num += (unsigned)ext4_bg_num_gdb(fs, g) +
+			       fs->sb_copy.s_reserved_gdt_blocks;
+	} else {
+		num += (unsigned)ext4_bg_num_gdb(fs, g);
+	}
+	return num;
+}
+
+/* Where descriptor block `nr' of the table is: right behind the primary
+ * superblock for the blocks of the whole table (all of them without
+ * meta_bg, the first s_first_meta_bg with it), else in the first group of
+ * its meta group, behind that group's superblock copy if it has one. */
+unsigned long ext4_gdt_block_loc(const ext4_fs_t *fs, unsigned long nr)
+{
+	unsigned long per_block = fs->block_size / fs->desc_size;
+	unsigned long bg, has_super;
+
+	if (!(fs->feature_incompat & EXT4_FEATURE_INCOMPAT_META_BG) ||
+	    nr < fs->sb_copy.s_first_meta_bg)
+		return fs->first_data_block + 1 + nr;
+	bg = per_block * nr;
+	has_super = (unsigned long)ext4_bg_has_super(fs, (unsigned)bg);
+	/* 1 KiB blocks with the superblock in block 0 (bigalloc): group 0's
+	 * descriptor block is block 2, behind the superblock's block. */
+	if (fs->block_size == 1024 && nr == 0 && fs->first_data_block == 0)
+		has_super++;
+	return ext4_group_first_block(fs, (unsigned)bg) + has_super;
 }
 
 int ext4_read_group_desc(ext4_fs_t *fs, unsigned int group,
@@ -180,20 +212,35 @@ int ext4_wb_flush(ext4_fs_t *fs)
 	return st;
 }
 
+/* Room in the dirty-group map for `groups' groups.  ST_OK, or ST_NOMEM
+ * with the map as it was.  A resize makes the room before it adds groups,
+ * so that marking them cannot fail. */
+int ext4_gd_dirty_reserve(ext4_fs_t *fs, unsigned long groups)
+{
+	if (!groups || (fs->st->gd_dirty && fs->st->gd_dirty_cap >= groups))
+		return ST_OK;
+	uint8_t *nd = (uint8_t *)kalloc(groups);
+	if (!nd)
+		return ST_NOMEM;
+	mm_memset(nd, 0, groups);
+	/* The groups already marked stay marked: dropping them would leave
+	 * their descriptors unwritten. */
+	if (fs->st->gd_dirty) {
+		mm_memcpy(nd, fs->st->gd_dirty, fs->st->gd_dirty_cap);
+		kfree(fs->st->gd_dirty);
+	}
+	fs->st->gd_dirty = nd;
+	fs->st->gd_dirty_cap = (unsigned)groups;
+	return ST_OK;
+}
+
 void ext4_gd_dirty(ext4_fs_t *fs, unsigned g)
 {
 	fs->meta_dirty = 1;
-	if ((!fs->st->gd_dirty || fs->st->gd_dirty_cap < fs->groups_count) &&
-	    fs->groups_count) {
-		uint8_t *nd = (uint8_t *)kalloc(fs->groups_count);
-		if (nd) { /* one-time per mount (groups_count stable) */
-			mm_memset(nd, 0, fs->groups_count);
-			if (fs->st->gd_dirty)
-				kfree(fs->st->gd_dirty);
-			fs->st->gd_dirty = nd;
-			fs->st->gd_dirty_cap = fs->groups_count;
-		}
-	}
+	/* Once per mount (and after a resize grew the filesystem, if it did
+	 * not make the room itself).  Without the map every group in the
+	 * dirty span is written. */
+	(void)ext4_gd_dirty_reserve(fs, fs->groups_count);
 	if (fs->st->gd_dirty && g < fs->st->gd_dirty_cap)
 		fs->st->gd_dirty[g] = 1;
 	if (g < fs->st->gd_lo)
@@ -215,7 +262,12 @@ void ext4_flush_meta(ext4_fs_t *fs)
 		unsigned long last_blk = (unsigned long)-1;
 		for (unsigned g = fs->st->gd_lo; g <= fs->st->gd_hi && g < fs->groups_count;
 		     g++) {
-			if (fs->st->gd_dirty && !fs->st->gd_dirty[g])
+			/* A group past the map (it could not grow) counts as
+			 * dirty. */
+			int mapped = fs->st->gd_dirty &&
+				     g < fs->st->gd_dirty_cap;
+
+			if (mapped && !fs->st->gd_dirty[g])
 				continue; /* precise: skip clean groups */
 			/* ext4_write_gd rewrites the entire descriptor block from fs->gdt[],
              * so one call per distinct block covers every dirty group in it. */
@@ -224,7 +276,7 @@ void ext4_flush_meta(ext4_fs_t *fs)
 				ext4_write_gd(fs, g);
 				last_blk = blk;
 			}
-			if (fs->st->gd_dirty)
+			if (mapped)
 				fs->st->gd_dirty[g] = 0;
 		}
 	}
@@ -235,12 +287,34 @@ void ext4_flush_meta(ext4_fs_t *fs)
 	fs->meta_dirty = 0;
 }
 
+/* Fill `buf' with descriptor block `nr' of the table as the in-memory
+ * descriptors (fs->gdt[]) have it, their checksums set; the slots past the
+ * last group are zero. */
+void ext4_gd_block_build(ext4_fs_t *fs, unsigned long nr, uint8_t *buf)
+{
+	unsigned long per_block = fs->block_size / fs->desc_size;
+	unsigned long first = nr * per_block; /* first group in this block */
+	unsigned copy = fs->desc_size < sizeof(ext4_group_desc) ?
+				fs->desc_size :
+				sizeof(ext4_group_desc);
+
+	mm_memset(buf, 0, fs->block_size);
+	for (unsigned long k = 0; k < per_block; k++) {
+		unsigned long g = first + k;
+		if (g >= fs->groups_count)
+			break;
+		if (fs->has_gd_csum)
+			fs->gdt[g].bg_checksum =
+				ext4_gd_csum(fs, (uint32_t)g, &fs->gdt[g]);
+		mm_memcpy(buf + k * fs->desc_size, &fs->gdt[g], copy);
+	}
+}
+
 /* Persist the in-memory group descriptor for `group` back to its GDT block. */
 static int ext4_write_gd(ext4_fs_t *fs, unsigned int group)
 {
-	unsigned long gdt_start = fs->first_data_block + 1;
 	unsigned long per_block = fs->block_size / fs->desc_size;
-	unsigned long blk = gdt_start + group / per_block;
+	unsigned long blk = ext4_gdt_block_loc(fs, group / per_block);
 	uint8_t *buf = fs->st->gd_buf, *buf_owned = 0;
 	if (!buf) {
 		buf_owned = (uint8_t *)kalloc(fs->block_size);
@@ -257,21 +331,7 @@ static int ext4_write_gd(ext4_fs_t *fs, unsigned int group)
      * bitmap checksum — exactly the group-0/group-1 corruption e2fsck reported.
      * fs->gdt[] is always current, so reconstructing the block is both correct
      * and immune to any cache/disk staleness. */
-	mm_memset(buf, 0, fs->block_size);
-	unsigned long first =
-		(blk - gdt_start) * per_block; /* first group in this block */
-	unsigned copy = fs->desc_size < sizeof(ext4_group_desc) ?
-				fs->desc_size :
-				sizeof(ext4_group_desc);
-	for (unsigned long k = 0; k < per_block; k++) {
-		unsigned long g = first + k;
-		if (g >= fs->groups_count)
-			break;
-		if (fs->has_gd_csum)
-			fs->gdt[g].bg_checksum =
-				ext4_gd_csum(fs, (uint32_t)g, &fs->gdt[g]);
-		mm_memcpy(buf + k * fs->desc_size, &fs->gdt[g], copy);
-	}
+	ext4_gd_block_build(fs, group / per_block, buf);
 	int st = ext4_write_block(fs, blk, buf);
 	if (buf_owned)
 		kfree(buf_owned); /* never free the persistent scratch block */
@@ -545,7 +605,7 @@ void ext4_resync_gd_from_bitmaps(ext4_fs_t *fs)
  * =================================================================== */
 
 /* Groups per flex group (1 without flex_bg or with an unusable size). */
-static unsigned long ext4_flex_size(const ext4_fs_t *fs)
+unsigned long ext4_flex_size(const ext4_fs_t *fs)
 {
 	unsigned lg = fs->sb_copy.s_log_groups_per_flex;
 
@@ -558,7 +618,7 @@ static unsigned long ext4_flex_size(const ext4_fs_t *fs)
 /* Descriptor-table blocks at the start of group `g', behind its superblock
  * copy: the whole table where it is kept whole, with meta_bg the one block
  * of its meta group that the first, second and last group of it hold. */
-static unsigned long ext4_bg_num_gdb(const ext4_fs_t *fs, unsigned g)
+unsigned long ext4_bg_num_gdb(const ext4_fs_t *fs, unsigned g)
 {
 	unsigned long per_block = fs->block_size / fs->desc_size;
 	unsigned long metagroup = g / per_block;
@@ -739,11 +799,8 @@ int ext4_setup_system_zone(ext4_fs_t *fs, const struct ext4_sysz *extra,
 	unsigned long cap = 4ul * fs->groups_count + nextra, n = 0;
 	struct ext4_sysz *z;
 
-	if (fs->st->sysz) {
-		kfree(fs->st->sysz);
-		fs->st->sysz = 0;
-		fs->st->sysz_n = 0;
-	}
+	/* The zone in place stays until the new one is complete (a resize
+	 * rebuilds it on a mounted filesystem). */
 	z = (struct ext4_sysz *)kalloc(cap * sizeof(*z));
 	if (!z)
 		return ST_NOMEM;
@@ -792,6 +849,8 @@ int ext4_setup_system_zone(ext4_fs_t *fs, const struct ext4_sysz *extra,
 		}
 		z[m++] = z[i];
 	}
+	if (fs->st->sysz)
+		kfree(fs->st->sysz);
 	fs->st->sysz = z;
 	fs->st->sysz_n = (unsigned)m;
 	return ST_OK;

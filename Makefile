@@ -259,7 +259,7 @@ ACPICA_OBJS = $(patsubst $(ACPICA_DIR)/%.c,$(BUILD_DIR)/acpica/%.o,$(ACPICA_SRCS
 EXT4_OBJS = $(addprefix $(BUILD_DIR)/fs/ext4/, \
 	super.o csum.o lock.o buffer.o balloc.o ialloc.o mballoc.o inode.o \
 	extents.o indirect.o namei.o hash.o dir.o file.o symlink.o xattr.o \
-	ops.o journal.o)
+	ops.o journal.o resize.o)
 FAT32_OBJS = $(addprefix $(BUILD_DIR)/fs/fat32/, \
 	misc.o lock.o devio.o cache.o fatent.o nls.o namei.o inode.o dir.o \
 	commit.o file.o xattr.o)
@@ -494,6 +494,7 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/scrollbar.o \
 			  $(BUILD_DIR)/vfs.o \
 			  $(BUILD_DIR)/frlock.o \
+			  $(BUILD_DIR)/flock.o \
 			  $(BUILD_DIR)/devfs.o \
 			  $(BUILD_DIR)/chrdev.o \
 			  $(BUILD_DIR)/tty.o \
@@ -724,8 +725,21 @@ STORAGE_OBJS = $(BUILD_DIR)/ahci_pci.o \
 	       $(BUILD_DIR)/blk_integrity.o \
 	       $(BUILD_DIR)/blk_zoned.o \
 	       $(BUILD_DIR)/blk_pr.o \
-	       $(BUILD_DIR)/blk_settings.o
+	       $(BUILD_DIR)/blk_settings.o \
+	       $(BUILD_DIR)/blk_holder.o
 KERNEL_OBJS += $(STORAGE_OBJS)
+
+# Device-mapper (kernel/dev/md): mapped devices, the I/O path, tables,
+# the targets linear/striped/error/zero, the control interface
+# (/dev/mapper/control, struct dm_ioctl v4: kernel/uapi/dm_ioctl.h) and
+# the kernel glue.  Internal contract: kernel/dev/md/dm_int.h.
+DM_OBJS = $(BUILD_DIR)/dm_core.o \
+	  $(BUILD_DIR)/dm_io.o \
+	  $(BUILD_DIR)/dm_table.o \
+	  $(BUILD_DIR)/dm_target.o \
+	  $(BUILD_DIR)/dm_ioctl.o \
+	  $(BUILD_DIR)/dm_dev.o
+KERNEL_OBJS += $(DM_OBJS)
 
 # NVMe host driver (kernel/dev/nvme): the transport-independent core
 # (controller, admin commands, namespaces, I/O, multipath, zoned
@@ -1474,7 +1488,7 @@ ROOT_BIN_PROGS = bash ls cat cmp pwd stat uname shutdown poweroff reboot halt ps
 	traceroute arping dhclient dig nslookup host nano tmux nc openssl curl login \
 	id whoami groups su passwd adduser addgroup deluser delgroup kdump drminfo \
 	backlight gdb gdbserver loadkeys dumpkeys kbd_mode setleds setmetamode showkey \
-	lsblk mount umount
+	lsblk mount umount getopt mktemp
 # System binaries -> /sbin/<name>, the disk administration tools (hdparm,
 # blkid, fdisk, sfdisk, wipefs, blockdev, blkdiscard, findfs) and the file
 # system tools (e2fsprogs: mke2fs, e2fsck, tune2fs, dumpe2fs, resize2fs,
@@ -1501,11 +1515,14 @@ ROOT_LIBS = ld-likeos.so libc.so ncurses.so libevent.so libcrypto.so.3 libssl.so
 USR_BIN_AUDIO_PROGS = audioctl audioplay audiotest audioinfo eventsound
 # The device manager's client -> /usr/bin, the device manager (devd) -> /usr/sbin
 USR_BIN_DEVICE_PROGS = devctl
+# util-linux's logger -> /usr/bin (lvm2's lvresize_fs_helper logs with it)
+USR_BIN_DISK_PROGS = logger
 # likeos-input-devices -> /usr/sbin as well (started by init: keeps the X
 # server's touchpad configuration current), and likeos-dm (started by init:
 # the graphical login or a text login on the console).
 USR_SBIN_PROGS = audiod devd smartctl smartd partx addpart delpart resizepart nvme \
-	likeos-input-devices likeos-dm $(USR_SBIN_WIFI_PROGS) $(USR_SBIN_NETMGR_PROGS)
+	likeos-input-devices likeos-dm $(USR_SBIN_WIFI_PROGS) $(USR_SBIN_NETMGR_PROGS) \
+	$(LVM2_PROGS)
 # Wi-Fi (the ports-libnl/-wpa_supplicant/-hostapd/-iw block): the
 # supplicant, hostapd and iw -> /usr/sbin (through USR_SBIN_PROGS), the
 # control clients and the passphrase tool -> /usr/bin.  hostapd runs an
@@ -1529,7 +1546,7 @@ ROOT_USRLOCAL_BINS = user_test.elf test_libc hello progerr testmem memstat tests
 	netstress openssltest usbtest ext4test permbench fbtest pmap ttydump \
 	cxxprobe forkstress oncetest shmtest dirtest tlstest souptest snifftest \
 	webstress wkstress codecheck apload disktest mounttest usbhotplug \
-	pathtest
+	pathtest flocktest exectest threadtest
 # Configuration and data files staged into the image, and the script that stages
 # the X.Org tree.  These are prerequisites for exactly the same reason the
 # binaries are: editing one and rebuilding has to CHANGE the image.  Without
@@ -1627,7 +1644,7 @@ SHELL_MESON_PROGS = gst-likeos-audio likeos-mediaplayer likeos-imageviewer \
 SHELL_MESON_STAMPS = $(patsubst %,$(BUILD_DIR)/shell-meson/%.installed,$(SHELL_MESON_PROGS))
 
 GPT_PREREQS = $(addprefix $(BUILD_DIR)/,$(ROOT_BIN_PROGS) $(ROOT_SBIN_PROGS) $(ROOT_LIBS) $(ROOT_USRLOCAL_BINS)) \
-	$(addprefix $(BUILD_DIR)/,$(USR_BIN_AUDIO_PROGS) $(USR_BIN_DEVICE_PROGS) $(USR_SBIN_PROGS) $(USR_LIBEXEC_PROGS)) \
+	$(addprefix $(BUILD_DIR)/,$(USR_BIN_AUDIO_PROGS) $(USR_BIN_DEVICE_PROGS) $(USR_BIN_DISK_PROGS) $(USR_SBIN_PROGS) $(USR_LIBEXEC_PROGS)) \
 	$(addprefix $(BUILD_DIR)/,$(USR_BIN_WIFI_PROGS) $(USR_BIN_HOSTAPD_PROGS)) \
 	$(WIFI_PORTS_STAGED) \
 	$(addprefix $(BUILD_DIR)/,$(USR_BIN_NETMGR_PROGS)) \
@@ -1835,6 +1852,10 @@ $(BUILD_DIR)/atapi.o: $(KERNEL_DIR)/dev/ata/atapi.c | $(BUILD_DIR)
 $(BUILD_DIR)/blk_%.o: $(KERNEL_DIR)/dev/block/blk_%.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
+# Device-mapper (kernel/dev/md): one rule for every dm_*.c.
+$(BUILD_DIR)/dm_%.o: $(KERNEL_DIR)/dev/md/dm_%.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
 # NVMe (kernel/dev/nvme): one rule for every nvme_*.c.
 $(BUILD_DIR)/nvme_%.o: $(KERNEL_DIR)/dev/nvme/nvme_%.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
@@ -1980,6 +2001,9 @@ $(BUILD_DIR)/vfs.o: $(KERNEL_DIR)/fs/vfs.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/frlock.o: $(KERNEL_DIR)/fs/frlock.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/flock.o: $(KERNEL_DIR)/fs/flock.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/devfs.o: $(KERNEL_DIR)/fs/devfs.c | $(BUILD_DIR)
@@ -2870,6 +2894,29 @@ $(BUILD_DIR)/pathtest: userland-libc userland-rtld | $(BUILD_DIR)
 	cp $(USER_DIR)/tests/pathtest $@
 	$(USER_STRIP) --strip-unneeded $@
 
+# flocktest: flock(2) between descriptors and processes, in a work directory
+# made in the directory named on its command line (default /tmp).
+$(BUILD_DIR)/flocktest: userland-libc userland-rtld | $(BUILD_DIR)
+	$(MAKE) -C $(USER_DIR) tests/flocktest
+	cp $(USER_DIR)/tests/flocktest $@
+	$(USER_STRIP) --strip-unneeded $@
+
+# exectest: execve() from a process with more than one thread (the other
+# threads killed first, the pid kept, one winner among concurrent execs);
+# runs itself again as the exec'd program.
+$(BUILD_DIR)/exectest: userland-libc userland-rtld | $(BUILD_DIR)
+	$(MAKE) -C $(USER_DIR) tests/exectest
+	cp $(USER_DIR)/tests/exectest $@
+	$(USER_STRIP) --strip-unneeded $@
+
+# threadtest: what the threads of a process share and how they end (main
+# thread exiting first, vfork with the waiting thread killed, exec errors);
+# runs itself again as the exec'd program.
+$(BUILD_DIR)/threadtest: userland-libc userland-rtld | $(BUILD_DIR)
+	$(MAKE) -C $(USER_DIR) tests/threadtest
+	cp $(USER_DIR)/tests/threadtest $@
+	$(USER_STRIP) --strip-unneeded $@
+
 # usbhotplug: watches /sys/block for USB storage coming and going; --io
 # reads each new disk and checks that I/O to a removed one fails with EIO
 # without hanging (never writes).
@@ -2948,6 +2995,11 @@ $(BUILD_DIR)/readlink: userland-libc userland-rtld | $(BUILD_DIR)
 $(BUILD_DIR)/rmdir: userland-libc userland-rtld | $(BUILD_DIR)
 	$(MAKE) -C $(USER_DIR) rmdir
 	cp $(USER_DIR)/rmdir $@
+	$(USER_STRIP) --strip-unneeded $@
+
+$(BUILD_DIR)/mktemp: userland-libc userland-rtld | $(BUILD_DIR)
+	$(MAKE) -C $(USER_DIR) mktemp
+	cp $(USER_DIR)/mktemp $@
 	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/touch: userland-libc userland-rtld | $(BUILD_DIR)
@@ -3309,8 +3361,8 @@ $(addprefix $(BUILD_DIR)/,$(SMARTMONTOOLS_PROGS)): ports-smartmontools | $(BUILD
 	$(USER_STRIP) --strip-unneeded $@
 
 # The disk and partition tools -- lsblk, blkid, fdisk, sfdisk, wipefs, partx
-# (+ addpart/delpart/resizepart), blockdev, blkdiscard, findfs -- from the
-# port in ports/util-linux-2.42.4.  libblkid, libfdisk, libsmartcols, libuuid
+# (+ addpart/delpart/resizepart), blockdev, blkdiscard, findfs -- and getopt (the shell scripts' option parser: lvm's
+# lvresize_fs_helper) from the port in ports/util-linux-2.42.4.  libblkid, libfdisk, libsmartcols, libuuid
 # and the table-parsing part of libmount are static archives linked into the
 # programs.
 .PHONY: ports-disktools
@@ -3318,7 +3370,7 @@ ports-disktools: userland-libc userland-rtld
 	$(MAKE) -C ports/util-linux-2.42.4 -f Makefile.likeos
 
 DISKTOOLS_PROGS = lsblk blkid fdisk sfdisk wipefs blockdev blkdiscard findfs \
-	partx addpart delpart resizepart
+	partx addpart delpart resizepart getopt logger
 $(addprefix $(BUILD_DIR)/,$(DISKTOOLS_PROGS)): ports-disktools | $(BUILD_DIR)
 	cp ports/util-linux-2.42.4/build/$(notdir $@) $@
 	$(USER_STRIP) --strip-unneeded $@
@@ -3374,6 +3426,22 @@ ports-ntfsprogs: userland-libc userland-rtld ports-disktools
 NTFSPROGS_PROGS = mkntfs ntfsfix ntfslabel ntfsinfo
 $(addprefix $(BUILD_DIR)/,$(NTFSPROGS_PROGS)): ports-ntfsprogs | $(BUILD_DIR)
 	cp ports/ntfs-3g-2026.9.28/build/$(notdir $@) $@
+	$(USER_STRIP) --strip-unneeded $@
+
+# LVM2: logical volumes -- lvm (pvs, vgs, lvs, pvscan, vgchange, lvcreate
+# ... as links to it, the names upstream installs; their list is the
+# port's build/lvm-commands) and dmsetup (dmstats), with libdevmapper
+# linked in statically.  /etc/lvm/lvm.conf is the release's example
+# configuration with udev and dmeventd switched off.  libblkid
+# (ports-disktools) detects the signatures pvcreate and lvcreate wipe.
+# devd activates the volume groups whose PVs appear (user/sbin/devd/lvm.c).
+.PHONY: ports-lvm2
+ports-lvm2: userland-libc userland-rtld ports-disktools
+	$(MAKE) -C ports/lvm2-2.03.44 -f Makefile.likeos
+
+LVM2_PROGS = lvm dmsetup
+$(addprefix $(BUILD_DIR)/,$(LVM2_PROGS)): ports-lvm2 | $(BUILD_DIR)
+	cp ports/lvm2-2.03.44/build/$(notdir $@) $@
 	$(USER_STRIP) --strip-unneeded $@
 
 # nvme-cli: the `nvme' program -- list, id-ctrl/id-ns, smart-log, error-log,
@@ -4264,6 +4332,27 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 		chmod 0755 $(EXT4_STAGING)/usr/bin/$$b; done
 	for b in $(USR_SBIN_PROGS); do cp $(BUILD_DIR)/$$b $(EXT4_STAGING)/usr/sbin/$$b; \
 		chmod 0755 $(EXT4_STAGING)/usr/sbin/$$b; done
+	# LVM2: lvm and dmsetup -> /usr/sbin (above, USR_SBIN_PROGS), the
+	# command names lvm answers to (pvs, vgs, lvs, vgchange ...) and
+	# dmstats as links to them, /etc/lvm/lvm.conf.  lvm makes /run/lvm,
+	# /run/lock/lvm and /etc/lvm/{backup,archive} itself when it needs them.
+	for c in $$(cat ports/lvm2-2.03.44/build/lvm-commands); do \
+		ln -sfn lvm $(EXT4_STAGING)/usr/sbin/$$c; done
+	ln -sfn dmsetup $(EXT4_STAGING)/usr/sbin/dmstats
+	mkdir -p $(EXT4_STAGING)/etc/lvm
+	install -m 0644 ports/lvm2-2.03.44/build/lvm.conf $(EXT4_STAGING)/etc/lvm/lvm.conf
+	# The file system script lvm runs for lvextend -r / lvresize --fs
+	# resize: lvresize_fs_helper -> /usr/libexec, where upstream installs
+	# it.  fsadm (only --fs resize_fsadm and direct use) is not shipped: it
+	# needs awk, which the system does not have.
+	mkdir -p $(EXT4_STAGING)/usr/libexec
+	install -m 0755 ports/lvm2-2.03.44/build/lvresize_fs_helper \
+		$(EXT4_STAGING)/usr/libexec/lvresize_fs_helper
+	# util-linux's logger -> /usr/bin: the helper's messages go to the
+	# system log through /dev/log; without a syslog daemon logger drops
+	# them and succeeds, as it does elsewhere without one.
+	for b in $(USR_BIN_DISK_PROGS); do cp $(BUILD_DIR)/$$b $(EXT4_STAGING)/usr/bin/$$b; \
+		chmod 0755 $(EXT4_STAGING)/usr/bin/$$b; done
 	# Devices: devd -> /usr/sbin (above; started by init from inittab, it
 	# creates /var/run/devd itself), devctl -> /usr/bin, and /media, where
 	# devd mounts USB drives for users (/media/<user>/<label>): root's and
@@ -4350,6 +4439,9 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	cp $(BUILD_DIR)/disktest      $(EXT4_STAGING)/usr/local/bin/disktest
 	cp $(BUILD_DIR)/mounttest     $(EXT4_STAGING)/usr/local/bin/mounttest
 	cp $(BUILD_DIR)/pathtest      $(EXT4_STAGING)/usr/local/bin/pathtest
+	cp $(BUILD_DIR)/flocktest     $(EXT4_STAGING)/usr/local/bin/flocktest
+	cp $(BUILD_DIR)/exectest      $(EXT4_STAGING)/usr/local/bin/exectest
+	cp $(BUILD_DIR)/threadtest    $(EXT4_STAGING)/usr/local/bin/threadtest
 	cp $(BUILD_DIR)/usbhotplug    $(EXT4_STAGING)/usr/local/bin/usbhotplug
 	cp user/bin/tests/apnews-urls.txt $(EXT4_STAGING)/usr/local/bin/apnews-urls.txt
 	# Shebang smoke-test script (mode 755 propagates via fakeroot mkfs -d)
@@ -4524,6 +4616,9 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# /bin/sh when the file is missing, whatever the password database says.
 	cp res/etc/shells        $(EXT4_STAGING)/etc/shells
 	cp res/etc/hosts         $(EXT4_STAGING)/etc/hosts
+	# /etc/mtab is the kernel's mount table, as on the distributions: what
+	# setmntent("/etc/mtab") readers (lvm, e2fsprogs, df) look at.
+	ln -sfn ../proc/self/mounts $(EXT4_STAGING)/etc/mtab
 	# (/etc/fstab: the live medium's and the installed system's are staged
 	# by user/bin/installer/installer.mk -- INSTALLER_STAGE_LIVE and host/stage-rootfs.sh.)
 	# mke2fs's defaults per file system type and usage (from e2fsprogs;
@@ -4905,6 +5000,7 @@ distclean: clean
 	$(MAKE) -C ports/libnvme-1.16.2 -f Makefile.likeos distclean
 	$(MAKE) -C ports/nvme-cli-2.16 -f Makefile.likeos distclean
 	$(MAKE) -C ports/e2fsprogs-1.47.4 -f Makefile.likeos distclean
+	$(MAKE) -C ports/lvm2-2.03.44 -f Makefile.likeos distclean
 	$(MAKE) -C ports/dosfstools-4.2 -f Makefile.likeos distclean
 	$(MAKE) -C ports/exfatprogs-1.4.5 -f Makefile.likeos distclean
 	$(MAKE) -C ports/ntfs-3g-2026.9.28 -f Makefile.likeos distclean

@@ -1340,7 +1340,9 @@ int blk_queue_get_sched_tag(struct blk_queue *q, struct blk_request *req)
 		return 0;
 	}
 	/* Try first, then wait and try again (a woken waiter may find the
-	 * slot taken by another one). */
+	 * slot taken by another one).  A NOWAIT request does not wait: it is
+	 * refused with -EAGAIN, as by the usage count of a multi-queue queue
+	 * (its submitter retries it later, or gives up). */
 	for (;;) {
 		if (blk_qflags(q) & BLK_QUEUE_FL_DYING)
 			return -ENODEV;
@@ -1349,6 +1351,8 @@ int blk_queue_get_sched_tag(struct blk_queue *q, struct blk_request *req)
 			req->bl.internal |= BLK_RQI_SCHED_TAG;
 			return 0;
 		}
+		if (req->flags & BLK_REQ_NOWAIT)
+			return -EAGAIN;
 		if (read)
 			(void)blk_queue_wait_cond(q, &q->wait_free,
 						  blk_cond_room, 0);

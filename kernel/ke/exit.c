@@ -208,40 +208,81 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 		if (!matched_any && !has_tracees)
 			return -ECHILD;
 
-		/* Job-control events: report without reaping. */
+		/* Job-control events: report without reaping.  A report is
+		 * claimed like a zombie, under g_wait_lock and only while the
+		 * child is still on the list: it is reported once, to whichever
+		 * thread of this process takes it first.  Taken by exchange,
+		 * since it is recorded under another lock (the task-list
+		 * lock).  When a concurrent waiter took it first, the loop goes
+		 * round again. */
+		int stop_signo = 0, jc_pid = 0;
+
+		if (!child && (stopped || continued)) {
+			bool listed_stopped = false, listed_continued = false;
+
+			spin_lock_irqsave(&g_wait_lock, &scan_flags);
+			for (task_t *c = owner->first_child; c;
+			     c = c->next_sibling) {
+				if (c == stopped)
+					listed_stopped = true;
+				if (c == continued)
+					listed_continued = true;
+			}
+			if (listed_stopped)
+				stop_signo = __atomic_exchange_n(
+					&stopped->jc_stop_signo, 0,
+					__ATOMIC_SEQ_CST);
+			if (!stop_signo)
+				stopped = NULL;
+			if (stopped || !listed_continued ||
+			    !__atomic_exchange_n(&continued->jc_continued, 0,
+						 __ATOMIC_SEQ_CST))
+				continued = NULL;
+			/* Read while it is still listed: once the lock goes, a
+			 * sibling waiter may reap it. */
+			if (stopped)
+				jc_pid = stopped->id;
+			else if (continued)
+				jc_pid = continued->id;
+			spin_unlock_irqrestore(&g_wait_lock, scan_flags);
+			if (!stopped && !continued)
+				continue;
+		}
 		if (!child && stopped) {
-			int signo = stopped->jc_stop_signo;
-			stopped->jc_stop_signo = 0;
-			int status = ((signo & 0xFF) << 8) | 0x7F;
+			int status = ((stop_signo & 0xFF) << 8) | 0x7F;
 			if (status_ptr &&
 			    validate_user_ptr(status_ptr, sizeof(int)))
 				copy_to_user((void *)status_ptr, &status,
 					     sizeof(status));
-			return stopped->id;
+			return jc_pid;
 		}
 		if (!child && continued) {
-			continued->jc_continued = 0;
 			int status = 0xFFFF; /* conventional "continued" code */
 			if (status_ptr &&
 			    validate_user_ptr(status_ptr, sizeof(int)))
 				copy_to_user((void *)status_ptr, &status,
 					     sizeof(status));
-			return continued->id;
+			return jc_pid;
 		}
 
 		if (child) {
 			// Found a zombie child - reap it
 			int status = 0;
-			if (child->term_sig != 0) {
+			int csig, ccode;
+
+			/* The process's status: the group's, when it ended as
+			 * a group (task_exit_status()). */
+			task_exit_status(child, &csig, &ccode);
+			if (csig != 0) {
 				// Killed by a signal: WIFSIGNALED, low 7 bits =
 				// signal number.  Distinguished from exit(128+N)
 				// by the explicit term_sig flag — exit_code alone
 				// is ambiguous (a program exiting with a status
 				// >= 128, e.g. ssh's 255, is NOT a signal death).
-				status = child->term_sig & 0x7F;
+				status = csig & 0x7F;
 			} else {
 				// Normal exit: exit_code << 8 (WIFEXITED)
-				status = (child->exit_code & 0xFF) << 8;
+				status = (ccode & 0xFF) << 8;
 			}
 
 			if (status_ptr &&
@@ -258,17 +299,22 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 			 * stack as a context-switch count is its own small
 			 * bug; sharing one definition is what stops the two
 			 * paths drifting again. */
+			/* What the child's process used -- every thread of
+			 * it, and the children it waited for in turn -- is
+			 * this process's children's time from now on
+			 * (RUSAGE_CHILDREN), and what wait4() reports. */
+			uint64_t cutime, cstime;
+
+			task_proc_reaped_child(owner, child, &cutime, &cstime);
 			if (rusage_ptr &&
 			    validate_user_ptr(rusage_ptr,
 					      sizeof(struct k_rusage_compat))) {
 				struct k_rusage_compat ru;
 				for (size_t i = 0; i < sizeof(ru); i++)
 					((uint8_t *)&ru)[i] = 0;
-				cputime_to_timeval(child->utime_us,
-						   &ru.ru_utime_sec,
+				cputime_to_timeval(cutime, &ru.ru_utime_sec,
 						   &ru.ru_utime_usec);
-				cputime_to_timeval(child->stime_us,
-						   &ru.ru_stime_sec,
+				cputime_to_timeval(cstime, &ru.ru_stime_sec,
 						   &ru.ru_stime_usec);
 				copy_to_user((void *)rusage_ptr, &ru,
 					     sizeof(ru));
@@ -428,20 +474,16 @@ void sys_exit_group(uint64_t status)
 
 	/* Same check, and for the same reason, as sched_kill_thread_group():
 	 * group_leader is a bare pointer that nothing clears in the surviving
-	 * threads, and the writes just below are made with no lock held.  A
-	 * leader that has already been freed is written into poisoned memory
-	 * and then walked from, which faults non-recoverably once the lock is
-	 * taken.  Fall back to this thread's own group of one. */
+	 * threads, and the group state is written into it below.  A leader
+	 * that has already been freed is written into poisoned memory, which
+	 * faults non-recoverably with the task-list lock held.  Fall back to
+	 * this thread's own group of one. */
 	if (leader != cur && !task_ptr_ok(leader)) {
 		WARN_ON_ONCE(1);
 		kprintf("BUG: pid %d group_leader is unusable (%p) - exiting this thread only\n",
 			cur->id, (void *)leader);
 		leader = cur;
 	}
-
-	// Mark the group as exiting to prevent new threads
-	leader->group_exiting = true;
-	leader->group_exit_code = (int)status;
 
 	/*
 	 * Signal every other thread in the group to exit.
@@ -490,8 +532,31 @@ void sys_exit_group(uint64_t status)
 	}
 
 	spin_lock_irqsave(&g_task_list_lock, &tg_flags);
+	/* Another thread has already claimed the process to exec, killing
+	 * every other thread: this one is among them, and goes alone -- the
+	 * process carries on in the new image. */
+	if (leader->group_exec_task && leader->group_exec_task != cur &&
+	    !leader->group_exiting) {
+		spin_unlock_irqrestore(&g_task_list_lock, tg_flags);
+		if (targets != stack_targets)
+			kfree(targets);
+		sched_mark_task_exited(cur, (int)status);
+		sched_exit_park();
+	}
+	/* Mark the group as exiting -- which also stops new threads being
+	 * added to it -- unless something else got there first: then that
+	 * is the status the process ends with. */
+	if (!leader->group_exiting) {
+		leader->group_exit_code = (int)status;
+		leader->group_term_sig = 0;
+		__atomic_store_n(&leader->group_exiting, true,
+				 __ATOMIC_SEQ_CST);
+	}
 	{
-		task_t *t = leader;
+		/* From this thread, not from the leader: a leader that has
+		 * already exited is out of the ring, and a walk from it would
+		 * find nobody. */
+		task_t *t = cur;
 		int guard = 0;
 
 		do {
@@ -519,7 +584,7 @@ void sys_exit_group(uint64_t status)
 					leader->id, (void *)t, guard);
 				break;
 			}
-		} while (t != leader);
+		} while (t != cur);
 	}
 	spin_unlock_irqrestore(&g_task_list_lock, tg_flags);
 

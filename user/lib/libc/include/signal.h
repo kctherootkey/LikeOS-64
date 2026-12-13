@@ -112,6 +112,15 @@ typedef unsigned long sigset_t;
 #define SI_SIGIO   -5
 #define SI_TKILL   -6
 
+/* si_code values for SIGCHLD: what happened to the child (si_pid), with
+ * si_status its exit status or the signal. */
+#define CLD_EXITED 1 /* exited */
+#define CLD_KILLED 2 /* killed by a signal */
+#define CLD_DUMPED 3 /* killed by a signal, and dumped core */
+#define CLD_TRAPPED 4 /* traced child trapped */
+#define CLD_STOPPED 5 /* stopped */
+#define CLD_CONTINUED 6 /* continued */
+
 // Alternate stack flags
 #define SS_ONSTACK  1
 #define SS_DISABLE  2

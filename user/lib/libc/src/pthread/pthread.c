@@ -90,6 +90,13 @@ static struct __pthread __main_thread;
  * initial thread has to be recognised by this recorded pointer rather than
  * by comparing against that fallback object. */
 static struct __pthread *__main_tcb;
+
+/* Threads of the process that have not left through pthread_exit() (or by
+ * returning from their start routine), the main thread included.  The last
+ * one to leave ends the process with exit(0), as if main had returned 0:
+ * pthread_exit() in main ends only main, and the process lives as long as
+ * any other thread does. */
+static volatile int __pthread_live = 1;
 static int __pthread_initialized = 0;
 
 // Thread list for cleanup (protected by spinlock in real implementation)
@@ -343,6 +350,10 @@ void __pthread_fork_child(void)
 	__zombie_lock = 0;
 	__tsd_lock = 0;
 	__thread_list_lock = 0;
+	/* ...and the calling thread is the one live thread it has: the
+	 * parent's other threads were not copied, so the last-thread count
+	 * starts again from it. */
+	__pthread_live = 1;
 
 	if (__pthread_initialized) {
 		/* Only the calling thread survives fork — reset the thread
@@ -438,6 +449,9 @@ static void __pthread_init_main(void)
 
 	// Register robust list with kernel
 	set_robust_list(&main->robust_list, sizeof(main->robust_list));
+	/* Cleared and woken by the kernel when the main thread ends by itself
+	 * (pthread_exit()), so that pthread_join() on it returns. */
+	set_tid_address((int *)&main->tid_futex);
 
 	/* %fs already points here when the loader supplied the block; only the
 	 * fallback above needs the register changed. */
@@ -663,10 +677,16 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 	// The tid_futex will be:
 	//   - Set to child TID by CLONE_PARENT_SETTID
 	//   - Cleared and futex-woken by CLONE_CHILD_CLEARTID on thread exit
+	/* Counted before it can run (and leave). */
+	__atomic_add_fetch(&__pthread_live, 1, __ATOMIC_SEQ_CST);
 	pid_t tid = clone(__pthread_start, child_stack, CLONE_THREAD_FLAGS, tcb,
 			  &tcb->tid, tcb, &tcb->tid_futex);
 
 	if (tid < 0) {
+		int err = errno;
+
+		__atomic_sub_fetch(&__pthread_live, 1, __ATOMIC_SEQ_CST);
+		errno = err;
 		// Clone failed - cleanup
 		__spin_lock(&__thread_list_lock);
 		tcb->prev->next = tcb->next;
@@ -699,10 +719,15 @@ void pthread_exit(void *retval)
 	if (tcb)
 		__pthread_run_cleanup(tcb);
 
-	if (!tcb || tcb == __main_tcb || tcb == &__main_thread) {
-		// Main thread exiting - exit the entire process
-		_exit((long)retval);
-	}
+	int is_main = !tcb || tcb == __main_tcb || tcb == &__main_thread;
+
+	/* The main thread too ends only itself: the process goes on while any
+	 * other thread runs.  Without other threads (none was ever made, or
+	 * all have left) this is the last one, and the process ends as from
+	 * main's return, with exit(0) -- atexit handlers and stdio included --
+	 * whichever thread that is. */
+	if (!tcb || !__pthread_initialized)
+		exit(0); /* no thread was ever made: this is main, and alone */
 
 	// Store return value
 	tcb->retval = retval;
@@ -721,6 +746,12 @@ void pthread_exit(void *retval)
 	// Call TSD destructors (pthread_tsd.c, which owns the key table)
 	__pthread_tsd_run_destructors();
 
+	/* The last thread of the process to leave ends it -- with its TLS
+	 * still in place: exit() runs atexit handlers and the destructors of
+	 * loaded modules on this thread, and they may touch __thread data. */
+	if (__atomic_sub_fetch(&__pthread_live, 1, __ATOMIC_SEQ_CST) == 0)
+		exit(0);
+
 	/* Give back the TLS blocks the loader allocated for this thread on
 	 * demand (modules that arrived through dlopen after the thread's own
 	 * block was sized).  Here because it is the last point BOTH exit
@@ -733,6 +764,12 @@ void pthread_exit(void *retval)
 
 	// Mark as exited (before exit so joiners see it)
 	tcb->state = THREAD_STATE_EXITED;
+
+	/* The main thread's stack is the process's own: nothing to give
+	 * back, and joiners are woken by the kernel through tid_futex
+	 * (set_tid_address() in __pthread_init_main()). */
+	if (is_main)
+		__thread_exit(0);
 
 	// If this is a detached thread, free our OWN stack and exit without
 	// ever touching it again.  The old approach queued the stack on a

@@ -185,7 +185,7 @@ struct gendisk *genhd_next_locked(struct gendisk *disk)
 
 	if (!disk)
 		return NULL;
-	if (disk->kind == BLK_DISK_NVME)
+	if (disk->kind == BLK_DISK_NVME || disk->kind == BLK_DISK_DM)
 		return genhd_named_from(disk->named_next);
 	if (disk->kind == BLK_DISK_SD) {
 		for (i = disk->index + 1; i < DISK_MAX_DISKS; i++)
@@ -1038,17 +1038,27 @@ static int genhd_name_taken_locked(const char *name)
 	return genhd_find_name_locked(name) != NULL;
 }
 
-struct gendisk *disk_alloc_named(enum blk_disk_kind kind,
-				 const struct blk_ops *ops, void *private_data,
-				 const char *name)
+/* Is major:minor taken by a named disk (allocated or added)?  Registry
+ * mutex held. */
+static int genhd_named_devt_taken_locked(uint32_t major, uint32_t minor)
+{
+	for (struct gendisk *d = g_named_disks; d; d = d->named_next)
+		if (d->major == major && d->first_minor == minor)
+			return 1;
+	return 0;
+}
+
+/* disk_alloc_named() and disk_alloc_devt(): `dyn' takes a dynamic
+ * BLK_EXT_MAJOR minor, otherwise major:minor are the driver's. */
+static struct gendisk *genhd_alloc_named(enum blk_disk_kind kind,
+					 const struct blk_ops *ops,
+					 void *private_data, const char *name,
+					 int dyn, uint32_t major, uint32_t minor)
 {
 	struct gendisk *disk, **pp;
-	uint32_t minor;
 	size_t len;
 	int idx;
 
-	if (kind != BLK_DISK_NVME || !ops || !name)
-		return NULL;
 	len = kstrlen(name);
 	if (!len || len >= DISK_NAME_LEN) {
 		kprintf(BLK_LOG_PREFIX "disk_alloc_named: bad name \"%s\"\n", name);
@@ -1059,10 +1069,14 @@ struct gendisk *disk_alloc_named(enum blk_disk_kind kind,
 	disk = (struct gendisk *)kcalloc(1, sizeof(*disk));
 	if (!disk)
 		return NULL;
-	if (blk_ext_devt_alloc(&minor)) {
-		kprintf(BLK_LOG_PREFIX "%s: no device number left\n", name);
-		kfree(disk);
-		return NULL;
+	if (dyn) {
+		if (blk_ext_devt_alloc(&minor)) {
+			kprintf(BLK_LOG_PREFIX "%s: no device number left\n",
+				name);
+			kfree(disk);
+			return NULL;
+		}
+		major = BLK_EXT_MAJOR;
 	}
 	disk->magic = GENDISK_MAGIC;
 	disk->kind = kind;
@@ -1074,28 +1088,34 @@ struct gendisk *disk_alloc_named(enum blk_disk_kind kind,
 	disk->limits.rotational = 0;
 	disk->host_no = -1;
 	disk->scsi_type = TYPE_DISK;
-	ksnprintf(disk->vendor, sizeof(disk->vendor), "NVMe    ");
-	ksnprintf(disk->bus, sizeof(disk->bus), "nvme");
+	if (kind == BLK_DISK_NVME) {
+		ksnprintf(disk->vendor, sizeof(disk->vendor), "NVMe    ");
+		ksnprintf(disk->bus, sizeof(disk->bus), "nvme");
+	}
 	disk->bdev.registry_index = -1;
 	kstrncpy(disk->disk_name, name, sizeof(disk->disk_name) - 1);
 	disk->disk_name[sizeof(disk->disk_name) - 1] = 0;
-	disk->major = BLK_EXT_MAJOR;
+	disk->major = major;
 	disk->first_minor = minor;
 	disk->minors = 1;
-	disk->ext_minor_dyn = 1;
+	disk->ext_minor_dyn = dyn ? 1 : 0;
 
 	blk_mutex_lock(&g_disk_registry_mutex);
-	if (genhd_name_taken_locked(disk->disk_name)) {
+	if (genhd_name_taken_locked(disk->disk_name) ||
+	    (!dyn && genhd_named_devt_taken_locked(major, minor))) {
 		blk_mutex_unlock(&g_disk_registry_mutex);
-		kprintf(BLK_LOG_PREFIX "%s: name in use\n", disk->disk_name);
-		blk_ext_devt_free(minor);
+		kprintf(BLK_LOG_PREFIX "%s: name or device number in use\n",
+			disk->disk_name);
+		if (dyn)
+			blk_ext_devt_free(minor);
 		kfree(disk);
 		return NULL;
 	}
 	idx = ida_alloc(&g_named_index_ida);
 	if (idx < 0) {
 		blk_mutex_unlock(&g_disk_registry_mutex);
-		blk_ext_devt_free(minor);
+		if (dyn)
+			blk_ext_devt_free(minor);
 		kfree(disk);
 		return NULL;
 	}
@@ -1108,6 +1128,26 @@ struct gendisk *disk_alloc_named(enum blk_disk_kind kind,
 	*pp = disk;
 	blk_mutex_unlock(&g_disk_registry_mutex);
 	return disk;
+}
+
+struct gendisk *disk_alloc_named(enum blk_disk_kind kind,
+				 const struct blk_ops *ops, void *private_data,
+				 const char *name)
+{
+	if (kind != BLK_DISK_NVME || !ops || !name)
+		return NULL;
+	return genhd_alloc_named(kind, ops, private_data, name, 1, 0, 0);
+}
+
+struct gendisk *disk_alloc_devt(enum blk_disk_kind kind,
+				const struct blk_ops *ops, void *private_data,
+				const char *name, uint32_t major, uint32_t minor)
+{
+	if (kind != BLK_DISK_DM || !ops || !ops->submit || !name ||
+	    !kdev_valid(major, minor) || major == BLK_EXT_MAJOR)
+		return NULL;
+	return genhd_alloc_named(kind, ops, private_data, name, 0, major,
+				 minor);
 }
 
 int disk_set_name(struct gendisk *disk, const char *name)
@@ -1352,12 +1392,12 @@ int disk_add(struct gendisk *disk)
 	 * pass-through node still works) and grows on a revalidation.  The
 	 * partition and identity probes below skip an empty disk. */
 	if (!disk->capacity && !(disk->flags & GENHD_FL_REMOVABLE) &&
-	    disk->kind != BLK_DISK_NVME) {
+	    disk->kind != BLK_DISK_NVME && disk->kind != BLK_DISK_DM) {
 		kprintf(BLK_LOG_PREFIX "%s: refusing a disk of capacity 0\n",
 			disk->disk_name);
 		return -EINVAL;
 	}
-	if (disk->kind == BLK_DISK_SR)
+	if (disk->kind == BLK_DISK_SR || disk->kind == BLK_DISK_DM)
 		disk->flags |= GENHD_FL_NO_PART_SCAN;
 
 	if (disk->tag_set) {
@@ -1377,7 +1417,10 @@ int disk_add(struct gendisk *disk)
 	genhd_setup_bdev(disk);
 
 	blk_mutex_lock(&g_disk_registry_mutex);
-	genhd_log_disk(disk);
+	/* A device-mapper disk is no hardware: nothing to report (and it
+	 * may still be empty). */
+	if (disk->kind != BLK_DISK_DM)
+		genhd_log_disk(disk);
 	if (block_register(&disk->bdev) != ST_OK) {
 		blk_mutex_unlock(&g_disk_registry_mutex);
 		kprintf(BLK_LOG_PREFIX "%s: could not be registered\n",
@@ -1430,6 +1473,10 @@ void disk_del(struct gendisk *disk)
 		return;
 	blk_might_sleep();
 	blk_mutex_lock(&g_disk_registry_mutex);
+	if (disk->flags & GENHD_FL_DEL_PREPARED) {
+		/* disk_del_prepare() marked it dead already: the rest. */
+		disk->flags &= ~(GENHD_FL_DEL_PREPARED | GENHD_FL_DEAD);
+	}
 	if (WARN(disk->flags & GENHD_FL_DEAD, "%s deleted twice",
 		 disk->disk_name)) {
 		blk_mutex_unlock(&g_disk_registry_mutex);
@@ -1442,7 +1489,12 @@ void disk_del(struct gendisk *disk)
 		disk_put(disk);
 		return;
 	}
-	kprintf(BLK_LOG_PREFIX "%s: removing disk\n", disk->disk_name);
+	if (disk->kind != BLK_DISK_DM)
+		kprintf(BLK_LOG_PREFIX "%s: removing disk\n", disk->disk_name);
+	/* A stacking driver unlinks its disk from the devices below it
+	 * before deleting it. */
+	WARN(blk_holder_disk_has_slaves_locked(disk),
+	     "%s deleted with holder records left", disk->disk_name);
 	/* New requests fail from here on; mark the partitions too. */
 	disk->flags |= GENHD_FL_DEAD;
 	disk->bdev.flags |= BDEV_F_DEAD;
@@ -1487,6 +1539,65 @@ void disk_del(struct gendisk *disk)
 	/* The registry's reference. */
 	(void)refcount_dec_and_test(&disk->bdev.refcount);
 	disk_put(disk);
+}
+
+int disk_del_prepare(struct gendisk *disk, int only_unused)
+{
+	int rc = 0;
+
+	if (!disk || disk->magic != GENDISK_MAGIC)
+		return -EINVAL;
+	blk_might_sleep();
+	blk_mutex_lock(&g_disk_registry_mutex);
+	if (!(disk->flags & GENHD_FL_UP) ||
+	    (disk->flags & (GENHD_FL_DEAD | GENHD_FL_DEL_PREPARED))) {
+		rc = -EINVAL;
+	} else if (only_unused &&
+		   (disk->bdev.holder || disk->bdev.open_count ||
+		    blk_partition_busy_locked(disk, NULL))) {
+		rc = -EBUSY;
+	} else {
+		/* What disk_del() does first, done now: from here on every
+		 * open, claim and request fails. */
+		disk->flags |= GENHD_FL_DEAD | GENHD_FL_DEL_PREPARED;
+		disk->bdev.flags |= BDEV_F_DEAD;
+		disk->bdev.ready = 0;
+		for (int i = 1; i <= DISK_MAX_PARTS; i++) {
+			struct blk_partition *p = disk->part[i];
+			if (p) {
+				p->bdev.flags |= BDEV_F_DEAD;
+				p->bdev.ready = 0;
+			}
+		}
+	}
+	blk_mutex_unlock(&g_disk_registry_mutex);
+	return rc;
+}
+
+int disk_set_map_ids(struct gendisk *disk, const char *name,
+		     const char *uuid, int alias)
+{
+	if (!disk || disk->magic != GENDISK_MAGIC || disk->kind != BLK_DISK_DM)
+		return -EINVAL;
+	if ((name && kstrlen(name) >= sizeof(disk->map_name)) ||
+	    (uuid && kstrlen(uuid) >= sizeof(disk->map_uuid)))
+		return -EINVAL;
+	blk_might_sleep();
+	blk_mutex_lock(&g_disk_registry_mutex);
+	if (name)
+		ksnprintf(disk->map_name, sizeof(disk->map_name), "%s", name);
+	if (uuid)
+		ksnprintf(disk->map_uuid, sizeof(disk->map_uuid), "%s", uuid);
+	if (alias >= 0)
+		disk->map_alias = alias ? 1 : 0;
+	if ((disk->flags & (GENHD_FL_UP | GENHD_FL_DEAD)) == GENHD_FL_UP &&
+	    !(disk->flags & GENHD_FL_HIDDEN) &&
+	    (disk->bdev.flags & BDEV_F_NODE)) {
+		blkdev_alias_update_locked(&disk->bdev);
+		(void)blkdev_links_update_locked(&disk->bdev);
+	}
+	blk_mutex_unlock(&g_disk_registry_mutex);
+	return 0;
 }
 
 /* ==========================================================================

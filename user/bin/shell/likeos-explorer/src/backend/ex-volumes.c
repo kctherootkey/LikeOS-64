@@ -32,6 +32,7 @@ static void volume_free(ExVolume *v)
 	g_free(v->label);
 	g_free(v->uuid);
 	g_free(v->state);
+	g_free(v->vg);
 	g_free(v);
 }
 
@@ -274,7 +275,10 @@ static char *icon_name_of(GIcon *icon)
  *    directly on it -- or nothing on it at all, so that it can be
  *    formatted;
  *  - a CD/DVD drive, with a disc or without one;
- *  - a partition of a built-in disk with a filesystem LikeOS can open.
+ *  - a partition of a built-in disk with a filesystem LikeOS can open, or
+ *    an encrypted one or an LVM physical volume (shown, but it cannot be
+ *    opened: a physical volume's logical volumes are opened instead);
+ *  - a logical volume (a mapped device), as the drives under it are.
  * A system device (the stick LikeOS runs from, the disk with the root) is
  * the System disk already, and an ejected one is safe to unplug: neither
  * is shown. */
@@ -285,7 +289,9 @@ static gboolean is_drive_volume(GPtrArray *devs, const ExDevdDevice *d)
 	if (d->optical)
 		return d->is_disk;
 	if (d->internal)
-		return d->supported && d->size > 0;
+		return (d->supported || ex_devd_encryption(d->fstype) ||
+			ex_devd_is_lvm_pv(d->fstype)) &&
+		       d->size > 0;
 	if (!d->usb || d->size == 0)
 		return FALSE;
 	if (!d->is_disk || strcmp(d->fstype, "none") != 0)
@@ -310,8 +316,14 @@ static ExDriveClass drive_class(const ExDevdDevice *d)
 
 static char *drive_name(const ExDevdDevice *d, const char *label)
 {
+	char *mapped;
+
 	if (*label)
 		return g_strdup(label);
+	/* a logical volume: "ubuntu-vg/ubuntu-lv" */
+	mapped = ex_devd_device_mapped_name(d);
+	if (mapped)
+		return mapped;
 	switch (drive_class(d)) {
 	case EX_DRIVE_OPTICAL:
 		return g_strdup(EX_OPTICAL_DRIVE_NAME);
@@ -352,6 +364,7 @@ static GPtrArray *drive_volumes(void)
 		v->capacity = d->size;
 		v->supported = d->supported;
 		v->state = g_strdup(d->state);
+		v->vg = g_strdup(d->vg);
 		v->icon_name = g_strdup(ex_volume_drive_icon(v));
 		g_ptr_array_add(out, v);
 	}

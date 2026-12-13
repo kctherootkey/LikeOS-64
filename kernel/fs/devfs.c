@@ -23,6 +23,7 @@
 #include <kernel/fs/file.h>
 #include <kernel/net/net.h>
 #include <kernel/uapi/bug.h>
+#include <kernel/ke/mutex.h>
 
 #define DEVFS_TYPE_TTY 1
 #define DEVFS_TYPE_PTY_MASTER 2
@@ -93,6 +94,12 @@ static int devfs_truncate(vfs_file_t *f, unsigned long size);
 /* unlink() removes a name from /dev/shm.  Anything already holding the object
  * keeps working — see shm_unlink_name(). */
 static int devfs_unlink(const char *path);
+/* mkdir(), rmdir() and symlink() of root's own names (see
+ * devfs_user_create()). */
+static int devfs_vop_mkdir(vfs_mount_t *m, const char *path, unsigned int mode);
+static int devfs_vop_rmdir(vfs_mount_t *m, const char *path);
+static int devfs_vop_symlink(vfs_mount_t *m, const char *target,
+			     const char *linkpath);
 
 static int is_path(const char *path, const char *match)
 {
@@ -209,8 +216,10 @@ int devfs_init(void)
 	g_devfs_ops.truncate = devfs_truncate;
 	g_devfs_ops.unlink = devfs_vop_unlink;
 	g_devfs_ops.rename = NULL;
-	g_devfs_ops.mkdir = NULL;
-	g_devfs_ops.rmdir = NULL;
+	/* Root's directories and symbolic links (devfs_user_create). */
+	g_devfs_ops.mkdir = devfs_vop_mkdir;
+	g_devfs_ops.rmdir = devfs_vop_rmdir;
+	g_devfs_ops.symlink = devfs_vop_symlink;
 	g_devfs_ops.chdir = devfs_vop_chdir;
 	g_devfs_ops.close = devfs_close;
 	g_devfs_ops.permission = devfs_vop_permission;
@@ -2013,16 +2022,244 @@ int devfs_shm_seals(vfs_file_t *f, int add, unsigned seals, unsigned *out)
 	return 0;
 }
 
+/* ---- Directories and symbolic links made by root ---------------------------
+ *
+ * Volume managers without a device manager daemon arrange /dev themselves:
+ * a directory per volume group with a symbolic link per logical volume
+ * (/dev/<vg>/<lv> -> /dev/mapper/<vg>-<lv>).  Root may therefore create
+ * directories and symbolic links in /dev and in directories made that way
+ * or registered by a driver, and remove what it created.  These nodes are
+ * ordinary registered nodes whose memory devfs owns (g_user_nodes); every
+ * driver-made node stays immune to unlink (EPERM), so a tool that unlinks a
+ * name the kernel manages finds out that devfs owns it. */
+struct devfs_user_node {
+	struct devfs_node node;
+	struct devfs_user_node *next;
+};
+
+static DEFINE_MUTEX(g_user_mutex); /* g_user_nodes; outside g_nodes_lock */
+static struct devfs_user_node *g_user_nodes;
+
+static struct devfs_user_node *devfs_user_find_locked(const char *path)
+{
+	for (struct devfs_user_node *u = g_user_nodes; u; u = u->next)
+		if (kstrcmp(u->node.path, path) == 0)
+			return u;
+	return NULL;
+}
+
+/* Something by that name: a built-in name, a registered node or link. */
+static int devfs_name_exists(const char *path)
+{
+	struct kstat *st = (struct kstat *)kalloc(sizeof(*st));
+	int r;
+
+	if (!st)
+		return -1;
+	r = devfs_lstat(path, st) == ST_OK;
+	kfree(st);
+	return r;
+}
+
+/* A new name in /dev: absolute, below /dev, no empty, "." or ".."
+ * components, short enough, its directory /dev itself or a registered
+ * directory.  The path is copied to `out' without a trailing slash. */
+static int devfs_user_path(const char *path, char *out, size_t cap)
+{
+	struct devfs_node_snap *sn;
+	size_t n = 0, last = 0;
+	int ok;
+
+	if (!path || !is_prefix(path, "/dev/"))
+		return ST_INVALID;
+	while (path[n]) {
+		if (n + 1 >= cap)
+			return ST_NAMETOOLONG;
+		out[n] = path[n];
+		n++;
+	}
+	out[n] = 0;
+	while (n > 5 && out[n - 1] == '/')
+		out[--n] = 0;
+	if (n <= 5)
+		return ST_EXISTS; /* /dev itself */
+	for (size_t i = 4; i < n; i++) {
+		if (out[i] != '/')
+			continue;
+		const char *c = out + i + 1;
+		if (*c == '/' || *c == 0 || (c[0] == '.' && (c[1] == '/' ||
+							      c[1] == 0)) ||
+		    (c[0] == '.' && c[1] == '.' && (c[2] == '/' || c[2] == 0)))
+			return ST_INVALID;
+		last = i;
+	}
+	if (last == 4)
+		return ST_OK; /* directly in /dev */
+	out[last] = 0;
+	sn = (struct devfs_node_snap *)kalloc(sizeof(*sn));
+	if (!sn) {
+		out[last] = '/';
+		return ST_NOMEM;
+	}
+	ok = devfs_dir_lookup(out, sn) ? 1 :
+	     /* a built-in directory (/dev/pts ...) or a device node: not
+	      * root's to add names to */
+	     devfs_name_exists(out) > 0 ? -1 :
+					  0;
+	kfree(sn);
+	out[last] = '/';
+	return ok > 0 ? ST_OK : ok < 0 ? ST_PERM : ST_NOT_FOUND;
+}
+
+static int devfs_user_create(const char *path, unsigned mode, int is_dir,
+			     const char *target)
+{
+	struct devfs_user_node *u;
+	cred_t *c = current_cred();
+	int r;
+
+	if (!capable())
+		return ST_PERM;
+	u = (struct devfs_user_node *)kcalloc(1, sizeof(*u));
+	if (!u)
+		return ST_NOMEM;
+	r = devfs_user_path(path, u->node.path, sizeof(u->node.path));
+	if (r != ST_OK) {
+		kfree(u);
+		return r;
+	}
+	if (target) {
+		size_t tl = kstrlen(target);
+
+		if (!tl) {
+			kfree(u);
+			return ST_NOT_FOUND;
+		}
+		if (tl >= sizeof(u->node.link)) {
+			kfree(u);
+			return ST_NAMETOOLONG;
+		}
+		mm_memcpy(u->node.link, target, tl + 1);
+	}
+	u->node.mode = is_dir ? (mode & 07777) : 0777;
+	u->node.uid = c ? c->fsuid : 0;
+	u->node.gid = c ? c->fsgid : 0;
+	mutex_lock(&g_user_mutex);
+	r = devfs_name_exists(u->node.path);
+	if (r) {
+		mutex_unlock(&g_user_mutex);
+		kfree(u);
+		return r > 0 ? ST_EXISTS : ST_NOMEM;
+	}
+	if (is_dir)
+		r = device_register_dir(&u->node);
+	else
+		r = device_register_link(&u->node);
+	if (r) {
+		mutex_unlock(&g_user_mutex);
+		kfree(u);
+		return r == -EEXIST ? ST_EXISTS : r == -ENOSPC ? ST_NOSPC :
+							       ST_INVALID;
+	}
+	u->next = g_user_nodes;
+	g_user_nodes = u;
+	mutex_unlock(&g_user_mutex);
+	return ST_OK;
+}
+
+static int devfs_vop_mkdir(vfs_mount_t *m, const char *path, unsigned int mode)
+{
+	(void)m;
+	return devfs_user_create(path, mode, 1, NULL);
+}
+
+static int devfs_vop_symlink(vfs_mount_t *m, const char *target,
+			     const char *linkpath)
+{
+	(void)m;
+	if (!target)
+		return ST_INVALID;
+	return devfs_user_create(linkpath, 0, 0, target);
+}
+
+/* Does a registered node live below directory `dir'? */
+static int devfs_dir_has_children(const char *dir)
+{
+	char name[2];
+	int dtype;
+
+	return devfs_node_child(dir, 0, name, sizeof(name), &dtype);
+}
+
+/* Remove a node root made: a link (want_dir 0) or an empty directory. */
+static int devfs_user_remove(const char *path, int want_dir)
+{
+	struct devfs_user_node *u, **pp;
+	char *p;
+	int r;
+
+	p = (char *)kalloc(DEVFS_NODE_PATH_MAX);
+	if (!p)
+		return ST_NOMEM;
+	r = devfs_user_path(path, p, DEVFS_NODE_PATH_MAX);
+	if (r == ST_EXISTS)
+		r = want_dir ? ST_BUSY : ST_ISDIR; /* /dev itself */
+	if (r != ST_OK && r != ST_NOT_FOUND && r != ST_PERM) {
+		kfree(p);
+		return r;
+	}
+	mutex_lock(&g_user_mutex);
+	u = devfs_user_find_locked(p);
+	if (!u) {
+		/* a driver's node, a built-in name, or nothing */
+		r = devfs_name_exists(p) > 0 ? ST_PERM : ST_NOT_FOUND;
+		goto out;
+	}
+	if (u->node.is_dir != want_dir) {
+		r = want_dir ? ST_NOTDIR : ST_ISDIR;
+		goto out;
+	}
+	if (!capable()) {
+		r = ST_PERM;
+		goto out;
+	}
+	if (want_dir && devfs_dir_has_children(p)) {
+		r = ST_NOTEMPTY;
+		goto out;
+	}
+	(void)device_unregister(&u->node);
+	for (pp = &g_user_nodes; *pp; pp = &(*pp)->next)
+		if (*pp == u) {
+			*pp = u->next;
+			break;
+		}
+	/* devfs never holds a directory or link node past its registry
+	 * lock (no ->open), so the memory may go now */
+	WARN_ON(devfs_node_in_use(&u->node));
+	kfree(u);
+	r = ST_OK;
+out:
+	mutex_unlock(&g_user_mutex);
+	kfree(p);
+	return r;
+}
+
+static int devfs_vop_rmdir(vfs_mount_t *m, const char *path)
+{
+	(void)m;
+	return devfs_user_remove(path, 1);
+}
+
 static int devfs_unlink(const char *path)
 {
 	const char *nm;
 
 	if (!path)
 		return ST_INVALID;
-	/* Only the shared memory namespace has removable names; every other
-	 * /dev node is owned by a driver. */
+	/* The shared memory namespace has removable names, and root's own
+	 * links; every other /dev node is owned by a driver. */
 	if (!is_prefix(path, "/dev/shm/"))
-		return ST_PERM;
+		return devfs_user_remove(path, 0);
 	nm = path + 9;
 	if (!*nm)
 		return ST_INVALID;

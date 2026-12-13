@@ -852,4 +852,5 @@ const vfs_ops_t ext4_vfs_ops = {
 	.inode_flags = ext4_inode_flags_op,
 	.mknod = ext4_mknod,
 	.open_mode = ext4_open_mode,
+	.ioctl = ext4_ioctl,
 };

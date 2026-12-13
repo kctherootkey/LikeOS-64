@@ -1155,8 +1155,24 @@ static void load_device(ExTab *t)
 	if (!v->supported) {
 		char *fs = ex_devd_volume_fs_name(devd, v->fs_type,
 						  v->supported);
+		const char *enc = ex_devd_encryption(v->fs_type);
 
-		msg = strcmp(fs, "Unknown") == 0 ?
+		msg = ex_devd_is_lvm_pv(v->fs_type) ?
+			      (v->vg && *v->vg ?
+				       g_strdup_printf("%s is part of the LVM "
+						       "volume group %s; open "
+						       "its logical volume "
+						       "instead.",
+						       v->name, v->vg) :
+				       g_strdup_printf("%s is part of an LVM "
+						       "volume group; open its "
+						       "logical volume "
+						       "instead.",
+						       v->name)) :
+		      enc ? g_strdup_printf("%s is encrypted (%s). LikeOS "
+					    "can't open encrypted drives.",
+					    v->name, enc) :
+		      strcmp(fs, "Unknown") == 0 ?
 			      g_strdup_printf("%s uses a file system LikeOS "
 					      "can't open.",
 					      v->name) :

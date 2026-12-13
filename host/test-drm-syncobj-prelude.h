@@ -14,4 +14,8 @@ static inline void task_set_fd_flags(task_t *t, unsigned fd, uint8_t flags)
 	(void)flags;
 }
 
+/* The descriptor table's type, which the scheduler header declares
+ * (kernel/fs/file.h names it in a prototype). */
+struct files_struct;
+
 #endif

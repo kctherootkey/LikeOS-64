@@ -28,10 +28,19 @@ static int execve_check_exec(const char *kpath, struct kstat *xst,
 	if (*have_xst && (vfs_path_mount_flags(kpath) & VFS_MS_NOEXEC))
 		return -EACCES;
 	task_t *cur = sched_current();
-	if (cur && cur->cred.euid != 0) {
+	if (!cur)
+		return 0;
+	if (cur->cred.euid != 0) {
 		int pr = perm_traverse(kpath); /* search on ancestor dirs */
-		if (pr == 0 && *have_xst) /* + execute on the file itself */
-			pr = perm_access(cur, kpath, xst, MAY_EXEC, 0);
+		if (pr < 0)
+			return pr;
+	}
+	/* Execute on the file itself -- for root too: privilege bypasses the
+	 * read/write bits and directory search, but a file runs only when at
+	 * least one of its execute bits is set.  Without this a root shell
+	 * that tried a plain data file got ENOEXEC and ran it as a script. */
+	if (*have_xst) {
+		int pr = perm_access(cur, kpath, xst, MAY_EXEC, 0);
 		if (pr < 0)
 			return pr;
 	}
@@ -145,8 +154,9 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 			ret = -EACCES;
 			goto out_err;
 		}
-		if (cur && cur->cred.euid != 0 &&
-		    vfs_check_access_file(xfile, &xst, MAY_EXEC) != ST_OK) {
+		/* root included: an execute bit is needed (see
+		 * execve_check_exec). */
+		if (cur && vfs_check_access_file(xfile, &xst, MAY_EXEC) != ST_OK) {
 			ret = -EACCES;
 			goto out_err;
 		}
@@ -220,6 +230,18 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 			    task_traced_by_unprivileged(cur))
 				newcred = cur->cred;
 
+			/* Nor does one whose root and working directory are
+			 * shared (CLONE_FS) with another process: that process
+			 * could move them under the privileged image while it
+			 * runs -- the same degradation, for the same reason,
+			 * and again nothing to protect from a privileged
+			 * caller.  Threads of this process do not count; the
+			 * exec ends them. */
+			if ((newcred.euid != old_euid ||
+			     newcred.egid != old_egid) &&
+			    task_fs_shared_outside(cur) && !capable())
+				newcred = cur->cred;
+
 			/* An image that gained ids here can read what its new
 			 * identity reaches and its owner's could not, so it
 			 * stops being theirs to read or to trace.  Recorded at
@@ -268,8 +290,16 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 			ret = -ENOMEM;
 			goto out_err;
 		}
-		if (cur && normalize_path(task_cwd(cur), kpath, full,
-					  PATHBUF_SIZE) == 0) {
+		/* Held for the join: another thread sharing the working
+		 * directory (CLONE_FS) can change it meanwhile. */
+		struct task_path *cwd =
+			cur ? task_path_ref(cur, TASK_PATH_CWD) : NULL;
+		int nr = cur ? normalize_path(task_path_str(cwd, "/"), kpath,
+					      full, PATHBUF_SIZE) :
+			       -EINVAL;
+
+		task_path_put(cwd);
+		if (nr == 0) {
 			new_exe = task_path_new(full);
 			if (!new_exe) {
 				pathbuf_put(full);
@@ -281,6 +311,10 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 	}
 
 	uint64_t new_stack_ptr = 0;
+	/* The thread id this exec started under: a thread that is not its
+	 * process's leader comes out of it with the process's pid instead,
+	 * and a tracer is told the old one (PTRACE_EVENT_EXEC's message). */
+	uint32_t pre_tid = sched_current() ? sched_current()->id : 0;
 	/* The handle passes to the loader here, whatever the outcome. */
 	vfs_file_t *load_file = xfile;
 
@@ -301,8 +335,14 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 	 * signal were delivered to them in the new one. */
 	{
 		task_t *cur = sched_current();
-		if (cur)
+		if (cur) {
+			/* The process's own table since the point of no
+			 * return (sighand_exec_unshare(), elf_loader.c). */
 			signal_reset_on_exec(cur);
+			/* timer_create()'s timers end with the image that
+			 * made them; alarm() and the interval timers do not. */
+			signal_exec_drop_timers(cur);
+		}
 	}
 
 	/* Commit the identity worked out before the replace.  Only now: the old
@@ -430,7 +470,8 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 
 			if (cur->tracer_pid != 0)
 				task_ptrace_stop(cur, SIGTRAP,
-						 PTRACE_EVENT_EXEC, 0);
+						 PTRACE_EVENT_EXEC,
+						 (unsigned long)pre_tid);
 
 			/* Re-read after the stop: a tracer may have moved the
 			 * entry point or the stack with SETREGS while we were

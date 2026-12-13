@@ -71,6 +71,9 @@ typedef struct {
 	char *state; /* "ready", "busy", "formatting" */
 	ExDriveClass drive;
 	gboolean readonly; /* write-protected, or a disc */
+	/* An LVM physical volume: the volume group it belongs to, when the
+	 * device service knows it (NULL or "" otherwise). */
+	char *vg;
 } ExVolume;
 
 #define EX_TYPE_VOLUMES (ex_volumes_get_type())

@@ -397,6 +397,8 @@ static int64_t syscall_handler_inner(uint64_t num, uint64_t a1, uint64_t a2,
 		return sys_readlinkat(a1, a2, a3, a4);
 	case SYS_PRCTL:
 		return sys_prctl(a1, a2, a3, a4, a5);
+	case SYS_FLOCK:
+		return sys_flock(a1, a2);
 	case SYS_EVENTFD2:
 		return sys_eventfd2(a1, a2);
 	case SYS_TIMERFD_CREATE:
@@ -777,6 +779,12 @@ int64_t syscall_handler(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
 		if (cur && cur->privilege == TASK_USER && !cur->has_exited &&
 		    cur->state != TASK_ZOMBIE && cur->ptrace_group_stop)
 			task_ptrace_group_park(cur);
+
+		/* The same for a group stop of the process (job control). */
+		cur = sched_current();
+		if (cur && cur->privilege == TASK_USER && !cur->has_exited &&
+		    cur->state != TASK_ZOMBIE && cur->jc_stop_pending)
+			sched_jc_park(cur);
 
 		cur = sched_current();
 		if (cur && cur->privilege == TASK_USER && !cur->has_exited &&

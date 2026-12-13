@@ -27,6 +27,7 @@
 #include "kernel/fs/ext4/xattr.c"
 #include "kernel/fs/ext4/ops.c"
 #include "kernel/fs/ext4/journal.c"
+#include "kernel/fs/ext4/resize.c"
 
 void test_task_init(uint32_t uid, uint32_t gid);
 void test_task_set_id(uint64_t id);

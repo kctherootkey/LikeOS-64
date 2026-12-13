@@ -27,6 +27,9 @@ void fds_lock(task_t *task, uint64_t *flags);
 /* Copy one task's descriptor table into another, taking a reference on every
  * entry.  For fork: see the definition for why it takes two passes. */
 void fd_table_clone(task_t *dst, task_t *src);
+/* exec: a descriptor table still shared with another process becomes the
+ * caller's own copy.  0 or -ENOMEM. */
+int files_exec_unshare(task_t *cur, struct files_struct *spare);
 
 vfs_file_t *fdget(task_t *task, int fd);
 

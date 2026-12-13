@@ -4,9 +4,11 @@
 // from the root directory, where other systems keep it), ext2/3/4, exFAT
 // (the label from its root directory), NTFS (the label from the $Volume
 // record of the MFT), ISO 9660 (the Joliet label when there is one) and
-// swap.  Every offset is checked against what was read, every count is
-// capped, nothing is followed in a loop without a bound; every label goes
-// through label_display() before anyone sees it.  The partition tables of
+// swap; LUKS and BitLocker volumes (encrypted: never mounted) and LVM
+// physical volumes (their logical volumes are mounted instead).  Every
+// offset is checked against what was read, every count is capped, nothing
+// is followed in a loop without a bound; every label goes through
+// label_display() before anyone sees it.  The partition tables of
 // built-in disks are read for the partitions that belong to the firmware
 // and to installed systems (EFI system, reserved, recovery).
 //
@@ -484,6 +486,118 @@ static int probe_ext(const uint8_t *b, size_t len, struct probe_result *o)
 	return 1;
 }
 
+/* ---- encrypted volumes, LVM physical volumes ---------------------------------- */
+
+/* LUKS (versions 1 and 2): magic "LUKS\xba\xbe", the version (big endian)
+ * at 6, the UUID as text at 168; version 2 has a label at 24. */
+static int probe_luks(const uint8_t *b, size_t len, struct probe_result *o)
+{
+	static const uint8_t magic[6] = { 'L', 'U', 'K', 'S', 0xBA, 0xBE };
+	unsigned version;
+	size_t n = 0;
+
+	if (len < 512 || memcmp(b, magic, sizeof(magic)) != 0)
+		return 0;
+	version = (unsigned)(b[6] << 8 | b[7]);
+	if (version != 1 && version != 2)
+		return 0;
+	set_type(o, "crypto_LUKS");
+	/* hex digits and dashes, NUL-padded */
+	while (n < 40 && n + 1 < sizeof(o->uuid) && b[168 + n] &&
+	       ((b[168 + n] >= '0' && b[168 + n] <= '9') ||
+		(b[168 + n] >= 'a' && b[168 + n] <= 'f') ||
+		(b[168 + n] >= 'A' && b[168 + n] <= 'F') || b[168 + n] == '-'))
+		n++;
+	if (n == 40 || !b[168 + n]) {
+		memcpy(o->uuid, b + 168, n);
+		o->uuid[n] = '\0';
+	}
+	if (version == 2)
+		label_display(o->label, sizeof(o->label), b + 24, 48);
+	return 1;
+}
+
+/* BitLocker: the OEM id "-FVE-FS-" where NTFS has "NTFS    "; a drive
+ * encrypted "to go" keeps a FAT boot sector ("MSWIN4.1") with BitLocker's
+ * identifier {4967D63B-2E29-4AD8-8399-F6A339E3D001} at 0xA0. */
+static int probe_bitlocker(const uint8_t *b, size_t len,
+			   struct probe_result *o)
+{
+	static const uint8_t to_go[16] = { 0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E,
+					   0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3,
+					   0x39, 0xE3, 0xD0, 0x01 };
+
+	if (len < 512)
+		return 0;
+	if (memcmp(b + 3, "-FVE-FS-", 8) != 0 &&
+	    (memcmp(b + 3, "MSWIN4.1", 8) != 0 ||
+	     memcmp(b + 0xA0, to_go, sizeof(to_go)) != 0))
+		return 0;
+	set_type(o, "BitLocker");
+	return 1;
+}
+
+/* LVM's label checksum: CRC-32 (reflected, polynomial 0xEDB88320) from
+ * 0xf597a6cf, without the final inversion. */
+static uint32_t lvm_crc(const uint8_t *p, size_t n)
+{
+	uint32_t crc = 0xf597a6cfu;
+
+	for (size_t i = 0; i < n; i++) {
+		crc ^= p[i];
+		for (int k = 0; k < 8; k++)
+			crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
+	}
+	return crc;
+}
+
+#define LVM_LABEL_SECTORS 4
+#define LVM_SECTOR 512
+#define LVM_ID_LEN 32
+
+/* An LVM2 physical volume: in one of the first four sectors the label
+ * "LABELONE", its own sector number (64 bits at 8), the checksum of the
+ * rest of the sector (at 16, from 20 on), the offset of the PV header (at
+ * 20; the header starts with the 32 characters of the PV's id) and the
+ * type "LVM2 001" (at 24).  The id is shown in groups of 6-4-4-4-4-4-6. */
+static int probe_lvm2(const uint8_t *b, size_t len, struct probe_result *o)
+{
+	static const int groups[7] = { 6, 4, 4, 4, 4, 4, 6 };
+
+	for (uint32_t s = 0; s < LVM_LABEL_SECTORS; s++) {
+		const uint8_t *l = b + (size_t)s * LVM_SECTOR;
+		uint32_t off;
+		const uint8_t *u;
+		size_t at = 0, k = 0;
+
+		if ((size_t)(s + 1) * LVM_SECTOR > len)
+			break;
+		if (memcmp(l, "LABELONE", 8) != 0 ||
+		    memcmp(l + 24, "LVM2 001", 8) != 0 || le64(l + 8) != s ||
+		    lvm_crc(l + 20, LVM_SECTOR - 20) != le32(l + 16))
+			continue;
+		set_type(o, "LVM2_member");
+		off = le32(l + 20);
+		if (off < 32 || off > LVM_SECTOR - LVM_ID_LEN)
+			return 1;
+		u = l + off;
+		for (int i = 0; i < LVM_ID_LEN; i++)
+			if (!((u[i] >= '0' && u[i] <= '9') ||
+			      (u[i] >= 'a' && u[i] <= 'z') ||
+			      (u[i] >= 'A' && u[i] <= 'Z')))
+				return 1;
+		for (int g = 0; g < 7; g++) {
+			if (g)
+				o->uuid[at++] = '-';
+			for (int c = 0; c < groups[g]; c++)
+				o->uuid[at++] = (char)u[k++];
+		}
+		o->uuid[at] = '\0';
+		return 1;
+	}
+	return 0;
+}
+
 /* ---- swap, ISO 9660 -------------------------------------------------------------- */
 
 static int probe_swap(const uint8_t *b, size_t len, struct probe_result *o)
@@ -585,9 +699,15 @@ void probe_buffer(const uint8_t *buf, size_t len, probe_read_fn rd, void *ctx,
 		  struct probe_result *out)
 {
 	memset(out, 0, sizeof(*out));
-	/* NTFS and exFAT first: their boot sectors look like FAT's to a
-	 * careless check; ext leaves sector 0 to a boot loader. */
-	if (probe_ntfs(buf, len, rd, ctx, out) ||
+	/* Containers first, in the usual identification order: an LVM label
+	 * (sectors 0..3), then the encrypted volumes (BitLocker's boot sector
+	 * is NTFS's or FAT's with another id) -- what is left of an older
+	 * file system inside one must not pass for it.  NTFS and exFAT next:
+	 * their boot sectors look like FAT's to a careless check; ext leaves
+	 * sector 0 to a boot loader. */
+	if (probe_lvm2(buf, len, out) || probe_luks(buf, len, out) ||
+	    probe_bitlocker(buf, len, out) ||
+	    probe_ntfs(buf, len, rd, ctx, out) ||
 	    probe_exfat(buf, len, rd, ctx, out) ||
 	    probe_fat(buf, len, rd, ctx, out) || probe_ext(buf, len, out) ||
 	    probe_swap(buf, len, out) || probe_iso(buf, len, rd, ctx, out))

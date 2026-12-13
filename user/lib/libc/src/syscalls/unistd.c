@@ -1603,10 +1603,14 @@ int futimens(int fd, const struct timespec times[2])
 	return 0;
 }
 
+/* Advisory whole-file lock, held by the open file description. */
 int flock(int fd, int op)
 {
-	(void)fd;
-	(void)op;
+	long ret = syscall2(SYS_FLOCK, fd, op);
+	if (ret < 0) {
+		errno = -ret;
+		return -1;
+	}
 	return 0;
 }
 
@@ -1847,9 +1851,8 @@ int fchdir(int fd)
  * units, and mixing them up is the classic way to be off by a factor of ten
  * thousand.
  *
- * The child fields stay zero: reaped children's times are not accumulated onto
- * the parent.  wait4() reports each child's own usage as it is reaped, which is
- * where those figures are available.
+ * The process's own times cover all of its threads; the child fields are the
+ * children it has waited for (with theirs), which is RUSAGE_CHILDREN.
  *
  * The return value is elapsed real time since an arbitrary point in the past,
  * as POSIX specifies -- callers use differences of it, never its absolute
@@ -1870,8 +1873,12 @@ clock_t times(struct tms *buf)
 					   ru.ru_utime.tv_usec * hz / 1000000);
 		buf->tms_stime = (clock_t)(ru.ru_stime.tv_sec * hz +
 					   ru.ru_stime.tv_usec * hz / 1000000);
-		buf->tms_cutime = 0;
-		buf->tms_cstime = 0;
+		if (getrusage(RUSAGE_CHILDREN, &ru) != 0)
+			return (clock_t)-1;
+		buf->tms_cutime = (clock_t)(ru.ru_utime.tv_sec * hz +
+					    ru.ru_utime.tv_usec * hz / 1000000);
+		buf->tms_cstime = (clock_t)(ru.ru_stime.tv_sec * hz +
+					    ru.ru_stime.tv_usec * hz / 1000000);
 	}
 
 	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)

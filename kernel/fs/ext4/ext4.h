@@ -475,6 +475,7 @@ typedef struct jbd2_revoke_header_s {
 typedef struct ext4_fs {
 	const block_device_t *bdev;
 	unsigned long part_lba_offset; /* partition base LBA on bdev        */
+	unsigned long part_sectors; /* its length (GPT entry), 0: to the end */
 	unsigned int block_size; /* 1024 << s_log_block_size          */
 	unsigned int sectors_per_block; /* block_size / bdev->sector_size    */
 	unsigned int inode_size; /* s_inode_size                      */

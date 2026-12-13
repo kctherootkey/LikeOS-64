@@ -254,3 +254,98 @@ long chrdev_proc_devices_show(struct pfs_node *n, char *buf, long cap)
 	p = pfs_printf(buf, cap, p, "\nBlock devices:\n");
 	return chrdev_show_kind(buf, cap, p, 1);
 }
+
+/* ---- Misc minors (/proc/misc) ---------------------------------------------- */
+
+struct misc_ent {
+	uint32_t minor;
+	uint32_t refs; /* 0: free slot */
+	uint64_t seq; /* registration order: newest listed first */
+	char name[CHRDEV_NAME_LEN];
+};
+
+static struct misc_ent g_misc[CHRDEV_MAX_MISC];
+static uint64_t g_misc_seq; /* g_chrdev_lock */
+
+int misc_minor_register(uint32_t minor, const char *name)
+{
+	uint64_t fl;
+	int free_slot = -1;
+
+	if (!name || !name[0] || minor > KDEV_MINOR_MAX)
+		return -EINVAL;
+	spin_lock_irqsave(&g_chrdev_lock, &fl);
+	for (int i = 0; i < CHRDEV_MAX_MISC; i++) {
+		if (!g_misc[i].refs) {
+			if (free_slot < 0)
+				free_slot = i;
+			continue;
+		}
+		if (g_misc[i].minor != minor)
+			continue;
+		if (!chrdev_streq(g_misc[i].name, name)) {
+			spin_unlock_irqrestore(&g_chrdev_lock, fl);
+			return -EBUSY;
+		}
+		g_misc[i].refs++;
+		spin_unlock_irqrestore(&g_chrdev_lock, fl);
+		return 0;
+	}
+	if (free_slot < 0) {
+		spin_unlock_irqrestore(&g_chrdev_lock, fl);
+		return -ENOSPC;
+	}
+	g_misc[free_slot].minor = minor;
+	g_misc[free_slot].refs = 1;
+	g_misc[free_slot].seq = ++g_misc_seq;
+	chrdev_copy_name(g_misc[free_slot].name, name);
+	spin_unlock_irqrestore(&g_chrdev_lock, fl);
+	return 0;
+}
+
+void misc_minor_unregister(uint32_t minor, const char *name)
+{
+	uint64_t fl;
+
+	spin_lock_irqsave(&g_chrdev_lock, &fl);
+	for (int i = 0; i < CHRDEV_MAX_MISC; i++)
+		if (g_misc[i].refs && g_misc[i].minor == minor &&
+		    name && chrdev_streq(g_misc[i].name, name)) {
+			g_misc[i].refs--;
+			break;
+		}
+	spin_unlock_irqrestore(&g_chrdev_lock, fl);
+}
+
+long chrdev_proc_misc_show(struct pfs_node *n, char *buf, long cap)
+{
+	uint64_t below = ~0ull;
+	long p = 0;
+
+	(void)n;
+	/* newest first: each round prints the newest entry older than the
+	 * last one printed (copied out under the lock, printed without) */
+	for (;;) {
+		struct misc_ent e;
+		uint64_t fl;
+		int found = 0;
+
+		e.minor = 0;
+		e.refs = 0;
+		e.seq = 0;
+		e.name[0] = 0;
+		spin_lock_irqsave(&g_chrdev_lock, &fl);
+		for (int i = 0; i < CHRDEV_MAX_MISC; i++)
+			if (g_misc[i].refs && g_misc[i].seq < below &&
+			    (!found || g_misc[i].seq > e.seq)) {
+				e = g_misc[i];
+				found = 1;
+			}
+		spin_unlock_irqrestore(&g_chrdev_lock, fl);
+		if (!found)
+			break;
+		below = e.seq;
+		p = pfs_printf(buf, cap, p, "%3u %s\n", e.minor, e.name);
+	}
+	return p;
+}

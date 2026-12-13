@@ -14,10 +14,15 @@
  *   no posix_fadvise / POSIX_FADV_*: the unix I/O manager's readahead hint
  *       reports EXT2_ET_OP_NOT_SUPPORTED and e2fsck reads without it
  *   no backtrace(): e2fsck's fatal-signal report prints no stack
- *   no EXT2_IOC_* / FS_IOC_* file flag or online resize requests in the
- *       kernel: HAVE_EXT2_IOCTLS stays off, lsattr-style flag reads report
- *       "operation not supported", resize2fs on a mounted file system says
- *       that on-line resizing is not supported
+ *   no EXT2_IOC_* / FS_IOC_* file flag requests in the kernel:
+ *       HAVE_EXT2_IOCTLS stays off, lsattr-style flag reads report
+ *       "operation not supported".  The online resize requests are there
+ *       (EXT4_IOC_RESIZE_FS, EXT2_IOC_GROUP_EXTEND, EXT4_IOC_GROUP_ADD, and
+ *       /sys/fs/ext4/features/meta_bg_resize): resize2fs grows a mounted
+ *       file system through them (resize/online.c, compiled in under the
+ *       build compiler's own platform macro, which the port leaves set; a
+ *       mount is found as upstream finds it, by O_EXCL on the device and
+ *       /proc/mounts)
  *   no <linux/fd.h>, <linux/loop.h>, <linux/major.h>, <linux/fsmap.h>,
  *       <linux/fsverity.h>: the floppy, loop, fsmap and verity paths are
  *       compiled out.  <linux/falloc.h> is there: zero-out and discard on

@@ -23,26 +23,45 @@ struct signalfd_ctx {
 	kernel_sigset_t mask;
 };
 
-struct wait_queue_head *signalfd_task_wq(task_t *task)
+/* The queue in *slot, allocated on first use (NULL when that fails). */
+static struct wait_queue_head *signalfd_wq_get(struct wait_queue_head **slot,
+					       const char *name)
 {
-	if (!task->signals.sigfd_wq) {
-		struct wait_queue_head *h = kalloc(sizeof(*h));
+	struct wait_queue_head *h = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+
+	if (!h) {
+		h = kalloc(sizeof(*h));
 		if (!h)
 			return NULL;
-		wq_head_init(h, "sigfd");
+		wq_head_init(h, name);
 		/* Publish once; a racing sibling on another CPU that also
 		 * allocated one loses and frees its copy. */
-		if (!__sync_bool_compare_and_swap(&task->signals.sigfd_wq, NULL, h))
+		if (!__sync_bool_compare_and_swap(slot, NULL, h))
 			kfree(h);
+		h = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 	}
-	return task->signals.sigfd_wq;
+	return h;
 }
 
+struct wait_queue_head *signalfd_task_wq(task_t *task)
+{
+	return signalfd_wq_get(&task->signals.sigfd_wq, "sigfd");
+}
+
+struct wait_queue_head *signalfd_proc_wq(task_t *ldr)
+{
+	return signalfd_wq_get(&ldr->signals.sigfd_proc_wq, "sigfd_proc");
+}
+
+/* One of `mask' pending on the reading thread or on its process: a signal
+ * sent to the process is any thread's to read. */
 static int signalfd_any_pending(task_t *t, const kernel_sigset_t *mask)
 {
+	kernel_sigset_t all;
+
+	signal_pending_union(t, &all);
 	for (int s = 1; s < NSIG; s++)
-		if (sigismember_k(mask, s) &&
-		    sigismember_k(&t->signals.pending, s))
+		if (sigismember_k(mask, s) && sigismember_k(&all, s))
 			return 1;
 	return 0;
 }
@@ -97,14 +116,23 @@ static long signalfd_read(vfs_file_t *f, void *buf, long bytes, int nonblock)
 		 * with EINTR, as any blocking read. */
 		if (signal_pending(cur))
 			return -EINTR;
+		/* The thread's own queue and its process's: each is woken for
+		 * the signals queued on it. */
 		struct wait_queue_head *wq = signalfd_task_wq(cur);
-		if (!wq)
+		struct wait_queue_head *pwq = signal_proc_wq(cur);
+		if (!wq || !pwq)
 			return -ENOMEM;
-		struct wait_queue_entry we;
+		if (pwq == wq)
+			pwq = NULL;
+		struct wait_queue_entry we, pwe;
 		uint64_t fl = local_irq_save();
 
 		wq_entry_init(&we, cur);
 		wq_add(wq, &we);
+		if (pwq) {
+			wq_entry_init(&pwe, cur);
+			wq_add(pwq, &pwe);
+		}
 		if (!signalfd_any_pending(cur, &c->mask)) {
 			cur->wait_channel = c;
 			task_set_blocked(cur);
@@ -114,6 +142,8 @@ static long signalfd_read(vfs_file_t *f, void *buf, long bytes, int nonblock)
 			local_irq_restore(fl);
 		}
 		wq_remove(wq, &we);
+		if (pwq)
+			wq_remove(pwq, &pwe);
 	}
 }
 
@@ -123,8 +153,12 @@ static short signalfd_poll(vfs_file_t *f, short events, struct poll_table *pt)
 	task_t *cur = sched_current();
 
 	struct wait_queue_head *wq = signalfd_task_wq(cur);
+	struct wait_queue_head *pwq = signal_proc_wq(cur);
 	if (wq)
 		poll_wait(pt, f, wq);
+	/* ...and the process's, for a signal sent to the process. */
+	if (pwq && pwq != wq)
+		poll_wait(pt, f, pwq);
 	return (events & POLLIN) && signalfd_any_pending(cur, &c->mask) ?
 		       POLLIN :
 		       0;

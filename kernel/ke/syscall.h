@@ -307,6 +307,8 @@ typedef struct procmapinfo {
 #define SYS_SYNCFS 439 /* (fd) */
 #define SYS_READLINKAT 440 /* (dirfd, path, buf, bufsiz) */
 #define SYS_PRCTL 441 /* (option, arg2, arg3, arg4, arg5) */
+/* Advisory whole-file locks (kernel/fs/flock.c).  (fd, operation) */
+#define SYS_FLOCK 442
 #define MS_ASYNC 1
 #define MS_INVALIDATE 2
 #define MS_SYNC 4

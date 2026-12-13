@@ -24,6 +24,9 @@ typedef uint64_t dev_t;
 typedef uint64_t ino_t;
 typedef uint32_t blksize_t;
 typedef int64_t  blkcnt_t;
+/* The 64-bit file offset of the large-file system calls; off_t is 64 bits
+ * here already, so it is the same type. */
+typedef off_t    loff_t;
 
 /* Signal set type (canonical definition shared with <signal.h>).  Exposed
  * here too because portable software expects sigset_t after including only

@@ -24,6 +24,8 @@
 #include <kernel/ke/uaccess.h>
 #include <kernel/dev/block/blkdev.h>
 #include <kernel/dev/block/blk_internal.h>
+#include <kernel/fs/sysfs.h>
+#include <kernel/fs/pseudofs.h>
 
 /* ------------------------------------------------------------------ */
 /* failure reporting                                                    */
@@ -681,7 +683,7 @@ void test_task_set_id(uint64_t id)
 
 void test_task_set_umask(uint32_t mask)
 {
-	test_task->umask = mask & 0777;
+	task_set_umask(test_task, mask);
 }
 
 task_t *sched_current(void)
@@ -694,17 +696,12 @@ void *test_task_walk_slot(void)
 	return &test_task->vfs_walk;
 }
 
-uint32_t task_umask(task_t *t)
-{
-	return t ? (t->umask & 0777) : 0022u;
-}
+/* (task_umask()/task_set_umask() are the kernel's own, in task_path.c.) */
 
-uint32_t task_set_umask(task_t *t, uint32_t mask)
+/* The task list holds the one task. */
+task_t *sched_task_list_first_locked(void)
 {
-	uint32_t old = task_umask(t);
-	if (t)
-		t->umask = mask & 0777;
-	return old;
+	return test_task;
 }
 
 int task_dumpable(task_t *t)
@@ -1175,6 +1172,45 @@ int vfs_next_option(const char **cursor, char *tmp, unsigned cap,
 
 void vfs_meta_changed(void)
 {
+}
+
+/* The harness has no /sys: a driver's directories and attributes are not
+ * made (sysfs_mkdir/sysfs_add_attr fail as without memory), and nothing
+ * reads them.  pfs_printf is a copy of the kernel's (pseudofs.c), for a
+ * driver calling its show function itself. */
+struct pfs_node *sysfs_mkdir(const char *path)
+{
+	(void)path;
+	return NULL;
+}
+
+struct pfs_node *sysfs_add_attr(const char *base, const char *name,
+				pfs_show_t show, pfs_store_t store, void *arg,
+				uint64_t arg2)
+{
+	(void)base;
+	(void)name;
+	(void)show;
+	(void)store;
+	(void)arg;
+	(void)arg2;
+	return NULL;
+}
+
+long pfs_printf(char *buf, long cap, long pos, const char *fmt, ...)
+{
+	char tmp[256];
+	__builtin_va_list ap;
+
+	__builtin_va_start(ap, fmt);
+	int n = kvsnprintf(tmp, sizeof(tmp), fmt, ap);
+	__builtin_va_end(ap);
+	if (n < 0)
+		return pos;
+	for (int i = 0; i < n; i++)
+		if (pos + i < cap)
+			buf[pos + i] = tmp[i];
+	return pos + n;
 }
 
 /* vfs_link_hop is the runner's (test-fs-main.c): it follows the link the

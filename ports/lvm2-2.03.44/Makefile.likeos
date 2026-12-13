@@ -1,0 +1,347 @@
+# Makefile.likeos - build LVM2 2.03.44 (lvm and dmsetup) for LikeOS
+#
+# The tarball is unpacked and patched by unpack.sh into src/; configure is not
+# run.  config.h in this directory stands in for include/configure.h (it says
+# which configure options it corresponds to); the source lists are those of
+# upstream's Makefile.in files (libdm, libdm/dm-tools, libdaemon/client, lib,
+# tools) for that configuration: the device-mapper ioctl interface, the sync
+# I/O engine (lvm.conf selects it: io_engine = "sync", patch 0002; the
+# threads engine is compiled because the engine table refers to it, but it
+# is never chosen; no libaio or io_uring engine), internal
+# thin/cache/VDO/writecache/integrity/RAID/mirror/
+# snapshot metadata support, no udev, no lvmpolld, lvmlockd or dmeventd.
+# libblkid (signature wiping, file system detection) is util-linux's, from
+# ports/util-linux-2.42.4, built first by the top-level ports-lvm2 target.
+#
+# The files configure and the build would generate are made here with the
+# commands upstream's Makefiles use for them:
+#   gen/configure.h          config.h
+#   gen/lvm-version.h        include/lvm-version.h.in with VERSION's numbers
+#   gen/cmds.h               the command ids, from tools/command-lines.in
+#   gen/command-lines-input.h, gen/command-count.h
+#                            the command definitions, from command-lines.in
+#   lvm-commands             the names installed as links to lvm (upstream's
+#                            tools/.commands: cmdnames.h through the
+#                            preprocessor, the internal ones left out)
+#   lvm.conf                 conf/example.conf.in with the configure values
+#   lvresize_fs_helper       scripts/lvresize_fs_helper.sh, which upstream
+#                            installs as it is (no configure values in it) to
+#                            /usr/libexec -- the path config.h gives lvm
+#                            (LVRESIZE_FS_HELPER_PATH).  scripts/fsadm.sh is
+#                            not built: it needs awk, which the system does
+#                            not have, and only --fs resize_fsadm uses it.
+#
+# Libraries (static archives in build/, linked into the programs):
+#   libdevmapper.a     the device-mapper library (ioctl interface)
+#   libdaemonclient.a  the daemon client helpers lib/ uses (config parsing)
+#   liblvm-internal.a  LVM's library
+#
+# Programs (build/), installed to /usr/sbin:
+#   lvm      and its command names (pvs, vgs, lvs, vgchange ...) as links
+#   dmsetup  (dmstats as a link)
+#
+# Copyright (C) 2026 The LikeOS Project
+
+CC = gcc
+LD = ld
+AR = ar
+AWK = awk
+
+LIBC_DIR = ../../user/lib/libc
+RTLD_DIR = ../../user/lib/rtld
+UL_DIR = ../util-linux-2.42.4
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*.patch)
+S := src
+B := build
+G := $(B)/gen
+O := $(B)/obj
+
+VERSION := 2.03.44
+TARBALL := LVM2.$(VERSION).tgz
+
+GCC_INC := $(shell $(CC) -print-file-name=include)
+
+# -nostdinc: only the LikeOS libc headers and gcc's own (stddef.h, stdarg.h
+# ...) are visible, so a header the libc lacks fails here instead of being
+# taken silently from the build host.  Include order as upstream's make.tmpl:
+# the source directory, the top of the tree, the generated include
+# directory, and configure.h forced in.
+CFLAGS = -O2 -nostdlib -nostdinc -fno-builtin -fstack-protector-strong \
+         -mno-red-zone -ffreestanding -fPIE -fno-common -pthread \
+         -D__LIKEOS__ -DHAVE_CONFIG_H -D_FILE_OFFSET_BITS=64 \
+         -isystem $(LIBC_DIR)/include -isystem $(GCC_INC)
+INCLUDES = -I$(S) -I$(G) -include configure.h
+# A function the libc does not declare is an error, not a guess at its type.
+CFLAGS += -Wall -Werror=implicit-function-declaration -Werror=implicit-int
+# Upstream code, upstream warnings: they are not this port's to fix.
+CFLAGS += -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function \
+          -Wno-unused-variable -Wno-unused-but-set-variable -Wno-pointer-sign
+
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+          -z now -z relro -rpath /lib -dynamic-linker /lib/ld-likeos.so \
+          -L$(LIBC_DIR) -L$(RTLD_DIR)
+CRT1 = $(LIBC_DIR)/crt1.o
+LIBGCC := $(shell $(CC) -print-libgcc-file-name)
+LIBS = -lc -l:ld-likeos.so $(LIBGCC)
+
+# ---- libraries ---------------------------------------------------------------
+
+DM_SRC = $(addprefix libdm/,datastruct/bitset.c datastruct/hash.c \
+	datastruct/list.c libdm-common.c libdm-config.c libdm-deptree.c \
+	libdm-file.c libdm-report.c libdm-stats.c libdm-string.c \
+	libdm-targets.c libdm-timestamp.c mm/dbg_malloc.c mm/pool.c \
+	raid/raid_parser.c regex/matcher.c regex/parse_rx.c regex/ttree.c \
+	vdo/vdo_parse.c vdo/vdo_target.c vdo/vdo_reader.c vdo/vdo_status.c \
+	vdo/vdo_stats.c ioctl/libdm-iface.c)
+
+DAEMONCLIENT_SRC = $(addprefix libdaemon/client/,daemon-io.c config-util.c \
+	daemon-client.c)
+
+# lib/Makefile.in's SOURCES, the DEVMAPPER sources and the internal VDO
+# segment type; not lvmpolld-client, lvmlockd, the async (libaio) or
+# io_uring engines.
+LVM_SRC = $(addprefix lib/,activate/activate.c blkio/blkio.c \
+	blkio/byterange.c blkio/engine.c blkio/sync.c blkio/threads.c \
+	cache/lvmcache.c writecache/writecache.c integrity/integrity.c \
+	cache_segtype/cache.c commands/toolcontext.c config/config.c \
+	datastruct/radix-tree.c datastruct/str_list.c device/dev-cache.c \
+	device/device_id.c device/dev-ext.c device/dev-io.c device/dev-md.c \
+	device/dev-mpath.c device/dev-swap.c device/dev-type.c \
+	device/dev-luks.c device/dev-dasd.c device/dev-lvm1-pool.c \
+	device/filesystem_xfs.c device/filesystem.c device/online.c \
+	device/parse_vpd.c device/persist.c device/nvme.c device/dev_util.c \
+	display/display.c error/errseg.c unknown/unknown.c \
+	filters/filter-composite.c filters/filter-persistent.c \
+	filters/filter-regex.c filters/filter-sysfs.c filters/filter-md.c \
+	filters/filter-fwraid.c filters/filter-mpath.c \
+	filters/filter-partitioned.c filters/filter-type.c \
+	filters/filter-usable.c filters/filter-signature.c \
+	filters/filter-deviceid.c format_text/archive.c \
+	format_text/archiver.c format_text/export.c format_text/flags.c \
+	format_text/format-text.c format_text/import.c \
+	format_text/import_vsn1.c format_text/text_label.c freeseg/freeseg.c \
+	id/id.c label/label.c label/hints.c locking/file_locking.c \
+	locking/locking.c log/log.c metadata/cache_manip.c \
+	metadata/writecache_manip.c metadata/integrity_manip.c metadata/lv.c \
+	metadata/lv_manip.c metadata/merge.c metadata/metadata.c \
+	metadata/mirror.c metadata/pool_manip.c metadata/pv.c \
+	metadata/pv_list.c metadata/pv_manip.c metadata/pv_map.c \
+	metadata/raid_manip.c metadata/segtype.c metadata/snapshot_manip.c \
+	metadata/thin_manip.c metadata/vdo_format.c metadata/vdo_manip.c \
+	metadata/vg.c mirror/mirrored.c misc/crc.c misc/lvm-exec.c \
+	misc/lvm-file.c misc/lvm-flock.c misc/lvm-globals.c misc/lvm-maths.c \
+	misc/lvm-signal.c misc/lvm-string.c misc/lvm-wrappers.c \
+	misc/lvm-percent.c misc/sharedlib.c mm/memlock.c notify/lvmnotify.c \
+	properties/prop_common.c raid/raid.c report/properties.c \
+	report/report.c snapshot/snapshot.c striped/striped.c thin/thin.c \
+	zero/zero.c activate/dev_manager.c activate/fs.c vdo/vdo.c)
+
+TOOLS_SRC = $(addprefix tools/,command.c dumpconfig.c formats.c lvchange.c \
+	lvconvert.c lvconvert_poll.c lvcreate.c lvdisplay.c lvextend.c \
+	lvmcmdline.c lvmdevices.c lvmdiskscan.c lvpoll.c lvreduce.c \
+	lvremove.c lvrename.c lvresize.c lvscan.c polldaemon.c pvchange.c \
+	pvck.c pvcreate.c pvdisplay.c pvmove.c pvmove_poll.c pvremove.c \
+	pvresize.c pvscan.c reporter.c segtypes.c tags.c toollib.c \
+	vgcfgbackup.c vgcfgrestore.c vgchange.c vgck.c vgcreate.c \
+	vgdisplay.c vgexport.c vgextend.c vgimport.c vgimportclone.c \
+	vgimportdevices.c vgmerge.c vgmknodes.c vgreduce.c vgremove.c \
+	vgrename.c vgscan.c vgsplit.c lvm.c)
+
+DMSETUP_SRC = $(addprefix libdm/dm-tools/,dmsetup.c dmvdostats.c)
+
+obj = $(addprefix $(O)/,$(1:.c=.o))
+
+LIBDM = $(B)/libdevmapper.a
+LIBDAEMONCLIENT = $(B)/libdaemonclient.a
+LIBLVM = $(B)/liblvm-internal.a
+
+# util-linux's libblkid, and the helpers it is built on.
+UL_LIBS = $(UL_DIR)/build/libblkid.a $(UL_DIR)/build/libcommon.a
+
+# Headers the build generates; every object waits for them.
+GEN_HDRS = $(G)/configure.h $(G)/lvm-version.h $(G)/cmds.h \
+           $(G)/command-lines-input.h $(G)/command-count.h \
+           $(G)/blkid/blkid.h
+
+# Per-directory include paths: upstream compiles each directory with its own
+# source directory first (-I$(srcdir)); libdm also with its interface
+# directory.
+$(O)/libdm/%.o:            XFLAGS = -I$(S)/libdm -I$(S)/libdm/ioctl
+$(O)/libdm/dm-tools/%.o:   XFLAGS = -I$(S)/libdm/dm-tools
+$(O)/libdaemon/client/%.o: XFLAGS = -I$(S)/libdaemon/client
+$(O)/lib/%.o:              XFLAGS = -I$(S)/lib
+$(O)/tools/%.o:            XFLAGS = -I$(S)/tools
+
+# ---- programs ----------------------------------------------------------------
+
+TARGETS = $(B)/lvm $(B)/dmsetup $(B)/lvm-commands $(B)/lvm.conf \
+	  $(B)/lvresize_fs_helper
+
+# The tree first: the pattern rules below can only match files that exist.
+.SUFFIXES:
+
+all: $(SRC_STAMP)
+	$(MAKE) -f Makefile.likeos programs
+
+programs: $(TARGETS)
+
+# Re-unpack whenever the tarball or a patch changes.
+$(SRC_STAMP): $(TARBALL) $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	@touch $@
+
+# ---- generated files ---------------------------------------------------------
+
+$(G)/configure.h: config.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+# What configure substitutes into lvm-version.h.in, from VERSION
+# ("2.03.44(2) (2026-10-27)").
+$(G)/lvm-version.h: $(S)/include/lvm-version.h.in $(S)/VERSION $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	v=$$(cat $(S)/VERSION); \
+	ver=$${v%%(*}; api=$${v#*(}; api=$${api%%)*}; \
+	date=$${v#*) (}; date=$${date%)*}; \
+	maj=$${ver%%.*}; rest=$${ver#*.}; min=$${rest%%.*}; pl=$${rest#*.}; \
+	min=$$(expr $$min + 0); \
+	sed -e "s/@LVM_VERSION@/\"$$v\"/" -e "s/@LVM_MAJOR@/$$maj/" \
+	    -e "s/@LVM_MINOR@/$$min/" -e "s/@LVM_PATCHLEVEL@/$$pl/" \
+	    -e "s/@LVM_LIBAPI@/$$api/" -e "s/@LVM_RELEASE@/\"\"/" \
+	    -e "s/@LVM_RELEASE_DATE@/\"$$date\"/" $< >$@.tmp
+	mv $@.tmp $@
+
+# include/Makefile.in's cmds.h rule.
+$(G)/cmds.h: $(S)/tools/command-lines.in $(S)/tools/license.inc $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	( cat $(S)/tools/license.inc && \
+	  echo "/* Do not edit. This file is generated by the Makefile. */" && \
+	  echo "cmd(CMD_NONE, none)" && \
+	  $(AWK) '/^ID:/ {print "cmd(" $$2 "_CMD, " $$2 ")"}' $< | \
+		LC_ALL=C sort -u && \
+	  echo "cmd(CMD_COUNT, count)" \
+	) >$@.tmp
+	mv $@.tmp $@
+
+# tools/Makefile.in's command-count.h and command-lines-input.h rules.
+$(G)/command-count.h: $(S)/tools/command-lines.in $(S)/tools/license.inc $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	( cat $(S)/tools/license.inc && \
+	  echo "/* Do not edit. This file is generated by the Makefile. */" && \
+	  printf "#define COMMAND_COUNT " && \
+	  grep -c '^ID:' $< \
+	) >$@.tmp
+	mv $@.tmp $@
+
+$(G)/command-lines-input.h: $(S)/tools/command-lines.in $(S)/tools/license.inc $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	( cat $(S)/tools/license.inc && \
+	  echo "/* Do not edit. This file is generated by the Makefile. */" && \
+	  printf "static const char _command_input[] =\n\n\"" && \
+	  $(AWK) 'BEGIN {ORS = "\\0\"\n\""} !/^#/ && !/---/ && !/^$$/' $< && \
+	  printf '\\0\\0";\n' \
+	) >$@.tmp
+	mv $@.tmp $@
+
+# util-linux's public libblkid header, at the include path LVM2 uses.
+$(G)/blkid/blkid.h: $(UL_DIR)/build/gen/blkid.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+# tools/Makefile.in's .commands: the command names of cmdnames.h, without
+# the ones that only exist inside lvm.  The build host's preprocessor only
+# expands the xx() list; nothing of the build host is compiled in.
+$(B)/lvm-commands: $(S)/tools/cmdnames.h $(S)/tools/commands.h $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	cd $(S)/tools && $(CC) -E -P cmdnames.h 2>/dev/null | \
+		grep -E -v '^ *(|#.*|config|devtypes|dumpconfig|formats|fullreport|help|lastlog|lvmchange|lvpoll|pvdata|segtypes|systemid|tags|version) *$$' \
+		>$(CURDIR)/$@.tmp
+	@test -s $@.tmp || { echo "lvm-commands: empty list" >&2; exit 1; }
+	mv $@.tmp $@
+
+# /etc/lvm/lvm.conf: conf/example.conf.in (lvm's own `dumpconfig --type
+# default --withcomments' output) with what configure substitutes into it,
+# the values of config.h.  The settings LikeOS needs set (no udev, no
+# monitoring) are patch 0002's.
+$(B)/lvm.conf: $(S)/conf/example.conf.in $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	sed -e 's|@DEFAULT_SYS_DIR@|/etc/lvm|g' \
+	    -e 's|@DEFAULT_PROFILE_SUBDIR@|profile|g' \
+	    -e 's|@DEFAULT_ARCHIVE_SUBDIR@|archive|g' \
+	    -e 's|@DEFAULT_BACKUP_SUBDIR@|backup|g' \
+	    -e 's|@DEFAULT_CACHE_SUBDIR@|cache|g' \
+	    -e 's|@DEFAULT_USE_DEVICES_FILE@|0|g' \
+	    -e 's|@DEFAULT_USE_BLKID_WIPING@|1|g' \
+	    -e 's|@DEFAULT_PROC_DIR@|/proc|g' \
+	    -e 's|@CONFDIR@|/etc|g' \
+	    -e 's|@DEFAULT_LOCK_DIR@|/run/lock/lvm|g' \
+	    -e 's|@DEFAULT_MIRROR_SEGTYPE@|raid1|g' \
+	    -e 's|@DEFAULT_SPARSE_SEGTYPE@|thin|g' \
+	    -e 's|@DEFAULT_EVENT_ACTIVATION@|1|g' \
+	    -e 's|@DEFAULT_USE_LVMPOLLD@|0|g' \
+	    -e 's|@THIN_CHECK_CMD@|/usr/sbin/thin_check|g' \
+	    -e 's|@THIN_DUMP_CMD@|/usr/sbin/thin_dump|g' \
+	    -e 's|@THIN_REPAIR_CMD@|/usr/sbin/thin_repair|g' \
+	    -e 's|@THIN_RESTORE_CMD@|/usr/sbin/thin_restore|g' \
+	    -e 's|@CACHE_CHECK_CMD@|/usr/sbin/cache_check|g' \
+	    -e 's|@CACHE_DUMP_CMD@|/usr/sbin/cache_dump|g' \
+	    -e 's|@CACHE_REPAIR_CMD@|/usr/sbin/cache_repair|g' \
+	    -e 's|@CACHE_RESTORE_CMD@|/usr/sbin/cache_restore|g' \
+	    -e 's|@VDO_FORMAT_CMD@|/usr/bin/vdoformat|g' \
+	    -e 's|@DMEVENTD_PATH@|/usr/sbin/dmeventd|g' \
+	    -e 's|@FSADM_PATH@|/usr/sbin/fsadm|g' \
+	    -e 's|@LVRESIZE_FS_HELPER_PATH@|/usr/libexec/lvresize_fs_helper|g' \
+	    $< >$@.tmp
+	@if grep -n '@[A-Z_]*@' $@.tmp; then \
+		echo "lvm.conf: a value configure substitutes is missing here" >&2; \
+		rm -f $@.tmp; exit 1; fi
+	mv $@.tmp $@
+
+# scripts/Makefile.in's install_libexec (lvresize_fs_helper.sh ->
+# lvresize_fs_helper).
+$(B)/lvresize_fs_helper: $(S)/scripts/lvresize_fs_helper.sh $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	cp $< $@.tmp
+	chmod 0755 $@.tmp
+	mv $@.tmp $@
+
+# ---- objects -----------------------------------------------------------------
+
+$(O)/%.o: $(S)/%.c $(SRC_STAMP) config.h $(GEN_HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(XFLAGS) $(INCLUDES) -c $< -o $@
+
+# ---- archives ----------------------------------------------------------------
+
+$(LIBDM):           $(call obj,$(DM_SRC))
+$(LIBDAEMONCLIENT): $(call obj,$(DAEMONCLIENT_SRC))
+$(LIBLVM):          $(call obj,$(LVM_SRC))
+
+$(B)/lib%.a:
+	@rm -f $@
+	$(AR) rcs $@ $^
+
+# ---- links -------------------------------------------------------------------
+
+LVM_DEPS = $(LIBLVM) $(LIBDAEMONCLIENT) $(LIBDM) $(UL_LIBS)
+
+$(B)/lvm: $(call obj,$(TOOLS_SRC)) $(LVM_DEPS) $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(filter %.o,$(filter-out $(CRT1),$^)) \
+		$(LVM_DEPS) $(LIBS) -o $@
+
+$(B)/dmsetup: $(call obj,$(DMSETUP_SRC)) $(LIBDM) $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(filter %.o,$(filter-out $(CRT1),$^)) \
+		$(LIBDM) $(LIBS) -o $@
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B)
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+.PHONY: all programs unpack clean distclean
+.SECONDARY:

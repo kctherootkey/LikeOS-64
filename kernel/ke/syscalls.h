@@ -266,6 +266,7 @@ int64_t sys_mount(uint64_t u_source, uint64_t u_target, uint64_t u_fstype,
 		  uint64_t flags, uint64_t u_data);
 int64_t sys_umount2(uint64_t u_target, uint64_t flags);
 int64_t sys_syncfs(uint64_t fd);
+int64_t sys_flock(uint64_t fd, uint64_t cmd);
 int64_t sys_mknodat(uint64_t dirfd, uint64_t pathname, uint64_t mode,
 		    uint64_t dev);
 int64_t sys_fchownat(uint64_t dirfd, uint64_t pathname, uint64_t owner,

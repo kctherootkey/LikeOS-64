@@ -103,7 +103,8 @@ typedef struct {
 	gboolean is_disk; /* kind=disk, else a partition */
 	guint64 size; /* bytes */
 	gboolean removable, usb, system;
-	char *fstype; /* "vfat", "ext4", "ntfs", ... "unknown", "none" */
+	char *fstype; /* "vfat", "ext4", "ntfs", ... "LVM2_member",
+		       * "crypto_LUKS", "BitLocker", "unknown", "none" */
 	gboolean supported; /* the service can mount it */
 	char *label, *uuid, *vendor, *model; /* "" when none */
 	char *mounted; /* the mount path, "" when not mounted */
@@ -115,6 +116,11 @@ typedef struct {
 	gboolean readonly; /* write-protected or a disc: mounted read-only */
 	gboolean optical; /* a CD/DVD drive */
 	gboolean internal; /* a built-in disk: mount and unmount only */
+	/* A mapped device (an LVM logical volume): its device-mapper name,
+	 * and LVM's volume group and logical volume ("" when none).  An
+	 * LVM physical volume: `vg' is its volume group when one of its
+	 * logical volumes is active ("" otherwise). */
+	char *mapper, *vg, *lv;
 } ExDevdDevice;
 
 /* The device a DEV or EVENT line describes, from its pairs; NULL when the
@@ -122,6 +128,15 @@ typedef struct {
  * missing or out of range take a safe value (0, "", "unknown"). */
 ExDevdDevice *ex_devd_device_from_line(const ExDevdLine *l);
 ExDevdDevice *ex_devd_device_copy(const ExDevdDevice *d);
+/* The name of a mapped device to show when it has no label: LVM's
+ * "volume group/logical volume" ("ubuntu-vg/ubuntu-lv"), else its
+ * device-mapper name; NULL for any other device. */
+char *ex_devd_device_mapped_name(const ExDevdDevice *d);
+/* The encryption of a volume of this type ("BitLocker", "LUKS"), or NULL
+ * when it is not an encrypted one. */
+const char *ex_devd_encryption(const char *fstype);
+/* Is a volume of this type an LVM physical volume ("LVM2_member")? */
+gboolean ex_devd_is_lvm_pv(const char *fstype);
 void ex_devd_device_free(ExDevdDevice *d);
 
 /* An FS line: a filesystem the service knows. */

@@ -1,0 +1,28 @@
+PATH_MAX from <limits.h>
+
+Two files take PATH_MAX from the kernel interface's own limits header
+rather than from <limits.h>; the LikeOS C library has the values in
+<limits.h> only.  filesystem.h includes <limits.h> instead; libdm-iface.c,
+which includes <limits.h> a few lines above already, drops the other.
+
+--- a/lib/device/filesystem.h	2026-12-12 11:08:51.944041729 +0100
++++ b/lib/device/filesystem.h	2026-12-12 11:08:51.951199426 +0100
+@@ -17,7 +17,7 @@
+ 
+ #include "lib/device/device.h"
+ 
+-#include <linux/limits.h> /* PATH_MAX */
++#include <limits.h> /* PATH_MAX */
+ 
+ struct cmd_context;
+ struct logical_volume;
+--- a/libdm/ioctl/libdm-iface.c	2026-12-12 11:08:51.945570058 +0100
++++ b/libdm/ioctl/libdm-iface.c	2026-12-12 11:08:51.959886824 +0100
+@@ -27,7 +27,6 @@
+ 
+ #ifdef __linux__
+ #  include "libdm/misc/kdev_t.h"
+-#  include <linux/limits.h>
+ #else
+ #  define MAJOR(x) major((x))
+ #  define MINOR(x) minor((x))

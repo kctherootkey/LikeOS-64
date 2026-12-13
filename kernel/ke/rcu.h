@@ -69,11 +69,8 @@
 #include <kernel/uapi/types.h>
 #include <kernel/uapi/bug.h> // irqs_disabled
 #include <kernel/ke/percpu.h>
+#include <kernel/ke/rcu_types.h>
 
-struct rcu_head {
-	struct rcu_head *next;
-	void (*func)(struct rcu_head *head);
-};
 typedef void (*rcu_callback_t)(struct rcu_head *head);
 
 // ---- read side ----

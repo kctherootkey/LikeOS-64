@@ -627,10 +627,107 @@ int ext4_write_block(ext4_fs_t *fs, unsigned long pbn, const void *buf)
 	if (!ext4_write_target_ok(fs, pbn, 1))
 		return ST_INVALID;
 	if (fs->st->txn.active && fs && fs->j_enabled) {
-		ext4_txn_capture(fs, pbn, buf);
-		return ST_OK;
+		return ext4_txn_capture(fs, pbn, buf);
 	}
 	return ext4_write_block_direct(fs, pbn, buf);
+}
+
+/* ---- The superblock during a geometry change ------------------------------
+ *
+ * A resize changes the in-memory superblock (sizes, counts, the features of
+ * the descriptor table) before the commit that carries it together with the
+ * descriptors and the resize inode describing the change.  Until those
+ * blocks are committed and in place (the checkpoint of that commit), the
+ * superblock stored in place must stay the one that matches the blocks
+ * there: every direct store (the error record, the needs-recovery flag, a
+ * checkpoint) takes those fields from a copy made before the change.  The
+ * copy goes with that checkpoint, or when the commit is not journaled (no
+ * journal: after the blocks are flushed), or when the in-memory superblock
+ * has the old geometry again (a change undone). */
+
+int ext4_sb_hold(ext4_fs_t *fs)
+{
+	if (fs->st->sb_held)
+		return ST_OK; /* the change before is still uncommitted */
+	if (!fs->st->sb_hold) {
+		fs->st->sb_hold =
+			(ext4_super_block *)kalloc(sizeof(ext4_super_block));
+		if (!fs->st->sb_hold)
+			return ST_NOMEM;
+	}
+	mm_memcpy(fs->st->sb_hold, &fs->sb_copy, sizeof(ext4_super_block));
+	fs->st->sb_held = 1;
+	return ST_OK;
+}
+
+void ext4_sb_hold_release(ext4_fs_t *fs)
+{
+	fs->st->sb_held = 0;
+}
+
+/* The fields a resize changes, from `from' into `to'. */
+void ext4_sb_geometry_copy(ext4_super_block *to,
+			   const ext4_super_block *from)
+{
+	uint32_t recover = to->s_feature_incompat &
+			   EXT4_FEATURE_INCOMPAT_RECOVER;
+
+	to->s_blocks_count_lo = from->s_blocks_count_lo;
+	to->s_blocks_count_hi = from->s_blocks_count_hi;
+	to->s_r_blocks_count_lo = from->s_r_blocks_count_lo;
+	to->s_r_blocks_count_hi = from->s_r_blocks_count_hi;
+	to->s_free_blocks_count_lo = from->s_free_blocks_count_lo;
+	to->s_free_blocks_count_hi = from->s_free_blocks_count_hi;
+	to->s_inodes_count = from->s_inodes_count;
+	to->s_free_inodes_count = from->s_free_inodes_count;
+	to->s_reserved_gdt_blocks = from->s_reserved_gdt_blocks;
+	to->s_first_meta_bg = from->s_first_meta_bg;
+	to->s_overhead_clusters = from->s_overhead_clusters;
+	to->s_feature_compat = from->s_feature_compat;
+	to->s_feature_ro_compat = from->s_feature_ro_compat;
+	to->s_feature_incompat =
+		(from->s_feature_incompat & ~EXT4_FEATURE_INCOMPAT_RECOVER) |
+		recover;
+}
+
+static int ext4_sb_geometry_same(const ext4_super_block *a,
+				 const ext4_super_block *b)
+{
+	return a->s_blocks_count_lo == b->s_blocks_count_lo &&
+	       a->s_blocks_count_hi == b->s_blocks_count_hi &&
+	       a->s_inodes_count == b->s_inodes_count &&
+	       a->s_reserved_gdt_blocks == b->s_reserved_gdt_blocks &&
+	       a->s_first_meta_bg == b->s_first_meta_bg &&
+	       a->s_feature_compat == b->s_feature_compat &&
+	       a->s_feature_ro_compat == b->s_feature_ro_compat &&
+	       ((a->s_feature_incompat ^ b->s_feature_incompat) &
+		~EXT4_FEATURE_INCOMPAT_RECOVER) == 0;
+}
+
+unsigned long ext4_dev_blocks(const ext4_fs_t *fs)
+{
+	unsigned long total = fs->bdev->total_sectors;
+	unsigned long span;
+
+	if (total == 0)
+		return 0;
+	if (total <= fs->part_lba_offset)
+		return 1; /* nothing past the start: block 0 only */
+	span = total - fs->part_lba_offset;
+	if (fs->part_sectors && fs->part_sectors < span)
+		span = fs->part_sectors;
+	if (span < fs->sectors_per_block)
+		return 1;
+	return span / fs->sectors_per_block;
+}
+
+/* At the end of a change that failed before its commit: a superblock
+ * whose geometry is the kept one again is stored as it is from now on. */
+void ext4_sb_hold_settle(ext4_fs_t *fs)
+{
+	if (fs->st->sb_held &&
+	    ext4_sb_geometry_same(&fs->sb_copy, fs->st->sb_hold))
+		ext4_sb_hold_release(fs);
 }
 
 /* Store the superblock (see ext4_sb_read_raw for where it lives).  On a
@@ -639,27 +736,66 @@ int ext4_write_block(ext4_fs_t *fs, unsigned long pbn, const void *buf)
  * before it, the rest of block 0 after it) stay what they are. */
 int ext4_write_super(ext4_fs_t *fs)
 {
-	if (fs->has_metadata_csum)
+	const ext4_super_block *img = &fs->sb_copy;
+	ext4_super_block *tmp = NULL;
+
+	if (fs->st && fs->st->sb_held) {
+		tmp = (ext4_super_block *)kalloc(sizeof(ext4_super_block));
+		if (!tmp)
+			return ST_NOMEM;
+		mm_memcpy(tmp, &fs->sb_copy, sizeof(ext4_super_block));
+		ext4_sb_geometry_copy(tmp, fs->st->sb_hold);
+		if (fs->has_metadata_csum)
+			tmp->s_checksum = ext4_sb_csum(tmp);
+		img = tmp;
+	} else if (fs->has_metadata_csum)
 		fs->sb_copy.s_checksum = ext4_sb_csum(&fs->sb_copy);
 	unsigned ss = fs->bdev->sector_size ? fs->bdev->sector_size : 512;
 	unsigned long lba = fs->part_lba_offset + EXT4_SUPERBLOCK_OFFSET / ss;
 	unsigned in = EXT4_SUPERBLOCK_OFFSET % ss;
 	unsigned sects = (in + sizeof(ext4_super_block) + ss - 1) / ss;
-	if (in == 0 && sizeof(ext4_super_block) % ss == 0)
-		return ext4_write_sectors(fs->bdev, lba, sects, &fs->sb_copy);
-
-	uint8_t *raw = (uint8_t *)kalloc((unsigned long)sects * ss);
 	int st;
 
-	if (!raw)
+	if (in == 0 && sizeof(ext4_super_block) % ss == 0) {
+		st = ext4_write_sectors(fs->bdev, lba, sects, img);
+		if (tmp)
+			kfree(tmp);
+		return st;
+	}
+
+	uint8_t *raw = (uint8_t *)kalloc((unsigned long)sects * ss);
+
+	if (!raw) {
+		if (tmp)
+			kfree(tmp);
 		return ST_NOMEM;
+	}
 	st = ext4_read_sectors(fs->bdev, lba, sects, raw);
 	if (st == ST_OK) {
-		mm_memcpy(raw + in, &fs->sb_copy, sizeof(ext4_super_block));
+		mm_memcpy(raw + in, img, sizeof(ext4_super_block));
 		st = ext4_write_sectors(fs->bdev, lba, sects, raw);
 	}
 	kfree(raw);
+	if (tmp)
+		kfree(tmp);
 	return st;
+}
+
+int ext4_sb_block_image(ext4_fs_t *fs, uint8_t *buf)
+{
+	unsigned long nr = ext4_sb_block_nr(fs);
+	int st = ext4_read_sectors(fs->bdev,
+				   fs->part_lba_offset +
+					   nr * fs->sectors_per_block,
+				   fs->sectors_per_block, buf);
+
+	if (st != ST_OK)
+		return st;
+	if (fs->has_metadata_csum)
+		fs->sb_copy.s_checksum = ext4_sb_csum(&fs->sb_copy);
+	mm_memcpy(buf + (EXT4_SUPERBLOCK_OFFSET - nr * fs->block_size),
+		  &fs->sb_copy, sizeof(ext4_super_block));
+	return ST_OK;
 }
 
 /* ---- Device cache-flush barrier -------------------------------------------

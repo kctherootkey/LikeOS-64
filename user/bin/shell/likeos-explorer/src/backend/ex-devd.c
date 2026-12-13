@@ -720,6 +720,9 @@ char *ex_devd_fs_display_name(ExDevd *d, const char *fstype)
 		{ "exfat", "exFAT" },	   { "ext4", "ext4" },	   { "ext3", "ext3" },
 		{ "ext2", "ext2" },	   { "iso9660", "ISO 9660" }, { "udf", "UDF" },
 		{ "swap", "Swap space" },
+		{ "LVM2_member", "LVM physical volume" },
+		{ "crypto_LUKS", "LUKS (encrypted)" },
+		{ "BitLocker", "BitLocker (encrypted)" },
 	};
 	const ExDevdFs *f = ex_devd_find_fs(d, fstype);
 

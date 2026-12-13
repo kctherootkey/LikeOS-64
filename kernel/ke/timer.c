@@ -1713,6 +1713,12 @@ void timer_irq_handler(int from_user)
 				cur->utime_us += delta_us;
 			else
 				cur->stime_us += delta_us;
+			/* The same time counts down the process's
+			 * ITIMER_VIRTUAL (user time) and ITIMER_PROF (all
+			 * of it). */
+			signal_cputime_tick(cur, delta_us,
+					    cur->privilege == TASK_USER &&
+						    from_user);
 		}
 
 		sched_tick_account(cur);

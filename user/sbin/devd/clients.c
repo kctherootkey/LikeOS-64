@@ -372,15 +372,22 @@ static void req_unmount(struct client *c, const char *name)
 static void req_eject(struct client *c, const char *name)
 {
 	struct dev *d = modify_target(c, "EJECT", OP_EJECT, name, 0);
-	char disk[DEVD_NAME_MAX], nm[DEVD_NAME_MAX];
+	char disks[DEVD_LOWER_MAX][DEVD_NAME_MAX], nm[DEVD_NAME_MAX];
 	const char *msg = "";
-	int r;
+	int r = 0, nd = 0;
 
 	if (!d)
 		return;
 	strlcpy_d(nm, d->name, sizeof(nm));
-	strlcpy_d(disk, d->disk, sizeof(disk));
-	r = do_eject(disk, c->uid, &msg);
+	/* a logical volume: the drives it is made of */
+	if (d->dm) {
+		for (int i = 0; i < d->nlower; i++)
+			strlcpy_d(disks[nd++], d->lower[i], DEVD_NAME_MAX);
+	} else {
+		strlcpy_d(disks[nd++], d->disk, DEVD_NAME_MAX);
+	}
+	for (int i = 0; i < nd && r == 0; i++)
+		r = do_eject(disks[i], c->uid, &msg);
 	tab_rescan(NULL, 0);
 	if (r < 0) {
 		client_err(c, "EJECT", NULL, -r, msg);
@@ -389,8 +396,11 @@ static void req_eject(struct client *c, const char *name)
 	for (int i = 0; i < g_tab.n; i++) {
 		struct dev *e = &g_tab.d[i];
 		struct devp_line l;
+		int on = 0;
 
-		if (strcmp(e->disk, disk) != 0 || e->ejected)
+		for (int k = 0; k < nd; k++)
+			on |= dev_on_disk(e, disks[k]);
+		if (!on || e->ejected)
 			continue;
 		e->ejected = 1;
 		if (dev_format_line(&l, "EVENT CHANGED", e) > 0)

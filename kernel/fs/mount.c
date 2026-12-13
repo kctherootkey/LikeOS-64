@@ -1745,6 +1745,21 @@ int vfs_sync(void)
 	return ST_OK;
 }
 
+static void mnt_sync_bdev_one(vfs_mount_t *m, void *arg)
+{
+	if (m->bdev && m->bdev == (block_device_t *)arg)
+		mnt_flush(m);
+}
+
+int vfs_sync_bdev(struct block_device *bdev)
+{
+	if (!bdev)
+		return ST_INVALID;
+	/* Lazily unmounted ones too, as vfs_sync(). */
+	vfs_mnt_for_each_instance(mnt_sync_bdev_one, bdev, 0);
+	return ST_OK;
+}
+
 int vfs_syncfs(vfs_file_t *f)
 {
 	vfs_mount_t *m;

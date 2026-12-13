@@ -214,24 +214,24 @@ int64_t sys_getrusage(uint64_t who, uint64_t uptr)
 		((uint8_t *)&ru)[i] = 0;
 
 	task_t *cur = sched_current();
+	uint64_t utime = 0, stime = 0;
+
 	switch ((int)(int32_t)who) {
 	case K_RUSAGE_SELF:
-		if (cur) {
-			cputime_to_timeval(cur->utime_us, &ru.ru_utime_sec,
-					   &ru.ru_utime_usec);
-			cputime_to_timeval(cur->stime_us, &ru.ru_stime_sec,
-					   &ru.ru_stime_usec);
-		}
+		/* The whole process: every thread, those that have exited
+		 * included -- not the calling thread's share of it. */
+		task_proc_cputime(cur, &utime, &stime);
 		break;
 	case K_RUSAGE_CHILDREN:
-		// Reaped children's times are not accumulated onto the parent,
-		// so this is zero rather than wrong.  wait4() reports each
-		// child's own usage as it is reaped, which is where a caller
-		// can get the real figures today.
+		/* The children this process has waited for, each with the
+		 * children IT waited for (added as waitpid() reaps them). */
+		task_proc_child_cputime(cur, &utime, &stime);
 		break;
 	default:
 		return -EINVAL;
 	}
+	cputime_to_timeval(utime, &ru.ru_utime_sec, &ru.ru_utime_usec);
+	cputime_to_timeval(stime, &ru.ru_stime_sec, &ru.ru_stime_usec);
 
 	if (copy_to_user((void *)uptr, &ru, sizeof(ru)) != 0)
 		return -EFAULT;

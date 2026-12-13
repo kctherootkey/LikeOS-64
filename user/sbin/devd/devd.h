@@ -39,6 +39,10 @@
 #define DEVD_MNTNAME_MAX 64       /* bytes of a mount directory's name */
 #define DEVD_USERDIR_MAX 33       /* /media/<user>: name, NUL included */
 #define DEVD_PATH_MAX 256
+#define DEVD_DM_NAME_MAX 128      /* mapped device names, NUL included */
+#define DEVD_DM_UUID_MAX 129
+#define DEVD_LOWER_MAX 64         /* disks under one mapped device */
+#define DEVD_DM_LEAF_MAX 256      /* block devices under one mapped device */
 
 #define DEVD_POLL_RESCAN_MS 2000  /* without /dev/devevents */
 #define DEVD_MOUNT_CHECK_MS 3000  /* the mount table, with events */
@@ -49,7 +53,8 @@
 
 struct probe_result {
 	char fstype[16];   /* protocol id: vfat ext4 ntfs exfat iso9660 swap
-			      unknown none */
+			      LVM2_member crypto_LUKS BitLocker unknown
+			      none */
 	int fat_bits;      /* 12, 16, 32 for vfat */
 	char label[DEVD_LABEL_MAX]; /* display-safe UTF-8 */
 	char uuid[DEVD_UUID_MAX];
@@ -186,6 +191,20 @@ struct dev {
 	int partno;              /* partitions */
 	int probed;
 	uint64_t sig;            /* identity: re-probe when it changes */
+	/* mapped devices (dm-N): a disk without partitions of its own */
+	int dm;
+	int dm_lvm;              /* a logical volume of LVM ("LVM-" uuid) */
+	char dm_name[DEVD_DM_NAME_MAX]; /* "ubuntu--vg-ubuntu--lv" */
+	char vg[DEVD_DM_NAME_MAX], lv[DEVD_DM_NAME_MAX]; /* LVM: unescaped */
+	int nlower;              /* the disks under it (through other mapped
+				    devices), each once */
+	char lower[DEVD_LOWER_MAX][DEVD_NAME_MAX];
+	int lower_more;          /* more disks under it than lower[] holds:
+				    it counts as on a built-in disk */
+	/* disks: it or one of its partitions has something stacked on it
+	 * (holders/ not empty, or not readable) -- read only while a mapped
+	 * device has lower_more, else 0 */
+	int held;
 };
 
 struct devtab {
@@ -209,6 +228,49 @@ void tab_rescan(const char *force, int all);
 /* Note a USB flag from a kernel event for disk `name'. */
 void tab_note_usb(const char *name);
 
+/* ---- mapped devices (dm.c) ------------------------------------------------- */
+
+/* What /sys/block/dm-N/dm says about a mapped device. */
+struct dm_info {
+	char name[DEVD_DM_NAME_MAX];
+	char uuid[DEVD_DM_UUID_MAX];
+	/* LVM's parts of the name, '--' read as '-': "ubuntu--vg-ubuntu--lv"
+	 * is volume group "ubuntu-vg", logical volume "ubuntu-lv", no layer */
+	char vg[DEVD_DM_NAME_MAX], lv[DEVD_DM_NAME_MAX];
+	char layer[DEVD_DM_NAME_MAX];
+	int lvm;                 /* made by LVM: the uuid starts "LVM-" */
+	int hidden;              /* a part of another logical volume (a
+				    layer, a mirror or RAID image, a pool's
+				    data, a pvmove): never a volume itself */
+};
+
+/* LVM's split of a mapped device name into volume group, logical volume
+ * and layer: the parts are separated by a single '-', a '-' in a part is
+ * written '--'.  Each output holds `cap' bytes. */
+void dm_split_name(const char *name, char *vg, char *lv, char *layer,
+		   size_t cap);
+/* Is the logical volume (name and layer from dm_split_name()) one of
+ * LVM's internal ones? */
+int dm_lv_internal(const char *lv, const char *layer);
+/* Fill `out' from the device-mapper name and uuid. */
+void dm_info_from(const char *name, const char *uuid, struct dm_info *out);
+/* Read <sysblock>/<dev>/dm/{name,uuid} ("/sys/block" on LikeOS).  0, or
+ * -1 when `dev' is not a mapped device. */
+int dm_read(const char *sysblock, const char *dev, struct dm_info *out);
+/* The block devices a mapped device is made of, through stacked mapped
+ * devices down to disks and partitions (<sysblock>/<dev>/slaves), each
+ * once: their count (at most `max'). */
+int dm_leaves(const char *sysblock, const char *dev,
+	      char out[][DEVD_NAME_MAX], int max);
+/* Is something stacked on <sysblock>/<disk>[/<part>] (its holders/ not
+ * empty)?  1 also when that cannot be read. */
+int dm_held(const char *sysblock, const char *disk, const char *part);
+/* d->lower and d->nlower: the disks of the table entries t[0..n-1] that
+ * the leaves (dm_leaves()) are, or are partitions of; d->lower_more when
+ * there are more than DEVD_LOWER_MAX. */
+void dm_lower_disks(struct dev *d, const struct dev *t, int n,
+		    char leaf[][DEVD_NAME_MAX], int nleaf);
+
 /* ---- policy (policy.c: pure decisions, tested on the build machine) ------- */
 
 /* What a request does to a device. */
@@ -218,6 +280,34 @@ enum dev_op { OP_MOUNT = 0, OP_UNMOUNT, OP_EJECT, OP_FORMAT };
  * drive (SCSI type 5), a USB drive, or a built-in disk (neither). */
 void dev_classify(struct dev *d, int usb, int optical, int disk_ro,
 		  int part_ro);
+/* The class of a mapped device from the disks under it (t[0..n-1] is the
+ * table, d->lower names them): a USB drive when all of them are, removable
+ * when all of them are, else a built-in disk (also when not all of them are
+ * known: d->lower_more); read-only when it is (`dm_ro') or any disk under
+ * it is. */
+void dev_classify_mapped(struct dev *d, const struct dev *t, int n,
+			 int dm_ro);
+/* Is `d' on disk `disk': one of its volumes, or a mapped device made of
+ * it? */
+int dev_on_disk(const struct dev *d, const char *disk);
+/* What the running system uses (`root_major:root_minor' is "/", 0:0 when
+ * unknown; without the mount table every built-in disk counts). */
+struct sys_view {
+	uint32_t root_major, root_minor;
+	int mounts_known;
+};
+/* d->system of every entry: a disk is the system's when one of its
+ * volumes is mounted by someone other than devd or holds "/" -- also
+ * through a mapped device made of it; a mapped device is the system's
+ * when it is so itself or a disk under it is; firmware and recovery
+ * partitions always are.  A mapped device whose disks are not all listed
+ * (lower_more) counts as made of every disk that is `held': those are the
+ * system's when it is, and it is when one of them is. */
+void dev_system_compute(struct dev *t, int n, const struct sys_view *sv);
+/* Why a volume of this type is never mounted (it is a part of an LVM
+ * volume group, or encrypted), or NULL. */
+const char *dev_member_reason(const struct probe_result *pr);
+
 /* May `op' be done on `d' at all (whoever asks)?  0, or -EPERM and *why.
  *   USB drive:      mount, unmount, eject; format unless read-only
  *   CD/DVD drive:   mount (read-only), unmount, eject; never format
@@ -309,6 +399,52 @@ int format_timeout(uint64_t now);
 void format_tick(uint64_t now);
 void format_kill_all(void);
 void format_client_gone(int client_id);
+
+/* ---- logical volumes (lvm.c) ---------------------------------------------- */
+
+/* devd activates LVM's volume groups the way the usual device rules do:
+ * when a block device with an LVM physical volume appears,
+ *   lvm pvscan --cache --listvg --checkcomplete --vgonline
+ *       --autoactivation event --udevoutput --journal=output /dev/<name>
+ * and, for each volume group that it reports complete,
+ *   lvm vgchange -aay --autoactivation event <vg>
+ * and once when devd starts, for everything present then,
+ *   lvm pvscan --cache --activate ay
+ * One command at a time (LikeOS has no file locks for them to share), in
+ * a child process with a time limit; never a deactivation. */
+#define DEVD_LVM_PATH "/usr/sbin/lvm"
+#define DEVD_LVM_TIMEOUT_MS (120 * 1000)
+#define DEVD_LVM_GRACE_MS 5000    /* SIGTERM, then SIGKILL after this */
+#define DEVD_LVM_QUEUE 32
+
+/* Is `cur' (`old': the same device before, NULL when it is new) a
+ * physical volume that has just appeared? */
+int lvm_should_scan(const struct dev *old, const struct dev *cur);
+/* A volume group name as LVM allows them. */
+int lvm_vgname_ok(const char *s);
+/* "LVM_VG_NAME_COMPLETE='<vg>'" (a line of pvscan's output): 1 and the
+ * name, else 0. */
+int lvm_parse_complete(const char *line, char *vg, size_t cap);
+
+/* `path': the lvm program (NULL: none, nothing is ever run). */
+void lvm_init(const char *path, int timeout_ms, int grace_ms);
+/* pvscan of everything (at the start). */
+void lvm_queue_all(void);
+/* A device of the table seen by a rescan (old: as it was, NULL when new). */
+void lvm_device_seen(const struct dev *old, const struct dev *cur);
+int lvm_pollfds(struct pollfd *pfd, int max);
+void lvm_handle(struct pollfd *pfd, int n);
+/* A child that ended: 1 when it was the running lvm command. */
+int lvm_child_exited(pid_t pid, int status);
+/* Milliseconds until lvm_tick() has something to do (-1: nothing). */
+int lvm_timeout(uint64_t now);
+/* Start the next command; stop one that ran too long. */
+void lvm_tick(uint64_t now);
+/* A command runs or waits. */
+int lvm_busy(void);
+/* devd stops: the running command's process group is killed and reaped
+ * (waiting a few seconds at most), the queue emptied. */
+void lvm_stop(void);
 
 /* ---- authorization ------------------------------------------------------- */
 

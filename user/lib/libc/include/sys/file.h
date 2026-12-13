@@ -1,9 +1,9 @@
 /*
- * sys/file.h - flock(2) constants (subset).
+ * sys/file.h - flock(2): advisory whole-file locks.
  *
- * Our libc does not implement BSD-style advisory file locking yet, but
- * the symbol must exist so portable applications compile.  Calls return
- * 0 (no-op) - the kernel does not enforce flock semantics.
+ * The lock belongs to the open file description: descriptors made from one
+ * by dup() or fork() share it, and it is released by LOCK_UN or when the
+ * last of them is closed.  Independent of the fcntl() record locks.
  *
  * Copyright (C) 2026 The LikeOS Project
  */

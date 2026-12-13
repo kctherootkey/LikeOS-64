@@ -2,7 +2,10 @@
 // the exFAT, NTFS and Joliet labels), partition tables, the filesystem
 // table, the device rules (policy.c), the volume agent's automount rule,
 // the authorization decision and cancelling a format (the request, the
-// replies, who may, and whether the volume was written to).
+// replies, who may, and whether the volume was written to); mapped devices
+// (LVM's names, a fake /sys/block, their kind and the system-disk rule
+// through them), the LVM, LUKS and BitLocker probes, and the lvm commands
+// devd runs, against a strict fake lvm program.
 //
 // usage: test_devd <scratch directory for images>
 //
@@ -10,6 +13,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1775,6 +1779,1013 @@ static void test_images(const char *dir)
 	test_formats(dir);
 }
 
+/* ---- mapped devices: names, sysfs, kind, system disks ------------------------------ */
+
+static void test_dm_names(void)
+{
+	char vg[DEVD_DM_NAME_MAX], lv[DEVD_DM_NAME_MAX], ly[DEVD_DM_NAME_MAX];
+	char s4[4], l4[4], y4[4];
+	struct dm_info di;
+
+	dm_split_name("ubuntu--vg-ubuntu--lv", vg, lv, ly, sizeof(vg));
+	CHECK_STR(vg, "ubuntu-vg");
+	CHECK_STR(lv, "ubuntu-lv");
+	CHECK_STR(ly, "");
+	dm_split_name("vg0-root-real", vg, lv, ly, sizeof(vg));
+	CHECK_STR(vg, "vg0");
+	CHECK_STR(lv, "root");
+	CHECK_STR(ly, "real");
+	/* "---": an escaped '-' ending the part, then the separator */
+	dm_split_name("vg---lv", vg, lv, ly, sizeof(vg));
+	CHECK_STR(vg, "vg-");
+	CHECK_STR(lv, "lv");
+	/* a leading "--" is a '-' of the name; a '-' at the very end too */
+	dm_split_name("--x-y-", vg, lv, ly, sizeof(vg));
+	CHECK_STR(vg, "-x");
+	CHECK_STR(lv, "y-");
+	CHECK_STR(ly, "");
+	dm_split_name("plain", vg, lv, ly, sizeof(vg));
+	CHECK_STR(vg, "plain");
+	CHECK_STR(lv, "");
+	dm_split_name("", vg, lv, ly, sizeof(vg));
+	CHECK(!vg[0] && !lv[0] && !ly[0]);
+	/* cut to the space given, the parts still found */
+	dm_split_name("abcdef-gh--ij-k", s4, l4, y4, sizeof(s4));
+	CHECK_STR(s4, "abc");
+	CHECK_STR(l4, "gh-");
+	CHECK_STR(y4, "k");
+
+	CHECK(!dm_lv_internal("home", ""));
+	CHECK(!dm_lv_internal("my_data", ""));
+	CHECK(!dm_lv_internal("ubuntu-lv", ""));
+	CHECK(dm_lv_internal("home", "real"));
+	CHECK(dm_lv_internal("home", "cow"));
+	CHECK(dm_lv_internal("pvmove0", ""));
+	CHECK(dm_lv_internal("lv_rimage_0", ""));
+	CHECK(dm_lv_internal("lv_rmeta_1", ""));
+	CHECK(dm_lv_internal("pool_tdata", ""));
+	CHECK(dm_lv_internal("pool_tmeta", ""));
+	CHECK(dm_lv_internal("lvol0_pmspare", ""));
+	CHECK(dm_lv_internal("snap_vorigin", ""));
+	CHECK(dm_lv_internal("lv_mimage_0", ""));
+	CHECK(dm_lv_internal("lv_mlog", ""));
+	CHECK(dm_lv_internal("c_cdata", ""));
+	CHECK(dm_lv_internal("w_wcorig", ""));
+
+	dm_info_from("ubuntu--vg-ubuntu--lv",
+		     "LVM-Ab3kX9aQ2mZ7pL4cV8nR1tY6wE5sD0fGh7J2kL9mN4pQ8rS3tV6wX1yZ5aB0cD",
+		     &di);
+	CHECK(di.lvm && !di.hidden);
+	CHECK_STR(di.vg, "ubuntu-vg");
+	CHECK_STR(di.lv, "ubuntu-lv");
+	CHECK_STR(di.name, "ubuntu--vg-ubuntu--lv");
+	dm_info_from("vg0-root-real", "LVM-xyz-real", &di);
+	CHECK(di.lvm && di.hidden);
+	dm_info_from("vg0-lv_rimage_0", "LVM-xyz", &di);
+	CHECK(di.lvm && di.hidden);
+	/* not LVM's: the name is not split */
+	dm_info_from("crypt-data", "CRYPT-LUKS2-0123-crypt-data", &di);
+	CHECK(!di.lvm && !di.hidden && !di.vg[0] && !di.lv[0]);
+	CHECK_STR(di.name, "crypt-data");
+	dm_info_from("foo-bar", "", &di);
+	CHECK(!di.lvm && !di.vg[0] && !di.lv[0] && !di.hidden);
+	/* an "LVM-" uuid with a name LVM never makes */
+	dm_info_from("novg", "LVM-abc", &di);
+	CHECK(di.lvm && !di.vg[0] && !di.lv[0] && !di.hidden);
+}
+
+static int put_file(const char *path, const char *text)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	ssize_t n;
+
+	if (fd < 0)
+		return -1;
+	n = write(fd, text, strlen(text));
+	close(fd);
+	return n == (ssize_t)strlen(text) ? 0 : -1;
+}
+
+static int mkdirs(const char *root, const char *rel)
+{
+	char p[512];
+	size_t rl = strlen(root);
+
+	snprintf(p, sizeof(p), "%s/%s", root, rel);
+	for (char *s = p + rl + 1; *s; s++) {
+		if (*s != '/')
+			continue;
+		*s = '\0';
+		if (mkdir(p, 0755) < 0 && errno != EEXIST)
+			return -1;
+		*s = '/';
+	}
+	return mkdir(p, 0755) < 0 && errno != EEXIST ? -1 : 0;
+}
+
+/* A mapped device of the fake /sys/block: dm/name, dm/uuid (NULL: none)
+ * and slaves/ links to the given names (dangling, as for a drive that
+ * went: only the names count). */
+static void fake_dm(const char *sb, const char *dev, const char *name,
+		    const char *uuid, const char *const *slaves)
+{
+	char p[512], t[512];
+
+	snprintf(p, sizeof(p), "%s/dm", dev);
+	CHECK(mkdirs(sb, p) == 0);
+	snprintf(p, sizeof(p), "%s/slaves", dev);
+	CHECK(mkdirs(sb, p) == 0);
+	if (name) {
+		snprintf(p, sizeof(p), "%s/%s/dm/name", sb, dev);
+		snprintf(t, sizeof(t), "%s\n", name);
+		CHECK(put_file(p, t) == 0);
+	}
+	if (uuid) {
+		snprintf(p, sizeof(p), "%s/%s/dm/uuid", sb, dev);
+		snprintf(t, sizeof(t), "%s\n", uuid);
+		CHECK(put_file(p, t) == 0);
+	}
+	for (; slaves && *slaves; slaves++) {
+		snprintf(p, sizeof(p), "%s/%s/slaves/%s", sb, dev, *slaves);
+		snprintf(t, sizeof(t), "../../../devices/x/block/%s", *slaves);
+		CHECK(symlink(t, p) == 0);
+	}
+}
+
+static int leaves_has(char l[][DEVD_NAME_MAX], int n, const char *name)
+{
+	int c = 0;
+
+	for (int i = 0; i < n; i++)
+		c += strcmp(l[i], name) == 0;
+	return c == 1;
+}
+
+static void test_dm_sysfs(const char *dir)
+{
+	char sb[512], leaf[16][DEVD_NAME_MAX];
+	struct dm_info di;
+	int n;
+	static const char *const s0[] = { "sda3", "sdb1", NULL };
+	static const char *const s1[] = { "sdc2", NULL };
+	static const char *const s2[] = { "dm-1", "sda3", "sdb1", NULL };
+	static const char *const s3[] = { "dm-3", NULL };
+	static const char *const s5[] = { "dm-2", "../x", NULL };
+
+	snprintf(sb, sizeof(sb), "%s/sysblock", dir);
+	CHECK(mkdirs(dir, "sysblock/sda/sda3") == 0);
+	CHECK(mkdirs(dir, "sysblock/sdb") == 0);
+	fake_dm(sb, "dm-0", "ubuntu--vg-ubuntu--lv",
+		"LVM-Ab3kX9aQ2mZ7pL4cV8nR1tY6wE5sD0fGh7J2kL9mN4pQ8rS3tV6wX1yZ5aB0cD",
+		s0);
+	fake_dm(sb, "dm-1", "cryptdata", "CRYPT-LUKS2-77337bd8-cryptdata", s1);
+	fake_dm(sb, "dm-2", "vg2-lv2", "LVM-abc", s2);
+	fake_dm(sb, "dm-3", "loop-me", "", s3);
+	fake_dm(sb, "dm-4", NULL, NULL, NULL);
+	fake_dm(sb, "dm-5", "vg2-lv2-real", "LVM-abc-real", s5);
+
+	CHECK(dm_read(sb, "dm-0", &di) == 0);
+	CHECK(di.lvm && !di.hidden);
+	CHECK_STR(di.vg, "ubuntu-vg");
+	CHECK_STR(di.lv, "ubuntu-lv");
+	CHECK(dm_read(sb, "dm-1", &di) == 0);
+	CHECK(!di.lvm && !di.hidden);
+	CHECK_STR(di.name, "cryptdata");
+	CHECK_STR(di.uuid, "CRYPT-LUKS2-77337bd8-cryptdata");
+	CHECK(dm_read(sb, "dm-3", &di) == 0 && di.uuid[0] == '\0');
+	CHECK(dm_read(sb, "dm-5", &di) == 0 && di.hidden);
+	/* not mapped devices, or not names devd accepts */
+	CHECK(dm_read(sb, "sda", &di) < 0);
+	CHECK(dm_read(sb, "dm-4", &di) < 0);
+	CHECK(dm_read(sb, "dm-9", &di) < 0);
+	CHECK(dm_read(sb, "../sysblock/dm-0", &di) < 0);
+
+	n = dm_leaves(sb, "dm-0", leaf, 16);
+	CHECK(n == 2 && leaves_has(leaf, n, "sda3") &&
+	      leaves_has(leaf, n, "sdb1"));
+	n = dm_leaves(sb, "dm-1", leaf, 16);
+	CHECK(n == 1 && leaves_has(leaf, n, "sdc2"));
+	/* through the mapped device under it, each block device once */
+	n = dm_leaves(sb, "dm-2", leaf, 16);
+	CHECK(n == 3 && leaves_has(leaf, n, "sdc2") &&
+	      leaves_has(leaf, n, "sda3") && leaves_has(leaf, n, "sdb1"));
+	n = dm_leaves(sb, "dm-2", leaf, 2);
+	CHECK(n == 2);
+	/* a loop is followed only so deep; it is made of nothing */
+	CHECK(dm_leaves(sb, "dm-3", leaf, 16) == 0);
+	CHECK(dm_leaves(sb, "dm-4", leaf, 16) == 0);
+	CHECK(dm_leaves(sb, "sda", leaf, 16) == 0);
+	CHECK(dm_leaves(sb, "../x", leaf, 16) == 0);
+	/* a name that is no device name is skipped */
+	n = dm_leaves(sb, "dm-5", leaf, 16);
+	CHECK(n == 3 && leaves_has(leaf, n, "sdc2"));
+
+	/* what is stacked on a disk or partition (holders/); unreadable or
+	 * a bad name counts as held */
+	{
+		char p[600], t[600];
+
+		CHECK(mkdirs(dir, "sysblock/sda/holders") == 0);
+		CHECK(mkdirs(dir, "sysblock/sda/sda3/holders") == 0);
+		CHECK(mkdirs(dir, "sysblock/sdb/holders") == 0);
+		CHECK(!dm_held(sb, "sda", NULL));
+		CHECK(!dm_held(sb, "sda", "sda3"));
+		CHECK(!dm_held(sb, "sdb", NULL));
+		snprintf(p, sizeof(p), "%s/sda/sda3/holders/dm-0", sb);
+		snprintf(t, sizeof(t), "../../../dm-0");
+		CHECK(symlink(t, p) == 0);
+		CHECK(dm_held(sb, "sda", "sda3"));
+		CHECK(!dm_held(sb, "sda", NULL));
+		CHECK(dm_held(sb, "sdc", NULL));
+		CHECK(dm_held(sb, "sdb", "sdb1"));
+		CHECK(dm_held(sb, "../sda", NULL));
+		CHECK(dm_held(sb, "sda", "../sda3"));
+	}
+}
+
+static void tdev(struct dev *d, const char *name, const char *disk, int kind,
+		 int usb, int removable)
+{
+	memset(d, 0, sizeof(*d));
+	strcpy(d->name, name);
+	strcpy(d->disk, disk);
+	d->kind = kind;
+	d->size = 1 << 20;
+	d->removable = removable;
+	d->mountuid = -1;
+	dev_classify(d, usb, 0, 0, 0);
+}
+
+static void tmapped(struct dev *d, const char *name, int minor)
+{
+	tdev(d, name, name, DEV_DISK, 0, 0);
+	d->dm = 1;
+	d->major = 253;
+	d->minor = (uint32_t)minor;
+}
+
+static void test_dm_kind(void)
+{
+	struct dev t[16], o;
+	char leaf[12][DEVD_NAME_MAX];
+	int n = 0;
+
+	/* sda: built-in (EFI, PV, ext4); sdb: USB stick (PV);
+	 * sdc: USB disk, not removable (PV); sr0: a DVD drive */
+	tdev(&t[n++], "sda", "sda", DEV_DISK, 0, 0);
+	tdev(&t[n++], "sda1", "sda", DEV_PART, 0, 0);
+	t[n - 1].reserved = 1;
+	tdev(&t[n++], "sda2", "sda", DEV_PART, 0, 0);
+	tdev(&t[n++], "sda3", "sda", DEV_PART, 0, 0);
+	tdev(&t[n++], "sdb", "sdb", DEV_DISK, 1, 1);
+	tdev(&t[n++], "sdb1", "sdb", DEV_PART, 1, 1);
+	tdev(&t[n++], "sdc", "sdc", DEV_DISK, 1, 0);
+	tdev(&t[n++], "sdc1", "sdc", DEV_PART, 1, 0);
+	tdev(&t[n++], "sr0", "sr0", DEV_DISK, 0, 1);
+	dev_classify(&t[n - 1], 0, 1, 0, 0);
+	for (int i = 0; i < n; i++) {
+		t[i].major = 8;
+		t[i].minor = (uint32_t)i;
+	}
+
+	/* the lower disks from the leaves: each disk once; unknown names and
+	 * mapped devices are no disks */
+	tmapped(&t[n], "dm-0", 0);
+	strcpy(leaf[0], "sda2");
+	strcpy(leaf[1], "sdz9");
+	strcpy(leaf[2], "sda3");
+	strcpy(leaf[3], "sdb1");
+	strcpy(leaf[4], "dm-0");
+	dm_lower_disks(&t[n], t, n + 1, leaf, 5);
+	CHECK(t[n].nlower == 2 && !strcmp(t[n].lower[0], "sda") &&
+	      !strcmp(t[n].lower[1], "sdb"));
+	CHECK(!t[n].lower_more);
+	/* a whole disk as a physical volume */
+	strcpy(leaf[0], "sdc");
+	dm_lower_disks(&t[n], t, n, leaf, 1);
+	CHECK(t[n].nlower == 1 && !strcmp(t[n].lower[0], "sdc"));
+	/* at most DEVD_LOWER_MAX */
+	{
+		struct dev big[DEVD_LOWER_MAX + 3], m;
+		char bl[DEVD_LOWER_MAX + 3][DEVD_NAME_MAX];
+
+		for (int i = 0; i < DEVD_LOWER_MAX + 3; i++) {
+			char nm[16];
+
+			snprintf(nm, sizeof(nm), "vd%d", i);
+			tdev(&big[i], nm, nm, DEV_DISK, 1, 1);
+			strcpy(bl[i], nm);
+		}
+		/* all of them listed: USB sticks only */
+		tmapped(&m, "dm-9", 9);
+		dm_lower_disks(&m, big, DEVD_LOWER_MAX, bl, DEVD_LOWER_MAX);
+		CHECK(m.nlower == DEVD_LOWER_MAX && !m.lower_more);
+		dev_classify_mapped(&m, big, DEVD_LOWER_MAX, 0);
+		CHECK(m.usb && !m.internal);
+		/* more than fit: those left out may be built-in disks */
+		big[DEVD_LOWER_MAX + 2].usb = 0;
+		big[DEVD_LOWER_MAX + 2].internal = 1;
+		tmapped(&m, "dm-9", 9);
+		dm_lower_disks(&m, big, DEVD_LOWER_MAX + 3, bl,
+			       DEVD_LOWER_MAX + 3);
+		CHECK(m.nlower == DEVD_LOWER_MAX && m.lower_more);
+		dev_classify_mapped(&m, big, DEVD_LOWER_MAX + 3, 0);
+		CHECK(!m.usb && m.internal && !m.removable);
+		CHECK(!allows(&m, OP_FORMAT) && !allows(&m, OP_EJECT));
+	}
+
+	/* the kind of a mapped device */
+	tmapped(&t[n], "dm-0", 0);
+	t[n].nlower = 1;
+	strcpy(t[n].lower[0], "sdb");
+	dev_classify_mapped(&t[n], t, n, 0);
+	CHECK(t[n].usb && t[n].removable && !t[n].internal &&
+	      !t[n].readonly && !t[n].optical);
+	CHECK(allows(&t[n], OP_MOUNT) && allows(&t[n], OP_UNMOUNT) &&
+	      allows(&t[n], OP_EJECT) && allows(&t[n], OP_FORMAT));
+	/* read-only itself, or through a write-protected stick */
+	dev_classify_mapped(&t[n], t, n, 1);
+	CHECK(t[n].readonly && !allows(&t[n], OP_FORMAT) &&
+	      allows(&t[n], OP_MOUNT));
+	t[4].readonly = 1;
+	dev_classify_mapped(&t[n], t, n, 0);
+	CHECK(t[n].readonly && t[n].usb);
+	t[4].readonly = 0;
+	/* on a built-in disk: mount and unmount only */
+	strcpy(t[n].lower[0], "sda");
+	dev_classify_mapped(&t[n], t, n, 0);
+	CHECK(!t[n].usb && t[n].internal && !t[n].removable);
+	CHECK(allows(&t[n], OP_MOUNT) && allows(&t[n], OP_UNMOUNT) &&
+	      !allows(&t[n], OP_EJECT) && !allows(&t[n], OP_FORMAT));
+	/* on a built-in disk and a USB stick: a built-in disk */
+	t[n].nlower = 2;
+	strcpy(t[n].lower[0], "sdb");
+	strcpy(t[n].lower[1], "sda");
+	dev_classify_mapped(&t[n], t, n, 0);
+	CHECK(!t[n].usb && t[n].internal && !t[n].removable);
+	/* on a USB disk that is not removable: as that disk */
+	t[n].nlower = 1;
+	strcpy(t[n].lower[0], "sdc");
+	dev_classify_mapped(&t[n], t, n, 0);
+	CHECK(t[n].usb && !t[n].removable && !t[n].internal);
+	CHECK(!allows(&t[n], OP_MOUNT) && !allows(&t[n], OP_EJECT));
+	CHECK(!allows(&t[6], OP_MOUNT));
+	/* on a disc, on nothing, on a disk not in the table: built-in */
+	strcpy(t[n].lower[0], "sr0");
+	dev_classify_mapped(&t[n], t, n, 0);
+	CHECK(!t[n].usb && t[n].internal && !t[n].optical);
+	t[n].nlower = 0;
+	dev_classify_mapped(&t[n], t, n, 0);
+	CHECK(!t[n].usb && t[n].internal && !t[n].removable);
+	t[n].nlower = 1;
+	strcpy(t[n].lower[0], "sdq");
+	dev_classify_mapped(&t[n], t, n, 0);
+	CHECK(!t[n].usb && t[n].internal);
+	/* two USB sticks */
+	{
+		struct dev u[3];
+
+		tdev(&u[0], "sdd", "sdd", DEV_DISK, 1, 1);
+		tdev(&u[1], "sde", "sde", DEV_DISK, 1, 1);
+		tmapped(&u[2], "dm-7", 7);
+		u[2].nlower = 2;
+		strcpy(u[2].lower[0], "sdd");
+		strcpy(u[2].lower[1], "sde");
+		dev_classify_mapped(&u[2], u, 2, 0);
+		CHECK(u[2].usb && u[2].removable && !u[2].internal);
+	}
+
+	/* on a disk: its volumes and what is made of it */
+	strcpy(t[n].lower[0], "sdb");
+	CHECK(dev_on_disk(&t[n], "sdb") && dev_on_disk(&t[n], "dm-0") &&
+	      !dev_on_disk(&t[n], "sda"));
+	CHECK(dev_on_disk(&t[5], "sdb") && !dev_on_disk(&t[5], "sda"));
+	t[5].nlower = 1; /* only mapped devices have lower disks */
+	strcpy(t[5].lower[0], "sda");
+	CHECK(!dev_on_disk(&t[5], "sda"));
+	t[5].nlower = 0;
+
+	/* the unplugged drive under a mounted logical volume */
+	o = t[n];
+	o.nlower = 1;
+	t[n].nlower = 0;
+	CHECK(dev_medium_changed(&o, &t[n]));
+	t[n].nlower = 1;
+	CHECK(!dev_medium_changed(&o, &t[n]));
+	o.nlower = 0;
+	t[n].nlower = 0;
+	CHECK(!dev_medium_changed(&o, &t[n]));
+	t[n].size = 0; /* its table cleared */
+	CHECK(dev_medium_changed(&o, &t[n]));
+	t[n].size = 1 << 20;
+}
+
+static int sysflag(const struct dev *t, int n, const char *name)
+{
+	for (int i = 0; i < n; i++)
+		if (!strcmp(t[i].name, name))
+			return t[i].system;
+	CHECK(!"no such entry");
+	return -1;
+}
+
+static void test_dm_system(void)
+{
+	struct dev t[16];
+	struct sys_view sv;
+	int n = 0;
+
+	/* sda: built-in, sda3 a PV of the root's volume group; sdb: USB
+	 * stick, sdb1 a PV; sdc: another built-in disk */
+	tdev(&t[n++], "sda", "sda", DEV_DISK, 0, 0);
+	tdev(&t[n++], "sda1", "sda", DEV_PART, 0, 0);
+	tdev(&t[n++], "sda3", "sda", DEV_PART, 0, 0);
+	tdev(&t[n++], "sdb", "sdb", DEV_DISK, 1, 1);
+	tdev(&t[n++], "sdb1", "sdb", DEV_PART, 1, 1);
+	tdev(&t[n++], "sdc", "sdc", DEV_DISK, 0, 0);
+	tdev(&t[n++], "sdc1", "sdc", DEV_PART, 0, 0);
+	for (int i = 0; i < n; i++) {
+		t[i].major = 8;
+		t[i].minor = (uint32_t)i + 1;
+	}
+	tmapped(&t[n], "dm-0", 0); /* root: on sda */
+	t[n].nlower = 1;
+	strcpy(t[n++].lower[0], "sda");
+	tmapped(&t[n], "dm-1", 1); /* swap or home: on sda too */
+	t[n].nlower = 1;
+	strcpy(t[n++].lower[0], "sda");
+	tmapped(&t[n], "dm-2", 2); /* on the USB stick */
+	t[n].nlower = 1;
+	strcpy(t[n++].lower[0], "sdb");
+	tmapped(&t[n], "dm-3", 3); /* on sdc and the stick */
+	t[n].nlower = 2;
+	strcpy(t[n].lower[0], "sdc");
+	strcpy(t[n++].lower[1], "sdb");
+	for (int i = 0; i < n; i++)
+		if (t[i].dm)
+			dev_classify_mapped(&t[i], t, n, 0);
+
+	/* "/" on dm-0: sda and all on it are the system's, the rest not */
+	memset(&sv, 0, sizeof(sv));
+	sv.mounts_known = 1;
+	sv.root_major = 253;
+	sv.root_minor = 0;
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "dm-0") == 1 && sysflag(t, n, "sda") == 1 &&
+	      sysflag(t, n, "sda1") == 1 && sysflag(t, n, "sda3") == 1 &&
+	      sysflag(t, n, "dm-1") == 1);
+	CHECK(sysflag(t, n, "sdb") == 0 && sysflag(t, n, "sdb1") == 0 &&
+	      sysflag(t, n, "dm-2") == 0 && sysflag(t, n, "sdc") == 0 &&
+	      sysflag(t, n, "sdc1") == 0 && sysflag(t, n, "dm-3") == 0);
+	CHECK(!allows(&t[7], OP_MOUNT) && allows(&t[9], OP_MOUNT));
+
+	/* "/" on sda3 itself (no LVM root): the logical volumes on sda are
+	 * the system's, the one on the stick not */
+	sv.root_major = 8;
+	sv.root_minor = 3;
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "sda") == 1 && sysflag(t, n, "dm-0") == 1 &&
+	      sysflag(t, n, "dm-1") == 1 && sysflag(t, n, "dm-2") == 0);
+
+	/* something of the system's mounted from dm-3 (/home by hand): the
+	 * disks under it are the system's, and so what else is on them */
+	sv.root_major = 8;
+	sv.root_minor = 99;
+	t[10].foreign_mount = 1;
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "dm-3") == 1 && sysflag(t, n, "sdc") == 1 &&
+	      sysflag(t, n, "sdc1") == 1 && sysflag(t, n, "sdb") == 1 &&
+	      sysflag(t, n, "sdb1") == 1 && sysflag(t, n, "dm-2") == 1);
+	CHECK(sysflag(t, n, "sda") == 0 && sysflag(t, n, "dm-0") == 0 &&
+	      sysflag(t, n, "sda1") == 0);
+	t[10].foreign_mount = 0;
+
+	/* a disk's own rule, unchanged: a partition mounted by hand */
+	t[6].foreign_mount = 1;
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "sdc") == 1 && sysflag(t, n, "sdc1") == 1 &&
+	      sysflag(t, n, "dm-3") == 1 && sysflag(t, n, "dm-2") == 0 &&
+	      sysflag(t, n, "sdb") == 0);
+	t[6].foreign_mount = 0;
+
+	/* a firmware partition always */
+	t[1].reserved = 1;
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "sda1") == 1 && sysflag(t, n, "sda") == 0 &&
+	      sysflag(t, n, "dm-0") == 0);
+	t[1].reserved = 0;
+
+	/* without the mount table: every built-in disk, and the logical
+	 * volumes on them -- dm-3 is on a built-in disk and the stick, so it
+	 * counts as built-in, and then the stick under it too (the safe side
+	 * when nothing is known) */
+	sv.mounts_known = 0;
+	sv.root_major = sv.root_minor = 0;
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "sda") == 1 && sysflag(t, n, "dm-0") == 1 &&
+	      sysflag(t, n, "sdc") == 1 && sysflag(t, n, "dm-3") == 1 &&
+	      sysflag(t, n, "sdb") == 1 && sysflag(t, n, "dm-2") == 1);
+	/* the stick's own logical volume alone: not the system's */
+	t[10].nlower = 1;
+	strcpy(t[10].lower[0], "sdc");
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "sdb") == 0 && sysflag(t, n, "sdb1") == 0 &&
+	      sysflag(t, n, "dm-2") == 0 && sysflag(t, n, "dm-3") == 1);
+	/* with nothing mounted: nothing */
+	sv.mounts_known = 1;
+	dev_system_compute(t, n, &sv);
+	for (int i = 0; i < n; i++)
+		CHECK(t[i].system == 0);
+
+	/* A system logical volume with more disks than are listed: every
+	 * disk something is stacked on is the system's (it cannot be told
+	 * apart from the ones under it), a disk nothing is stacked on is
+	 * not.  dm-0 ("/") lists only sda; sdb (held) may be under it, sdc
+	 * (not held) is not. */
+	t[10].nlower = 2;
+	strcpy(t[10].lower[0], "sdc");
+	strcpy(t[10].lower[1], "sdb");
+	t[7].lower_more = 1;
+	t[0].held = t[3].held = 1;
+	sv.root_major = 253;
+	sv.root_minor = 0;
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "dm-0") == 1 && sysflag(t, n, "sda") == 1 &&
+	      sysflag(t, n, "sdb") == 1 && sysflag(t, n, "sdb1") == 1 &&
+	      sysflag(t, n, "dm-2") == 1 && sysflag(t, n, "dm-3") == 1);
+	CHECK(sysflag(t, n, "sdc") == 0 && sysflag(t, n, "sdc1") == 0);
+	CHECK(!allows(&t[3], OP_EJECT) && !allows(&t[4], OP_FORMAT) &&
+	      !allows(&t[9], OP_FORMAT) && !allows(&t[9], OP_EJECT));
+	/* without the cut: the stick is free again */
+	t[7].lower_more = 0;
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "sdb") == 0 && sysflag(t, n, "dm-2") == 0 &&
+	      sysflag(t, n, "sdc") == 0);
+	/* the other way: a logical volume with unlisted disks (dm-2, which
+	 * lists only the stick) is the system's when a held disk is */
+	t[9].lower_more = 1;
+	sv.root_major = 8;
+	sv.root_minor = 1; /* "/" on sda1: sda is the system's, and held */
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "dm-2") == 1 && sysflag(t, n, "sdb") == 0 &&
+	      sysflag(t, n, "sda") == 1);
+	t[0].held = 0;
+	dev_system_compute(t, n, &sv);
+	CHECK(sysflag(t, n, "dm-2") == 0);
+	t[9].lower_more = 0;
+	t[3].held = 0;
+}
+
+/* ---- LVM: probes, when to scan, pvscan's output --------------------------------- */
+
+/* sector 1 of a physical volume: its label, PV id
+ * "Hb3kX9aQ2mZ7pL4cV8nR1tY6wE5sD0fG", device size 1 GiB; the checksum
+ * 0x3013f461 was computed apart from devd (zlib's CRC-32 from LVM's
+ * initial value, without the final inversion) */
+static void lvm_label(uint8_t *s)
+{
+	memset(s, 0, 512);
+	memcpy(s, "LABELONE", 8);
+	put64(s + 8, 1);
+	put32(s + 16, 0x3013f461);
+	put32(s + 20, 32);
+	memcpy(s + 24, "LVM2 001", 8);
+	memcpy(s + 32, "Hb3kX9aQ2mZ7pL4cV8nR1tY6wE5sD0fG", 32);
+	put64(s + 64, 0x40000000);
+}
+
+static void test_probe_lvm_crypt(void)
+{
+	static uint8_t img[PROBE_BYTES];
+	static const uint8_t to_go[16] = { 0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E,
+					   0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3,
+					   0x39, 0xE3, 0xD0, 0x01 };
+	struct probe_result pr;
+
+	/* LVM2 physical volume, label in sector 1 */
+	memset(img, 0, sizeof(img));
+	lvm_label(img + 512);
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "LVM2_member");
+	CHECK_STR(pr.uuid, "Hb3kX9-aQ2m-Z7pL-4cV8-nR1t-Y6wE-5sD0fG");
+	CHECK_STR(pr.label, "");
+	/* a wrong checksum, a label claiming another sector, the wrong
+	 * type: not one */
+	img[512 + 100] = 1;
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "unknown");
+	img[512 + 100] = 0;
+	put64(img + 512 + 8, 2);
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "unknown");
+	lvm_label(img + 512);
+	memcpy(img + 512 + 24, "LVM1 001", 8);
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "unknown");
+	/* in sector 5: beyond the four LVM looks at */
+	memset(img, 0, sizeof(img));
+	lvm_label(img + 5 * 512);
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "unknown");
+	/* too little read */
+	memset(img, 0, sizeof(img));
+	lvm_label(img + 512);
+	probe_buffer(img, 1000, NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "unknown");
+	/* the label wins over what is left of an older file system (the
+	 * usual identification order: containers first) */
+	put16(img + 1024 + 0x38, 0xEF53);
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "LVM2_member");
+	memset(img + 512, 0, 512);
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "ext4");
+
+	/* LUKS 1 and 2 */
+	memset(img, 0, sizeof(img));
+	memcpy(img, "LUKS\xba\xbe\x00\x01", 8);
+	memcpy(img + 168, "77337bd8-9e37-4d46-84fe-cab11c910c0e", 36);
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "crypto_LUKS");
+	CHECK_STR(pr.uuid, "77337bd8-9e37-4d46-84fe-cab11c910c0e");
+	CHECK_STR(pr.label, "");
+	memcpy(img + 24, "Vault\x1b[2J", 9); /* no label in version 1 */
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.label, "");
+	img[7] = 2;
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "crypto_LUKS");
+	CHECK_STR(pr.label, "Vault?[2J");
+	/* a UUID that is not one is left out */
+	img[168 + 3] = '/';
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "crypto_LUKS");
+	CHECK_STR(pr.uuid, "");
+	img[7] = 3;
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "unknown");
+
+	/* BitLocker: over NTFS's place, and "to go" over FAT's */
+	memset(img, 0, sizeof(img));
+	memcpy(img + 3, "-FVE-FS-", 8);
+	img[510] = 0x55;
+	img[511] = 0xAA;
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "BitLocker");
+	CHECK_STR(pr.uuid, "");
+	memset(img, 0, sizeof(img));
+	memcpy(img + 3, "MSWIN4.1", 8);
+	put16(img + 0x0B, 512);
+	img[0x0D] = 8;
+	put16(img + 0x0E, 32);
+	img[0x10] = 2;
+	put32(img + 0x20, 1 << 20);
+	put32(img + 0x24, 1024);
+	put32(img + 0x2C, 2);
+	img[0x42] = 0x29;
+	memcpy(img + 0x52, "FAT32   ", 8);
+	img[510] = 0x55;
+	img[511] = 0xAA;
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "vfat");
+	memcpy(img + 0xA0, to_go, sizeof(to_go));
+	probe_buffer(img, sizeof(img), NULL, NULL, &pr);
+	CHECK_STR(pr.fstype, "BitLocker");
+
+	/* never mounted, and why */
+	strcpy(pr.fstype, "LVM2_member");
+	CHECK(dev_member_reason(&pr) && strstr(dev_member_reason(&pr), "LVM"));
+	strcpy(pr.fstype, "crypto_LUKS");
+	CHECK(dev_member_reason(&pr) &&
+	      strstr(dev_member_reason(&pr), "encrypted"));
+	strcpy(pr.fstype, "BitLocker");
+	CHECK(dev_member_reason(&pr) != NULL);
+	CHECK(!fs_supported(&pr));
+	strcpy(pr.fstype, "LVM2_member");
+	CHECK(!fs_supported(&pr));
+	strcpy(pr.fstype, "ext4");
+	CHECK(dev_member_reason(&pr) == NULL);
+	strcpy(pr.fstype, "unknown");
+	CHECK(dev_member_reason(&pr) == NULL);
+}
+
+static void test_lvm_rules(void)
+{
+	struct dev o, c;
+	char vg[DEVD_DM_NAME_MAX];
+
+	tdev(&c, "sdb1", "sdb", DEV_PART, 1, 1);
+	strcpy(c.pr.fstype, "LVM2_member");
+	o = c;
+	/* a physical volume that appears */
+	CHECK(lvm_should_scan(NULL, &c));
+	/* still there: nothing; another medium under the name: again */
+	CHECK(!lvm_should_scan(&o, &c));
+	c.diskseq = 5;
+	CHECK(lvm_should_scan(&o, &c));
+	c.diskseq = 0;
+	/* a partition becoming one (pvcreate): left to the person, as the
+	 * usual device rules do */
+	strcpy(o.pr.fstype, "unknown");
+	CHECK(!lvm_should_scan(&o, &c));
+	/* no physical volume */
+	strcpy(c.pr.fstype, "ext4");
+	CHECK(!lvm_should_scan(NULL, &c) && !lvm_should_scan(&o, &c));
+	/* a mapped device (opened LUKS) whose table went live: once */
+	tmapped(&c, "dm-1", 1);
+	strcpy(c.pr.fstype, "LVM2_member");
+	o = c;
+	strcpy(o.pr.fstype, "none");
+	CHECK(lvm_should_scan(&o, &c));
+	CHECK(lvm_should_scan(NULL, &c));
+	o = c;
+	CHECK(!lvm_should_scan(&o, &c));
+	/* a physical volume inside a logical volume: never */
+	c.dm_lvm = 1;
+	strcpy(o.pr.fstype, "none");
+	CHECK(!lvm_should_scan(NULL, &c) && !lvm_should_scan(&o, &c));
+
+	CHECK(lvm_vgname_ok("ubuntu-vg") && lvm_vgname_ok("vg_0.data+x"));
+	CHECK(!lvm_vgname_ok("") && !lvm_vgname_ok("-vg") &&
+	      !lvm_vgname_ok(".") && !lvm_vgname_ok("..") &&
+	      !lvm_vgname_ok("a b") && !lvm_vgname_ok("a/b") &&
+	      !lvm_vgname_ok("v\xc3\xa4") && !lvm_vgname_ok("a'b"));
+	{
+		char longname[200];
+
+		memset(longname, 'a', sizeof(longname));
+		longname[127] = '\0';
+		CHECK(lvm_vgname_ok(longname));
+		longname[127] = 'a';
+		longname[128] = '\0';
+		CHECK(!lvm_vgname_ok(longname));
+	}
+
+	CHECK(lvm_parse_complete("LVM_VG_NAME_COMPLETE='ubuntu-vg'", vg,
+				 sizeof(vg)));
+	CHECK_STR(vg, "ubuntu-vg");
+	CHECK(!lvm_parse_complete("LVM_VG_NAME_INCOMPLETE='vg0'", vg,
+				  sizeof(vg)));
+	CHECK(!lvm_parse_complete("LVM_VG_NAME_COMPLETE=''", vg, sizeof(vg)));
+	CHECK(!lvm_parse_complete("LVM_VG_NAME_COMPLETE='vg0", vg,
+				  sizeof(vg)));
+	CHECK(!lvm_parse_complete("LVM_VG_NAME_COMPLETE='vg0' x", vg,
+				  sizeof(vg)));
+	CHECK(!lvm_parse_complete("LVM_VG_NAME_COMPLETE='a b'", vg,
+				  sizeof(vg)));
+	CHECK(!lvm_parse_complete("LVM_VG_NAME_COMPLETE='-x'", vg,
+				  sizeof(vg)));
+	CHECK(!lvm_parse_complete(" LVM_VG_NAME_COMPLETE='vg0'", vg,
+				  sizeof(vg)));
+	CHECK(!lvm_parse_complete("LVM_VG_NAME_COMPLETE='vg0'", vg, 3));
+	CHECK(!lvm_parse_complete("LVM_EVENT_ACTIVATION=0", vg, sizeof(vg)));
+}
+
+/* ---- LVM: the commands devd runs, against a strict fake lvm ---------------------- */
+
+#define LVM_TEST_TIMEOUT_MS 400
+#define LVM_TEST_GRACE_MS 300
+
+/* The fake: records how it was run (environment, stdin, arguments) and
+ * answers the four command lines devd may use for the test's devices;
+ * anything else fails with "unexpected".  "slow" never ends by itself and
+ * ignores SIGTERM. */
+static const char g_fake_lvm[] =
+	"#!/bin/sh\n"
+	"d=${0%/*}\n"
+	"n=$(wc -c)\n"
+	"printf '%s|%s|%s|%s\\n' \"$PATH\" \"$LANG\" \"$n\" \"$*\" >> \"$d/calls\"\n"
+	"P='pvscan --cache --listvg --checkcomplete --vgonline "
+	"--autoactivation event --udevoutput --journal=output'\n"
+	"case \"$*\" in\n"
+	"'pvscan --cache --activate ay')\n"
+	"  echo '  pvscan[42] PV /dev/sdb1 online, VG vg-0 is complete.'; exit 0;;\n"
+	"\"$P /dev/sdb1\") echo \"LVM_VG_NAME_COMPLETE='vg-0'\"; exit 0;;\n"
+	"\"$P /dev/sdc1\") echo \"LVM_VG_NAME_INCOMPLETE='vg1'\"; exit 0;;\n"
+	"\"$P /dev/sdd1\") echo \"LVM_VG_NAME_COMPLETE='bad name'\";\n"
+	"  printf \"LVM_VG_NAME_COMPLETE='slow'\"; exit 0;;\n"
+	"\"$P /dev/sde1\") echo 'device not found' >&2; exit 5;;\n"
+	"'vgchange -aay --autoactivation event vg-0')\n"
+	"  echo '  1 logical volume(s) in volume group \"vg-0\" now active'; exit 0;;\n"
+	"'vgchange -aay --autoactivation event slow')\n"
+	"  trap '' TERM; sleep 30; exit 0;;\n"
+	"*) echo \"unexpected: $*\"; exit 3;;\n"
+	"esac\n";
+
+/* The main loop's part, until nothing runs or waits (at most `max_ms';
+ * `idle': it must be done by then). */
+static void lvm_drive(int max_ms, int idle)
+{
+	uint64_t end = now_ms() + (uint64_t)max_ms;
+
+	while (lvm_busy() && now_ms() < end) {
+		struct pollfd p[2];
+		int n = lvm_pollfds(p, 2), t = lvm_timeout(now_ms()), st;
+		pid_t pid;
+
+		if (t < 0 || t > 20)
+			t = 20;
+		poll(p, (nfds_t)n, t);
+		lvm_handle(p, n);
+		while ((pid = waitpid(-1, &st, WNOHANG)) > 0)
+			CHECK(lvm_child_exited(pid, st) == 1);
+		lvm_tick(now_ms());
+	}
+	if (idle)
+		CHECK(!lvm_busy());
+}
+
+static int read_calls(const char *path, char lines[][512], int max)
+{
+	FILE *f = fopen(path, "r");
+	int n = 0;
+
+	if (!f)
+		return 0;
+	while (n < max && fgets(lines[n], 512, f)) {
+		lines[n][strcspn(lines[n], "\n")] = '\0';
+		n++;
+	}
+	fclose(f);
+	unlink(path);
+	return n;
+}
+
+#define CALL_PV "pvscan --cache --listvg --checkcomplete --vgonline " \
+		"--autoactivation event --udevoutput --journal=output "
+#define CALL_ENV "/usr/sbin:/usr/bin:/sbin:/bin|C|0|"
+
+static void test_lvm_commands(const char *dir)
+{
+	char fake[512], calls[512], l[DEVD_LVM_QUEUE + 8][512];
+	struct dev pv, fs;
+	uint64_t t0;
+	int n, fd;
+
+	snprintf(fake, sizeof(fake), "%s/lvm", dir);
+	snprintf(calls, sizeof(calls), "%s/calls", dir);
+	unlink(calls);
+	fd = open(fake, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	CHECK(fd >= 0 && write(fd, g_fake_lvm, strlen(g_fake_lvm)) ==
+				 (ssize_t)strlen(g_fake_lvm));
+	close(fd);
+
+	tdev(&pv, "sdb1", "sdb", DEV_PART, 1, 1);
+	strcpy(pv.pr.fstype, "LVM2_member");
+	tdev(&fs, "sdf1", "sdf", DEV_PART, 1, 1);
+	strcpy(fs.pr.fstype, "ext4");
+
+	/* no lvm program: nothing ever runs */
+	lvm_init("/nonexistent/lvm", LVM_TEST_TIMEOUT_MS, LVM_TEST_GRACE_MS);
+	lvm_queue_all();
+	lvm_device_seen(NULL, &pv);
+	CHECK(!lvm_busy() && lvm_timeout(now_ms()) == -1);
+	lvm_init(NULL, LVM_TEST_TIMEOUT_MS, LVM_TEST_GRACE_MS);
+	lvm_queue_all();
+	CHECK(!lvm_busy());
+
+	/* at the start: one look at everything; the physical volumes the
+	 * first scan finds meanwhile are part of it */
+	lvm_init(fake, LVM_TEST_TIMEOUT_MS, LVM_TEST_GRACE_MS);
+	lvm_queue_all();
+	lvm_queue_all();
+	lvm_device_seen(NULL, &pv);
+	CHECK(lvm_busy() && lvm_timeout(now_ms()) == 0);
+	lvm_drive(5000, 1);
+	n = read_calls(calls, l, DEVD_LVM_QUEUE + 8);
+	CHECK(n == 1);
+	CHECK_STR(l[0], CALL_ENV "pvscan --cache --activate ay");
+
+	/* physical volumes that appear: pvscan each (once, however often
+	 * seen before it ran), vgchange for the complete volume group, one
+	 * command at a time, in order */
+	lvm_device_seen(NULL, &pv);
+	lvm_device_seen(NULL, &pv);
+	lvm_device_seen(NULL, &fs);
+	strcpy(pv.name, "sdc1");
+	lvm_device_seen(NULL, &pv);
+	lvm_drive(5000, 1);
+	n = read_calls(calls, l, DEVD_LVM_QUEUE + 8);
+	CHECK(n == 3);
+	CHECK_STR(l[0], CALL_ENV CALL_PV "/dev/sdb1");
+	CHECK_STR(l[1], CALL_ENV CALL_PV "/dev/sdc1");
+	CHECK_STR(l[2], CALL_ENV "vgchange -aay --autoactivation event vg-0");
+
+	/* nothing for a file system, nor for a volume seen again */
+	lvm_device_seen(NULL, &fs);
+	lvm_device_seen(&pv, &pv);
+	CHECK(!lvm_busy());
+
+	/* a command that fails is logged, and the next runs */
+	strcpy(pv.name, "sde1");
+	lvm_device_seen(NULL, &pv);
+	strcpy(pv.name, "sdb1");
+	lvm_device_seen(NULL, &pv);
+	lvm_drive(5000, 1);
+	n = read_calls(calls, l, DEVD_LVM_QUEUE + 8);
+	CHECK(n == 3);
+	CHECK_STR(l[0], CALL_ENV CALL_PV "/dev/sde1");
+	CHECK_STR(l[1], CALL_ENV CALL_PV "/dev/sdb1");
+	CHECK_STR(l[2], CALL_ENV "vgchange -aay --autoactivation event vg-0");
+
+	/* a name lvm would never print is not passed on; the last line
+	 * without its newline still counts; a command that hangs and
+	 * ignores SIGTERM is killed after the time limit and the grace,
+	 * and what waits behind it runs then */
+	strcpy(pv.name, "sdd1");
+	lvm_device_seen(NULL, &pv);
+	t0 = now_ms();
+	lvm_drive(150, 0);
+	CHECK(lvm_busy());
+	strcpy(pv.name, "sdb1");
+	lvm_device_seen(NULL, &pv);
+	lvm_drive(10000, 1);
+	CHECK(now_ms() - t0 >= LVM_TEST_TIMEOUT_MS + LVM_TEST_GRACE_MS);
+	CHECK(now_ms() - t0 < 8000);
+	n = read_calls(calls, l, DEVD_LVM_QUEUE + 8);
+	CHECK(n == 4);
+	CHECK_STR(l[0], CALL_ENV CALL_PV "/dev/sdd1");
+	CHECK_STR(l[1], CALL_ENV "vgchange -aay --autoactivation event slow");
+	CHECK_STR(l[2], CALL_ENV CALL_PV "/dev/sdb1");
+	CHECK_STR(l[3], CALL_ENV "vgchange -aay --autoactivation event vg-0");
+	/* nothing of it is left: no child of the test remains */
+	CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+
+	/* devd stops while a command runs (one that ignores SIGTERM) and
+	 * others wait: it is killed and reaped at once, nothing waits */
+	strcpy(pv.name, "sdd1");
+	lvm_device_seen(NULL, &pv);
+	strcpy(pv.name, "sdb1");
+	lvm_device_seen(NULL, &pv);
+	/* both pvscans done, the vgchange of "slow" hangs (sleep 30), the
+	 * one of vg-0 waits behind it */
+	lvm_drive(250, 0);
+	CHECK(lvm_busy());
+	t0 = now_ms();
+	lvm_stop();
+	CHECK(now_ms() - t0 < 2000);
+	CHECK(!lvm_busy() && lvm_timeout(now_ms()) == -1);
+	CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+	unlink(calls);
+	/* nothing running: nothing to do */
+	lvm_stop();
+	CHECK(!lvm_busy());
+
+	/* more than the queue holds: the rest is left out, nothing breaks */
+	for (int i = 0; i < DEVD_LVM_QUEUE + 4; i++) {
+		snprintf(pv.name, sizeof(pv.name), "sdx%d", i);
+		lvm_device_seen(NULL, &pv);
+	}
+	lvm_drive(30000, 1);
+	n = read_calls(calls, l, DEVD_LVM_QUEUE + 8);
+	CHECK(n == DEVD_LVM_QUEUE);
+	CHECK_STR(l[0], CALL_ENV CALL_PV "/dev/sdx0");
+	{
+		char want[512];
+
+		snprintf(want, sizeof(want), CALL_ENV CALL_PV "/dev/sdx%d",
+			 DEVD_LVM_QUEUE - 1);
+		CHECK_STR(l[DEVD_LVM_QUEUE - 1], want);
+	}
+	lvm_init(NULL, LVM_TEST_TIMEOUT_MS, LVM_TEST_GRACE_MS);
+}
+
+/* LUKS volumes made by the build machine's cryptsetup, when it has one. */
+static void test_luks_images(const char *dir)
+{
+	static const char *const tools[] = { "/usr/sbin/cryptsetup",
+					     "/sbin/cryptsetup", NULL };
+	const char *cs = first_tool(tools);
+	char img[512], key[512];
+	struct probe_result pr;
+
+	if (!cs) {
+		printf("  (LUKS images skipped: no cryptsetup)\n");
+		return;
+	}
+	snprintf(img, sizeof(img), "%s/luks.img", dir);
+	snprintf(key, sizeof(key), "%s/luks.key", dir);
+	CHECK(put_file(key, "not a secret") == 0);
+	for (int v = 1; v <= 2; v++) {
+		char *argv[] = { (char *)cs, "luksFormat", "--batch-mode",
+				 "--type", v == 1 ? "luks1" : "luks2",
+				 "--uuid", "0f8e5a1c-2b3d-4e5f-8a9b-0c1d2e3f4a5b",
+				 "--pbkdf", "pbkdf2", "--pbkdf-force-iterations",
+				 "1000", "--key-file", key, img,
+				 v == 2 ? "--label" : NULL, "Vault 2", NULL };
+
+		CHECK(make_image(img, 32 << 20) == 0);
+		CHECK(run(argv) == 0);
+		CHECK(probe_device(img, &pr) == 0);
+		CHECK_STR(pr.fstype, "crypto_LUKS");
+		CHECK_STR(pr.uuid, "0f8e5a1c-2b3d-4e5f-8a9b-0c1d2e3f4a5b");
+		CHECK_STR(pr.label, v == 2 ? "Vault 2" : "");
+		CHECK(!fs_supported(&pr) && dev_member_reason(&pr));
+		unlink(img);
+	}
+	unlink(key);
+}
+
 int main(int argc, char **argv)
 {
 	g_log_level = LOG_ERR;
@@ -1787,8 +2798,17 @@ int main(int argc, char **argv)
 	test_probe_crafted();
 	test_probe_labels();
 	test_partition_tables();
-	if (argc > 1)
+	test_dm_names();
+	test_dm_kind();
+	test_dm_system();
+	test_probe_lvm_crypt();
+	test_lvm_rules();
+	if (argc > 1) {
 		test_images(argv[1]);
+		test_luks_images(argv[1]);
+		test_dm_sysfs(argv[1]);
+		test_lvm_commands(argv[1]);
+	}
 	printf("devd tests: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
 }

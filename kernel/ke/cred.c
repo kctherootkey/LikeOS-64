@@ -319,14 +319,6 @@ cred_t *current_cred(void)
 	return t ? &t->cred : NULL;
 }
 
-/* Current task's canonical absolute working directory; "/" when unset or in
- * kernel context.  Used by the VFS to resolve a relative path for the ancestor
- * search-permission traversal. */
-const char *current_cwd(void)
-{
-	return task_cwd(sched_current());
-}
-
 uint32_t current_uid(void)
 {
 	cred_t *c = current_cred();
@@ -448,7 +440,16 @@ int task_may_access(const task_t *target, int mode)
 		return -EPERM;
 	}
 
-	const task_t *t = leader;
+	/* The live threads: entered from the leader while it is one, from the
+	 * thread standing in for it once it has exited while the others run
+	 * on (it is out of the ring then).  A process whose threads have all
+	 * gone is judged by its leader. */
+	const task_t *start = thread_group_walk_start((task_t *)leader);
+
+	if (!start)
+		start = leader;
+
+	const task_t *t = start;
 	int guard = 0;
 
 	do {
@@ -457,17 +458,25 @@ int task_may_access(const task_t *target, int mode)
 
 		t = t->thread_group_next;
 
-		/* Bounded exactly as the thread-group kill walk is, and for the
-		 * same reason: this runs under g_task_list_lock with interrupts
-		 * off, where following a broken ring faults unrecoverably and
-		 * wedges the machine still holding the lock.  Deny on a ring we
-		 * cannot walk -- whatever broke it is a separate defect that
-		 * must not become an access-control bypass. */
-		if (!task_ptr_ok(t) || ++guard > TASK_GROUP_KILL_MAX * 4) {
-			WARN_ON_ONCE(1);
+		/* This runs under g_task_list_lock with interrupts off, where
+		 * following a broken ring faults unrecoverably and wedges the
+		 * machine still holding the lock.  Deny on a ring we cannot
+		 * walk -- whatever broke it is a separate defect that must not
+		 * become an access-control bypass.  The bound is the one every
+		 * other walk of the live threads uses: a process may have
+		 * hundreds of threads, and a limit near that refused access to
+		 * a perfectly sound one. */
+		if (!task_ptr_ok(t)) {
+			WARN_RATELIMIT(1, "pid %d: thread ring broken (%p)",
+				  (int)leader->id, (const void *)t);
 			return -EPERM;
 		}
-	} while (t != leader);
+		if (++guard > 1000000) {
+			WARN_RATELIMIT(1, "pid %d: thread ring does not close",
+				  (int)leader->id);
+			return -EPERM;
+		}
+	} while (t != start);
 
 	return 0;
 }

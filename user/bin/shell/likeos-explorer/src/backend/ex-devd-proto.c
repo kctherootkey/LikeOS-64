@@ -13,6 +13,7 @@
 #define TEXT_MAX 64 /* vendor, model */
 #define PATH_MAX_BYTES 4095
 #define FSTYPE_MAX 16
+#define DM_NAME_MAX 127 /* mapped device, volume group, logical volume */
 #define FSNAME_MAX 32
 #define CLUSTERS_MAX 32
 #define CLUSTER_LARGEST (64u * 1024 * 1024)
@@ -285,9 +286,11 @@ static char *text(const ExDevdLine *l, const char *key, gsize max)
 	return s;
 }
 
-/* A word of the given alphabet: lower-case letters, digits and '_'. */
-static char *ident(const ExDevdLine *l, const char *key, gsize max,
-		   const char *fallback)
+/* A word of the given alphabet: lower-case letters, digits and '_' (and
+ * upper-case letters with `any_case': the names of volume types such as
+ * "LVM2_member" and "BitLocker"). */
+static char *ident_ex(const ExDevdLine *l, const char *key, gsize max,
+		      const char *fallback, gboolean any_case)
 {
 	const char *v = ex_devd_line_get(l, key);
 	gsize n = v ? strlen(v) : 0;
@@ -295,9 +298,16 @@ static char *ident(const ExDevdLine *l, const char *key, gsize max,
 	if (n == 0 || n > max)
 		return g_strdup(fallback);
 	for (gsize i = 0; i < n; i++)
-		if (!g_ascii_islower(v[i]) && !g_ascii_isdigit(v[i]) && v[i] != '_')
+		if (!g_ascii_islower(v[i]) && !g_ascii_isdigit(v[i]) && v[i] != '_' &&
+		    !(any_case && g_ascii_isupper(v[i])))
 			return g_strdup(fallback);
 	return g_strdup(v);
+}
+
+static char *ident(const ExDevdLine *l, const char *key, gsize max,
+		   const char *fallback)
+{
+	return ident_ex(l, key, max, fallback, FALSE);
 }
 
 ExDevdDevice *ex_devd_device_from_line(const ExDevdLine *l)
@@ -322,7 +332,7 @@ ExDevdDevice *ex_devd_device_from_line(const ExDevdLine *l)
 	d->removable = flag(l, "removable");
 	d->usb = flag(l, "usb");
 	d->system = flag(l, "system");
-	d->fstype = ident(l, "fstype", FSTYPE_MAX, "unknown");
+	d->fstype = ident_ex(l, "fstype", FSTYPE_MAX, "unknown", TRUE);
 	d->supported = flag(l, "supported");
 	d->label = text(l, "label", LABEL_MAX);
 	d->vendor = text(l, "vendor", TEXT_MAX);
@@ -355,6 +365,9 @@ ExDevdDevice *ex_devd_device_from_line(const ExDevdLine *l)
 	/* An optical drive is never a built-in disk, whatever else the line
 	 * says. */
 	d->internal = flag(l, "internal") && !d->optical;
+	d->mapper = text(l, "mapper", DM_NAME_MAX);
+	d->vg = text(l, "vg", DM_NAME_MAX);
+	d->lv = text(l, "lv", DM_NAME_MAX);
 	return d;
 }
 
@@ -371,7 +384,35 @@ ExDevdDevice *ex_devd_device_copy(const ExDevdDevice *s)
 	d->model = g_strdup(s->model);
 	d->mounted = g_strdup(s->mounted);
 	d->state = g_strdup(s->state);
+	d->mapper = g_strdup(s->mapper);
+	d->vg = g_strdup(s->vg);
+	d->lv = g_strdup(s->lv);
 	return d;
+}
+
+char *ex_devd_device_mapped_name(const ExDevdDevice *d)
+{
+	if (!d->mapper || !*d->mapper)
+		return NULL;
+	if (d->vg && *d->vg && d->lv && *d->lv)
+		return g_strdup_printf("%s/%s", d->vg, d->lv);
+	return g_strdup(d->mapper);
+}
+
+const char *ex_devd_encryption(const char *fstype)
+{
+	if (!fstype)
+		return NULL;
+	if (!strcmp(fstype, "BitLocker"))
+		return "BitLocker";
+	if (!strcmp(fstype, "crypto_LUKS"))
+		return "LUKS";
+	return NULL;
+}
+
+gboolean ex_devd_is_lvm_pv(const char *fstype)
+{
+	return fstype && !strcmp(fstype, "LVM2_member");
 }
 
 void ex_devd_device_free(ExDevdDevice *d)
@@ -387,6 +428,9 @@ void ex_devd_device_free(ExDevdDevice *d)
 	g_free(d->model);
 	g_free(d->mounted);
 	g_free(d->state);
+	g_free(d->mapper);
+	g_free(d->vg);
+	g_free(d->lv);
 	g_free(d);
 }
 

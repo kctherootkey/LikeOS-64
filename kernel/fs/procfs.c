@@ -7,6 +7,7 @@
 //
 // Copyright (C) 2026 The LikeOS Project
 
+#include <kernel/ke/rcu.h>
 #include <kernel/fs/pseudofs.h>
 #include <kernel/fs/pathbuf.h>
 #include <kernel/ke/task_path.h>
@@ -155,17 +156,24 @@ static const char *state_letter(task_t *t)
 static long show_stat(struct pfs_node *n, char *buf, long cap)
 {
 	PROC_TASK(t) = proc_task((int)n->arg2);
+	uint64_t utime, stime, cutime, cstime;
 
 	if (!t)
 		return 0;
+	/* The PROCESS's times, as this file reports them: every thread, live
+	 * or gone, and (cutime, cstime) the children it has waited for. */
+	task_proc_cputime(t, &utime, &stime);
+	task_proc_child_cputime(t, &cutime, &cstime);
 	/* utime, stime and starttime in clock ticks of sysconf(_SC_CLK_TCK),
 	 * as the format specifies -- not the timer's calibrated ticks. */
 	return pfs_printf(buf, cap, 0,
-			  "%d (%s) %s %d %d %d 0 -1 0 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu 0 0\n",
+			  "%d (%s) %s %d %d %d 0 -1 0 0 0 0 0 %llu %llu %llu %llu 20 0 %d 0 %llu 0 0\n",
 			  t->id, t->comm, state_letter(t), sched_get_ppid(t),
 			  t->pgid, t->sid,
-			  (unsigned long long)timer_us_to_user_hz(t->utime_us),
-			  (unsigned long long)timer_us_to_user_hz(t->stime_us),
+			  (unsigned long long)timer_us_to_user_hz(utime),
+			  (unsigned long long)timer_us_to_user_hz(stime),
+			  (unsigned long long)timer_us_to_user_hz(cutime),
+			  (unsigned long long)timer_us_to_user_hz(cstime),
 			  t->group_leader ? t->group_leader->nr_threads : 1,
 			  (unsigned long long)timer_ticks_to_user_hz(t->start_tick));
 }
@@ -188,6 +196,19 @@ static long show_status(struct pfs_node *n, char *buf, long cap)
 		       t->cred.egid, t->cred.sgid, t->cred.fsgid);
 	p = pfs_printf(buf, cap, p, "Threads:\t%d\n",
 		       t->group_leader ? t->group_leader->nr_threads : 1);
+	{
+		/* Pending: the thread's own (SigPnd) and its process's
+		 * (ShdPnd); SigBlk the thread's mask. */
+		kernel_sigset_t shd;
+
+		signal_shared_pending_get(t, &shd);
+		p = pfs_printf(buf, cap, p, "SigPnd:\t%016llx\n",
+			       (unsigned long long)t->signals.pending.sig[0]);
+		p = pfs_printf(buf, cap, p, "ShdPnd:\t%016llx\n",
+			       (unsigned long long)shd.sig[0]);
+		p = pfs_printf(buf, cap, p, "SigBlk:\t%016llx\n",
+			       (unsigned long long)t->signals.blocked.sig[0]);
+	}
 	return p;
 }
 
@@ -273,7 +294,7 @@ static long show_maps(struct pfs_node *n, char *buf, long cap)
 		return 0;
 	/* Under the address space's lock: the table is reallocated -- moved
 	 * -- when it grows, and its records change, under the write side. */
-	mm_read_lock(&mm->mmap_lock);
+	mm_owner_relock(t, &mm, false);
 	if (!mm->mmap_regions) {
 		mm_read_unlock(&mm->mmap_lock);
 		return 0;
@@ -329,7 +350,7 @@ static long show_statm(struct pfs_node *n, char *buf, long cap)
 	}
 	/* The walk reads page-table pages, and the write side of mmap_lock
 	 * is what frees those (munmap, exit): hold the read side across it. */
-	mm_read_lock(&mm->mmap_lock);
+	mm_owner_relock(t, &mm, false);
 	resident = mm_count_resident_pages(mm->pml4);
 	mm_read_unlock(&mm->mmap_lock);
 	return pfs_printf(buf, cap, 0, "%llu %llu 0 0 0 0 0\n",
@@ -398,7 +419,7 @@ static long show_auxv(struct pfs_node *n, uint64_t off, char *buf, long cap)
 
 	if (want > (long)sizeof(vec))
 		want = (long)sizeof(vec);
-	mm_read_lock(&mm->mmap_lock);
+	mm_owner_relock(t, &mm, false);
 	int64_t r = ptrace_xfer_mem(mm, mm->auxv_addr + off, vec, (size_t)want,
 				    false);
 	mm_read_unlock(&mm->mmap_lock);
@@ -441,7 +462,7 @@ static long show_mem(struct pfs_node *n, uint64_t off, char *buf, long cap)
 
 		if (chunk > (long)sizeof(page))
 			chunk = (long)sizeof(page);
-		mm_read_lock(&mm->mmap_lock);
+		mm_owner_relock(t, &mm, false);
 		int64_t r = ptrace_xfer_mem(mm, off + (uint64_t)done, page,
 					    (size_t)chunk, false);
 		mm_read_unlock(&mm->mmap_lock);
@@ -501,7 +522,14 @@ static int fd_list(struct pfs_node *dir, unsigned *cursor, char *name,
 		return 0;
 	/* Keyed by the descriptor number. */
 	for (int fd = (int)*cursor; fd < TASK_MAX_FDS; fd++) {
-		if (!task_fds(t)[fd] && !task_fd_is_console(t, fd))
+		bool open_fd;
+
+		/* Another task's table, read without its lock: it may be let
+		 * go meanwhile, and is freed only after a grace period. */
+		rcu_read_lock();
+		open_fd = task_fds(t)[fd] || task_fd_is_console(t, fd);
+		rcu_read_unlock();
+		if (!open_fd)
 			continue;
 		ksnprintf(name, (size_t)cap, "%d", fd);
 		*type = DT_LNK;
@@ -518,7 +546,10 @@ static struct pfs_node *fd_lookup(struct pfs_node *dir, const char *name)
 
 	if (!t || !parse_pid(name, &fd) || fd >= TASK_MAX_FDS)
 		return NULL;
-	if (!task_fds(t)[fd] && !task_fd_is_console(t, fd))
+	rcu_read_lock(); /* see fd_list() */
+	bool open_fd = task_fds(t)[fd] || task_fd_is_console(t, fd);
+	rcu_read_unlock();
+	if (!open_fd)
 		return NULL;
 	if (proc_may_access(t, ACCESS_READ_MEM) != 0)
 		return NULL;
@@ -889,6 +920,8 @@ void procfs_init(void)
 	pfs_add_file(&g_procfs, "diskstats", blk_proc_diskstats_show, NULL, 0);
 	/* The major registry (kernel/fs/chrdev.c): built-in and dynamic. */
 	pfs_add_file(&g_procfs, "devices", chrdev_proc_devices_show, NULL, 0);
+	/* The misc major's minors by name (kernel/fs/chrdev.c). */
+	pfs_add_file(&g_procfs, "misc", chrdev_proc_misc_show, NULL, 0);
 	/* The input core's devices (kernel/dev/input/input.c). */
 	pfs_add_file(&g_procfs, "bus/input/devices", input_proc_devices_show,
 		     NULL, 0);

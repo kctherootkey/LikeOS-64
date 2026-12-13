@@ -1464,10 +1464,12 @@ int blk_submit(struct blk_request *req)
 	/* One of the queue's request slots (nr_requests), held until the
 	 * request has completed: a submitter that may sleep waits for one;
 	 * one that cannot, and a HEAD/PM request, takes one regardless -- it
-	 * has no other way to make progress. */
+	 * has no other way to make progress; a NOWAIT request finds none
+	 * free and is refused with -EAGAIN. */
 	rc = blk_queue_get_sched_tag(q, req);
 	if (rc) {
-		/* Dying (perhaps while we waited): undo and reject. */
+		/* Dying (perhaps while we waited), or NOWAIT without a free
+		 * slot: undo and reject. */
 		req->bl.internal &= ~(BLK_RQI_INFLIGHT_REF | BLK_RQI_FLUSH_SEQ);
 		req->bl.seq = 0;
 		refcount_dec_and_test(&req->ref);
@@ -1568,7 +1570,7 @@ static int blk_submit_tail(struct blk_queue *q, struct blk_request *req,
 	 * has no other way to make progress. */
 	rc = blk_queue_get_sched_tag(q, req);
 	if (rc)
-		goto fail; /* dying (perhaps while we waited) */
+		goto fail; /* dying (perhaps while we waited); NOWAIT, full */
 
 	/* On the submitting task's plug, or into the queue now. */
 	req->state = BLK_RQ_QUEUED;
@@ -2526,6 +2528,7 @@ int blk_bdev_open(block_device_t *bdev, int flags)
 void blk_bdev_close(block_device_t *bdev)
 {
 	struct gendisk *disk;
+	int idle;
 
 	if (!bdev || !blk_bdev_is_extended(bdev))
 		return;
@@ -2535,9 +2538,13 @@ void blk_bdev_close(block_device_t *bdev)
 	if (WARN_ON(bdev->open_count <= 0))
 		bdev->open_count = 1;
 	bdev->open_count--;
+	idle = !bdev->part && !bdev->open_count && !bdev->holder;
 	blk_mutex_unlock(&g_disk_registry_mutex);
 	if (disk && disk->ops && disk->ops->release)
 		disk->ops->release(bdev);
+	/* The handle's reference still pins the disk here. */
+	if (idle && disk && disk->ops && disk->ops->last_close)
+		disk->ops->last_close(disk);
 	blk_bdev_put(bdev);
 }
 
@@ -2581,6 +2588,9 @@ int blk_bdev_claim(block_device_t *bdev, void *holder)
 
 void blk_bdev_unclaim(block_device_t *bdev, void *holder)
 {
+	struct gendisk *disk = NULL;
+	int idle;
+
 	if (!bdev || !blk_bdev_is_extended(bdev))
 		return;
 	blk_might_sleep();
@@ -2593,7 +2603,17 @@ void blk_bdev_unclaim(block_device_t *bdev, void *holder)
 	}
 	bdev->holder = NULL;
 	bdev->flags &= ~BDEV_F_EXCL;
+	idle = !bdev->part && !bdev->open_count && bdev->disk &&
+	       bdev->disk->ops && bdev->disk->ops->last_close;
+	if (idle) {
+		disk = bdev->disk;
+		disk_get(disk);
+	}
 	blk_mutex_unlock(&g_disk_registry_mutex);
+	if (idle) {
+		disk->ops->last_close(disk);
+		disk_put(disk);
+	}
 }
 
 /* ==========================================================================

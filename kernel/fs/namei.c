@@ -893,10 +893,14 @@ int normalize_path(const char *base, const char *path, char *out,
  * result stays inside the jail.  A no-op when the task is not chrooted. */
 static int apply_chroot(task_t *cur, char *abs, size_t out_size)
 {
-	const char *root = task_root(cur); /* (the caller's own) */
+	/* Held: a root shared with other threads (CLONE_FS) can be replaced
+	 * by one of them meanwhile. */
+	struct task_path *rp = cur ? task_path_ref(cur, TASK_PATH_ROOT) : NULL;
+	const char *root = task_path_str(rp, "");
+	int ret = 0;
 
-	if (!cur || root[0] == '\0')
-		return 0;
+	if (root[0] == '\0')
+		goto out;
 	size_t rlen = 0;
 	while (root[rlen])
 		rlen++;
@@ -906,8 +910,10 @@ static int apply_chroot(task_t *cur, char *abs, size_t out_size)
 		alen++;
 	int only_slash = (alen == 1 && abs[0] == '/');
 	size_t need = rlen + (only_slash ? 0 : alen) + 1;
-	if (need > out_size)
-		return -ENAMETOOLONG;
+	if (need > out_size) {
+		ret = -ENAMETOOLONG;
+		goto out;
+	}
 	/* Shift abs right by rlen (unless it is bare "/"), then copy root in. */
 	if (only_slash) {
 		for (size_t i = 0; i <= rlen; i++)
@@ -918,7 +924,9 @@ static int apply_chroot(task_t *cur, char *abs, size_t out_size)
 		for (size_t i = 0; i < rlen; i++)
 			abs[i] = root[i];
 	}
-	return 0;
+out:
+	task_path_put(rp);
+	return ret;
 }
 
 /* A real path (a descriptor's at_path) as the task in its chroot sees it: in
@@ -929,19 +937,25 @@ static int apply_chroot(task_t *cur, char *abs, size_t out_size)
  * put in front.  Without a root: `real' itself, *inside 1. */
 const char *jail_relative(task_t *cur, const char *real, int *inside)
 {
-	const char *root = task_root(cur);
+	/* Held for the comparison (a shared root can be replaced meanwhile);
+	 * what is returned points into `real', never into the root. */
+	struct task_path *rp = task_path_ref(cur, TASK_PATH_ROOT);
+	const char *root = task_path_str(rp, "");
+	const char *res = real;
 	size_t rlen = 0;
 
 	*inside = 1;
 	while (root[rlen])
 		rlen++;
-	if (!rlen)
-		return real;
-	if (kstrncmp(real, root, rlen) == 0 &&
-	    (real[rlen] == '/' || real[rlen] == '\0'))
-		return real[rlen] ? real + rlen : "/";
-	*inside = 0;
-	return real;
+	if (rlen) {
+		if (kstrncmp(real, root, rlen) == 0 &&
+		    (real[rlen] == '/' || real[rlen] == '\0'))
+			res = real[rlen] ? real + rlen : "/";
+		else
+			*inside = 0;
+	}
+	task_path_put(rp);
+	return res;
 }
 
 /* NOTE: `base' can point INTO the directory descriptor's file (its at_path),
@@ -953,6 +967,7 @@ int build_at_path(task_t *cur, int dirfd, const char *path, char *out,
 {
 	const char *base;
 	vfs_file_t *held = NULL;
+	struct task_path *cwd = NULL; /* held, as `held' is, for `base' */
 	int jail = 1; /* the result is inside the task's root */
 	int ret;
 
@@ -967,7 +982,11 @@ int build_at_path(task_t *cur, int dirfd, const char *path, char *out,
 	/* An ABSOLUTE path ignores dirfd entirely, as POSIX requires -- the
 	 * descriptor is not even required to be valid in that case. */
 	if (path[0] == '/' || dirfd == AT_FDCWD) {
-		base = task_cwd(cur); /* (the caller's own) */
+		/* Held until it is copied out: a working directory shared
+		 * with other threads (CLONE_FS) can be changed by one of them
+		 * meanwhile. */
+		cwd = task_path_ref(cur, TASK_PATH_CWD);
+		base = task_path_str(cwd, "/");
 	} else {
 		/* Relative to the directory the descriptor refers to.
 		 *
@@ -1019,5 +1038,6 @@ int build_at_path(task_t *cur, int dirfd, const char *path, char *out,
 out:
 	if (held)
 		fdput(held);
+	task_path_put(cwd);
 	return ret;
 }

@@ -78,32 +78,19 @@ extern int timer_gettime_internal(ktimer_t timerid,
 extern int timer_getoverrun_internal(ktimer_t timerid);
 extern int timer_delete_internal(ktimer_t timerid);
 
+/* alarm(), setitimer() and getitimer() set and read the PROCESS's timers,
+ * whichever thread calls: see signal_itimer_set(). */
+
 // SYS_ALARM - set alarm clock
 int64_t sys_alarm(uint64_t seconds)
 {
 	task_t *cur = sched_current();
+
 	if (!cur)
 		return -EFAULT;
-
-	uint64_t old_remaining = 0;
-
-	// Calculate remaining time from old alarm
-	uint32_t freq = timer_get_frequency();
-	if (cur->signals.alarm_ticks > 0) {
-		uint64_t now = timer_ticks();
-		if (cur->signals.alarm_ticks > now) {
-			old_remaining = (cur->signals.alarm_ticks - now) / freq;
-		}
-	}
-
-	// Set new alarm
-	if (seconds > 0) {
-		cur->signals.alarm_ticks = timer_ticks() + seconds * freq;
-	} else {
-		cur->signals.alarm_ticks = 0; // Cancel
-	}
-
-	return (int64_t)old_remaining;
+	return (int64_t)signal_alarm(
+		cur, seconds > 0xffffffffULL ? 0xffffffffu :
+					       (unsigned int)seconds);
 }
 
 // SYS_SETITIMER - set interval timer
@@ -111,40 +98,26 @@ int64_t sys_setitimer(uint64_t which, uint64_t new_value_ptr,
 		      uint64_t old_value_ptr)
 {
 	task_t *cur = sched_current();
+	struct k_itimerval nv, old;
+	int r;
+
 	if (!cur)
 		return -EFAULT;
-
-	struct k_itimerval *timer;
-	switch (which) {
-	case ITIMER_REAL:
-		timer = &cur->signals.itimer_real;
-		break;
-	case ITIMER_VIRTUAL:
-		timer = &cur->signals.itimer_virtual;
-		break;
-	case ITIMER_PROF:
-		timer = &cur->signals.itimer_prof;
-		break;
-	default:
+	if (which != ITIMER_REAL && which != ITIMER_VIRTUAL &&
+	    which != ITIMER_PROF)
 		return -EINVAL;
-	}
-
-	// Copy old value if requested
-	if (old_value_ptr) {
-		if (copy_to_user((void *)old_value_ptr, timer,
-				 sizeof(struct k_itimerval)) != 0) {
-			return -EFAULT;
-		}
-	}
-
-	// Set new value if provided
-	if (new_value_ptr) {
-		if (copy_from_user(timer, (void *)new_value_ptr,
-				   sizeof(struct k_itimerval)) != 0) {
-			return -EFAULT;
-		}
-	}
-
+	/* A null new value is read as a zero one: the timer is disarmed. */
+	mm_memset(&nv, 0, sizeof(nv));
+	if (new_value_ptr &&
+	    copy_from_user(&nv, (void *)new_value_ptr, sizeof(nv)) != 0)
+		return -EFAULT;
+	r = signal_itimer_set(cur, (int)which, &nv,
+			      old_value_ptr ? &old : NULL);
+	if (r != 0)
+		return r;
+	if (old_value_ptr &&
+	    copy_to_user((void *)old_value_ptr, &old, sizeof(old)) != 0)
+		return -EFAULT;
 	return 0;
 }
 
@@ -152,29 +125,19 @@ int64_t sys_setitimer(uint64_t which, uint64_t new_value_ptr,
 int64_t sys_getitimer(uint64_t which, uint64_t curr_value_ptr)
 {
 	task_t *cur = sched_current();
+	struct k_itimerval v;
+	int r;
+
 	if (!cur)
 		return -EFAULT;
-
-	struct k_itimerval *timer;
-	switch (which) {
-	case ITIMER_REAL:
-		timer = &cur->signals.itimer_real;
-		break;
-	case ITIMER_VIRTUAL:
-		timer = &cur->signals.itimer_virtual;
-		break;
-	case ITIMER_PROF:
-		timer = &cur->signals.itimer_prof;
-		break;
-	default:
+	if (which != ITIMER_REAL && which != ITIMER_VIRTUAL &&
+	    which != ITIMER_PROF)
 		return -EINVAL;
-	}
-
-	if (copy_to_user((void *)curr_value_ptr, timer,
-			 sizeof(struct k_itimerval)) != 0) {
+	r = signal_itimer_get(cur, (int)which, &v);
+	if (r != 0)
+		return r;
+	if (copy_to_user((void *)curr_value_ptr, &v, sizeof(v)) != 0)
 		return -EFAULT;
-	}
-
 	return 0;
 }
 

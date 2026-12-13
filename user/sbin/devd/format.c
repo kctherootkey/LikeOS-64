@@ -399,6 +399,12 @@ int format_start(struct client *c, struct dev *d, char *const *tok, int ntok,
 		*msg = "the volume is in use";
 		return -EBUSY;
 	}
+	/* a physical volume under an active logical volume (the kernel
+	 * would refuse the claim; said plainly here) */
+	if (!d->dm && d->vg[0]) {
+		*msg = "the volume is in use by an active LVM volume group";
+		return -EBUSY;
+	}
 	if (d->devd_mount) {
 		char path[DEVD_PATH_MAX];
 
@@ -818,22 +824,27 @@ void format_reap(void)
 		}
 	}
 	for (;;) {
-		int status = 0;
+		int status = 0, mine = 0;
 		pid_t pid = waitpid(-1, &status, WNOHANG);
 
 		if (pid < 0 && errno == EINTR)
 			continue;
 		if (pid <= 0)
 			break;
+
 		for (int i = 0; i < DEVD_MAX_JOBS; i++) {
 			struct job *j = &g_jobs[i];
 
 			if (j->used && !j->reaped && j->pid == pid) {
 				j->status = status;
 				job_exited(j);
+				mine = 1;
 				break;
 			}
 		}
+		/* devd's other children: the lvm commands */
+		if (!mine)
+			lvm_child_exited(pid, status);
 	}
 }
 

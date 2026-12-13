@@ -15,7 +15,8 @@
  *                        the filesystem still keep it busy)
  *   -l, --lazy           detach now, finish when the last file is closed
  *   -r, --read-only      when unmounting fails as busy, remount read-only
- *   -n, --no-mtab        accepted; there is no /etc/mtab
+ *   -n, --no-mtab        accepted; /etc/mtab is the kernel's table (a link to
+ *                        /proc/self/mounts), there is nothing to update
  *   -v, --verbose        say what is done
  *   -h, --help, -V, --version
  *
@@ -59,7 +60,7 @@ static void usage(FILE *f)
 		" -f, --force           force the unmount\n"
 		" -l, --lazy            detach now, clean up when no longer busy\n"
 		" -r, --read-only       if unmounting fails, remount read-only\n"
-		" -n, --no-mtab         accepted (there is no /etc/mtab)\n"
+		" -n, --no-mtab         accepted (/etc/mtab is /proc/self/mounts)\n"
 		" -v, --verbose         say what is being done\n"
 		" -h, --help            this text\n"
 		" -V, --version         the version\n"

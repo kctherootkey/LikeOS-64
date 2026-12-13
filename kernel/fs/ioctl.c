@@ -202,5 +202,9 @@ static int64_t ioctl_held(task_t *cur, vfs_file_t *file, uint64_t fd,
 	if (pipe_is_end(file))
 		return -ENOTTY;
 
+	/* A file of a filesystem with requests of its own (ext4's resize). */
+	if (file->ops && file->ops->ioctl)
+		return file->ops->ioctl(file, (unsigned long)req, (void *)argp,
+					cur);
 	return devfs_ioctl(file, (unsigned long)req, (void *)argp, cur);
 }

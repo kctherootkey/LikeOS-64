@@ -1415,6 +1415,17 @@ static int task_group_exiting(task_t *task)
 
 static void task_end_as_killed(task_t *task)
 {
+	/* Called from the exception handler on a fault taken in USER mode,
+	 * with the interrupts the exception gate turned off still off.  The
+	 * exit must not run that way: it writes the thread's clear_child_tid
+	 * word and its robust futexes, and a copy-on-write or not-present page
+	 * there can then only be resolved by a try-lock of the address space
+	 * -- refused whenever a sibling holds it, which turned the write into
+	 * a "kernel fault on a user address" that re-entered the exit already
+	 * under way and parked the thread half-way through it.  User code ran
+	 * with interrupts on, so turning them back on here is what the return
+	 * to user mode does anyway (irqentry_exit()). */
+	__asm__ volatile("sti" ::: "memory");
 	if (!task->has_exited && task->state != TASK_ZOMBIE) {
 		task->term_sig = SIGKILL;
 		sched_mark_task_exited(task, 128 + SIGKILL);
@@ -1437,7 +1448,7 @@ static int fault_signal_is_fatal(task_t *cur, int signum)
 	 * so the default action still applies and the task dies. */
 	if (sigismember_k(&cur->signals.blocked, signum))
 		return 1;
-	sighandler_t h = cur->signals.action[signum].sa_handler;
+	sighandler_t h = task_sighandler(cur, signum);
 	if (h == SIG_DFL || h == SIG_IGN)
 		return 1;
 	return 0;
@@ -1598,6 +1609,18 @@ static void irqentry_exit(uint64_t *regs, int allow_preempt)
 					__asm__ volatile("cli" ::: "memory");
 				cur = sched_current();
 			}
+			/* ...and if its process is in a group stop (job
+			 * control) that it has still to join. */
+			if (cur && cur->jc_stop_pending) {
+				int irqs_on = (regs[REGS_RFLAGS] & 0x200) != 0;
+
+				if (irqs_on)
+					__asm__ volatile("sti" ::: "memory");
+				sched_jc_park(cur);
+				if (irqs_on)
+					__asm__ volatile("cli" ::: "memory");
+				cur = sched_current();
+			}
 			if (cur && signal_pending(cur)) {
 				/* Interrupts back on across delivery.
 				 *
@@ -1679,7 +1702,8 @@ static void irqentry_exit(uint64_t *regs, int allow_preempt)
 		 * no second preemption. */
 		task_t *cur = from_user ? sched_current() : NULL;
 
-		if (cur && cur->privilege == TASK_USER && cur->ptrace_group_stop)
+		if (cur && cur->privilege == TASK_USER &&
+		    (cur->ptrace_group_stop || cur->jc_stop_pending))
 			irqentry_exit(regs, 0);
 	}
 }
@@ -1873,6 +1897,11 @@ static void exception_handler_body(uint64_t *regs)
 							       cr2, 14);
 					cur->exit_code = 128 + SIGSEGV;
 					cur->term_sig = SIGSEGV;
+					/* The exit runs with interrupts on when
+					 * the faulting context had them: see
+					 * task_end_as_killed(). */
+					if (regs[REGS_RFLAGS] & 0x200)
+						__asm__ volatile("sti" ::: "memory");
 					sched_kill_thread_group(cur, 128 + SIGSEGV);
 					sched_mark_task_exited(cur, 128 + SIGSEGV);
 				}
@@ -2085,11 +2114,17 @@ static void exception_handler_body(uint64_t *regs)
 		if (cur && !cur->has_exited && cur->state != TASK_ZOMBIE) {
 			interrupt_frame_t *frame = (interrupt_frame_t *)regs;
 			uint64_t old_rip = frame->rip;
+			/* Interrupts on across the delivery, as on every other
+			 * return to user mode: a fatal signal taken here (the
+			 * SIGKILL of a group exit sorts before the fault's own)
+			 * runs the whole exit -- see task_end_as_killed(). */
+			__asm__ volatile("sti" ::: "memory");
 			signal_deliver_irq(cur, frame);
 			if (!cur->has_exited && cur->state != TASK_ZOMBIE) {
 				if (frame->rip != old_rip) {
 					/* Frame redirected — IRET enters the
 					 * user handler. */
+					__asm__ volatile("cli" ::: "memory");
 					return;
 				}
 				/* Undeliverable fault signal (blocked or

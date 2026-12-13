@@ -58,4 +58,13 @@ const char *blkdev_major_name(uint32_t major);
 /* /proc/devices. */
 long chrdev_proc_devices_show(struct pfs_node *n, char *buf, long cap);
 
+/* Minors of the misc character major (10) a driver serves, by name, for
+ * /proc/misc ("<minor> <name>" per line, newest first).  Registering takes
+ * a slot (at most CHRDEV_MAX_MISC): 0, -EBUSY (the minor is another
+ * name's), -ENOSPC, -EINVAL.  The same minor and name twice is counted. */
+#define CHRDEV_MAX_MISC 32
+int misc_minor_register(uint32_t minor, const char *name);
+void misc_minor_unregister(uint32_t minor, const char *name);
+long chrdev_proc_misc_show(struct pfs_node *n, char *buf, long cap);
+
 #endif /* KERNEL_FS_CHRDEV_H */

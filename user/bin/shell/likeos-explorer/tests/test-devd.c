@@ -1,14 +1,14 @@
 // LikeOS Explorer: test program for the device service's client.
 //
 // The line protocol on its own -- encoding, decoding, lines, devices,
-// filesystems, errors, and lines that break the rules -- and then the
-// client against a stand-in service on a socket of its own (in a fresh
-// directory under $TMPDIR): the first requests, the table of devices and
-// filesystems, events, a mount, a mount refused until its journal is
-// replayed and asked for again with recovery, a refused eject, a format
-// cancelled (and a cancel for a format that had already finished), lines
-// to drop, the connection lost and found again.  Needs neither the real
-// service nor a display.
+// logical and encrypted volumes, filesystems, errors, and lines that break
+// the rules -- and then the client against a stand-in service on a socket
+// of its own (in a fresh directory under $TMPDIR): the first requests, the
+// table of devices and filesystems, events, a mount, a mount refused until
+// its journal is replayed and asked for again with recovery, a refused
+// eject, a format cancelled (and a cancel for a format that had already
+// finished), lines to drop, the connection lost and found again.  Needs
+// neither the real service nor a display.
 //
 //     explorer-devd-test
 //
@@ -238,6 +238,134 @@ static void test_devices(void)
 	      d && g_utf8_validate(d->label, -1, NULL));
 	ex_devd_device_free(d);
 	ex_devd_line_free(l);
+}
+
+/* Logical volumes and the volume types that are never opened. */
+static void test_mapped(void)
+{
+	ExDevdLine *l;
+	ExDevdDevice *d, *c;
+	char *n;
+
+	printf("logical volumes, encrypted volumes\n");
+	l = parse("DEV name=dm-0 disk=dm-0 kind=disk size=21474836480 "
+		  "removable=0 usb=0 system=0 fstype=ext4 supported=1 label= "
+		  "uuid=6f1c2d3e-4b5a-4c7d-8e9f-a0b1c2d3e4f5 vendor= model= "
+		  "mounted= mountuid=-1 ejected=0 state=ready readonly=0 "
+		  "optical=0 internal=1 mapper=ubuntu--vg-ubuntu--lv "
+		  "vg=ubuntu-vg lv=ubuntu-lv");
+	d = l ? ex_devd_device_from_line(l) : NULL;
+	CHECK("logical volume parsed", d != NULL);
+	if (d) {
+		CHECK("mapper, vg, lv", !strcmp(d->mapper, "ubuntu--vg-ubuntu--lv") &&
+						!strcmp(d->vg, "ubuntu-vg") &&
+						!strcmp(d->lv, "ubuntu-lv"));
+		CHECK("a disk of its own, built-in", d->is_disk && d->internal &&
+							     !strcmp(d->disk, "dm-0"));
+		n = ex_devd_device_mapped_name(d);
+		CHECK("shown as vg/lv", n && !strcmp(n, "ubuntu-vg/ubuntu-lv"));
+		g_free(n);
+		c = ex_devd_device_copy(d);
+		CHECK("copy keeps mapper, vg, lv",
+		      !strcmp(c->mapper, d->mapper) && !strcmp(c->vg, d->vg) &&
+			      !strcmp(c->lv, d->lv) && c->mapper != d->mapper);
+		ex_devd_device_free(c);
+	}
+	ex_devd_device_free(d);
+	ex_devd_line_free(l);
+
+	/* a mapped device that is not LVM's: its device-mapper name */
+	l = parse("DEV name=dm-1 disk=dm-1 kind=disk fstype=ext4 mapper=backup "
+		  "vg= lv=");
+	d = l ? ex_devd_device_from_line(l) : NULL;
+	n = d ? ex_devd_device_mapped_name(d) : NULL;
+	CHECK("other mapped device: its name", n && !strcmp(n, "backup"));
+	g_free(n);
+	ex_devd_device_free(d);
+	ex_devd_line_free(l);
+
+	/* an older service, or no mapped device: none of it */
+	l = parse(DEV_SDB1);
+	d = l ? ex_devd_device_from_line(l) : NULL;
+	CHECK("older line: no mapper, vg, lv",
+	      d && !strcmp(d->mapper, "") && !strcmp(d->vg, "") &&
+		      !strcmp(d->lv, "") && !ex_devd_device_mapped_name(d));
+	ex_devd_device_free(d);
+	ex_devd_line_free(l);
+	l = parse("DEV name=sda3 disk=sda kind=partition fstype=ext4 mapper= "
+		  "vg=x lv=y");
+	d = l ? ex_devd_device_from_line(l) : NULL;
+	CHECK("vg and lv without a mapper: not a logical volume",
+	      d && !ex_devd_device_mapped_name(d));
+	ex_devd_device_free(d);
+	ex_devd_line_free(l);
+	/* hostile names: control characters blanked, too long dropped */
+	{
+		GString *s = g_string_new("DEV name=dm-2 disk=dm-2 kind=disk "
+					  "mapper=a%1Bb vg=");
+
+		for (int i = 0; i < 128; i++)
+			g_string_append_c(s, 'v');
+		g_string_append(s, " lv=l");
+		l = parse(s->str);
+		d = l ? ex_devd_device_from_line(l) : NULL;
+		CHECK("hostile mapper blanked, long vg dropped",
+		      d && !strcmp(d->mapper, "a b") && !strcmp(d->vg, "") &&
+			      !strcmp(d->lv, "l"));
+		n = d ? ex_devd_device_mapped_name(d) : NULL;
+		CHECK("without a vg: the mapper name", n && !strcmp(n, "a b"));
+		g_free(n);
+		ex_devd_device_free(d);
+		ex_devd_line_free(l);
+		g_string_free(s, TRUE);
+	}
+
+	/* the volume types with capitals */
+	l = parse("DEV name=sda2 disk=sda kind=partition fstype=LVM2_member "
+		  "supported=0 internal=1");
+	d = l ? ex_devd_device_from_line(l) : NULL;
+	CHECK("LVM2_member kept", d && !strcmp(d->fstype, "LVM2_member") &&
+					  !ex_devd_encryption(d->fstype));
+	CHECK("LVM2_member: a physical volume, group unknown",
+	      d && ex_devd_is_lvm_pv(d->fstype) && !strcmp(d->vg, "") &&
+		      !ex_devd_device_mapped_name(d));
+	ex_devd_device_free(d);
+	ex_devd_line_free(l);
+	/* its volume group, when one of its logical volumes is active */
+	l = parse("DEV name=sdb1 disk=sdb kind=partition fstype=LVM2_member "
+		  "supported=0 usb=1 removable=1 mapper= vg=data-vg lv=");
+	d = l ? ex_devd_device_from_line(l) : NULL;
+	CHECK("LVM2_member: its volume group",
+	      d && ex_devd_is_lvm_pv(d->fstype) && !strcmp(d->vg, "data-vg") &&
+		      !ex_devd_device_mapped_name(d));
+	ex_devd_device_free(d);
+	ex_devd_line_free(l);
+	CHECK("not physical volumes", !ex_devd_is_lvm_pv("ext4") &&
+					      !ex_devd_is_lvm_pv(NULL) &&
+					      !ex_devd_is_lvm_pv("lvm2_member"));
+	l = parse("DEV name=sdb1 disk=sdb kind=partition fstype=crypto_LUKS "
+		  "supported=0 usb=1 removable=1 uuid=0f8e5a1c-2b3d-4e5f-8a9b-0c1d2e3f4a5b");
+	d = l ? ex_devd_device_from_line(l) : NULL;
+	CHECK("LUKS: encrypted", d && !strcmp(d->fstype, "crypto_LUKS") &&
+					 !g_strcmp0(ex_devd_encryption(d->fstype), "LUKS"));
+	ex_devd_device_free(d);
+	ex_devd_line_free(l);
+	l = parse("DEV name=nvme0n1p3 disk=nvme0n1 kind=partition fstype=BitLocker");
+	d = l ? ex_devd_device_from_line(l) : NULL;
+	CHECK("BitLocker: encrypted",
+	      d && !g_strcmp0(ex_devd_encryption(d->fstype), "BitLocker"));
+	ex_devd_device_free(d);
+	ex_devd_line_free(l);
+	l = parse("DEV name=sdc disk=sdc kind=disk fstype=Bad-Type");
+	d = l ? ex_devd_device_from_line(l) : NULL;
+	CHECK("a type outside the alphabet is unknown",
+	      d && !strcmp(d->fstype, "unknown"));
+	ex_devd_device_free(d);
+	ex_devd_line_free(l);
+	CHECK("not encrypted", !ex_devd_encryption("ext4") &&
+				       !ex_devd_encryption("unknown") &&
+				       !ex_devd_encryption(NULL) &&
+				       !ex_devd_encryption("bitlocker"));
 }
 
 static void test_fs(void)
@@ -762,6 +890,7 @@ int main(void)
 	test_values();
 	test_lines();
 	test_devices();
+	test_mapped();
 	test_fs();
 	test_errors();
 	test_client();

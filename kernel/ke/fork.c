@@ -8,6 +8,7 @@
 #include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/mm/rwsem.h>
+#include <kernel/uapi/bug.h>
 #include <kernel/fs/icache.h>
 #include <kernel/dev/rand/random.h>
 #include <kernel/ke/uaccess.h>
@@ -179,7 +180,6 @@ int64_t sys_fork(void)
 #define CLONE_NEWIPC 0x08000000 // New IPC namespace
 
 // Forward declare from sched.c
-extern void thread_group_add(task_t *leader, task_t *thread);
 extern void thread_group_init(task_t *leader);
 extern mm_struct_t *mm_struct_create(uint64_t *pml4);
 extern void mm_struct_get(mm_struct_t *mm);
@@ -187,7 +187,6 @@ extern files_struct_t *files_struct_create(void);
 extern files_struct_t *files_struct_clone(files_struct_t *src);
 extern void files_struct_get(files_struct_t *files);
 extern sighand_struct_t *sighand_struct_create(void);
-extern sighand_struct_t *sighand_struct_clone(sighand_struct_t *src);
 extern void sighand_struct_get(sighand_struct_t *sighand);
 extern void task_set_fs_base(task_t *task, uint64_t base);
 
@@ -207,12 +206,13 @@ extern spinlock_t g_task_list_lock;
  * throw the copy away at exec a few microseconds later.
  *
  * Nothing the parked thread could do meanwhile would be safe, so the park is
- * not interruptible: returning early would put two processes in one address
- * space with the bookkeeping owned by one of them.  A signal still WAKES the
- * sleeper -- sched_signal_task() does that for SIGKILL so that kernel locks
- * are not orphaned -- which is why vfork_wait() is a loop that goes straight
- * back to sleep until the flag says otherwise, and acts on the signal on the
- * way out to user mode like any other syscall.
+ * interruptible by nothing but its own death: a SIGKILL -- a fatal signal to
+ * its process, or an exec in another of its threads -- ends the wait at once
+ * and the thread exits without running user code again, while the child
+ * keeps the address space and its bookkeeping for as long as it uses them
+ * (see "The borrowed bookkeeping" below).  Any other signal waits for the
+ * child and is acted on on the way out to user mode like in any other
+ * syscall.
  *
  * The child lets go in vfork_release(), from three places: exec's point of no
  * return (after the CPU has switched to the new tables), exit_mm_self() (after
@@ -229,6 +229,8 @@ static spinlock_t g_vfork_lock = SPINLOCK_INIT("vfork");
  * between them -- the pattern mm_rwsem_park() uses. */
 static void vfork_wait(task_t *cur, bool have_slot, uint64_t slot)
 {
+	bool killed = false;
+
 	for (;;) {
 		uint64_t fl;
 
@@ -236,6 +238,16 @@ static void vfork_wait(task_t *cur, bool have_slot, uint64_t slot)
 		if (cur->vfork_done) {
 			cur->vfork_done = 0;
 			spin_unlock_irqrestore(&g_vfork_lock, fl);
+			break;
+		}
+		/* Killable, and only that: a thread that is to die goes now
+		 * -- the child keeps the address space, and its bookkeeping,
+		 * for as long as it borrows them (vfork_borrow_end()) -- while
+		 * any other signal waits for the child.  (Its SIGKILL is
+		 * acted on on the way out.) */
+		if (sigismember_k(&cur->signals.pending, SIGKILL)) {
+			spin_unlock_irqrestore(&g_vfork_lock, fl);
+			killed = true;
 			break;
 		}
 		cur->wait_channel = (void *)&cur->vfork_done;
@@ -246,6 +258,12 @@ static void vfork_wait(task_t *cur, bool have_slot, uint64_t slot)
 	/* A wake by signal leaves the channel set (only a channel wake clears
 	 * it); do not carry it into the next thing this thread blocks on. */
 	cur->wait_channel = NULL;
+
+	/* Leaving early, the child may still be running on this thread's
+	 * stack: nothing of it is touched (and nothing of this thread runs in
+	 * user mode again). */
+	if (killed)
+		return;
 
 	/* A vfork() child returns from the very call that made it, into the
 	 * frame it shares with the caller, and the first call it makes after
@@ -271,13 +289,14 @@ void vfork_release(task_t *child)
 
 	if (!child)
 		return;
-	/* Not a borrower, or already released.  Unlocked read: only the
-	 * child itself, or the reaper after it, ever writes these. */
-	if (!child->vfork_parent_id && !child->vfork_mm_owner)
+	/* Not a vfork child, or already released.  Unlocked read: only the
+	 * child itself, or the reaper after it, ever writes these.  (The
+	 * bookkeeping route is not this: it lasts as long as the child's
+	 * process uses the space -- vfork_borrow_end().) */
+	if (!child->vfork_parent_id)
 		return;
 
 	spin_lock_irqsave(&g_vfork_lock, &fl);
-	child->vfork_mm_owner = NULL;
 	pid = child->vfork_parent_id;
 	inc = child->vfork_parent_incarnation;
 	child->vfork_parent_id = 0;
@@ -308,8 +327,425 @@ void vfork_release(task_t *child)
 		sched_wake_channel((void *)&parent->vfork_done);
 }
 
+/* ============================================================================
+ * The borrowed bookkeeping
+ *
+ * A vfork child runs on its lender's address space for as long as its process
+ * uses it -- until it execs, or until the last of its threads is gone -- and
+ * the lender's thread that called vfork may be gone long before: killed by a
+ * fatal signal (the whole lender process ends), or by an exec in another of
+ * its threads.  So the space and its bookkeeping are counted, not assumed:
+ *
+ *  - Every borrower is counted on the owner it is routed to
+ *    (vfork_borrowers, under g_vfork_lock), and pins that owner's task_t
+ *    until its own task_t is freed (vfork_hold): a lock taken through the
+ *    route must always find the owner alive, even one read just before the
+ *    route was cut.
+ *
+ *  - An owner whose process ends while it has borrowers keeps the address
+ *    space (exit_mm_self()) and leaves the release of its region records --
+ *    shared mappings written back, files closed -- to the last borrower
+ *    (vfork_release_owed).
+ *
+ *  - An owner that execs while it has borrowers moves the old image's
+ *    bookkeeping to a husk: a copy of its record that is never run or
+ *    listed, carries the old tables (and a reference on them) for the
+ *    borrowers, and is freed by the last of them (vfork_lender_exec()).  An
+ *    exec by another thread of the owner's process leaves the bookkeeping
+ *    where it is instead -- on the old leader, which does not run again
+ *    either (dethread_take_leader()).
+ *
+ * Lock order: the owner's mmap_lock, then g_task_list_lock, then
+ * g_vfork_lock; g_dead_thread_lock (pins) is never taken inside g_vfork_lock.
+ * ========================================================================== */
+
+/* Caller holds g_task_list_lock (vfork_lender_exec() moves routes under it). */
+void vfork_borrow_begin(task_t *child, task_t *cur)
+{
+	task_t *owner;
+	uint64_t fl;
+
+	spin_lock_irqsave(&g_vfork_lock, &fl);
+	owner = task_mm_owner(cur);
+	child->vfork_mm_owner = owner;
+	child->vfork_hold = NULL;
+	child->vfork_husk_hold = NULL;
+	owner->vfork_borrowers++;
+	if (owner->vfork_husk) {
+		/* A borrower borrowing on: the husk is all its route ever
+		 * names. */
+		__atomic_add_fetch(&owner->pin_count, 1, __ATOMIC_SEQ_CST);
+		child->vfork_husk_hold = owner;
+	}
+	spin_unlock_irqrestore(&g_vfork_lock, fl);
+
+	/* Cannot be condemned: `cur' is its thread, or a borrower pinning
+	 * it. */
+	if (!owner->vfork_husk) {
+		if (sched_task_pin(owner))
+			child->vfork_hold = owner;
+		else
+			WARN_ON_ONCE(1);
+	}
+}
+
+/* A husk's references on the old image's address space, dropped by the last
+ * borrower: nothing runs on it any more. */
+static void vfork_husk_drop_mm(task_t *h)
+{
+	mm_struct_t *mm;
+	uint64_t *pml4;
+	uint64_t fl;
+
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	mm = h->mm;
+	pml4 = h->pml4;
+	h->mm = NULL;
+	h->pml4 = NULL;
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	if (mm) {
+		uint64_t *shared = mm->pml4;
+
+		mm_struct_put(mm);
+		if (pml4 && pml4 != shared)
+			mm_destroy_address_space(pml4);
+	} else if (pml4) {
+		mm_destroy_address_space(pml4);
+	}
+}
+
+static void vfork_husk_free(task_t *h)
+{
+	/* Normally gone with the last borrower already. */
+	vfork_husk_drop_mm(h);
+	/* What the records still hold, if the release was never done. */
+	mm_regions_free(h);
+	h->alive_magic = TASK_MAGIC_DEAD;
+	kfree(h);
+}
+
+void vfork_borrow_end(task_t *t, uint64_t *pml4)
+{
+	if (!t)
+		return;
+	for (;;) {
+		task_t *owner;
+		bool last = false, release = false, locked = false;
+		uint64_t fl;
+
+		spin_lock_irqsave(&g_vfork_lock, &fl);
+		owner = t->vfork_mm_owner;
+		if (!owner) {
+			spin_unlock_irqrestore(&g_vfork_lock, fl);
+			return;
+		}
+		/* The common case -- a spawned child's exec, or its exit, while
+		 * the lender lives on -- leaves the owner's records where they
+		 * are: a reader still in them through the route reads records
+		 * that stay valid, and the next one finds the route gone
+		 * (mm_owner_lock() looks again under the lock).  So the route is
+		 * cut in this one step, without the owner's lock: taken for
+		 * writing, it held up every fault of the lender's other threads
+		 * behind its slowest reader, and the lender's spawning thread
+		 * with them.  Decided under g_vfork_lock, which the husk move
+		 * and the release mark are made under. */
+		if (!owner->vfork_husk &&
+		    !(owner->vfork_borrowers == 1 && owner->vfork_release_owed)) {
+			t->vfork_mm_owner = NULL;
+			if (owner->vfork_borrowers > 0 &&
+			    --owner->vfork_borrowers == 0)
+				last = true;
+			spin_unlock_irqrestore(&g_vfork_lock, fl);
+			if (last)
+				exit_mm_drop_deferred(owner);
+			return;
+		}
+		spin_unlock_irqrestore(&g_vfork_lock, fl);
+
+		/* Otherwise the records are released or the husk goes: cut
+		 * under the owner's lock, so that a reader that took it through
+		 * the route is out of the records first; the reader that takes
+		 * it next finds the route moved and follows it.  The owner is
+		 * alive: this task pins it, or holds the husk.  Only the
+		 * reaper's backstop (sched_remove_task()) can come here unable
+		 * to sleep, and nothing runs on the space then. */
+		if (!irqs_disabled()) {
+			mm_write_lock(&owner->mmap_lock);
+			locked = true;
+		}
+		spin_lock_irqsave(&g_vfork_lock, &fl);
+		if (t->vfork_mm_owner != owner) {
+			/* Moved to a husk meanwhile: cut that route. */
+			spin_unlock_irqrestore(&g_vfork_lock, fl);
+			if (locked)
+				mm_write_unlock(&owner->mmap_lock);
+			continue;
+		}
+		t->vfork_mm_owner = NULL;
+		if (owner->vfork_borrowers > 0 &&
+		    --owner->vfork_borrowers == 0) {
+			last = true;
+			release = owner->vfork_release_owed;
+			owner->vfork_release_owed = false;
+		}
+		spin_unlock_irqrestore(&g_vfork_lock, fl);
+		if (locked)
+			mm_write_unlock(&owner->mmap_lock);
+
+		/* The lender went (or exec'd) first and left its records'
+		 * release to the last borrower: from the tables the caller
+		 * still holds. */
+		if (release)
+			task_mm_regions_release_exit(t, owner, pml4);
+		if (last) {
+			if (owner->vfork_husk)
+				vfork_husk_drop_mm(owner);
+			else
+				exit_mm_drop_deferred(owner);
+		}
+		return;
+	}
+}
+
+void vfork_hold_drop(task_t *t)
+{
+	task_t *o, *h;
+
+	if (!t)
+		return;
+	o = t->vfork_hold;
+	h = t->vfork_husk_hold;
+	t->vfork_hold = NULL;
+	t->vfork_husk_hold = NULL;
+	if (h && __atomic_sub_fetch(&h->pin_count, 1, __ATOMIC_SEQ_CST) == 0)
+		vfork_husk_free(h);
+	if (o)
+		sched_task_unpin(o);
+}
+
+bool vfork_owner_owes_release(task_t *owner)
+{
+	uint64_t fl;
+	bool owed;
+
+	spin_lock_irqsave(&g_vfork_lock, &fl);
+	owed = owner->vfork_borrowers > 0;
+	if (owed)
+		owner->vfork_release_owed = true;
+	spin_unlock_irqrestore(&g_vfork_lock, fl);
+	return owed;
+}
+
+bool vfork_owner_borrowed(task_t *owner)
+{
+	uint64_t fl;
+	bool b;
+
+	spin_lock_irqsave(&g_vfork_lock, &fl);
+	b = owner->vfork_borrowers > 0;
+	spin_unlock_irqrestore(&g_vfork_lock, fl);
+	return b;
+}
+
+/* An exec by a thread of a vfork child's process: the borrowing is the
+ * process's, and the caller becomes the process.  Caller holds
+ * g_task_list_lock.  `to' gets the route (the count is the process's, not
+ * moved) and holds of its own on what `from' holds -- `from' keeps its own
+ * until it is freed; vfork_route_cut() then takes the route off `from'. */
+void vfork_route_share_locked(task_t *from, task_t *to)
+{
+	task_t *o, *h;
+	uint64_t fl;
+
+	spin_lock_irqsave(&g_vfork_lock, &fl);
+	if (!from->vfork_mm_owner || to->vfork_mm_owner) {
+		spin_unlock_irqrestore(&g_vfork_lock, fl);
+		return;
+	}
+	to->vfork_mm_owner = from->vfork_mm_owner;
+	o = from->vfork_hold;
+	h = from->vfork_husk_hold;
+	if (h) {
+		__atomic_add_fetch(&h->pin_count, 1, __ATOMIC_SEQ_CST);
+		to->vfork_husk_hold = h;
+	}
+	spin_unlock_irqrestore(&g_vfork_lock, fl);
+	/* `from' pins it: cannot be condemned. */
+	if (o && sched_task_pin(o))
+		to->vfork_hold = o;
+}
+
+void vfork_route_cut(task_t *from)
+{
+	uint64_t fl;
+
+	spin_lock_irqsave(&g_vfork_lock, &fl);
+	from->vfork_mm_owner = NULL;
+	spin_unlock_irqrestore(&g_vfork_lock, fl);
+}
+
+/* An exec of a lender (the process's only thread by now) with borrowers: the
+ * old image's records, break and tables go on to a husk for them, and the
+ * caller starts from an empty table.  Before the caller gives up its address
+ * space (elf_exec_replace_file()); -ENOMEM if the husk cannot be made. */
+int vfork_lender_exec(task_t *cur)
+{
+	task_t *h;
+	mmap_region_t *tbl;
+	uint32_t cap;
+	int routed;
+	uint64_t fl, vfl;
+
+	if (!cur || cur->group_leader != cur ||
+	    !__atomic_load_n(&cur->vfork_borrowers, __ATOMIC_SEQ_CST))
+		return 0;
+
+	h = (task_t *)kalloc(sizeof(task_t));
+	if (!h)
+		return -ENOMEM;
+	/* The caller's new, empty table, made here where it may sleep. */
+	if (!mm_regions_init(h)) {
+		kfree(h);
+		return -ENOMEM;
+	}
+	tbl = h->mmap_regions;
+	cap = h->mmap_capacity;
+
+	mm_write_lock(&cur->mmap_lock);
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	spin_lock_irqsave(&g_vfork_lock, &vfl);
+	/* Every counted borrower is listed: publication and the count are one
+	 * step under the task-list lock, and so is the end of a reaped one
+	 * (sched_remove_task()). */
+	routed = 0;
+	for (task_t *t = sched_task_list_first_locked(); t; t = t->next)
+		if (t->vfork_mm_owner == cur)
+			routed++;
+	WARN_ON(routed != cur->vfork_borrowers);
+	if (routed == 0 || !cur->mm) {
+		/* Gone meanwhile (or, never seen, no shared record). */
+		WARN_ON(routed && !cur->mm);
+		spin_unlock_irqrestore(&g_vfork_lock, vfl);
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		mm_write_unlock(&cur->mmap_lock);
+		kfree(tbl);
+		kfree(h);
+		return 0;
+	}
+
+	mm_memcpy(h, cur, sizeof(task_t));
+	/* Ready to be locked before any route can name it. */
+	mm_rwsem_init(&h->mmap_lock, "mmap_lock");
+	h->mm_rdepth = 0;
+	h->mm_close_later = NULL;
+	h->vfork_husk = true;
+	h->group_leader = h;
+	h->thread_group_next = h;
+	h->thread_group_prev = h;
+	h->nr_threads = 0;
+	h->vfork_mm_owner = NULL;
+	h->vfork_hold = NULL;
+	h->vfork_husk_hold = NULL;
+	h->vfork_parent_id = 0;
+	h->vfork_release_owed = true;
+	h->pin_count = 0;
+	h->files = NULL;
+	h->sighand = NULL;
+	h->fs = NULL;
+	/* The old tables, held for the borrowers (their own references are
+	 * theirs to drop). */
+	mm_struct_get(cur->mm);
+	h->mm = cur->mm;
+	h->pml4 = cur->mm->pml4;
+
+	h->vfork_borrowers = routed;
+	for (task_t *t = sched_task_list_first_locked(); t; t = t->next) {
+		if (t->vfork_mm_owner != cur)
+			continue;
+		t->vfork_mm_owner = h;
+		/* Moved once only: a husk never execs.  Every routed task
+		 * holds the husk, so the last of them frees it. */
+		WARN_ON_ONCE(t->vfork_husk_hold);
+		h->pin_count++;
+		if (t->vfork_husk_hold)
+			__atomic_sub_fetch(&t->vfork_husk_hold->pin_count, 1,
+					   __ATOMIC_SEQ_CST);
+		t->vfork_husk_hold = h;
+	}
+
+	cur->vfork_borrowers = 0;
+	cur->vfork_release_owed = false;
+	cur->mmap_regions = tbl;
+	cur->mmap_capacity = cap;
+	cur->mmap_hwm = 0;
+	cur->mmap_hint = 0;
+	cur->mmap_gap_hint = 0;
+	/* Past anything a reader noted (see dethread_take_leader()). */
+	__atomic_add_fetch(&cur->exec_gen, 1, __ATOMIC_SEQ_CST);
+	spin_unlock_irqrestore(&g_vfork_lock, vfl);
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	mm_write_unlock(&cur->mmap_lock);
+	return 0;
+}
+
 // SYS_CLONE - create a new thread or process
 // Full implementation with all CLONE_* flags
+/* Give back the descriptors a clone child was given: its share of the creator's
+ * table, or its own copies. */
+static void clone_drop_files(task_t *child, bool share_files)
+{
+	if (share_files && child->files) {
+		files_struct_put(child->files);
+		child->files = NULL;
+	} else if (!share_files) {
+		for (int i = 0; i < TASK_MAX_FDS; i++) {
+			vfs_file_t *e = child->fd_table[i];
+
+			child->fd_table[i] = NULL;
+			if (e)
+				fd_release_entry(e);
+		}
+	}
+}
+
+static void clone_unwind_unlisted(task_t *child, bool share_files);
+
+/* Undo a child that failed while its shared records were being set up, before
+ * it holds anything but its address space, its region table, its kernel
+ * stack and -- possibly -- its descriptors. */
+static void clone_unwind_early(task_t *child, bool share_vm, bool share_files)
+{
+	/* A fork child's own copy of the address space (a sharer's is a
+	 * reference on the creator's mm, which the unwind below drops). */
+	if (!share_vm && child->pml4) {
+		mm_destroy_address_space(child->pml4);
+		child->pml4 = NULL;
+	}
+	child->sighand = NULL; /* the creator's, copied: never taken */
+	clone_unwind_unlisted(child, share_files);
+}
+
+/* Undo a CLONE_THREAD child that was fully built but never published (no task
+ * list, no ring, never run): everything it holds is a reference of its own. */
+static void clone_unwind_unlisted(task_t *child, bool share_files)
+{
+	clone_drop_files(child, share_files);
+	if (child->sighand) {
+		sighand_struct_put(child->sighand);
+		child->sighand = NULL;
+	}
+	if (child->mm) {
+		/* Never the last reference: the creator holds its own. */
+		mm_struct_put(child->mm);
+		child->mm = NULL;
+		child->pml4 = NULL;
+	}
+	task_paths_release(child);
+	mm_regions_free(child);
+	mm_free_guarded_kstack(child->kernel_stack_base, KERNEL_STACK_SIZE);
+	kfree(child);
+}
+
 int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 		  uint64_t parent_tidptr, uint64_t child_tidptr,
 		  uint64_t tls)
@@ -340,6 +776,9 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 	bool share_vm = (flags & CLONE_VM) != 0;
 	bool share_files = (flags & CLONE_FILES) != 0;
 	bool share_sighand = (flags & CLONE_SIGHAND) != 0;
+	/* One working directory, root and umask for both (every thread
+	 * pthread_create() makes); without it the child gets a copy. */
+	bool share_fs = (flags & CLONE_FS) != 0;
 	bool is_thread = (flags & CLONE_THREAD) != 0;
 	/* Park the caller until the child execs or exits.  Meaningful for a
 	 * process; a thread made with the flag is simply a thread. */
@@ -352,6 +791,27 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 	// For threads, child_stack is required
 	if (is_thread && child_stack == 0) {
 		return -EINVAL;
+	}
+
+	/* Killed already -- by an exec in another thread, by its process's
+	 * exit, or by a kill: nothing it creates now could be anything but an
+	 * orphan of a process that is going.  The SIGKILL is acted on as this
+	 * call returns. */
+	if (sigismember_k(&cur->signals.pending, SIGKILL))
+		return -EINTR;
+
+	/* A context to share needs a shared record: the caller's first
+	 * CLONE_FS turns its own working directory, root and umask into one.
+	 * Done first, while failing is still simple; it changes nothing the
+	 * caller can see, so a clone failing later leaves it as it is. */
+	if (share_fs && !cur->fs) {
+		struct fs_struct *spare =
+			(struct fs_struct *)kalloc(sizeof(struct fs_struct));
+
+		if (spare)
+			mm_memset(spare, 0, sizeof(*spare));
+		if (task_fs_prepare(cur, spare) != 0)
+			return -ENOMEM;
 	}
 
 	// Allocate child task structure
@@ -376,6 +836,19 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 	 * none is taken yet, so a failure before the child is listed has
 	 * nothing to give back (task_paths_fork below takes them). */
 	task_paths_clear(child);
+	/* Its own lifetime, not the creator's.  The copy took the creator's
+	 * pin count with it -- pins other code holds on the CREATOR, owned by
+	 * nobody here -- and a task created while its creator was pinned (a
+	 * live vfork child pins its lender for its whole life) could never be
+	 * freed: sched_remove_task() deferred it for a pin no unpin would ever
+	 * drop, and it held its leader's group_ref with it.  Thousands of
+	 * them collected on the task list, which every wake walks. */
+	child->pin_count = 0;
+	child->condemned = false;
+	child->reaped = false;
+	child->on_dead_queue = false;
+	child->destroy_deferred = false;
+	child->dead_next = NULL;
 
 	/* Per-task state the copy must not leave pointing at the parent, for
 	 * EVERY kind of clone -- a thread needs its own FPU register file just
@@ -385,6 +858,7 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 	child->in_exit_path = false;
 	child->blk_cpl_ctx = NULL; /* the creator's stack, not ours */
 	child->plug = NULL; /* likewise */
+	child->dm_submit_frame = NULL; /* likewise */
 	child->vfs_walk = NULL; /* likewise */
 	mm_memset(child->mnt_held, 0, sizeof(child->mnt_held)); /* the creator's */
 	task_fpu_fork(child, cur);
@@ -467,6 +941,11 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 	child->vfork_parent_id = 0;
 	child->vfork_parent_incarnation = 0;
 	child->vfork_done = 0;
+	child->vfork_hold = NULL;
+	child->vfork_husk_hold = NULL;
+	child->vfork_borrowers = 0;
+	child->vfork_release_owed = false;
+	child->vfork_husk = false;
 
 	/* The copy above duplicated the POINTER to the parent's region table,
 	 * not the table.  A CLONE_VM thread gets an empty one of its own --
@@ -493,7 +972,7 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 	} else {
 		/* The copy and the references it implies are ONE locked step;
 		 * see mm_regions_clone_ref(). */
-		got_regions = mm_regions_clone_ref(child, mm_src);
+		got_regions = mm_regions_clone_ref_of(child, cur);
 	}
 	if (!got_regions) {
 		mm_free_guarded_kstack(k_stack_mem, KERNEL_STACK_SIZE);
@@ -538,6 +1017,15 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 	child->term_sig = 0;
 	child->sigmask_restore_pending = 0;
 	child->jc_continued = 0;
+	/* Nor any part in its creator's group stop: a new process has none,
+	 * and a new thread is born stopped by its creator if the process is
+	 * in one (sched_jc_born_stopped()). */
+	child->jc_gstop_signo = 0;
+	child->jc_gstop_seq = 0;
+	child->jc_gstop_left = 0;
+	child->jc_gstop_done = false;
+	child->jc_stop_pending = 0;
+	child->jc_stop_dequeued = 0;
 	child->state = TASK_READY;
 	child->kernel_stack_top = k_stack_top;
 	child->kernel_stack_base = k_stack_mem;
@@ -605,12 +1093,11 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 		 * copy-on-write and taking the child's reference must not be
 		 * interleaved with a fault in another thread resolving the very
 		 * page being marked. */
-		task_t *mm_owner = task_mm_owner(cur);
+		task_t *mm_owner = mm_owner_lock(cur, true);
 		uint64_t *child_pml4;
 
-		mm_write_lock(&mm_owner->mmap_lock);
 		child_pml4 = mm_clone_address_space(cur->pml4);
-		mm_write_unlock(&mm_owner->mmap_lock);
+		mm_owner_unlock(mm_owner, true);
 		if (!child_pml4) {
 			mm_free_guarded_kstack(k_stack_mem, KERNEL_STACK_SIZE);
 			mm_regions_free(child);
@@ -629,7 +1116,7 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 	 * vfork_release().  (A thread also shares, but a thread's route is its
 	 * group leader and needs no field.) */
 	if (share_vm && !is_thread) {
-		child->vfork_mm_owner = mm_src;
+		child->vfork_mm_owner = mm_src; /* settled at publication */
 		child->vfork_parent_id = cur->id;
 		child->vfork_parent_incarnation = cur->incarnation;
 	}
@@ -652,13 +1139,10 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 			 * threaded process closed was ever truly closed.) */
 			cur->files = files_struct_create();
 			if (!cur->files) {
-				if (!share_vm && child->pml4) {
-					mm_destroy_address_space(child->pml4);
-				}
-				mm_free_guarded_kstack(k_stack_mem,
-						       KERNEL_STACK_SIZE);
-				mm_regions_free(child);
-				kfree(child);
+				/* Nothing of the descriptors is the child's
+				 * yet (its table is the creator's, copied
+				 * without references). */
+				clone_unwind_early(child, share_vm, true);
 				return -ENOMEM;
 			}
 			for (int i = 0; i < TASK_MAX_FDS; i++) {
@@ -695,35 +1179,32 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 
 	// Handle CLONE_SIGHAND (share signal handlers)
 	if (share_sighand) {
-		if (cur->sighand) {
-			sighand_struct_get(cur->sighand);
-			child->sighand = cur->sighand;
-		} else {
-			// Create sighand_struct from parent's legacy signal handlers
-			cur->sighand = sighand_struct_create();
-			if (!cur->sighand) {
-				// Cleanup and fail
-				if (share_files && child->files) {
-					// files_struct_put would be called in cleanup
-				}
-				if (!share_vm && child->pml4) {
-					mm_destroy_address_space(child->pml4);
-				}
-				mm_free_guarded_kstack(k_stack_mem,
-						       KERNEL_STACK_SIZE);
-				mm_regions_free(child);
-				kfree(child);
+		if (!cur->sighand) {
+			/* The first CLONE_SIGHAND in this process: its own
+			 * table becomes a shared one -- the dispositions MOVE
+			 * there, in one step under the disposition lock (a
+			 * sender elsewhere reads them through this task), and
+			 * the copy in the task_t is not used again. */
+			sighand_struct_t *sh = sighand_struct_create();
+			uint64_t sfl;
+
+			if (!sh) {
+				/* The child's descriptors -- its share of the
+				 * table, or its own copies and their console
+				 * descriptors -- go back with the rest. */
+				clone_unwind_early(child, share_vm, share_files);
 				return -ENOMEM;
 			}
-			// Copy signal handlers
-			for (int i = 0; i < 65; i++) {
-				cur->sighand->action[i] =
-					cur->signals.action[i];
-			}
-
-			sighand_struct_get(cur->sighand);
-			child->sighand = cur->sighand;
+			sigactions_lock(&sfl);
+			for (int i = 0; i < NSIG; i++)
+				sh->action[i] = cur->signals.action[i];
+			cur->sighand = sh;
+			sigactions_unlock(sfl);
 		}
+		/* Only the caller itself changes its table pointer (here, or
+		 * at its exec or exit), so it holds still for this. */
+		sighand_struct_get(cur->sighand);
+		child->sighand = cur->sighand;
 		/* Sharing the DISPOSITIONS does not mean sharing the rest of
 		 * the signal state, and this arm used to do nothing at all --
 		 * so a new thread carried away the creator's signalfd wait
@@ -738,8 +1219,11 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 
 	// Handle CLONE_THREAD (same thread group)
 	if (is_thread) {
-		// Add to parent's thread group
-		thread_group_add(cur->group_leader, child);
+		/* A member of the creator's group from here on, but linked
+		 * into the ring only at the very end, together with the task
+		 * list: a ring walk (a group kill, an exec killing the other
+		 * threads) must never meet a thread that cannot yet run. */
+		thread_group_prepare(cur->group_leader, child);
 		child->exit_signal = 0; // Threads don't send exit signal
 		/* A thread is nobody's child: the PROCESS is, and the process
 		 * is the group leader.
@@ -897,10 +1381,31 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 
 	/* Nothing can fail the child from here: its own references to the
 	 * parent's working directory, root and executable path. */
-	task_paths_fork(child, cur);
+	task_paths_fork(child, cur, share_fs);
 
 	// Add to global task list
 	spin_lock_irqsave(&g_task_list_lock, &irq_flags);
+	if (is_thread) {
+		/* Refused while the process is ending or an exec in another of
+		 * its threads is killing the rest, and when the creator itself
+		 * has been killed meanwhile: decided in the same step that
+		 * publishes the thread, so a group kill either sees it or it
+		 * never exists. */
+		int lrc = thread_group_link_locked(cur->group_leader, child,
+						   cur);
+
+		if (lrc) {
+			spin_unlock_irqrestore(&g_task_list_lock, irq_flags);
+			clone_unwind_unlisted(child, share_files);
+			return lrc;
+		}
+	}
+	/* A vfork child becomes a borrower of the bookkeeping the caller uses
+	 * now -- counted on it, and its task_t held -- in the step that
+	 * publishes it: a lender's exec hands the bookkeeping on to the
+	 * borrowers it finds on the list (vfork_lender_exec()). */
+	if (share_vm && !is_thread)
+		vfork_borrow_begin(child, cur);
 	extern void task_list_add(task_t * t);
 	task_list_add(child);
 	spin_unlock_irqrestore(&g_task_list_lock, irq_flags);
@@ -972,7 +1477,10 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 		child->ptrace_stopped = 1;
 		child->ptrace_stop_signo = 0;
 		child->state = TASK_STOPPED;
-	} else {
+	} else if (!(is_thread &&
+		     sched_jc_born_stopped(cur->group_leader, child))) {
+		/* (A thread of a process in a group stop is born stopped,
+		 * and the continue that ends the stop releases it.) */
 		sched_enqueue_ready(child);
 	}
 

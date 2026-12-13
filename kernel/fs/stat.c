@@ -131,7 +131,7 @@ int64_t sys_stat(uint64_t pathname, uint64_t stat_buf)
 	if (ret != 0)
 		return ret;
 
-	if (kpath[0] == '/' && task_root(cur)[0] == '\0') {
+	if (kpath[0] == '/' && task_in_chroot(cur) == '\0') {
 		ret = sys_stat_common(kpath, stat_buf, 0);
 		goto out;
 	}
@@ -166,7 +166,7 @@ int64_t sys_lstat(uint64_t pathname, uint64_t stat_buf)
 		return ret;
 
 	const char *p = kpath;
-	if (kpath[0] != '/' || task_root(cur)[0]) {
+	if (kpath[0] != '/' || task_in_chroot(cur)) {
 		full = pathbuf_get();
 		if (!full) {
 			ret = -ENOMEM;
@@ -389,7 +389,7 @@ int64_t sys_fstatat(uint64_t dirfd, uint64_t pathname, uint64_t stat_buf,
 	}
 
 	const char *p = kpath;
-	if (kpath[0] != '/' || task_root(cur)[0]) {
+	if (kpath[0] != '/' || task_in_chroot(cur)) {
 		/* A jailed task's absolute paths must be canonicalised and
 		 * prefixed with the jail root; build_at_path does both.  An
 		 * absolute path otherwise stands as given. */

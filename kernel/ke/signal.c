@@ -43,6 +43,70 @@
  */
 static spinlock_t g_sigqueue_lock = SPINLOCK_INIT("sigqueue");
 
+/* Serialises every task's signal DISPOSITIONS: what sigaction() sets.
+ *
+ * They belong to the process, not to the thread.  Tasks created with
+ * CLONE_SIGHAND -- every thread pthread_create() makes -- share one table
+ * (sighand_struct, counted), so a handler installed by any thread is the
+ * handler for all of them, and for a thread created later; a task that shares
+ * with nobody keeps its table in its own task_t (signals.action).  Which of
+ * the two a task uses can change under a reader -- its first CLONE_SIGHAND
+ * makes the private table a shared one, an exec gives up a table it shares
+ * with another process, an exiting task drops its share -- and a sender on
+ * another CPU reads the target's table, so the table pointer and the entries
+ * are both read under this lock, and the pointer is only ever changed under
+ * it.  A dropped table is therefore unreachable before its last reference
+ * goes, and needs nothing deferred.
+ *
+ * One lock for all of them, as for the queue above: a disposition is read
+ * where a signal is sent or delivered and written by sigaction(), none of
+ * them frequent, and a lock inside a table would be one more thing to keep
+ * alive.  A LEAF lock: an entry is copied out and the decisions are made
+ * after it is let go.  It may be taken inside g_task_list_lock. */
+static spinlock_t g_sigaction_lock = SPINLOCK_INIT("sigaction");
+
+void sigactions_lock(uint64_t *flags)
+{
+	spin_lock_irqsave(&g_sigaction_lock, flags);
+}
+
+void sigactions_unlock(uint64_t flags)
+{
+	spin_unlock_irqrestore(&g_sigaction_lock, flags);
+}
+
+struct k_sigaction *task_sigaction_locked(task_t *t, int sig)
+{
+	return t->sighand ? &t->sighand->action[sig] : &t->signals.action[sig];
+}
+
+void task_sigaction_get(task_t *t, int sig, struct k_sigaction *out)
+{
+	uint64_t fl;
+
+	sigactions_lock(&fl);
+	*out = *task_sigaction_locked(t, sig);
+	sigactions_unlock(fl);
+}
+
+sighandler_t task_sighandler(task_t *t, int sig)
+{
+	sighandler_t h;
+	uint64_t fl;
+
+	sigactions_lock(&fl);
+	h = task_sigaction_locked(t, sig)->sa_handler;
+	sigactions_unlock(fl);
+	return h;
+}
+
+/* The task whose record holds `t's PROCESS state: its thread-group leader,
+ * which every thread keeps alive (group_ref), or `t' itself. */
+static task_t *signal_owner(task_t *t)
+{
+	return t->group_leader ? t->group_leader : t;
+}
+
 // The old global syscall_signal_pending is deprecated.
 
 /* The interrupted context's extended register state travels in the signal
@@ -193,9 +257,11 @@ static void sigframe_commit(const signal_frame_t *kf, uint64_t frame_addr,
 	task_fpu_reset_current();
 }
 
-/* Mask update on handler entry, and SA_RESETHAND. */
+/* Mask update on handler entry.  (SA_RESETHAND was applied to the process's
+ * disposition when the signal was taken, signal_select(); `act' is the copy
+ * taken then.) */
 static void sigframe_enter_handler(task_t *task, int sig,
-				   struct k_sigaction *act)
+				   const struct k_sigaction *act)
 {
 	sigorset_k(&task->signals.blocked, &task->signals.blocked,
 		   &act->sa_mask);
@@ -204,9 +270,6 @@ static void sigframe_enter_handler(task_t *task, int sig,
 	/* A handler must not be able to make itself unkillable for its
 	 * duration, via sa_mask or via being SIGKILL/SIGSTOP itself. */
 	sig_strip_unblockable(&task->signals.blocked);
-
-	if (act->sa_flags & SA_RESETHAND)
-		act->sa_handler = SIG_DFL;
 
 	task->signals.signal_frame_depth++;
 }
@@ -225,6 +288,7 @@ void signal_init_task(task_t *task)
 	task_signal_state_t *sig = &task->signals;
 
 	sig->sigfd_wq = NULL;
+	sig->sigfd_proc_wq = NULL;
 
 	// Clear all handlers to default
 	for (int i = 0; i < NSIG; i++) {
@@ -240,6 +304,8 @@ void signal_init_task(task_t *task)
 	sigemptyset_k(&sig->saved_mask);
 
 	sig->pending_queue = NULL;
+	sigemptyset_k(&sig->shared_pending);
+	sig->shared_queue = NULL;
 	sig->in_sigsuspend = 0;
 
 	// Clear alternate stack
@@ -248,10 +314,12 @@ void signal_init_task(task_t *task)
 	sig->altstack.ss_size = 0;
 
 	// Clear timers
-	mm_memset(&sig->itimer_real, 0, sizeof(sig->itimer_real));
-	mm_memset(&sig->itimer_virtual, 0, sizeof(sig->itimer_virtual));
-	mm_memset(&sig->itimer_prof, 0, sizeof(sig->itimer_prof));
-	sig->alarm_ticks = 0;
+	sig->it_real_expires_ns = 0;
+	sig->it_real_interval_ns = 0;
+	sig->it_virt_value_us = 0;
+	sig->it_virt_interval_us = 0;
+	sig->it_prof_value_us = 0;
+	sig->it_prof_interval_us = 0;
 
 	// Clear signal frame address
 	sig->signal_frame_depth = 0;
@@ -268,20 +336,41 @@ void signal_reset_on_exec(task_t *task)
 		return;
 
 	task_signal_state_t *sig = &task->signals;
+	uint64_t fl;
 
+	/* The process's table: since the de-thread its own, not shared with
+	 * any other process (sighand_exec_unshare()). */
+	sigactions_lock(&fl);
 	for (int i = 0; i < NSIG; i++) {
-		if (sig->action[i].sa_handler != SIG_IGN)
-			sig->action[i].sa_handler = SIG_DFL;
-		sig->action[i].sa_flags = 0;
-		sig->action[i].sa_restorer = NULL;
-		sigemptyset_k(&sig->action[i].sa_mask);
+		struct k_sigaction *a = task_sigaction_locked(task, i);
+
+		if (a->sa_handler != SIG_IGN)
+			a->sa_handler = SIG_DFL;
+		a->sa_flags = 0;
+		a->sa_restorer = NULL;
+		sigemptyset_k(&a->sa_mask);
 	}
+	sigactions_unlock(fl);
 
 	// The alternate signal stack does not survive exec.
 	sig->altstack.ss_sp = NULL;
 	sig->altstack.ss_flags = SS_DISABLE;
 	sig->altstack.ss_size = 0;
 	sig->signal_frame_depth = 0;
+}
+
+void signal_exec_drop_timers(task_t *task)
+{
+	int tgid;
+
+	if (!task)
+		return;
+	tgid = task->tgid ? task->tgid : task->id;
+	for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
+		if (g_posix_timers[i].in_use &&
+		    g_posix_timers[i].owner_tgid == tgid)
+			g_posix_timers[i].in_use = 0;
+	}
 }
 
 // Copy signal handlers from parent to child during fork
@@ -300,15 +389,20 @@ void signal_reset_on_exec(task_t *task)
  *     freed memory -- with interrupts disabled, so the machine simply
  *     stopped.
  *   - pending_queue is the list of queued siginfos, freed node by node in
- *     signal_cleanup_task().  Two owners, one list: a double free.
+ *     signal_cleanup_task().  Two owners, one list: a double free.  The
+ *     same goes for shared_queue, the process's list: a new thread does
+ *     not use its own (its leader's is the process's), and a new process
+ *     starts with nothing pending.
  *   - pending itself: POSIX says a new thread's pending set is empty, and a
  *     copied bit describes a signal whose queued description belongs to
- *     somebody else.
+ *     somebody else.  A fork child's process set is empty too.
  *
  * The rest is per-task by definition: sigaltstack is explicitly per-thread
  * and not inherited, a saved mask belongs to the sigsuspend that saved it,
- * the interval timers and alarm() are the PROCESS's and are kept by the
- * leader, and a frame depth describes handlers running on this task's stack.
+ * and a frame depth describes handlers running on this task's stack.  The
+ * interval timers and alarm() are the PROCESS's, kept by its leader: a new
+ * thread's are never used, and a new process starts with none (POSIX: a
+ * fork child has no alarm and no interval timers running).
  *
  * What a new task DOES inherit -- the blocked mask and the dispositions -- is
  * left exactly as the memcpy found it, which is what both POSIX fork(2) and
@@ -317,7 +411,10 @@ static void signal_reset_new_task(task_signal_state_t *csig)
 {
 	sigemptyset_k(&csig->pending);
 	csig->pending_queue = NULL;
+	sigemptyset_k(&csig->shared_pending);
+	csig->shared_queue = NULL;
 	csig->sigfd_wq = NULL;
+	csig->sigfd_proc_wq = NULL;
 
 	sigemptyset_k(&csig->saved_mask);
 	csig->in_sigsuspend = 0;
@@ -326,10 +423,12 @@ static void signal_reset_new_task(task_signal_state_t *csig)
 	csig->altstack.ss_flags = SS_DISABLE;
 	csig->altstack.ss_size = 0;
 
-	mm_memset(&csig->itimer_real, 0, sizeof(csig->itimer_real));
-	mm_memset(&csig->itimer_virtual, 0, sizeof(csig->itimer_virtual));
-	mm_memset(&csig->itimer_prof, 0, sizeof(csig->itimer_prof));
-	csig->alarm_ticks = 0;
+	csig->it_real_expires_ns = 0;
+	csig->it_real_interval_ns = 0;
+	csig->it_virt_value_us = 0;
+	csig->it_virt_interval_us = 0;
+	csig->it_prof_value_us = 0;
+	csig->it_prof_interval_us = 0;
 
 	csig->signal_frame_depth = 0;
 }
@@ -342,11 +441,16 @@ void signal_fork_copy(task_t *child, task_t *parent)
 
 	task_signal_state_t *csig = &child->signals;
 	task_signal_state_t *psig = &parent->signals;
+	uint64_t fl;
 
-	// Copy signal handlers (dispositions are inherited)
-	for (int i = 0; i < NSIG; i++) {
-		csig->action[i] = psig->action[i];
-	}
+	/* The dispositions are inherited -- as a COPY, the child's own table
+	 * (it has no sighand_struct): what the parent's process has in force,
+	 * whether that is its own table or one its threads share.  Changing a
+	 * handler in either process afterwards does not touch the other. */
+	sigactions_lock(&fl);
+	for (int i = 0; i < NSIG; i++)
+		csig->action[i] = *task_sigaction_locked(parent, i);
+	sigactions_unlock(fl);
 
 	// Copy blocked mask (inherited across fork)
 	csig->blocked = psig->blocked;
@@ -364,9 +468,10 @@ void signal_fork_copy(task_t *child, task_t *parent)
  * did.
  *
  * The dispositions are not copied here: they are the shared sighand_struct's,
- * and the action[] array the memcpy left behind is the same one the creator
- * has.  The blocked mask stays too -- pthread_create(3) says the new thread
- * inherits the creating thread's mask. */
+ * which the child points at (the action[] array the memcpy left in its task_t
+ * is not used while it does).  The blocked mask stays -- pthread_create(3)
+ * says the new thread inherits the creating thread's mask -- and stays the
+ * thread's own: only the dispositions are shared. */
 void signal_thread_copy(task_t *child, task_t *parent)
 {
 	BUG_ON(child == NULL || parent == NULL);
@@ -377,93 +482,313 @@ void signal_thread_copy(task_t *child, task_t *parent)
 }
 
 // Cleanup signal state when task exits
+/* A task's signal state at its destruction: the queued descriptions of what
+ * was still pending, its own and -- a leader's -- the process's (nobody can
+ * queue more: it is past every pin, and a leader is destroyed only after its
+ * last thread).  The POSIX timers are the process's and went with it
+ * (signal_exec_drop_timers(), from the last thread out); the signalfd wait
+ * queue is freed by the caller. */
 void signal_cleanup_task(task_t *task)
 {
 	BUG_ON(task == NULL);
 	if (!task)
 		return;
 
-	task_signal_state_t *sig = &task->signals;
+	signal_free_queue(task);
+}
 
-	// Free pending signal queue
-	uint64_t flags;
-	pending_signal_t *ps;
+/* ---- Pending sets ---------------------------------------------------------
+ *
+ * Two sets of pending signals are looked at for a thread: its own (signals
+ * sent to the thread) and its process's (signals sent to the process, kept on
+ * the leader).  Each is a bitmask and the queued descriptions behind it,
+ * oldest first.  A standard signal is one bit and at most one description; a
+ * realtime signal keeps one description per send, and its bit stays set while
+ * any is left.
+ *
+ * The bit and the descriptions change together under g_sigqueue_lock.  The
+ * bits are still written with the atomic operations, as SIGKILL is set on a
+ * thread from paths that do not take the lock (it has no description). */
+struct sigpend {
+	kernel_sigset_t *set;
+	pending_signal_t **queue;
+};
 
-	/* Unhook the whole list under the lock, then free it outside: a sender
-	 * that raced this far is pushing onto the same head. */
-	spin_lock_irqsave(&g_sigqueue_lock, &flags);
-	ps = sig->pending_queue;
-	sig->pending_queue = NULL;
-	spin_unlock_irqrestore(&g_sigqueue_lock, flags);
+static struct sigpend sigpend_own(task_t *t)
+{
+	struct sigpend p = { &t->signals.pending, &t->signals.pending_queue };
+
+	return p;
+}
+
+/* The process set `ldr' (a leader, or a task with no group) holds. */
+static struct sigpend sigpend_proc(task_t *ldr)
+{
+	struct sigpend p = { &ldr->signals.shared_pending,
+			     &ldr->signals.shared_queue };
+
+	return p;
+}
+
+/* A description that has just left its queue goes onto *dead, to be freed
+ * once the lock is let go.  Under g_sigqueue_lock. */
+static void sigpend_release_locked(pending_signal_t *ps,
+				   pending_signal_t **dead)
+{
+	ps->next = *dead;
+	*dead = ps;
+}
+
+/* Unhook every description of `p' onto *dead.  Under g_sigqueue_lock. */
+static void sigpend_unhook_all_locked(struct sigpend p, pending_signal_t **dead)
+{
+	pending_signal_t *ps = *p.queue;
 
 	while (ps) {
 		pending_signal_t *next = ps->next;
 
-		kfree(ps);
+		sigpend_release_locked(ps, dead);
 		ps = next;
 	}
-
-	// Clear any POSIX timers owned by this task
-	for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
-		if (g_posix_timers[i].in_use &&
-		    g_posix_timers[i].owner_pid == task->id) {
-			g_posix_timers[i].in_use = 0;
-		}
-	}
+	*p.queue = NULL;
 }
 
-// Allocate a pending signal entry
-static pending_signal_t *alloc_pending_signal(void)
+void signal_free_nodes(pending_signal_t *dead)
 {
-	pending_signal_t *ps =
-		(pending_signal_t *)kalloc(sizeof(pending_signal_t));
-	if (ps) {
-		mm_memset(ps, 0, sizeof(*ps));
-	}
-	return ps;
-}
-
-/* Drop every PENDING instance of the signals in `mask'.
- *
- * Both halves of the record: the bit that says a signal is pending and the
- * queued description that carries its siginfo.  Clearing one and leaving the
- * other would either resurrect the signal at the next dequeue or strand an
- * allocation nothing will ever collect. */
-static void signal_flush_pending_mask(task_signal_state_t *sig,
-				      const kernel_sigset_t *mask)
-{
-	pending_signal_t **pp;
-	pending_signal_t *dead = NULL;
-	uint64_t flags;
-
-	for (int s = 1; s < NSIG; s++) {
-		if (sigismember_k(mask, s))
-			sigdelset_k_atomic(&sig->pending, s);
-	}
-
-	spin_lock_irqsave(&g_sigqueue_lock, &flags);
-	pp = &sig->pending_queue;
-	while (*pp) {
-		pending_signal_t *ps = *pp;
-
-		if (sigismember_k(mask, ps->sig)) {
-			*pp = ps->next;
-			ps->next = dead;
-			dead = ps;
-			continue;
-		}
-		pp = &ps->next;
-	}
-	spin_unlock_irqrestore(&g_sigqueue_lock, flags);
-
-	/* Released only after the lock and the interrupt flag are given back:
-	 * kfree() can raise a TLB shootdown IPI. */
 	while (dead) {
 		pending_signal_t *next = dead->next;
 
 		kfree(dead);
 		dead = next;
 	}
+}
+
+void signal_free_queue(task_t *task)
+{
+	pending_signal_t *dead = NULL;
+	uint64_t flags;
+
+	if (!task)
+		return;
+
+	/* Unhook the lists under the lock, then free them outside: kfree()
+	 * can raise a TLB shootdown IPI, which must not happen with
+	 * interrupts off. */
+	spin_lock_irqsave(&g_sigqueue_lock, &flags);
+	sigpend_unhook_all_locked(sigpend_own(task), &dead);
+	sigpend_unhook_all_locked(sigpend_proc(task), &dead);
+	spin_unlock_irqrestore(&g_sigqueue_lock, flags);
+	signal_free_nodes(dead);
+}
+
+/* A queued description of `info' for `sig', or NULL (no description to keep,
+ * or no memory: the signal is then queued without one).  Allocated before any
+ * lock is taken -- kalloc() may sleep, and nothing may sleep holding a
+ * spinlock. */
+pending_signal_t *signal_node_alloc(int sig, const siginfo_t *info)
+{
+	pending_signal_t *ps;
+
+	if (!info)
+		return NULL;
+	ps = (pending_signal_t *)kalloc(sizeof(pending_signal_t));
+	if (!ps)
+		return NULL;
+	mm_memset(ps, 0, sizeof(*ps));
+	ps->sig = sig;
+	mm_memcpy(&ps->info, info, sizeof(siginfo_t));
+	return ps;
+}
+
+/* Mark `sig' pending on `p', and queue *node (if any) behind the others --
+ * realtime signals are delivered in the order they were sent.  A node the
+ * set does not need is left in *node for the caller to free.  Returns whether
+ * the bit was already set.  Under g_sigqueue_lock.
+ *
+ * A standard signal already pending keeps the description it has; a second
+ * one would never be read. */
+static int sigpend_add_locked(struct sigpend p, int sig,
+			      pending_signal_t **node)
+{
+	if (*node && sig < SIGRTMIN && sigismember_k(p.set, sig))
+		return 1;
+	if (*node) {
+		pending_signal_t **pp = p.queue;
+
+		while (*pp)
+			pp = &(*pp)->next;
+		(*node)->next = NULL;
+		*pp = *node;
+		*node = NULL;
+	}
+	return sigaddset_k_atomic(p.set, sig);
+}
+
+/* Take one instance of `s' off `p', if it is pending.  Its description is,
+ * for a realtime signal, the oldest one queued; a signal that kept none reads
+ * as SI_USER with nobody named.  The descriptions that are done with go onto
+ * *dead.  1 if taken.  Under g_sigqueue_lock. */
+static int sigpend_take_locked(struct sigpend p, int s, siginfo_t *info,
+			       pending_signal_t **dead)
+{
+	pending_signal_t *ps = NULL, **pp = p.queue, **at = NULL;
+	int more = 0;
+
+	if (!sigismember_k(p.set, s))
+		return 0;
+	for (; *pp; pp = &(*pp)->next) {
+		if ((*pp)->sig != s)
+			continue;
+		if (ps) {
+			more = 1;
+			break;
+		}
+		ps = *pp;
+		at = pp;
+	}
+	if (info) {
+		mm_memset(info, 0, sizeof(*info));
+		if (ps)
+			mm_memcpy(info, &ps->info, sizeof(siginfo_t));
+		else
+			info->si_code = SI_USER;
+		info->si_signo = s;
+	}
+	if (ps) {
+		*at = ps->next;
+		sigpend_release_locked(ps, dead);
+	}
+	if (!more)
+		sigdelset_k_atomic(p.set, s);
+	return 1;
+}
+
+/* Drop every PENDING instance of the signals in `mask' from `p'.
+ *
+ * Both halves of the record: the bit that says a signal is pending and the
+ * queued description that carries its siginfo.  Clearing one and leaving the
+ * other would either resurrect the signal at the next dequeue or strand an
+ * allocation nothing will ever collect.  Under g_sigqueue_lock. */
+static void sigpend_flush_locked(struct sigpend p, const kernel_sigset_t *mask,
+				 pending_signal_t **dead)
+{
+	pending_signal_t **pp = p.queue;
+
+	for (int s = 1; s < NSIG; s++) {
+		if (sigismember_k(mask, s))
+			sigdelset_k_atomic(p.set, s);
+	}
+	while (*pp) {
+		pending_signal_t *ps = *pp;
+
+		if (sigismember_k(mask, ps->sig)) {
+			*pp = ps->next;
+			sigpend_release_locked(ps, dead);
+			continue;
+		}
+		pp = &ps->next;
+	}
+}
+
+void signal_flush_locked(task_t *t, int shared, const kernel_sigset_t *mask,
+			 pending_signal_t **dead)
+{
+	uint64_t flags;
+
+	if (!t || !mask)
+		return;
+	spin_lock_irqsave(&g_sigqueue_lock, &flags);
+	sigpend_flush_locked(shared ? sigpend_proc(t) : sigpend_own(t), mask,
+			     dead);
+	spin_unlock_irqrestore(&g_sigqueue_lock, flags);
+}
+
+void signal_queue_shared_locked(task_t *ldr, int sig, pending_signal_t **node)
+{
+	pending_signal_t *none = NULL;
+	uint64_t flags;
+
+	if (!node)
+		node = &none;
+	spin_lock_irqsave(&g_sigqueue_lock, &flags);
+	sigpend_add_locked(sigpend_proc(ldr), sig, node);
+	spin_unlock_irqrestore(&g_sigqueue_lock, flags);
+}
+
+void signal_shared_move_locked(task_t *to, task_t *from)
+{
+	pending_signal_t *dead = NULL;
+	uint64_t flags;
+
+	if (!to || !from || to == from)
+		return;
+	spin_lock_irqsave(&g_sigqueue_lock, &flags);
+	/* `to' was a thread until now: its own record of a process set was
+	 * never used, and is empty. */
+	sigpend_unhook_all_locked(sigpend_proc(to), &dead);
+	to->signals.shared_queue = from->signals.shared_queue;
+	__atomic_store_n(&to->signals.shared_pending.sig[0],
+			 __atomic_exchange_n(&from->signals.shared_pending.sig[0],
+					     0, __ATOMIC_ACQ_REL),
+			 __ATOMIC_RELEASE);
+	from->signals.shared_queue = NULL;
+	/* And the wait queue those signals are announced on, with everybody
+	 * on it: a signalfd reader asleep there, and every poll and epoll
+	 * registration made through a signalfd for the process's signals.
+	 * Left on the old leader, they would wait on a queue no signal of
+	 * the process is ever announced on again.  `to' never had one of
+	 * its own: only a leader's is used (signal_proc_wq()). */
+	WARN_ON(to->signals.sigfd_proc_wq != NULL);
+	if (!to->signals.sigfd_proc_wq) {
+		__atomic_store_n(&to->signals.sigfd_proc_wq,
+				 __atomic_exchange_n(&from->signals.sigfd_proc_wq,
+						     NULL, __ATOMIC_ACQ_REL),
+				 __ATOMIC_RELEASE);
+	}
+	spin_unlock_irqrestore(&g_sigqueue_lock, flags);
+	WARN_ON(dead != NULL);
+	signal_free_nodes(dead);
+}
+
+void signal_shared_pending_get(task_t *task, kernel_sigset_t *out)
+{
+	out->sig[0] = __atomic_load_n(
+		&signal_owner(task)->signals.shared_pending.sig[0],
+		__ATOMIC_ACQUIRE);
+}
+
+void signal_pending_union(task_t *task, kernel_sigset_t *out)
+{
+	kernel_sigset_t sh;
+
+	signal_shared_pending_get(task, &sh);
+	out->sig[0] = __atomic_load_n(&task->signals.pending.sig[0],
+				      __ATOMIC_ACQUIRE) |
+		      sh.sig[0];
+}
+
+int signal_is_pending(task_t *task, int sig)
+{
+	kernel_sigset_t all;
+
+	if (!task)
+		return 0;
+	signal_pending_union(task, &all);
+	return sigismember_k(&all, sig);
+}
+
+struct wait_queue_head *signal_proc_wq(task_t *task)
+{
+	return signalfd_proc_wq(signal_owner(task));
+}
+
+void signal_proc_notify(task_t *ldr)
+{
+	struct wait_queue_head *wq =
+		__atomic_load_n(&ldr->signals.sigfd_proc_wq, __ATOMIC_ACQUIRE);
+
+	if (wq)
+		poll_notify_wq(wq);
 }
 
 /* A stop and a continue cancel each other's PENDING instance.
@@ -484,27 +809,42 @@ static void signal_flush_pending_mask(task_signal_state_t *sig,
  * often that happens is purely how late the child is scheduled, which is why
  * it turns from rare into repeatable as the machine gets busier.
  *
- * Per task rather than per thread group: stops and continues are applied to
- * one task here (see sched_signal_task), so that is the scope the pending
- * state has to agree with. */
-static void signal_cancel_opposite(task_signal_state_t *sig, int incoming)
+ * The set to cancel for `incoming' goes into *flush; 0 when there is none.
+ * A signal sent to one thread cancels the opposite one pending on that thread
+ * and on its process; a signal sent to the process cancels it on every thread
+ * of the process as well (sched_signal_process_info()). */
+int signal_opposite_set(int incoming, kernel_sigset_t *flush)
 {
-	kernel_sigset_t flush;
-
-	mm_memset(&flush, 0, sizeof(flush));
-
+	sigemptyset_k(flush);
 	if (incoming == SIGCONT) {
 		for (int s = 1; s < NSIG; s++) {
 			if (sig_default_action(s) == SIG_DFL_STOP)
-				sigaddset_k(&flush, s);
+				sigaddset_k(flush, s);
 		}
-	} else if (sig_default_action(incoming) == SIG_DFL_STOP) {
-		sigaddset_k(&flush, SIGCONT);
-	} else {
-		return;
+		return 1;
 	}
+	if (sig_default_action(incoming) == SIG_DFL_STOP) {
+		sigaddset_k(flush, SIGCONT);
+		return 1;
+	}
+	return 0;
+}
 
-	signal_flush_pending_mask(sig, &flush);
+static void signal_cancel_opposite(task_t *task, int incoming)
+{
+	kernel_sigset_t flush;
+	pending_signal_t *dead = NULL;
+	uint64_t flags;
+
+	if (!signal_opposite_set(incoming, &flush))
+		return;
+	spin_lock_irqsave(&g_sigqueue_lock, &flags);
+	sigpend_flush_locked(sigpend_own(task), &flush, &dead);
+	sigpend_flush_locked(sigpend_proc(signal_owner(task)), &flush, &dead);
+	spin_unlock_irqrestore(&g_sigqueue_lock, flags);
+	/* Released only after the lock and the interrupt flag are given back:
+	 * kfree() can raise a TLB shootdown IPI. */
+	signal_free_nodes(dead);
 }
 
 /* Permission check for kill(2): may the calling task signal `target`?  The
@@ -551,11 +891,30 @@ int signal_send(task_t *task, int sig, siginfo_t *info)
 	 * will never run again, and allocate a queued description of it that
 	 * only the reap will release.  This used to warn about the situation
 	 * rather than handle it, which made a legal race look like a defect. */
-	if (task->has_exited || task->state == TASK_ZOMBIE)
+	if (task->has_exited || task->state == TASK_ZOMBIE) {
+		/* ...except for a leader that is gone while an exec in another
+		 * of its threads waits for the rest of the process: a signal
+		 * to the process (its child's SIGCHLD, its alarm) goes to the
+		 * thread that carries the process on. */
+		task_t *e = sched_exec_forward_pinned(task);
+
+		if (e) {
+			int r = signal_send(e, sig, info);
+
+			sched_task_unpin(e);
+			return r;
+		}
+		/* A fatal one still ends the process when an exec in another
+		 * of its threads is waiting for this one to go. */
+		sched_exec_note_signal(task, sig);
 		return 0;
+	}
 
 	task_signal_state_t *sigstate = &task->signals;
-	struct k_sigaction *act = &sigstate->action[sig];
+	struct k_sigaction act;
+
+	/* A copy: the process's disposition, as it stands now. */
+	task_sigaction_get(task, sig, &act);
 
 	/* Ahead of the ignore checks below, deliberately.  The disposition
 	 * decides whether the ARRIVING signal is delivered; it does not decide
@@ -563,7 +922,7 @@ int signal_send(task_t *task, int sig, siginfo_t *info)
 	 * ignores SIGCONT still has its pending stops cancelled by one, which
 	 * is what keeps an ignored continue from being a continue that never
 	 * happened. */
-	signal_cancel_opposite(sigstate, sig);
+	signal_cancel_opposite(task, sig);
 
 	/* Check if signal is ignored (except SIGKILL/SIGSTOP -- and except
 	 * while it is blocked: the disposition that matters is the one in
@@ -572,25 +931,15 @@ int signal_send(task_t *task, int sig, siginfo_t *info)
 	 * away from a signalfd watching it, which is a common shape: block
 	 * the signal, ignore it, read it from the descriptor.) */
 	if (!sig_kernel_only(sig) && !sigismember_k(&sigstate->blocked, sig)) {
-		if (act->sa_handler == SIG_IGN) {
+		if (act.sa_handler == SIG_IGN) {
 			return 0; // Signal ignored
 		}
 		// Check default action is ignore
-		if (act->sa_handler == SIG_DFL &&
+		if (act.sa_handler == SIG_DFL &&
 		    sig_default_action(sig) == SIG_DFL_IGN) {
 			return 0;
 		}
 	}
-
-	/* Whether this signal was ALREADY pending decides, below, if a second
-	 * description of it is worth keeping -- so read it before setting, and
-	 * do both in ONE operation.  The task itself may be clearing the bit
-	 * for a signal it is delivering on another CPU at this instant; read
-	 * and set as separate steps and whichever store lands second wipes the
-	 * other out.  Losing the clear is the worse of the two: the signal
-	 * stays pending after it was delivered, and its handler runs a second
-	 * time for this one send. */
-	int was_pending = sigaddset_k_atomic(&sigstate->pending, sig);
 
 	/* Keep the description, not just the number.
 	 *
@@ -607,7 +956,7 @@ int signal_send(task_t *task, int sig, siginfo_t *info)
 	 *
 	 * Anything else keeps the old behaviour, so an ordinary process pays
 	 * no allocation for signals nobody will ask about. */
-	int keep_info = info && (act->sa_flags & SA_SIGINFO);
+	int keep_info = info && (act.sa_flags & SA_SIGINFO);
 
 	if (info && !keep_info &&
 	    (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL ||
@@ -624,32 +973,33 @@ int signal_send(task_t *task, int sig, siginfo_t *info)
 		keep_info = 1;
 
 	/* Non-realtime signals do not queue: one pending instance is all there
-	 * ever is, so a second send while the first is still pending adds an
-	 * allocation that only the reader of a signal it will never see could
-	 * free.  The description already recorded is the one that stands.
-	 * (Realtime signals are exempt: queueing every instance is the whole
-	 * difference between them and the rest.) */
-	if (keep_info && was_pending && sig < SIGRTMIN)
+	 * ever is, so a second send while the first is still pending would add
+	 * a description nobody reads.  The one already recorded is the one that
+	 * stands (sigpend_add_locked() decides it under the lock; this only
+	 * saves the allocation).  (Realtime signals are exempt: queueing every
+	 * instance is the whole difference between them and the rest.) */
+	if (keep_info && sig < SIGRTMIN && sigismember_k(&sigstate->pending, sig))
 		keep_info = 0;
 
-	if (keep_info) {
-		pending_signal_t *ps = alloc_pending_signal();
+	{
+		pending_signal_t *ps = keep_info ? signal_node_alloc(sig, info) :
+						   NULL;
+		uint64_t flags;
 
-		if (ps) {
-			uint64_t flags;
-
-			/* Filled in before the lock is taken: kalloc() may
-			 * sleep, and nothing may sleep holding a spinlock.
-			 * Only the link itself has to be serialised. */
-			ps->sig = sig;
-			mm_memcpy(&ps->info, info, sizeof(siginfo_t));
-
-			spin_lock_irqsave(&g_sigqueue_lock, &flags);
-			ps->next = sigstate->pending_queue;
-			sigstate->pending_queue = ps;
-			spin_unlock_irqrestore(&g_sigqueue_lock, flags);
-		}
+		/* The bit and the description in one step under the queue
+		 * lock, so a dequeue on another CPU sees both or neither.  The
+		 * task itself may be taking this signal at this instant; the
+		 * bit is set atomically all the same, as SIGKILL is set
+		 * without the lock elsewhere. */
+		spin_lock_irqsave(&g_sigqueue_lock, &flags);
+		sigpend_add_locked(sigpend_own(task), sig, &ps);
+		spin_unlock_irqrestore(&g_sigqueue_lock, flags);
+		signal_free_nodes(ps); /* not needed */
 	}
+	/* After the bit, not before: an exec claiming the process looks at
+	 * the pending bits after announcing itself, and this looks for an exec
+	 * after setting one -- one of the two sees the other. */
+	sched_exec_note_signal(task, sig);
 
 	/* signalfd readers/pollers of this task sleep on this queue whatever
 	 * the mask says. */
@@ -700,28 +1050,46 @@ int signal_send_group(int pgid, int sig, siginfo_t *info)
 	return found > 0 ? 0 : -ESRCH;
 }
 
+/* An unblocked signal of the thread's OWN pending (SIGKILL and SIGSTOP
+ * whatever the mask says).  The sleeper sweep wakes a blocked thread for
+ * these; a signal to the process wakes the one thread that takes it
+ * (sched_signal_shared_due_locked()). */
+int signal_pending_private(task_t *task)
+{
+	kernel_sigset_t own, unblocked;
+
+	if (!task)
+		return 0;
+	own.sig[0] = __atomic_load_n(&task->signals.pending.sig[0],
+				     __ATOMIC_ACQUIRE);
+	/* SIGKILL/SIGSTOP are actionable regardless of the mask.  Every path
+	 * that installs a mask strips them, but enforce it here too: this is
+	 * the predicate that decides whether a task ever looks at its
+	 * signals, so a single missed strip anywhere else would otherwise
+	 * make it unkillable. */
+	if (sigismember_k(&own, SIGKILL) || sigismember_k(&own, SIGSTOP))
+		return 1;
+	signandset_k(&unblocked, &own, &task->signals.blocked);
+	return !sigisemptyset_k(&unblocked);
+}
+
 // Check if any unblocked signals are pending
+/* ...on the thread or on its process: either is the thread's to take, and
+ * either ends an interruptible wait. */
 int signal_pending(task_t *task)
 {
 	BUG_ON(task == NULL);
 	if (!task)
 		return 0;
 
-	task_signal_state_t *sig = &task->signals;
-	kernel_sigset_t unblocked;
+	kernel_sigset_t shared, unblocked;
 
-	/* SIGKILL/SIGSTOP are actionable regardless of the mask.  Every path that
-	 * installs a mask strips them, but enforce it here too: this is the
-	 * predicate that decides whether a task ever looks at its signals, so a
-	 * single missed strip anywhere else would otherwise make it unkillable. */
-	if (sigismember_k(&sig->pending, SIGKILL) ||
-	    sigismember_k(&sig->pending, SIGSTOP)) {
+	if (signal_pending_private(task))
 		return 1;
-	}
-
-	// Compute pending & ~blocked
-	signandset_k(&unblocked, &sig->pending, &sig->blocked);
-
+	signal_shared_pending_get(task, &shared);
+	if (sigismember_k(&shared, SIGKILL) || sigismember_k(&shared, SIGSTOP))
+		return 1;
+	signandset_k(&unblocked, &shared, &task->signals.blocked);
 	return !sigisemptyset_k(&unblocked);
 }
 
@@ -735,10 +1103,18 @@ int signal_should_restart(task_t *task)
 		return 0;
 
 	task_signal_state_t *sig = &task->signals;
+	kernel_sigset_t pending;
+	int restart = 1;
+	uint64_t fl;
+
+	/* The thread's own and its process's: either may be what interrupted
+	 * the call. */
+	signal_pending_union(task, &pending);
 
 	// Check all pending, unblocked signals
+	sigactions_lock(&fl);
 	for (int s = 1; s < NSIG; s++) {
-		if (sigismember_k(&sig->pending, s)) {
+		if (sigismember_k(&pending, s)) {
 			// Skip blocked signals (except SIGKILL/SIGSTOP)
 			if (!sig_kernel_only(s) &&
 			    sigismember_k(&sig->blocked, s)) {
@@ -754,23 +1130,63 @@ int signal_should_restart(task_t *task)
 			 * a wait come back as a spurious EINTR for a program
 			 * that had installed no handler at all and could not
 			 * have been interrupted by anything it could see. */
-			if (sig->action[s].sa_handler == SIG_DFL ||
-			    sig->action[s].sa_handler == SIG_IGN) {
+			const struct k_sigaction *a =
+				task_sigaction_locked(task, s);
+
+			if (a->sa_handler == SIG_DFL ||
+			    a->sa_handler == SIG_IGN) {
 				continue;
 			}
 			// Check if this signal's handler has SA_RESTART
-			if (!(sig->action[s].sa_flags & SA_RESTART)) {
-				return 0; // At least one signal lacks SA_RESTART
+			if (!(a->sa_flags & SA_RESTART)) {
+				restart = 0; // At least one lacks SA_RESTART
+				break;
 			}
 		}
 	}
+	sigactions_unlock(fl);
 
 	/* Every handler that will run asked for it -- or none will run, in
 	 * which case nothing observable happened and the call simply resumes. */
-	return 1;
+	return restart;
 }
 
-// Dequeue a pending signal (returns signal number, 0 if none)
+/* Take the lowest-numbered signal that `take' accepts: the thread's own
+ * first, then its process's.  0 if there is none.  The descriptions done
+ * with are freed after the lock is let go. */
+static int signal_take(task_t *task, const kernel_sigset_t *take,
+		       siginfo_t *info)
+{
+	pending_signal_t *dead = NULL;
+	struct sigpend sets[2];
+	uint64_t flags;
+	int got = 0;
+
+	sets[0] = sigpend_own(task);
+	sets[1] = sigpend_proc(signal_owner(task));
+	spin_lock_irqsave(&g_sigqueue_lock, &flags);
+	for (int i = 0; i < 2 && !got; i++) {
+		kernel_sigset_t cand;
+
+		sigandset_k(&cand, sets[i].set, take);
+		for (int s = 1; s < NSIG && !got; s++) {
+			if (sigismember_k(&cand, s) &&
+			    sigpend_take_locked(sets[i], s, info, &dead))
+				got = s;
+		}
+	}
+	/* A stop signal taken: the stop it may lead to is entered only if no
+	 * continue comes first (see jc_stop_dequeued).  Marked under the queue
+	 * lock, so a continue that flushes the queues after this clears the
+	 * mark, and one that flushed them before left no stop signal to take
+	 * but a newer one. */
+	if (got && sig_default_action(got) == SIG_DFL_STOP)
+		__atomic_store_n(&task->jc_stop_dequeued, 1, __ATOMIC_SEQ_CST);
+	spin_unlock_irqrestore(&g_sigqueue_lock, flags);
+	signal_free_nodes(dead);
+	return got;
+}
+
 /* Dequeue a pending signal that IS a member of `want'.
  *
  * The mask signal_dequeue() takes below is a set to SKIP -- a blocked set.
@@ -780,148 +1196,46 @@ int signal_should_restart(task_t *task)
  * SIGUSR1 and reported EAGAIN with the signal sitting pending in front of
  * it -- and the process died of it the moment the mask was restored.
  *
- * SIGKILL and SIGSTOP are never taken here whatever the watch set says:
- * they are not a descriptor's to consume. */
+ * The thread's own signals first, then its process's.  SIGKILL and SIGSTOP
+ * are never taken here whatever the watch set says: they are not a
+ * descriptor's to consume. */
 int signal_dequeue_wanted(task_t *task, const kernel_sigset_t *want,
 			  siginfo_t *info)
 {
-	task_signal_state_t *sig;
+	kernel_sigset_t take;
+	int s;
 
 	if (!task || !want)
 		return 0;
-	sig = &task->signals;
-
-	for (int s = 1; s < NSIG; s++) {
-		if (sig_kernel_only(s))
-			continue;
-		if (!sigismember_k(want, s) || !sigismember_k(&sig->pending, s))
-			continue;
-
-		/* Claim it.  The clear reports whether the bit was still set,
-		 * so the test above and the take here cannot both succeed for
-		 * one send when a sender is touching the same word. */
-		if (!sigdelset_k_atomic(&sig->pending, s))
-			continue;
-		if (info) {
-			pending_signal_t *ps = NULL;
-			pending_signal_t **pp;
-			uint64_t flags;
-
-			mm_memset(info, 0, sizeof(*info));
-			info->si_signo = s;
-			info->si_code = SI_USER;
-
-			spin_lock_irqsave(&g_sigqueue_lock, &flags);
-			pp = &sig->pending_queue;
-			while (*pp) {
-				if ((*pp)->sig == s) {
-					ps = *pp;
-					*pp = ps->next;
-					break;
-				}
-				pp = &(*pp)->next;
-			}
-			spin_unlock_irqrestore(&g_sigqueue_lock, flags);
-
-			if (ps) {
-				mm_memcpy(info, &ps->info, sizeof(siginfo_t));
-				kfree(ps);
-			}
-		}
-		/* Taken by a signalfd or sigwaitinfo() instead of being
-		 * delivered: a tracer's mark on it ("let this one through
-		 * its delivery stop") has nothing left to apply to, and left
-		 * set it would wave the next signal of this number past its
-		 * stop. */
-		if (task->ptrace_signal_injected == s)
-			task->ptrace_signal_injected = 0;
-		return s;
-	}
-	return 0;
+	take = *want;
+	sigdelset_k(&take, SIGKILL);
+	sigdelset_k(&take, SIGSTOP);
+	s = signal_take(task, &take, info);
+	/* Taken by a signalfd or sigwaitinfo() instead of being delivered: a
+	 * tracer's mark on it ("let this one through its delivery stop") has
+	 * nothing left to apply to, and left set it would wave the next
+	 * signal of this number past its stop. */
+	if (s && task->ptrace_signal_injected == s)
+		task->ptrace_signal_injected = 0;
+	return s;
 }
 
+/* Dequeue a pending signal that `mask' (the blocked set when NULL) does not
+ * hold back -- SIGKILL and SIGSTOP never are.  The thread's own signals
+ * first, then its process's; the lowest number of each.  0 if none. */
 int signal_dequeue(task_t *task, kernel_sigset_t *mask, siginfo_t *info)
 {
 	BUG_ON(task == NULL);
 	if (!task)
 		return 0;
 
-	task_signal_state_t *sig = &task->signals;
-	kernel_sigset_t effective_mask;
+	kernel_sigset_t take;
 
-	// Use provided mask or current blocked mask
-	if (mask) {
-		effective_mask = *mask;
-	} else {
-		effective_mask = sig->blocked;
-	}
-
-	// Find first unblocked pending signal
-	// Priority: SIGKILL, SIGSTOP first, then by number
-	for (int s = 1; s < NSIG; s++) {
-		int signum = s;
-		// Check SIGKILL/SIGSTOP first
-		if (s == 1)
-			signum = SIGKILL;
-		else if (s == 2)
-			signum = SIGSTOP;
-		else if (s <= SIGKILL)
-			signum = s - 2;
-		else if (s <= SIGSTOP)
-			signum = s - 1;
-		else
-			signum = s;
-
-		// Simplified: just iterate in order
-		signum = s;
-
-		if (sigismember_k(&sig->pending, signum)) {
-			// Check if blocked (SIGKILL/SIGSTOP can't be blocked)
-			if (!sig_kernel_only(signum) &&
-			    sigismember_k(&effective_mask, signum)) {
-				continue;
-			}
-
-			/* Remove from pending, and take it only if the bit
-			 * was still ours to take: a sender on another CPU
-			 * shares this word. */
-			if (!sigdelset_k_atomic(&sig->pending, signum))
-				continue;
-
-			// Find and remove from queue if present
-			if (info) {
-				pending_signal_t *ps = NULL;
-				pending_signal_t **pp;
-				uint64_t flags;
-
-				mm_memset(info, 0, sizeof(*info));
-				info->si_signo = signum;
-				info->si_code = SI_USER;
-
-				spin_lock_irqsave(&g_sigqueue_lock, &flags);
-				pp = &sig->pending_queue;
-				while (*pp) {
-					if ((*pp)->sig == signum) {
-						ps = *pp;
-						*pp = ps->next;
-						break;
-					}
-					pp = &(*pp)->next;
-				}
-				spin_unlock_irqrestore(&g_sigqueue_lock, flags);
-
-				if (ps) {
-					mm_memcpy(info, &ps->info,
-						  sizeof(siginfo_t));
-					kfree(ps);
-				}
-			}
-
-			return signum;
-		}
-	}
-
-	return 0;
+	/* The complement of the mask: what may be taken. */
+	take.sig[0] = ~(mask ? mask->sig[0] : task->signals.blocked.sig[0]);
+	sigaddset_k(&take, SIGKILL);
+	sigaddset_k(&take, SIGSTOP);
+	return signal_take(task, &take, info);
 }
 
 /* Bytes below the interrupted RSP that a signal frame must not touch.
@@ -949,7 +1263,7 @@ int signal_dequeue(task_t *task, kernel_sigset_t *mask, siginfo_t *info)
 // Setup a signal frame on the user stack (syscall-return path).
 // Returns 0 on success, -1 on failure
 int signal_setup_frame(task_t *task, int sig, siginfo_t *info,
-		       struct k_sigaction *act)
+		       const struct k_sigaction *act)
 {
 	BUG_ON(task == NULL || act == NULL);
 	if (!task || !act)
@@ -960,10 +1274,10 @@ int signal_setup_frame(task_t *task, int sig, siginfo_t *info,
 	uint64_t user_rip = task->syscall_rip;
 	uint64_t user_rflags = task->syscall_rflags;
 
-	// Capture the handler entry point NOW, before the SA_RESETHAND reset below
-	// zeroes act->sa_handler.  Reading act->sa_handler after that reset would
-	// set the resume RIP to SIG_DFL (== 0) and dispatch the signal to user
-	// RIP 0 — an instant SIGSEGV (exec at VA 0) instead of running the handler.
+	// The handler entry point, from the caller's copy of the disposition:
+	// SA_RESETHAND has already put the process's own record back to
+	// SIG_DFL (signal_select), and reading that instead would dispatch the
+	// signal to user RIP 0 — an instant SIGSEGV instead of the handler.
 	uint64_t handler = (uint64_t)act->sa_handler;
 
 	uint64_t frame_addr, fpu_addr;
@@ -1021,7 +1335,7 @@ int signal_setup_frame(task_t *task, int sig, siginfo_t *info,
 
 	// Also update task's saved values
 	task->syscall_rsp = frame_addr;
-	task->syscall_rip = handler; // captured before SA_RESETHAND reset above
+	task->syscall_rip = handler; // from the copy, see above
 
 	// CRITICAL: Disable interrupts before modifying per-CPU syscall return context
 	// This prevents a race where a timer interrupt could cause a context switch
@@ -1032,8 +1346,7 @@ int signal_setup_frame(task_t *task, int sig, siginfo_t *info,
 	// RIP = handler address
 	percpu_t *cpu = this_cpu();
 	cpu->syscall_user_rsp = frame_addr;
-	cpu->syscall_saved_user_rip =
-		handler; // captured before SA_RESETHAND reset above
+	cpu->syscall_saved_user_rip = handler; // from the copy, see above
 
 	/* Republish the WHOLE return context, not just the two fields this
 	 * function changes.
@@ -1095,7 +1408,8 @@ int signal_setup_frame(task_t *task, int sig, siginfo_t *info,
 // are only consumed by the SYSRET path in syscall.asm), we directly modify the
 // interrupt_frame_t on the stack so that IRETQ returns to the signal handler.
 int signal_setup_frame_irq(task_t *task, int sig, siginfo_t *info,
-			   struct k_sigaction *act, interrupt_frame_t *frame)
+			   const struct k_sigaction *act,
+			   interrupt_frame_t *frame)
 {
 	BUG_ON(task == NULL || act == NULL || frame == NULL);
 	if (!task || !act || !frame)
@@ -1107,10 +1421,8 @@ int signal_setup_frame_irq(task_t *task, int sig, siginfo_t *info,
 	uint64_t user_rip = frame->rip;
 	uint64_t user_rflags = frame->rflags;
 
-	// Capture the handler entry point NOW, before the SA_RESETHAND reset below
-	// zeroes act->sa_handler.  Reading it after the reset would set the IRETQ
-	// frame's RIP to SIG_DFL (== 0) and return to user RIP 0 — an instant
-	// SIGSEGV (exec at VA 0) instead of running the handler.
+	// The handler entry point, from the caller's copy of the disposition
+	// (see signal_setup_frame).
 	uint64_t handler = (uint64_t)act->sa_handler;
 
 	uint64_t frame_addr, fpu_addr;
@@ -1158,7 +1470,7 @@ int signal_setup_frame_irq(task_t *task, int sig, siginfo_t *info,
 
 	// Also update task's saved syscall values so sigreturn works correctly
 	task->syscall_rsp = frame_addr;
-	task->syscall_rip = handler; // captured before SA_RESETHAND reset above
+	task->syscall_rip = handler; // from the copy, see above
 	/* Same rule as the frame above: this is the task's record of what user
 	 * mode was running with, and it is what a later signal delivery hands
 	 * back. */
@@ -1173,7 +1485,7 @@ int signal_setup_frame_irq(task_t *task, int sig, siginfo_t *info,
 
 	// Modify the IRETQ frame directly so that when the interrupt returns
 	// via iretq, execution goes to the signal handler with correct state.
-	frame->rip = handler; // captured before SA_RESETHAND reset above
+	frame->rip = handler; // from the copy, see above
 	frame->rsp = frame_addr; // Signal frame on user stack
 	/* The handler is user code and must run like it: interrupts on, and
 	 * none of the flags the interrupted context had that user mode may not
@@ -1318,59 +1630,76 @@ int signal_restore_frame(task_t *task)
 	return 0;
 }
 
-/* Record a job-control state change (stop or continue) on the task and
- * notify its parent: mark the event for waitpid(WUNTRACED/WCONTINUED),
- * send SIGCHLD with the matching CLD_ code, and wake the parent if it is
- * blocked in waitpid (same wake pattern as the exit path in
- * sched_mark_task_exited - a parent that ignores SIGCHLD must still see
- * the stopped child). */
+/* Record a job-control state change (stop or continue) on the task's process
+ * and notify its parent: mark the event for waitpid(WUNTRACED/WCONTINUED) and
+ * tell the parent (signal_jobctl_tell_parent()).  Used for the stop of a
+ * traced task, which its tracer -- not the group stop -- governs; the group
+ * stop records its events itself, under the task-list lock, as it decides
+ * them (sched.c).
+ *
+ * The two reports replace each other, as the states they describe do: a stop
+ * makes an unread continue void and a continue an unread stop.  (Each used to
+ * be kept regardless of the other, because a continue was announced twice --
+ * by its sender and again by its target -- and the late copy could land after
+ * a newer stop.  A continue is announced once now, by its sender.) */
 void signal_notify_jobctl(task_t *task, int signum, int stopped)
 {
-	/* Record this event WITHOUT erasing the other one.
-	 *
-	 * These are two independent pending reports, and waitpid() clears each
-	 * as it delivers it -- so clearing the opposite one here does not tidy
-	 * up, it destroys an event nobody has seen yet.
-	 *
-	 * A continue is announced TWICE: eagerly by the killer in
-	 * sched_signal_task(), and again by the target when it processes the
-	 * pending SIGCONT.  That second announcement can land after a LATER
-	 * stop has already been recorded -- the target's SIG_DFL_CONT case is
-	 * guarded by `state == TASK_STOPPED`, which a SIGTSTP arriving in
-	 * between has just made true again -- and it then wiped the fresh
-	 * SIGTSTP out of jc_stop_signo.  waitpid(WUNTRACED) had nothing to
-	 * report for a child that really had stopped: the
-	 * "SIGTSTP stop reported via WUNTRACED" case, roughly one run in a
-	 * hundred. */
-	if (stopped)
-		task->jc_stop_signo = signum;
-	else
-		task->jc_continued = 1;
-	task_t *parent = task->parent;
-	if (!parent || parent->has_exited)
+	/* On the PROCESS, whichever of its threads took the signal: what the
+	 * parent's waitpid() finds among its children is the leader. */
+	task_t *rec = signal_owner(task);
+	uint64_t fl;
+
+	if (!task_ptr_ok(rec))
+		rec = task;
+	/* Under the lock the group stop records its reports under, so the
+	 * two never interleave into a stale one. */
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	if (stopped) {
+		rec->jc_stop_signo = signum;
+		rec->jc_continued = 0;
+	} else {
+		rec->jc_continued = 1;
+		rec->jc_stop_signo = 0;
+	}
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	signal_jobctl_tell_parent(rec, signum, stopped);
+}
+
+void signal_jobctl_tell_parent(task_t *rec, int signum, int stopped)
+{
+	task_t *parent, *rep = NULL;
+	struct k_sigaction sa;
+
+	/* The parent PROCESS, as long as any thread of it lives -- its leader
+	 * may have exited while its threads run on -- pinned: everything below
+	 * happens with no lock held. */
+	parent = sched_parent_process_pin(rec, &rep);
+	if (!parent)
 		return;
-	siginfo_t ci;
-	mm_memset(&ci, 0, sizeof(ci));
-	ci.si_signo = SIGCHLD;
-	ci.si_code = stopped ? CLD_STOPPED : CLD_CONTINUED;
-	ci.si_pid = task->id;
-	ci.si_status = signum;
-	signal_send(parent, SIGCHLD, &ci);
-	/* Wake a parent blocked in waitpid (wait_channel == itself) via the
-	 * claim CAS; a spurious wake is safe, the waitpid loop rechecks.
-	 *
-	 * The look at the parent goes under g_wait_lock for the same reason the
-	 * exit path's does: the jc_ fields above are set before we take it, so
-	 * a parent deciding to sleep right now either sees them and stays
-	 * awake, or is already BLOCKED here and gets woken.  Without that,
-	 * WUNTRACED/WCONTINUED waits lose the wake and hang — the same trap as
-	 * the exit notification, and this one has no signal to fall back on
-	 * either.
-	 *
-	 * Every thread of the parent process: children hang off the group
-	 * leader and any thread of the group may reap them, so the sleeper is
-	 * often not the task recorded as the parent. */
+	/* A parent that asked not to hear of stops and continues (SA_NOCLDSTOP)
+	 * gets no SIGCHLD for them; waitpid() still reports them. */
+	task_sigaction_get(rep, SIGCHLD, &sa);
+	if (!(sa.sa_flags & SA_NOCLDSTOP)) {
+		siginfo_t ci;
+
+		mm_memset(&ci, 0, sizeof(ci));
+		ci.si_signo = SIGCHLD;
+		ci.si_code = stopped ? CLD_STOPPED : CLD_CONTINUED;
+		ci.si_pid = rec->id;
+		ci.si_uid = rec->cred.uid;
+		ci.si_status = signum;
+		/* To the parent PROCESS, for any of its threads to take. */
+		signal_send_process(parent, SIGCHLD, &ci);
+	}
+	/* Wake a parent blocked in waitpid; a spurious wake is safe, the
+	 * waitpid loop rechecks.  The report was recorded before this, and a
+	 * parent deciding to sleep looks at it under g_wait_lock, the lock the
+	 * wake takes to look at the sleeper: either it sees the report and
+	 * stays awake, or it is already asleep and is woken.  Every thread of
+	 * the parent process: any of them may be the one waiting. */
 	sched_wake_wait_sleepers(parent);
+	sched_task_unpin(rep);
+	sched_task_unpin(parent);
 }
 
 // Deliver pending signals to a task (called before returning to userspace)
@@ -1402,14 +1731,23 @@ void signal_force_fault(task_t *task, int sig, int code, uint64_t addr)
 	if (!task || sig <= 0 || sig >= NSIG)
 		return;
 
-	struct k_sigaction *act = &task->signals.action[sig];
+	uint64_t fl;
 
-	if (act->sa_handler == SIG_IGN ||
-	    (act->sa_handler == SIG_DFL &&
-	     sig_default_action(sig) == SIG_DFL_IGN)) {
-		act->sa_handler = SIG_DFL;
-		act->sa_flags = 0;
+	/* The process's disposition (every thread shares it): forced as a
+	 * whole, as the default action it stands for ends the whole process
+	 * anyway. */
+	sigactions_lock(&fl);
+	{
+		struct k_sigaction *act = task_sigaction_locked(task, sig);
+
+		if (act->sa_handler == SIG_IGN ||
+		    (act->sa_handler == SIG_DFL &&
+		     sig_default_action(sig) == SIG_DFL_IGN)) {
+			act->sa_handler = SIG_DFL;
+			act->sa_flags = 0;
+		}
 	}
+	sigactions_unlock(fl);
 	sigdelset_k(&task->signals.blocked, sig);
 
 	mm_memset(&info, 0, sizeof(info));
@@ -1440,10 +1778,9 @@ void signal_force_fault(task_t *task, int sig, int code, uint64_t addr)
  * MAY SLEEP.  The stop parks the caller, so this is only callable from a
  * return-to-user path with interrupts on and no locks held.
  */
-static int signal_select(task_t *task, siginfo_t *info)
+static int signal_select(task_t *task, siginfo_t *info,
+			 struct k_sigaction *ka)
 {
-	task_signal_state_t *sig = &task->signals;
-
 	for (;;) {
 		int signum = signal_dequeue(task, NULL, info);
 
@@ -1460,13 +1797,31 @@ static int signal_select(task_t *task, siginfo_t *info)
 		/* Re-read the disposition: the tracer may have substituted a
 		 * different signal, and a stop is long enough for the program
 		 * itself to be a different program (the tracer can write its
-		 * memory and registers while it is parked). */
-		struct k_sigaction *act = &sig->action[signum];
+		 * memory and registers while it is parked).
+		 *
+		 * Taken as a COPY, for the frame the caller builds from it:
+		 * another thread of the process may change the disposition at
+		 * any moment.  A one-shot handler (SA_RESETHAND) is spent in
+		 * the same step, so of two threads taking the signal at once
+		 * only one runs it. */
+		{
+			uint64_t fl;
+			struct k_sigaction *act;
 
-		if (act->sa_handler == SIG_IGN)
+			sigactions_lock(&fl);
+			act = task_sigaction_locked(task, signum);
+			*ka = *act;
+			if (ka->sa_handler != SIG_DFL &&
+			    ka->sa_handler != SIG_IGN &&
+			    (ka->sa_flags & SA_RESETHAND))
+				act->sa_handler = SIG_DFL;
+			sigactions_unlock(fl);
+		}
+
+		if (ka->sa_handler == SIG_IGN)
 			continue;
 
-		if (act->sa_handler != SIG_DFL)
+		if (ka->sa_handler != SIG_DFL)
 			return signum; /* caller arranges the handler */
 
 		switch (sig_default_action(signum)) {
@@ -1492,10 +1847,9 @@ static int signal_select(task_t *task, siginfo_t *info)
 			sched_do_signal_stop(task, signum);
 			return 0;
 		case SIG_DFL_CONT:
-			if (task->state == TASK_STOPPED) {
-				task->state = TASK_READY;
-				signal_notify_jobctl(task, signum, 0);
-			}
+			/* Nothing left to do: the continue took effect when it
+			 * was sent (sched_jc_continue()), which is also where
+			 * the parent was told. */
 			continue;
 		case SIG_DFL_IGN:
 		default:
@@ -1512,14 +1866,14 @@ void signal_deliver(task_t *task)
 		TASK_ZOMBIE); /* signal delivery to zombie task */
 
 	siginfo_t info;
-	int signum = signal_select(task, &info);
+	struct k_sigaction ka;
+	int signum = signal_select(task, &info, &ka);
 
 	if (signum == 0)
 		return; /* nothing to arrange -- see signal_select */
 
 	/* User-defined handler: set up the signal frame. */
-	if (signal_setup_frame(task, signum, &info,
-			       &task->signals.action[signum]) < 0) {
+	if (signal_setup_frame(task, signum, &info, &ka) < 0) {
 		/* Failed to set up the frame -- terminate with the signal.
 		 * The whole process, for the same reason as the fatal default
 		 * action above: a thread group whose leader is a zombie while
@@ -1550,7 +1904,8 @@ void signal_deliver_irq(task_t *task, interrupt_frame_t *frame)
 		return;
 
 	siginfo_t info;
-	int signum = signal_select(task, &info);
+	struct k_sigaction ka;
+	int signum = signal_select(task, &info, &ka);
 
 	if (signum == 0) {
 		/* Nothing to arrange.  If signal_select ended the task, make
@@ -1562,8 +1917,7 @@ void signal_deliver_irq(task_t *task, interrupt_frame_t *frame)
 	}
 
 	// User-defined handler — modify the IRETQ frame
-	if (signal_setup_frame_irq(task, signum, &info,
-				   &task->signals.action[signum], frame) < 0) {
+	if (signal_setup_frame_irq(task, signum, &info, &ka, frame) < 0) {
 		/* The whole process: see signal_deliver(). */
 		task->term_sig = signum;
 		sched_kill_thread_group(task, 128 + signum);
@@ -1571,52 +1925,300 @@ void signal_deliver_irq(task_t *task, interrupt_frame_t *frame)
 	}
 }
 
-// Check and fire interval timers (called from timer tick)
-void signal_check_timers(task_t *task, uint64_t current_tick)
+/* ==========================================================================
+ * Signals to the process
+ * ========================================================================== */
+
+int signal_send_process(task_t *member, int sig, siginfo_t *info)
 {
-	if (!task)
+	if (!member)
+		return -ESRCH;
+	return sched_signal_process_info(member, 0, sig, info);
+}
+
+/* ==========================================================================
+ * The process interval timers: ITIMER_REAL (and alarm()), ITIMER_VIRTUAL,
+ * ITIMER_PROF.
+ *
+ * They are the PROCESS's.  Kept per task they were the property of whichever
+ * thread happened to call setitimer(): another thread asking getitimer() saw
+ * nothing armed, cancelling from it cancelled nothing, the signal went to the
+ * setting thread even when it blocked the signal and another thread waited
+ * for it, and ITIMER_VIRTUAL and ITIMER_PROF were never counted down at all.
+ * So they live on the thread-group leader (task_signal_state, which says what
+ * each field means), are counted down by the processor time of every thread,
+ * and their signal goes to the process -- to a thread that does not block it.
+ * ========================================================================== */
+
+/* Every process's interval timers: set by any of its threads, counted down by
+ * the tick accounting on every CPU at once, expired by the timer sweep.  A
+ * leaf taken with interrupts off; the signals are sent after it is let go. */
+static spinlock_t g_itimer_lock = SPINLOCK_INIT("itimer");
+
+static task_t *itimer_owner(task_t *t)
+{
+	return t->group_leader ? t->group_leader : t;
+}
+
+static int itimer_tv_valid(const struct k_timeval *tv)
+{
+	return tv->tv_sec >= 0 && tv->tv_usec >= 0 && tv->tv_usec < 1000000;
+}
+
+static uint64_t itimer_tv_to_us(const struct k_timeval *tv)
+{
+	uint64_t sec = (uint64_t)tv->tv_sec;
+
+	/* Far beyond anything that can expire: capped rather than wrapped. */
+	if (sec > 1000000000000ULL)
+		sec = 1000000000000ULL;
+	return sec * 1000000ULL + (uint64_t)tv->tv_usec;
+}
+
+static void itimer_us_to_tv(uint64_t us, struct k_timeval *tv)
+{
+	tv->tv_sec = (int64_t)(us / 1000000ULL);
+	tv->tv_usec = (int64_t)(us % 1000000ULL);
+}
+
+/* `o's timer `which' as getitimer() reports it.  Under g_itimer_lock; `now'
+ * is the monotonic clock. */
+static void itimer_read_locked(task_t *o, int which, uint64_t now,
+			       struct k_itimerval *out)
+{
+	task_signal_state_t *sig = &o->signals;
+	uint64_t value = 0, interval = 0;
+
+	switch (which) {
+	case ITIMER_REAL:
+		if (sig->it_real_expires_ns) {
+			/* Microseconds, rounded up; one that is due but not
+			 * yet expired by the sweep still has a moment to go,
+			 * not none (zero would say it is disarmed). */
+			uint64_t left = sig->it_real_expires_ns > now ?
+						sig->it_real_expires_ns - now :
+						0;
+
+			value = (left + 999) / 1000;
+			if (!value)
+				value = 1;
+		}
+		interval = sig->it_real_interval_ns / 1000;
+		break;
+	case ITIMER_VIRTUAL:
+		value = sig->it_virt_value_us;
+		interval = sig->it_virt_interval_us;
+		break;
+	default:
+		value = sig->it_prof_value_us;
+		interval = sig->it_prof_interval_us;
+		break;
+	}
+	itimer_us_to_tv(value, &out->it_value);
+	itimer_us_to_tv(interval, &out->it_interval);
+}
+
+int signal_itimer_get(task_t *t, int which, struct k_itimerval *out)
+{
+	uint64_t fl, now;
+
+	if (!t || !out)
+		return -EINVAL;
+	if (which != ITIMER_REAL && which != ITIMER_VIRTUAL &&
+	    which != ITIMER_PROF)
+		return -EINVAL;
+	now = timer_get_precise_ns();
+	spin_lock_irqsave(&g_itimer_lock, &fl);
+	itimer_read_locked(itimer_owner(t), which, now, out);
+	spin_unlock_irqrestore(&g_itimer_lock, fl);
+	return 0;
+}
+
+int signal_itimer_set(task_t *t, int which, const struct k_itimerval *nv,
+		      struct k_itimerval *old)
+{
+	task_signal_state_t *sig;
+	uint64_t fl, now, value, interval;
+
+	if (!t || !nv)
+		return -EINVAL;
+	if (which != ITIMER_REAL && which != ITIMER_VIRTUAL &&
+	    which != ITIMER_PROF)
+		return -EINVAL;
+	if (!itimer_tv_valid(&nv->it_value) ||
+	    !itimer_tv_valid(&nv->it_interval))
+		return -EINVAL;
+	value = itimer_tv_to_us(&nv->it_value);
+	interval = itimer_tv_to_us(&nv->it_interval);
+	now = timer_get_precise_ns();
+
+	/* The old value and the new one in one step: a thread setting the
+	 * same timer at once is entirely before or after this. */
+	spin_lock_irqsave(&g_itimer_lock, &fl);
+	sig = &itimer_owner(t)->signals;
+	if (old)
+		itimer_read_locked(itimer_owner(t), which, now, old);
+	switch (which) {
+	case ITIMER_REAL:
+		/* A zero value disarms it, interval and all. */
+		sig->it_real_expires_ns = value ? now + value * 1000ULL : 0;
+		sig->it_real_interval_ns = value ? interval * 1000ULL : 0;
+		break;
+	case ITIMER_VIRTUAL:
+		sig->it_virt_value_us = value;
+		sig->it_virt_interval_us = interval;
+		break;
+	default:
+		sig->it_prof_value_us = value;
+		sig->it_prof_interval_us = interval;
+		break;
+	}
+	spin_unlock_irqrestore(&g_itimer_lock, fl);
+	return 0;
+}
+
+unsigned int signal_alarm(task_t *t, unsigned int seconds)
+{
+	struct k_itimerval nv, old;
+
+	/* alarm() is ITIMER_REAL with no interval: setting one replaces the
+	 * other, and alarm(0) cancels a setitimer() as well. */
+	mm_memset(&nv, 0, sizeof(nv));
+	mm_memset(&old, 0, sizeof(old));
+	if (seconds > 0x7fffffffu)
+		seconds = 0x7fffffffu;
+	nv.it_value.tv_sec = seconds;
+	if (signal_itimer_set(t, ITIMER_REAL, &nv, &old) != 0)
+		return 0;
+	/* What was left, in whole seconds, rounded to the nearest -- and an
+	 * alarm with less than a second to go is still one, not "none". */
+	if ((!old.it_value.tv_sec && old.it_value.tv_usec) ||
+	    old.it_value.tv_usec >= 500000)
+		old.it_value.tv_sec++;
+	return (unsigned int)old.it_value.tv_sec;
+}
+
+int signal_timers_due(task_t *task)
+{
+	uint64_t at;
+
+	if (!task || itimer_owner(task) != task)
+		return 0;
+	at = __atomic_load_n(&task->signals.it_real_expires_ns,
+			     __ATOMIC_RELAXED);
+	return at && timer_get_precise_ns() >= at;
+}
+
+int signal_check_timers(task_t *task, uint64_t current_tick)
+{
+	task_signal_state_t *sig;
+	uint64_t fl, now;
+	int fire = 0;
+
+	(void)current_tick;
+	/* The leaders only -- the timers are theirs -- and only those with a
+	 * real-time timer armed (read without the lock: a timer armed this
+	 * instant is seen at the next tick). */
+	if (!task || itimer_owner(task) != task ||
+	    !__atomic_load_n(&task->signals.it_real_expires_ns,
+			     __ATOMIC_RELAXED))
+		return 0;
+	sig = &task->signals;
+	now = timer_get_precise_ns();
+	spin_lock_irqsave(&g_itimer_lock, &fl);
+	if (sig->it_real_expires_ns && now >= sig->it_real_expires_ns) {
+		/* A process whose threads have all gone takes no more
+		 * signals: the timer simply ends. */
+		fire = task->nr_threads > 0;
+		if (fire && sig->it_real_interval_ns) {
+			/* Periodic: the next period from the one that ended,
+			 * not from now, so it does not drift -- unless whole
+			 * periods were missed, which are not made up. */
+			sig->it_real_expires_ns += sig->it_real_interval_ns;
+			if (sig->it_real_expires_ns <= now)
+				sig->it_real_expires_ns =
+					now + sig->it_real_interval_ns;
+		} else {
+			sig->it_real_expires_ns = 0;
+			sig->it_real_interval_ns = 0;
+		}
+	}
+	spin_unlock_irqrestore(&g_itimer_lock, fl);
+	/* The SIGALRM is the sweep's to send, once it has let the task-list
+	 * lock go: sending takes it. */
+	return fire;
+}
+
+/* Count `us' off a processor-time timer; 1 when it expired (it is reloaded
+ * from its interval then, less what this charge ran past the expiry, or
+ * disarmed).  Under g_itimer_lock. */
+static int itimer_cpu_charge(uint64_t *value, uint64_t interval, uint64_t us)
+{
+	uint64_t over;
+
+	if (!*value)
+		return 0;
+	if (*value > us) {
+		*value -= us;
+		return 0;
+	}
+	over = us - *value;
+	*value = interval ? (interval > over ? interval - over : interval) : 0;
+	return 1;
+}
+
+void signal_cputime_tick(task_t *cur, uint64_t us, int user)
+{
+	task_signal_state_t *sig;
+	int vt = 0, prof = 0;
+	uint64_t fl;
+
+	if (!cur || !us || cur->privilege != TASK_USER)
 		return;
+	sig = &itimer_owner(cur)->signals;
+	/* Nearly every process has neither: one look, without the lock. */
+	if (!__atomic_load_n(&sig->it_virt_value_us, __ATOMIC_RELAXED) &&
+	    !__atomic_load_n(&sig->it_prof_value_us, __ATOMIC_RELAXED))
+		return;
+	/* Several threads of the process charge their time at once, each on
+	 * its own processor: the countdown is the process's, hence the lock. */
+	spin_lock_irqsave(&g_itimer_lock, &fl);
+	if (user)
+		vt = itimer_cpu_charge(&sig->it_virt_value_us,
+				       sig->it_virt_interval_us, us);
+	prof = itimer_cpu_charge(&sig->it_prof_value_us,
+				 sig->it_prof_interval_us, us);
+	spin_unlock_irqrestore(&g_itimer_lock, fl);
 
-	task_signal_state_t *sig = &task->signals;
+	if (vt)
+		signal_send_process(cur, SIGVTALRM, NULL);
+	if (prof)
+		signal_send_process(cur, SIGPROF, NULL);
+}
 
-	// Check alarm
-	if (sig->alarm_ticks > 0 && current_tick >= sig->alarm_ticks) {
-		sig->alarm_ticks = 0;
-		siginfo_t info;
-		mm_memset(&info, 0, sizeof(info));
-		info.si_signo = SIGALRM;
-		info.si_code = SI_TIMER;
-		signal_send(task, SIGALRM, &info);
-	}
+void signal_itimers_move(task_t *to, task_t *from)
+{
+	task_signal_state_t *d, *s;
+	uint64_t fl;
 
-	// Check ITIMER_REAL
-	if (sig->itimer_real.it_value.tv_sec > 0 ||
-	    sig->itimer_real.it_value.tv_usec > 0) {
-		// Decrement timer (simplified: assume 10ms per tick at 100Hz)
-		int64_t usec = sig->itimer_real.it_value.tv_usec - 10000;
-		if (usec < 0) {
-			sig->itimer_real.it_value.tv_sec--;
-			usec += 1000000;
-		}
-		sig->itimer_real.it_value.tv_usec = usec;
-
-		if (sig->itimer_real.it_value.tv_sec <= 0 &&
-		    sig->itimer_real.it_value.tv_usec <= 0) {
-			// Timer expired
-			siginfo_t info;
-			mm_memset(&info, 0, sizeof(info));
-			info.si_signo = SIGALRM;
-			info.si_code = SI_TIMER;
-			signal_send(task, SIGALRM, &info);
-
-			// Reload if interval set
-			if (sig->itimer_real.it_interval.tv_sec > 0 ||
-			    sig->itimer_real.it_interval.tv_usec > 0) {
-				sig->itimer_real.it_value =
-					sig->itimer_real.it_interval;
-			}
-		}
-	}
+	if (!to || !from || to == from)
+		return;
+	d = &to->signals;
+	s = &from->signals;
+	spin_lock_irqsave(&g_itimer_lock, &fl);
+	d->it_real_expires_ns = s->it_real_expires_ns;
+	d->it_real_interval_ns = s->it_real_interval_ns;
+	d->it_virt_value_us = s->it_virt_value_us;
+	d->it_virt_interval_us = s->it_virt_interval_us;
+	d->it_prof_value_us = s->it_prof_value_us;
+	d->it_prof_interval_us = s->it_prof_interval_us;
+	s->it_real_expires_ns = 0;
+	s->it_real_interval_ns = 0;
+	s->it_virt_value_us = 0;
+	s->it_virt_interval_us = 0;
+	s->it_prof_value_us = 0;
+	s->it_prof_interval_us = 0;
+	spin_unlock_irqrestore(&g_itimer_lock, fl);
 }
 
 // POSIX timer functions
@@ -1644,6 +2246,7 @@ ktimer_t timer_create_internal(task_t *task, clockid_t clockid,
 	kt->timerid = g_next_timerid++;
 	kt->clockid = clockid;
 	kt->owner_pid = task->id;
+	kt->owner_tgid = task->tgid ? task->tgid : task->id;
 	kt->overrun = 0;
 	kt->next_tick = 0;
 	kt->interval_ticks = 0;
@@ -1801,19 +2404,7 @@ void signal_check_posix_timers(uint64_t current_tick)
 	}
 }
 
-static void kill_task(task_t *t, int sig, task_t *sender)
-{
-	if (!t) {
-		return;
-	}
-	// Use sched_signal_task which properly handles SIGKILL/SIGSTOP
-	// and other signals with their default actions.  The sender travels
-	// with it: kill(2) is required to name itself in the siginfo, and a
-	// sigwait()/signalfd() reader has no other way to learn who signalled.
-	sched_signal_task_from(t, sig, sender);
-}
-
-static int kill_one_pinned(task_t *self, task_t *t, uint64_t sig);
+static int kill_one_pinned(task_t *self, task_t *t, uint64_t sig, int pid);
 
 int64_t sys_kill(uint64_t pid, uint64_t sig)
 {
@@ -1865,6 +2456,8 @@ int64_t sys_kill(uint64_t pid, uint64_t sig)
 	task_t *t;
 	uint64_t lfl;
 
+	if (pid > 0x7fffffffULL)
+		return -ESRCH;
 	spin_lock_irqsave(&g_task_list_lock, &lfl);
 	t = sched_find_task_by_id_locked((uint32_t)pid);
 	if (t && (t->reaped || t->condemned))
@@ -1874,14 +2467,14 @@ int64_t sys_kill(uint64_t pid, uint64_t sig)
 	spin_unlock_irqrestore(&g_task_list_lock, lfl);
 	if (!t)
 		return -ESRCH;
-	int rc = kill_one_pinned(self, t, sig);
+	int rc = kill_one_pinned(self, t, sig, (int)pid);
 
 	sched_task_unpin(t);
 	return rc;
 }
 
-/* sys_kill() for one task the caller has pinned. */
-static int kill_one_pinned(task_t *self, task_t *t, uint64_t sig)
+/* sys_kill() for one task the caller has pinned, found as `pid'. */
+static int kill_one_pinned(task_t *self, task_t *t, uint64_t sig, int pid)
 {
 	// Kernel tasks (idle, init, kernel threads) cannot be signalled
 	if (t->privilege == TASK_KERNEL)
@@ -1904,7 +2497,7 @@ static int kill_one_pinned(task_t *self, task_t *t, uint64_t sig)
 	    sig_default_action((int)sig) == SIG_DFL_CORE &&
 	    (t->tgid ? t->tgid : t->id) ==
 		    (self->tgid ? self->tgid : self->id) &&
-	    t->signals.action[sig].sa_handler == SIG_DFL) {
+	    task_sighandler(t, (int)sig) == SIG_DFL) {
 		static const char *const names[] = {
 			[SIGQUIT] = "SIGQUIT", [SIGILL] = "SIGILL",
 			[SIGTRAP] = "SIGTRAP", [SIGABRT] = "SIGABRT",
@@ -1918,7 +2511,12 @@ static int kill_one_pinned(task_t *self, task_t *t, uint64_t sig)
 
 		report_userspace_self_signal(self, (int)sig, name);
 	}
-	kill_task(t, (int)sig, self);
+	/* To the PROCESS, by its pid: looked up again where it is queued, so
+	 * an exec that hands the pid to another thread in between is no
+	 * matter.  The sender travels with it: kill(2) is required to name
+	 * itself in the siginfo, and a sigwait()/signalfd() reader has no
+	 * other way to learn who signalled. */
+	sched_signal_process_from(NULL, pid, (int)sig, self);
 	return 0;
 }
 
@@ -1944,19 +2542,15 @@ int64_t sys_rt_sigaction(uint64_t sig, uint64_t act_ptr,
 	if (!cur)
 		return -EFAULT;
 
-	struct k_sigaction *kact = &cur->signals.action[sig];
+	struct k_sigaction newact, oldact;
+	uint64_t fl;
 
-	// Copy old action if requested
-	if (oldact_ptr) {
-		if (copy_to_user((void *)oldact_ptr, kact,
-				 sizeof(struct k_sigaction)) != 0) {
-			return -EFAULT;
-		}
-	}
-
-	// Set new action if provided
+	/* The new one is read from the caller first and the old one written
+	 * back last: user memory is touched with no lock held, and the
+	 * exchange in between is one step, so a thread changing the same
+	 * disposition at once is either entirely before or entirely after
+	 * this one -- the old action reported is always the one replaced. */
 	if (act_ptr) {
-		struct k_sigaction newact;
 		if (copy_from_user(&newact, (void *)act_ptr,
 				   sizeof(struct k_sigaction)) != 0) {
 			return -EFAULT;
@@ -1966,7 +2560,25 @@ int64_t sys_rt_sigaction(uint64_t sig, uint64_t act_ptr,
 		 * enter the kernel, so a filled sa_mask cannot make the task
 		 * unkillable while its handler runs. */
 		sig_strip_unblockable(&newact.sa_mask);
-		mm_memcpy(kact, &newact, sizeof(struct k_sigaction));
+	}
+
+	/* The PROCESS's disposition: every thread sharing the table
+	 * (CLONE_SIGHAND) sees the change, threads created later included. */
+	sigactions_lock(&fl);
+	{
+		struct k_sigaction *kact = task_sigaction_locked(cur, (int)sig);
+
+		oldact = *kact;
+		if (act_ptr)
+			*kact = newact;
+	}
+	sigactions_unlock(fl);
+
+	if (oldact_ptr) {
+		if (copy_to_user((void *)oldact_ptr, &oldact,
+				 sizeof(struct k_sigaction)) != 0) {
+			return -EFAULT;
+		}
 	}
 
 	return 0;
@@ -2034,8 +2646,15 @@ int64_t sys_rt_sigpending(uint64_t set_ptr, uint64_t sigsetsize)
 	if (!cur)
 		return -EFAULT;
 
-	if (copy_to_user((void *)set_ptr, &cur->signals.pending,
-			 sizeof(kernel_sigset_t)) != 0) {
+	/* The blocked ones of the thread's own and of its process's: what is
+	 * waiting for this thread to unblock it, take it or let another
+	 * thread take it.  (An unblocked one is being delivered, not pending
+	 * in this sense.) */
+	kernel_sigset_t set;
+
+	signal_pending_union(cur, &set);
+	sigandset_k(&set, &set, &cur->signals.blocked);
+	if (copy_to_user((void *)set_ptr, &set, sizeof(kernel_sigset_t)) != 0) {
 		return -EFAULT;
 	}
 
@@ -2077,11 +2696,14 @@ int64_t sys_rt_sigpending(uint64_t set_ptr, uint64_t sigsetsize)
  */
 static int sigtimedwait_ready(task_t *t, const kernel_sigset_t *want)
 {
+	kernel_sigset_t all;
+
+	/* The thread's own or its process's. */
+	signal_pending_union(t, &all);
 	for (int s = 1; s < NSIG; s++) {
 		if (sig_kernel_only(s))
 			continue;
-		if (sigismember_k(want, s) &&
-		    sigismember_k(&t->signals.pending, s))
+		if (sigismember_k(want, s) && sigismember_k(&all, s))
 			return 1;
 	}
 	return 0;
@@ -2157,19 +2779,29 @@ int64_t sys_rt_sigtimedwait(uint64_t set_ptr, uint64_t info_ptr,
 		if (timed && timer_ticks() >= deadline)
 			return -EAGAIN;
 
+		/* The thread's own queue, for a signal sent to it, and its
+		 * process's, for one sent to the process -- which, every thread
+		 * blocking it, is woken for nobody else. */
 		struct wait_queue_head *wq = signalfd_task_wq(cur);
-		if (!wq)
+		struct wait_queue_head *pwq = signal_proc_wq(cur);
+		if (!wq || !pwq)
 			return -ENOMEM;
+		if (pwq == wq)
+			pwq = NULL;
 
-		struct wait_queue_entry we;
+		struct wait_queue_entry we, pwe;
 		uint64_t fl = local_irq_save();
 
 		wq_entry_init(&we, cur);
 		wq_add(wq, &we);
-		/* Re-checked with the entry already on the queue and
-		 * interrupts off: signal_send() sets the pending bit before it
-		 * notifies, so a signal that arrives in the window is either
-		 * seen here or wakes us from the queue. */
+		if (pwq) {
+			wq_entry_init(&pwe, cur);
+			wq_add(pwq, &pwe);
+		}
+		/* Re-checked with the entries already on the queues and
+		 * interrupts off: a signal is marked pending before its queue
+		 * is notified, so a signal that arrives in the window is
+		 * either seen here or wakes us from the queue. */
 		if (!sigtimedwait_ready(cur, &wait_set) && !signal_pending(cur) &&
 		    !(timed && timer_ticks() >= deadline)) {
 			cur->wait_channel = wq;
@@ -2181,6 +2813,8 @@ int64_t sys_rt_sigtimedwait(uint64_t set_ptr, uint64_t info_ptr,
 			local_irq_restore(fl);
 		}
 		wq_remove(wq, &we);
+		if (pwq)
+			wq_remove(pwq, &pwe);
 		/* A queue wake does not disarm the timer; leaving it set would
 		 * cut short whatever this task blocks on next. */
 		cur->wakeup_tick = 0;
@@ -2208,24 +2842,39 @@ int64_t sys_rt_sigqueueinfo(uint64_t pid, uint64_t sig,
 		return -EINVAL;
 	}
 
-	task_t *target = sched_find_task_by_id((uint32_t)pid);
-	if (!target) {
+	/* Looked up and pinned as kill() does it -- the checks read the
+	 * target -- and sent, like kill(), to the process: queued on it, for
+	 * a thread that does not block it. */
+	task_t *target;
+	uint64_t lfl;
+
+	if (pid == 0 || pid > 0x7fffffffULL)
 		return -ESRCH;
-	}
+	spin_lock_irqsave(&g_task_list_lock, &lfl);
+	target = sched_find_task_by_id_locked((uint32_t)pid);
+	if (target && (target->reaped || target->condemned))
+		target = NULL;
+	if (target && !sched_task_pin(target))
+		target = NULL;
+	spin_unlock_irqrestore(&g_task_list_lock, lfl);
+	if (!target)
+		return -ESRCH;
 
 	int64_t perr = signal_target_check(target, (int)sig);
-	if (perr != 0)
-		return perr;
-
 	siginfo_t info;
-	if (copy_from_user(&info, (void *)info_ptr, sizeof(siginfo_t)) != 0) {
-		return -EFAULT;
+
+	if (perr == 0 &&
+	    copy_from_user(&info, (void *)info_ptr, sizeof(siginfo_t)) != 0)
+		perr = -EFAULT;
+	if (perr == 0) {
+		// Enforce that si_code indicates user-originated
+		info.si_code = SI_QUEUE;
+		info.si_signo = (int)sig;
+		perr = sched_signal_process_info(NULL, (int)pid, (int)sig,
+						 &info);
 	}
-
-	// Enforce that si_code indicates user-originated
-	info.si_code = SI_QUEUE;
-
-	return signal_send(target, (int)sig, &info);
+	sched_task_unpin(target);
+	return perr;
 }
 
 /* Park until a signal the task has NOT blocked is pending.

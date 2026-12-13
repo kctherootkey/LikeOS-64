@@ -543,21 +543,50 @@ typedef struct pending_signal {
 typedef struct task_signal_state {
 	struct k_sigaction action[NSIG]; // Signal handlers
 	kernel_sigset_t blocked; // Blocked signals mask
-	kernel_sigset_t pending; // Pending signals bitmask
-	pending_signal_t *pending_queue; // Queue for siginfo
+	/* Signals sent to this THREAD (tgkill(), pthread_kill(), a fault, a
+	 * SIGKILL ending the thread...): the bits and their queued
+	 * descriptions (oldest first). */
+	kernel_sigset_t pending;
+	pending_signal_t *pending_queue;
+	/* Signals sent to the PROCESS (kill(), sigqueue(), a process group's
+	 * signals, the process's timers, a child's SIGCHLD), in the same form.
+	 * Used on the thread-group leader only, which outlives every thread
+	 * of its process (group_ref); any thread that does not block one may
+	 * take it, after its own.  An exec by another thread moves them to
+	 * that thread as it becomes the leader; a new process starts with
+	 * none.  All of it under the queue lock (signal.c). */
+	kernel_sigset_t shared_pending;
+	pending_signal_t *shared_queue;
 	/* Woken whenever a signal is queued for this task: signalfd readers
 	 * and pollers sleep here (the signals they want are blocked, so the
 	 * ordinary "actionable signal" wake does not apply to them).
 	 * Allocated on first signalfd use (signalfd_task_wq), freed with the
 	 * task; NULL for the many tasks that never use a signalfd. */
 	struct wait_queue_head *sigfd_wq;
+	/* The same for the signals sent to the PROCESS, used on its leader
+	 * only (signal_proc_wq()): woken for every signal queued on the
+	 * process.  A queue of its own rather than the leader's sigfd_wq, so
+	 * that an exec making another thread the leader can hand it on --
+	 * with its sleepers and its poll and epoll registrations -- as it
+	 * hands on the pending set (signal_shared_move_locked()). */
+	struct wait_queue_head *sigfd_proc_wq;
 	kernel_sigset_t saved_mask; // Saved mask for sigsuspend
 	int in_sigsuspend; // Currently in sigsuspend
 	stack_t altstack; // Alternate signal stack
-	struct k_itimerval itimer_real; // ITIMER_REAL
-	struct k_itimerval itimer_virtual; // ITIMER_VIRTUAL
-	struct k_itimerval itimer_prof; // ITIMER_PROF
-	uint64_t alarm_ticks; // alarm() expiration tick
+	/* The PROCESS's interval timers: used on its thread-group leader
+	 * only, whichever thread set them, and under the interval-timer lock
+	 * (signal.c).  alarm() is ITIMER_REAL.  ITIMER_REAL runs on the
+	 * monotonic clock (an absolute expiry, 0: disarmed); ITIMER_VIRTUAL
+	 * and ITIMER_PROF count down the processor time of every thread of the
+	 * process, user time and all time respectively (0: disarmed).  Their
+	 * signal is the process's, given to a thread that does not block it.
+	 * Kept across exec; a new process starts with none. */
+	uint64_t it_real_expires_ns;
+	uint64_t it_real_interval_ns;
+	uint64_t it_virt_value_us;
+	uint64_t it_virt_interval_us;
+	uint64_t it_prof_value_us;
+	uint64_t it_prof_interval_us;
 	uint64_t
 		/* How many signal frames this task currently has on its user
 		 * stack.  A COUNT, not an address: handlers nest, and one slot
@@ -590,6 +619,7 @@ typedef struct kernel_timer {
 	uint64_t interval_ticks; // Interval in ticks
 	int overrun;
 	int owner_pid;
+	int owner_tgid; // the creator's process: its timers end with its image
 } kernel_timer_t;
 
 // Forward declaration
@@ -611,11 +641,30 @@ extern uint64_t syscall_saved_user_rax;
 
 // Signal API for kernel use
 void signal_init_task(struct task *task);
+
+/* A task's signal DISPOSITIONS are its process's: shared by every task
+ * created with CLONE_SIGHAND (task_t.sighand), the task's own table
+ * otherwise.  Read and written only under the disposition lock (signal.c),
+ * a leaf lock that may be taken inside g_task_list_lock:
+ *   - task_sigaction_get() copies one out, task_sighandler() its handler;
+ *   - with sigactions_lock() held, task_sigaction_locked() is the entry
+ *     itself, and the table a task uses may be replaced or dropped
+ *     (task_t.sighand changes only under the lock). */
+void sigactions_lock(uint64_t *flags);
+void sigactions_unlock(uint64_t flags);
+struct k_sigaction *task_sigaction_locked(struct task *t, int sig);
+void task_sigaction_get(struct task *t, int sig, struct k_sigaction *out);
+sighandler_t task_sighandler(struct task *t, int sig);
 /* The task's signalfd wait queue, allocated on first use (NULL when the
  * allocation fails).  kernel/fs/signalfd.c */
 struct wait_queue_head;
 struct wait_queue_head *signalfd_task_wq(struct task *task);
+/* The process's queue (sigfd_proc_wq) on its leader `ldr', likewise. */
+struct wait_queue_head *signalfd_proc_wq(struct task *ldr);
 void signal_reset_on_exec(struct task *task);
+/* Delete every POSIX timer of `task's process: a successful exec does not keep
+ * them (alarm() and the interval timers do survive). */
+void signal_exec_drop_timers(struct task *task);
 void signal_fork_copy(struct task *child, struct task *parent);
 /* The same for a clone that SHARES its creator's handlers (CLONE_SIGHAND,
  * which CLONE_THREAD implies): the dispositions and the blocked mask stay,
@@ -624,13 +673,26 @@ void signal_fork_copy(struct task *child, struct task *parent);
  * owning one signalfd wait queue and one pending-siginfo list. */
 void signal_thread_copy(struct task *child, struct task *parent);
 void signal_cleanup_task(struct task *task);
+/* Free the queued descriptions of `task's pending signals, its own and (a
+ * leader's) its process's; the bits are left alone. */
+void signal_free_queue(struct task *task);
+/* Queue `sig' on the thread `task' (a signal sent to the THREAD: tgkill(), a
+ * fault, a SIGKILL ending it) and wake it if it does not block it. */
 int signal_send(struct task *task, int sig, siginfo_t *info);
 int signal_send_group(int pgid, int sig, siginfo_t *info);
+/* The signals a stop or a continue `incoming' cancels, into *flush: the
+ * stops for SIGCONT, SIGCONT for a stop.  0 for any other signal. */
+int signal_opposite_set(int incoming, kernel_sigset_t *flush);
 
 /* Record a stop/continue on `task` for waitpid(WUNTRACED/WCONTINUED) and
  * notify its parent (SIGCHLD + waitpid wakeup).  stopped=1 for a stop by
  * signal `signum`, 0 for a continue. */
 void signal_notify_jobctl(struct task *task, int signum, int stopped);
+/* Tell the parent of the process whose leader is `rec' of a job-control event
+ * already recorded there (stopped=1: a stop by `signum', 0: a continue):
+ * SIGCHLD with CLD_STOPPED/CLD_CONTINUED (unless the parent set SA_NOCLDSTOP)
+ * and a wake for its waitpid() sleepers.  No lock held; interrupt-safe. */
+void signal_jobctl_tell_parent(struct task *rec, int signum, int stopped);
 /* May the calling task send `sig` to `target`?  POSIX rule: the privileged
  * caller may signal anyone; otherwise the sender's real or effective uid must
  * match the target's real or saved-set uid (SIGCONT is also allowed within the
@@ -677,13 +739,80 @@ void signal_force_fault(struct task *task, int sig, int code, uint64_t addr);
 
 void signal_deliver(struct task *task);
 void signal_deliver_irq(struct task *task, struct interrupt_frame *frame);
-void signal_check_timers(struct task *task, uint64_t current_tick);
+
+/* A signal to the process `member' belongs to (sched_signal_process_info():
+ * queued on the process and taken by a thread that does not block it), from
+ * the kernel itself: a timer, a child's SIGCHLD.  The caller keeps `member'
+ * valid (its own process, a parent, a pinned task).  0, or -errno. */
+int signal_send_process(struct task *member, int sig, siginfo_t *info);
+
+/* ---- Pending sets: a thread's own, and its process's ----
+ *
+ *   signal_pending_private: an unblocked signal of the thread's own;
+ *   signal_is_pending: `sig' pending on the thread or on its process;
+ *   signal_pending_union: both sets together;
+ *   signal_shared_pending_get: the process's set alone;
+ *   signal_proc_wq: the wait queue of the process's signals (the leader's
+ *     signalfd queue, allocated on first use): woken for every signal
+ *     queued on the process (signal_proc_notify(), on the leader), the way
+ *     a thread's own queue is for its own.
+ *
+ * Used by the process-signal code in sched.c, with g_task_list_lock held:
+ *   signal_node_alloc: a queued description of `info' for a signal about to
+ *     be queued (allocated before the lock; NULL if none is needed or
+ *     there is no memory);
+ *   signal_queue_shared_locked: queue `sig' on the process `ldr' leads,
+ *     linking *node (which is then the queue's: *node becomes NULL, unless
+ *     the set does not need it);
+ *   signal_flush_locked: drop every pending instance of the signals in
+ *     `mask' from `t's own set (shared 0) or from the process set `t' leads
+ *     (shared 1), the descriptions onto *dead;
+ *   signal_shared_move_locked: an exec by a thread that takes its leader's
+ *     place -- the process's set goes with the process;
+ *   signal_free_nodes: free what *dead collected (no lock held). */
+int signal_pending_private(struct task *task);
+int signal_is_pending(struct task *task, int sig);
+void signal_pending_union(struct task *task, kernel_sigset_t *out);
+void signal_shared_pending_get(struct task *task, kernel_sigset_t *out);
+struct wait_queue_head *signal_proc_wq(struct task *task);
+void signal_proc_notify(struct task *ldr);
+pending_signal_t *signal_node_alloc(int sig, const siginfo_t *info);
+void signal_queue_shared_locked(struct task *ldr, int sig,
+				pending_signal_t **node);
+void signal_flush_locked(struct task *t, int shared,
+			 const kernel_sigset_t *mask, pending_signal_t **dead);
+void signal_shared_move_locked(struct task *to, struct task *from);
+void signal_free_nodes(pending_signal_t *dead);
+
+/* The process interval timers (ITIMER_REAL, alarm(), ITIMER_VIRTUAL,
+ * ITIMER_PROF): see task_signal_state.  `t' is any thread of the process.
+ *   signal_itimer_get/set: getitimer()/setitimer() (0, or -EINVAL);
+ *   signal_alarm: alarm(), the seconds the previous alarm had left;
+ *   signal_check_timers: the timer sweep, every tick, for every task, with
+ *     g_task_list_lock held -- expires an ITIMER_REAL that is due and
+ *     returns 1 when the process is owed its SIGALRM, which the sweep
+ *     sends once it has let the lock go; signal_timers_due says, without
+ *     expiring anything, whether it would (the sweep pins the task first,
+ *     so that an expiry it consumes is never one it cannot send);
+ *   signal_cputime_tick: the tick accounting, from the timer interrupt --
+ *     `us' of processor time charged to `cur', in user mode or not; it
+ *     counts down the processor-time interval timers;
+ *   signal_itimers_move: an exec by a thread that takes its leader's place
+ *     (dethread_take_leader()) -- the timers go with the process. */
+int signal_itimer_get(struct task *t, int which, struct k_itimerval *out);
+int signal_itimer_set(struct task *t, int which, const struct k_itimerval *nv,
+		      struct k_itimerval *old);
+unsigned int signal_alarm(struct task *t, unsigned int seconds);
+int signal_check_timers(struct task *task, uint64_t current_tick);
+int signal_timers_due(struct task *task);
+void signal_cputime_tick(struct task *cur, uint64_t us, int user);
+void signal_itimers_move(struct task *to, struct task *from);
 
 // Signal frame setup/restore for syscall handling
 int signal_setup_frame(struct task *task, int sig, siginfo_t *info,
-		       struct k_sigaction *act);
+		       const struct k_sigaction *act);
 int signal_setup_frame_irq(struct task *task, int sig, siginfo_t *info,
-			   struct k_sigaction *act,
+			   const struct k_sigaction *act,
 			   struct interrupt_frame *frame);
 int signal_restore_frame(struct task *task);
 

@@ -1,0 +1,90 @@
+lvm.conf: the settings of a system without udev and dmeventd
+
+The example configuration that is installed as /etc/lvm/lvm.conf leaves
+every setting at its built-in default, and those assume udev: lvm waits
+for udev to process each new device (udev_sync) and leaves the device
+nodes and the /dev/<vg>/<lv> links to its rules (udev_rules).  LikeOS has
+no udev, so both are switched off here, and the device list is never taken
+from udev.  Monitoring is off: dmeventd is not built.
+
+event_activation stays on and is written out, with a note saying that the
+device manager (devd) runs the autoactivation commands the udev rules run
+elsewhere.
+
+The I/O engine is the synchronous one: "auto" would pick the threads
+engine, whose workers cannot be interrupted on LikeOS (pthread_cancel does
+not interrupt a blocked read), so a device that stops answering would keep
+the command from ever ending.
+
+--- a/conf/example.conf.in	2026-12-12 11:52:35.251964143 +0100
++++ b/conf/example.conf.in	2026-12-12 11:52:41.066461905 +0100
+@@ -85,8 +85,8 @@
+ 	# setting applies only to the udev-managed device directory; other
+ 	# directories will be scanned fully. LVM needs to be compiled with
+ 	# udev support for this setting to apply.
+-	# This configuration option has an automatic default value.
+-	# obtain_device_list_from_udev = 0
++	# LikeOS: there is no udev; devices are found by scanning /dev.
++	obtain_device_list_from_udev = 0
+ 
+ 	# Configuration option devices/external_device_info_source.
+ 	# Enable device information from udev.
+@@ -1206,8 +1206,12 @@
+ 	# Previously, setting this to zero would enable static autoactivation
+ 	# services (via the lvm2-activation-generator), but the autoactivation
+ 	# services and generator have been removed.
+-	# This configuration option has an automatic default value.
+-	# event_activation = @DEFAULT_EVENT_ACTIVATION@
++	# LikeOS: the device manager (devd) runs the event activation:
++	# "pvscan --cache -aay" when it starts, then for every PV that appears
++	# "pvscan --cache --listvg --checkcomplete --vgonline --autoactivation
++	# event <dev>" and "vgchange -aay --autoactivation event <vg>" once the
++	# VG is complete.
++	event_activation = @DEFAULT_EVENT_ACTIVATION@
+ 
+ 	# Configuration option global/io_engine.
+ 	# Select I/O engine for device reads and writes.
+@@ -1216,8 +1220,9 @@
+ 	# libaio - Use async I/O via libaio.
+ 	# threads - Use async I/O via pthreads.
+ 	# iouring - Use async I/O via liburing.
+-	# This configuration option has an automatic default value.
+-	# io_engine = "auto"
++	# LikeOS: synchronous I/O; the block device nodes are read and
++	# written directly, without a cache in between.
++	io_engine = "sync"
+ 
+ 	# Configuration option global/use_lvmlockd.
+ 	# Use lvmlockd for locking among hosts using LVM on shared storage.
+@@ -1523,16 +1528,16 @@
+ 	# that ignore the devices LVM creates. If enabled when udev is not
+ 	# running, and LVM processes are waiting for udev, run the command
+ 	# 'dmsetup udevcomplete_all' to wake them up.
+-	# This configuration option has an automatic default value.
+-	# udev_sync = 1
++	# LikeOS: there is no udev to wait for.
++	udev_sync = 0
+ 
+ 	# Configuration option activation/udev_rules.
+ 	# Use udev rules to manage LV device nodes and symlinks.
+ 	# When disabled, LVM will manage the device nodes and symlinks for
+ 	# active LVs itself. Manual intervention may be required if this
+ 	# setting is changed while LVs are active.
+-	# This configuration option has an automatic default value.
+-	# udev_rules = 1
++	# LikeOS: there is no udev; LVM makes the /dev/<vg>/<lv> links itself.
++	udev_rules = 0
+ 
+ 	# Configuration option activation/verify_udev_operations.
+ 	# Use extra checks in LVM to verify udev operations.
+@@ -1895,8 +1900,8 @@
+ 	# Monitor LVs that are activated.
+ 	# The --ignoremonitoring option overrides this setting.
+ 	# When enabled, LVM will ask dmeventd to monitor activated LVs.
+-	# This configuration option has an automatic default value.
+-	# monitoring = 1
++	# LikeOS: dmeventd is not built.
++	monitoring = 0
+ 
+ 	# Configuration option activation/polling_interval.
+ 	# Check pvmove or lvconvert progress at this interval (seconds).

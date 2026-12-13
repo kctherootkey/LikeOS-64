@@ -266,12 +266,22 @@ static uint64_t futex_shared_key(uint64_t uaddr, task_t *task, bool may_block)
 		return futex_private_key(task ? (uint64_t)task->tgid : 0, uaddr);
 
 	if (may_block) {
-		mm_read_lock(&mm->mmap_lock);
-		locked = true;
+		/* Looked up again under the lock (mm_owner_lock()). */
+		mm = mm_owner_lock(task, false);
+		locked = mm != NULL;
+		if (!mm)
+			return futex_private_key((uint64_t)task->tgid, uaddr);
 	} else {
 		locked = mm_read_trylock(&mm->mmap_lock);
+		if (locked && task_mm_owner(task) != mm) {
+			/* Moved meanwhile: read the new one as an unlocked
+			 * read is read here (below). */
+			mm_read_unlock(&mm->mmap_lock);
+			locked = false;
+			mm = task_mm_owner(task);
+		}
 	}
-	mmap_region_t *r = mm_find_mmap_region(mm, uaddr);
+	mmap_region_t *r = mm ? mm_find_mmap_region(mm, uaddr) : NULL;
 	if (r && (r->flags & MAP_SHARED)) {
 		in_shared = true;
 		readable = (r->prot & PROT_READ) != 0;
@@ -284,9 +294,10 @@ static uint64_t futex_shared_key(uint64_t uaddr, task_t *task, bool may_block)
 		smap_disable();
 		(void)*(volatile uint32_t *)uaddr;
 		smap_enable();
-		mm_read_lock(&mm->mmap_lock);
+		task_t *lm = mm_owner_lock(task, false);
+
 		phys = mm_virt_to_phys_in(pml4, uaddr);
-		mm_read_unlock(&mm->mmap_lock);
+		mm_owner_unlock(lm, false);
 	}
 
 	if (!in_shared || !phys)
@@ -936,6 +947,21 @@ void futex_cleanup_task(task_t *task)
 // ROBUST FUTEX HANDLING
 // ============================================================================
 
+/* Can the dying thread set FUTEX_OWNER_DIED in the word at `addr' without
+ * a fault (see mm_user_write_ready())?  Called with user access open; it is
+ * closed around the check, which may resolve the page and sleep doing so. */
+static bool robust_futex_writable(uint64_t addr)
+{
+	bool ok;
+
+	if (!validate_user_ptr(addr, sizeof(uint32_t)))
+		return false;
+	smap_enable();
+	ok = mm_user_write_ready(addr, sizeof(uint32_t));
+	smap_disable();
+	return ok;
+}
+
 void exit_robust_list(task_t *task)
 {
 	if (!task || !task->robust_list)
@@ -978,8 +1004,7 @@ void exit_robust_list(task_t *task)
 	    head->list_op_pending != (struct robust_list *)head) {
 		uint64_t futex_addr =
 			(uint64_t)head->list_op_pending + head->futex_offset;
-		if (validate_user_ptr(futex_addr, sizeof(uint32_t)) &&
-		    mm_user_addr_mapped(futex_addr, sizeof(uint32_t))) {
+		if (robust_futex_writable(futex_addr)) {
 			uint32_t *futex = (uint32_t *)futex_addr;
 			// Only mark if we're the owner
 			if ((*futex & FUTEX_TID_MASK) == (uint32_t)task->id) {
@@ -998,8 +1023,7 @@ void exit_robust_list(task_t *task)
 		// The futex is at offset futex_offset from the list entry
 		uint64_t futex_addr = (uint64_t)entry + head->futex_offset;
 
-		if (validate_user_ptr(futex_addr, sizeof(uint32_t)) &&
-		    mm_user_addr_mapped(futex_addr, sizeof(uint32_t))) {
+		if (robust_futex_writable(futex_addr)) {
 			uint32_t *futex = (uint32_t *)futex_addr;
 			// Check if we own this futex (TID in low 30 bits)
 			if ((*futex & FUTEX_TID_MASK) == (uint32_t)task->id) {

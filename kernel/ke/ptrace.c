@@ -759,7 +759,8 @@ int64_t ptrace_xfer_mem(task_t *mm, uint64_t addr, void *kbuf,
  * included).  Closing it properly needs task lifetime to be refcounted; doing
  * it locally without that would mean holding a spinlock across a sleeping
  * lock, which deadlocks. */
-static task_t *ptrace_mem_target(task_t *cur, uint64_t pid, int64_t *err)
+static task_t *ptrace_mem_target(task_t *cur, uint64_t pid, int64_t *err,
+				 task_t **tracee)
 {
 	uint64_t flags;
 	task_t *mm = NULL;
@@ -784,6 +785,9 @@ static task_t *ptrace_mem_target(task_t *cur, uint64_t pid, int64_t *err)
 		return NULL;
 	}
 	spin_unlock_irqrestore(&g_task_list_lock, flags);
+	/* For the caller's lock, which looks the owner up again under it
+	 * (mm_owner_relock()). */
+	*tracee = t;
 	return mm;
 }
 
@@ -926,10 +930,13 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 		 * into whatever it points at with interrupts off. */
 		{
 			task_t *leader = t->group_leader ? t->group_leader : t;
-			task_t *w = leader;
+			task_t *w = task_ptr_ok(leader) ?
+					    thread_group_walk_start(leader) :
+					    NULL;
+			task_t *start = w;
 			int guard = 0;
 
-			if (task_ptr_ok(leader)) {
+			if (w) {
 				do {
 					if (!w->has_exited &&
 					    w->privilege != TASK_KERNEL &&
@@ -948,7 +955,7 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 						WARN_ON_ONCE(1);
 						break;
 					}
-				} while (w != leader);
+				} while (w != start);
 			} else {
 				t->tracer_pid = (int)tracer->id;
 				t->tracer_incarnation = tracer->incarnation;
@@ -1099,12 +1106,15 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 		 * does not lead back to its leader must not be followed into
 		 * whatever it points at with interrupts off. */
 		task_t *leader = t->group_leader ? t->group_leader : t;
-		task_t *w = leader;
+		task_t *w = task_ptr_ok(leader) ?
+				    thread_group_walk_start(leader) :
+				    NULL;
+		task_t *start = w;
 		int guard = 0;
 
 		t->ptrace_options = (uint32_t)data;
 
-		if (task_ptr_ok(leader)) {
+		if (w) {
 			do {
 				/* Only the threads this caller actually traces.
 				 * tracer_pid is what says so, and it is the
@@ -1120,7 +1130,7 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 					WARN_ON_ONCE(1);
 					break;
 				}
-			} while (w != leader);
+			} while (w != start);
 		}
 
 		spin_unlock_irqrestore(&g_task_list_lock, flags);
@@ -1196,13 +1206,14 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 		if (!kbuf)
 			return -ENOMEM;
 
-		task_t *mm = ptrace_mem_target(cur, pid, &err);
+		task_t *mt = NULL;
+		task_t *mm = ptrace_mem_target(cur, pid, &err, &mt);
 		if (!mm) {
 			kfree(kbuf);
 			return err;
 		}
 
-		mm_read_lock(&mm->mmap_lock);
+		mm_owner_relock(mt, &mm, false);
 		ret = ptrace_xfer_mem(mm, src, kbuf, srclen, false);
 		mm_read_unlock(&mm->mmap_lock);
 		if (ret != 0) {
@@ -1320,12 +1331,13 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 
 		spin_unlock_irqrestore(&g_task_list_lock, flags);
 
-		task_t *mm = ptrace_mem_target(cur, pid, &err);
+		task_t *mt = NULL;
+		task_t *mm = ptrace_mem_target(cur, pid, &err, &mt);
 
 		if (!mm)
 			return err;
 
-		mm_read_lock(&mm->mmap_lock);
+		mm_owner_relock(mt, &mm, false);
 		ret = ptrace_xfer_mem(mm, addr, &word, sizeof(word), false);
 		mm_read_unlock(&mm->mmap_lock);
 		if (ret != 0)
@@ -1343,14 +1355,15 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 
 		spin_unlock_irqrestore(&g_task_list_lock, flags);
 
-		task_t *mm = ptrace_mem_target(cur, pid, &err);
+		task_t *mt = NULL;
+		task_t *mm = ptrace_mem_target(cur, pid, &err, &mt);
 
 		if (!mm)
 			return err;
 
 		/* Exclusive: a write may have to break copy-on-write, which
 		 * rewrites a page-table entry. */
-		mm_write_lock(&mm->mmap_lock);
+		mm_owner_relock(mt, &mm, true);
 		ret = ptrace_xfer_mem(mm, addr, &word, sizeof(word), true);
 		mm_write_unlock(&mm->mmap_lock);
 		return ret;
@@ -1485,8 +1498,9 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 		task_t *leader = t->group_leader ? t->group_leader : t;
 		int count = 0;
 
-		if (task_ptr_ok(leader)) {
-			task_t *w = leader;
+		if (task_ptr_ok(leader) && thread_group_walk_start(leader)) {
+			task_t *w = thread_group_walk_start(leader);
+			task_t *start = w;
 			int guard = 0;
 
 			do {
@@ -1498,7 +1512,7 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 					WARN_ON_ONCE(1);
 					break;
 				}
-			} while (w != leader);
+			} while (w != start);
 		}
 
 		spin_unlock_irqrestore(&g_task_list_lock, flags);
@@ -1515,8 +1529,9 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 		int count = 0;
 		uint64_t want = data;
 
-		if (task_ptr_ok(leader)) {
-			task_t *w = leader;
+		if (task_ptr_ok(leader) && thread_group_walk_start(leader)) {
+			task_t *w = thread_group_walk_start(leader);
+			task_t *start = w;
 			int guard = 0;
 
 			do {
@@ -1529,7 +1544,7 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 					WARN_ON_ONCE(1);
 					break;
 				}
-			} while (w != leader);
+			} while (w != start);
 		}
 
 		spin_unlock_irqrestore(&g_task_list_lock, flags);

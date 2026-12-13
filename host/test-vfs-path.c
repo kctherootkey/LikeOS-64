@@ -410,73 +410,122 @@ static void test_walk(void)
 	CHECK(sched_current()->vfs_walk == NULL);
 }
 
-/* The task's paths (kernel/ke/task_path.c): shared by reference across
- * fork, private per task, a reader's reference outliving a chdir and the
- * task's end (AddressSanitizer would catch a use after free), nothing
- * left behind. */
+/* A task's working directory or root, read the way every reader does (a
+ * counted reference), against `want' ("/" and "" stand for none). */
+static int path_is(task_t *t, enum task_path_kind kind, const char *want)
+{
+	struct task_path *p = task_path_ref(t, kind);
+	int ok = seq(task_path_str(p, kind == TASK_PATH_CWD ? "/" : ""), want);
+
+	task_path_put(p);
+	return ok;
+}
+
+/* The task's paths and filesystem context (kernel/ke/task_path.c): a fork
+ * copies them by reference and keeps its own from then on, a CLONE_FS
+ * thread shares one context (working directory, root and umask) with its
+ * creator, a reader's reference outlives a chdir and the task's end
+ * (AddressSanitizer would catch a use after free), nothing is left
+ * behind. */
 static void test_task_paths(task_t *cur)
 {
 	static task_t child, thread;
 	long live = test_kalloc_live;
 	struct task_path *r1, *r2, *e;
+	struct fs_struct *spare;
+	uint32_t mask0 = task_umask(cur);
 
 	task_path_set(cur, TASK_PATH_CWD, NULL);
-	CHECK(seq(task_cwd(cur), "/") && seq(task_root(cur), "") &&
-	      seq(task_exe(cur), ""));
+	CHECK(path_is(cur, TASK_PATH_CWD, "/") &&
+	      path_is(cur, TASK_PATH_ROOT, "") && seq(task_exe(cur), ""));
 	CHECK(task_path_ref(cur, TASK_PATH_CWD) == NULL);
+	CHECK(!task_in_chroot(cur));
 
 	mkpath(big1, 4095, 200, 'p');
 	task_path_set(cur, TASK_PATH_CWD, task_path_new(big1));
 	task_path_set(cur, TASK_PATH_EXE, task_path_new("/bin/prog"));
-	CHECK(seq(task_cwd(cur), big1) && slen(task_cwd(cur)) == 4095);
+	r1 = task_path_ref(cur, TASK_PATH_CWD);
+	CHECK(r1 && seq(r1->s, big1) && r1->len == 4095 && r1->refs == 2);
+	task_path_put(r1);
 	mkpath(big3, 4096, 200, 'q');
 	CHECK(task_path_new(big3) == NULL); /* longer than any path */
+	task_set_umask(cur, 077);
 
-	/* fork: the copy forgets, then shares by reference */
+	/* fork: the copy forgets, then gets the paths by reference and a
+	 * copy of the mask, in a context of its own */
 	mm_memcpy(&child, cur, sizeof(child));
 	task_paths_clear(&child);
-	CHECK(child.fs_cwd == NULL && child.fs_exe == NULL);
-	task_paths_fork(&child, cur);
-	CHECK(child.fs_cwd == cur->fs_cwd && child.fs_cwd->refs == 2);
-	CHECK(seq(task_exe(&child), "/bin/prog"));
-	/* a second task (a thread) the same way */
-	mm_memcpy(&thread, cur, sizeof(thread));
+	CHECK(child.fs_cwd == NULL && child.fs_exe == NULL &&
+	      child.fs == NULL);
+	task_paths_fork(&child, cur, 0);
+	CHECK(child.fs == NULL && child.fs_cwd == cur->fs_cwd &&
+	      child.fs_cwd->refs == 2);
+	CHECK(seq(task_exe(&child), "/bin/prog") && task_umask(&child) == 077);
+
+	/* a thread of the child (CLONE_FS): no spare, no shared context */
+	CHECK(task_fs_prepare(&child, NULL) == -ENOMEM && child.fs == NULL);
+	spare = kcalloc(1, sizeof(*spare));
+	CHECK(spare != NULL);
+	if (!spare)
+		return;
+	CHECK(task_fs_prepare(&child, spare) == 0);
+	/* the child's own paths and mask moved into the shared context */
+	CHECK(child.fs == spare && spare->refs == 1 && child.fs_cwd == NULL &&
+	      spare->cwd == cur->fs_cwd && spare->cwd->refs == 2 &&
+	      spare->umask == 077);
+	CHECK(task_fs_prepare(&child, NULL) == 0); /* already shared */
+	mm_memcpy(&thread, &child, sizeof(thread));
 	task_paths_clear(&thread);
-	task_paths_fork(&thread, cur);
-	CHECK(cur->fs_cwd->refs == 3);
+	task_paths_fork(&thread, &child, 1);
+	CHECK(thread.fs == spare && spare->refs == 2 &&
+	      thread.fs_cwd == NULL && seq(task_exe(&thread), "/bin/prog"));
+	CHECK(path_is(&thread, TASK_PATH_CWD, big1));
 
-	/* every task's own: chdir in the child changes nothing else */
+	/* a chdir in the child: seen by its thread, not by its parent */
 	task_path_set(&child, TASK_PATH_CWD, task_path_new("/elsewhere"));
-	CHECK(seq(task_cwd(&child), "/elsewhere"));
-	CHECK(seq(task_cwd(cur), big1) && seq(task_cwd(&thread), big1));
-	CHECK(cur->fs_cwd->refs == 2);
+	CHECK(path_is(&child, TASK_PATH_CWD, "/elsewhere") &&
+	      path_is(&thread, TASK_PATH_CWD, "/elsewhere"));
+	CHECK(path_is(cur, TASK_PATH_CWD, big1) && cur->fs_cwd->refs == 1);
+	/* the same for the mask and the jail root */
+	CHECK(task_set_umask(&thread, 027) == 077);
+	CHECK(task_umask(&child) == 027 && task_umask(cur) == 077);
+	task_path_set(&thread, TASK_PATH_ROOT, task_path_new("/jail"));
+	CHECK(task_in_chroot(&child) && path_is(&child, TASK_PATH_ROOT, "/jail"));
+	CHECK(!task_in_chroot(cur));
+	task_path_set(&child, TASK_PATH_ROOT, NULL);
+	CHECK(!task_in_chroot(&thread));
 
-	/* a reader's reference outlives the chdir and the task's end */
+	/* a reader's reference outlives the chdir and the tasks' end */
 	r1 = task_path_ref(&thread, TASK_PATH_CWD);
-	r2 = task_path_ref(&child, TASK_PATH_CWD);
+	r2 = task_path_ref(cur, TASK_PATH_CWD);
 	e = task_path_ref(&child, TASK_PATH_EXE);
 	task_path_set(&thread, TASK_PATH_CWD, task_path_new("/t"));
+	CHECK(path_is(&child, TASK_PATH_CWD, "/t"));
 	task_paths_release(&child);
-	CHECK(child.fs_cwd == NULL && child.fs_exe == NULL);
-	CHECK(r1 && seq(r1->s, big1) && r1->len == 4095);
-	CHECK(r2 && seq(r2->s, "/elsewhere"));
+	CHECK(child.fs == NULL && child.fs_cwd == NULL &&
+	      child.fs_exe == NULL);
+	CHECK(spare->refs == 1 && path_is(&thread, TASK_PATH_CWD, "/t"));
+	CHECK(task_path_ref(&child, TASK_PATH_CWD) == NULL);
+	task_paths_release(&thread); /* the last holder: the context goes */
+	CHECK(thread.fs == NULL && thread.fs_exe == NULL);
+	task_paths_release(&thread); /* twice: nothing left to drop */
+	CHECK(r1 && seq(r1->s, "/elsewhere") && r1->len == 10);
+	CHECK(r2 && seq(r2->s, big1));
 	CHECK(e && seq(e->s, "/bin/prog"));
 	task_path_put(r1);
 	task_path_put(r2);
 	task_path_put(e);
-	CHECK(task_path_ref(&child, TASK_PATH_CWD) == NULL);
-	task_paths_release(&thread);
-	task_paths_release(&thread); /* twice: nothing left to drop */
 
-	/* the jail root */
+	/* the jail root of a task of its own */
 	task_path_set(cur, TASK_PATH_ROOT, task_path_new("/jail"));
-	CHECK(seq(task_root(cur), "/jail"));
+	CHECK(task_in_chroot(cur) && path_is(cur, TASK_PATH_ROOT, "/jail"));
 	task_path_set(cur, TASK_PATH_ROOT, NULL);
-	CHECK(seq(task_root(cur), ""));
+	CHECK(!task_in_chroot(cur) && path_is(cur, TASK_PATH_ROOT, ""));
 
 	task_path_set(cur, TASK_PATH_CWD, NULL);
 	task_path_set(cur, TASK_PATH_EXE, NULL);
-	CHECK(test_kalloc_live == live); /* every string freed */
+	task_set_umask(cur, mask0);
+	CHECK(test_kalloc_live == live); /* every string and context freed */
 }
 
 /* The syscall layer's path building: "" is ENOENT, the chroot root goes in

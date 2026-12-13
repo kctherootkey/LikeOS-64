@@ -64,17 +64,23 @@ static int ext4_load_gdt(ext4_fs_t *fs)
 		kfree(fs->gdt);
 		fs->gdt = 0;
 	}
-	/* The descriptor table (read as one run of blocks after the
-	 * superblock) lies within the filesystem, whose block count the
-	 * mount checked against the device: the allocation below is then
-	 * bounded by what the device can hold. */
+	/* The descriptor table lies within the filesystem (one run of blocks
+	 * after the superblock, and with meta_bg the rest in the first groups
+	 * of the meta groups -- each block is checked as it is read), whose
+	 * block count the mount checked against the device: the allocation
+	 * below is then bounded by what the device can hold. */
+	unsigned long per_block = fs->block_size / fs->desc_size;
 	{
-		unsigned long per_blk = fs->block_size / fs->desc_size;
 		unsigned long tbl_blocks =
-			((unsigned long)fs->groups_count + per_blk - 1) /
-			per_blk;
+			((unsigned long)fs->groups_count + per_block - 1) /
+			per_block;
+		unsigned long run = tbl_blocks;
+
+		if ((fs->feature_incompat & EXT4_FEATURE_INCOMPAT_META_BG) &&
+		    fs->sb_copy.s_first_meta_bg < run)
+			run = fs->sb_copy.s_first_meta_bg;
 		if (fs->groups_count == 0 ||
-		    fs->first_data_block + 1 + tbl_blocks > fs->blocks_count) {
+		    fs->first_data_block + 1 + run > fs->blocks_count) {
 			kprintf("ext4: %u group descriptors do not fit in the "
 				"filesystem (%lu blocks)\n",
 				fs->groups_count, fs->blocks_count);
@@ -86,9 +92,8 @@ static int ext4_load_gdt(ext4_fs_t *fs)
 	if (!fs->gdt)
 		return ST_NOMEM;
 	mm_memset(fs->gdt, 0, fs->groups_count * sizeof(ext4_group_desc));
+	fs->st->gdt_cap = fs->groups_count;
 
-	unsigned long gdt_start = (fs->first_data_block + 1);
-	unsigned long per_block = fs->block_size / fs->desc_size;
 	uint8_t *buf = (uint8_t *)kalloc(fs->block_size);
 	if (!buf) {
 		kfree(fs->gdt);
@@ -101,9 +106,18 @@ static int ext4_load_gdt(ext4_fs_t *fs)
 				sizeof(ext4_group_desc);
 	unsigned long cur_blk = (unsigned long)-1;
 	for (unsigned int g = 0; g < fs->groups_count; g++) {
-		unsigned long blk = gdt_start + g / per_block;
+		unsigned long blk = ext4_gdt_block_loc(fs, g / per_block);
 		unsigned long off = (g % per_block) * fs->desc_size;
 		if (blk != cur_blk) {
+			if (blk >= fs->blocks_count) {
+				kprintf("ext4: group descriptor block %lu lies "
+					"beyond the filesystem (%lu blocks)\n",
+					blk, fs->blocks_count);
+				kfree(buf);
+				kfree(fs->gdt);
+				fs->gdt = 0;
+				return ST_INVALID;
+			}
 			if (ext4_read_sectors(
 				    fs->bdev,
 				    fs->part_lba_offset +
@@ -382,25 +396,18 @@ static int ext4_probe_offset(const block_device_t *bdev, unsigned long part_lba)
 	return ok;
 }
 
-/* Locate an ext4 filesystem on a device: try the whole device first (the
- * legacy superfloppy / two-disk layout), then walk the GPT partition table and
- * probe each partition's start.  Returns the partition's starting LBA (0 for a
- * whole-device fs) or (unsigned long)-1 when no ext4 superblock is found.  This
- * lets the kernel mount the ext4 root partition of a single GPT USB disk whose
- * first partition is the FAT ESP. */
-static unsigned long ext4_locate_partition(const block_device_t *bdev)
+/* Walk the GPT of `bdev': the partition starting at `want' (want != 0), or
+ * else the first one holding an ext4 superblock.  1 with its start and
+ * length in sectors (0: unknown), 0 if there is none. */
+static int ext4_gpt_part(const block_device_t *bdev, unsigned long want,
+			 unsigned long *start_out, unsigned long *sectors)
 {
 	unsigned ss = bdev->sector_size ? bdev->sector_size : 512;
-	if (ext4_probe_offset(bdev, 0)) {
-		kprintf("ext4: locate -> whole-device (ext4 magic at LBA0+1024)\n");
-		return 0;
-	}
-
 	uint8_t *hdr = (uint8_t *)kalloc(ss);
-	if (!hdr)
-		return (unsigned long)-1;
-	unsigned long found = (unsigned long)-1;
+	int found = 0;
 
+	if (!hdr)
+		return 0;
 	/* GPT header is at LBA 1, signature "EFI PART". */
 	if (ext4_read_sectors(bdev, 1, 1, hdr) == ST_OK && hdr[0] == 'E' &&
 	    hdr[1] == 'F' && hdr[2] == 'I' && hdr[3] == ' ' && hdr[4] == 'P' &&
@@ -427,8 +434,8 @@ static unsigned long ext4_locate_partition(const block_device_t *bdev)
 						(secs * ss) / ent_sz;
 					if (max_ent > num_ent)
 						max_ent = num_ent;
-					for (unsigned long i = 0; i < max_ent;
-					     i++) {
+					for (unsigned long i = 0;
+					     i < max_ent && !found; i++) {
 						uint8_t *e = arr + i * ent_sz;
 						int zero = 1;
 						for (int b = 0; b < 16; b++)
@@ -438,19 +445,27 @@ static unsigned long ext4_locate_partition(const block_device_t *bdev)
 							}
 						if (zero)
 							continue; /* unused entry      */
-						uint64_t start;
-						mm_memcpy(
-							&start, e + 32,
-							sizeof(start)); /* StartingLBA */
-						if (start &&
-						    ext4_probe_offset(
-							    bdev,
-							    (unsigned long)
-								    start)) {
-							found = (unsigned long)
-								start;
-							break;
-						}
+						uint64_t start, last;
+						mm_memcpy(&start, e + 32,
+							  sizeof(start)); /* StartingLBA */
+						mm_memcpy(&last, e + 40,
+							  sizeof(last)); /* EndingLBA */
+						if (!start)
+							continue;
+						if (want ? start != want :
+							   !ext4_probe_offset(
+								   bdev,
+								   (unsigned long)
+									   start))
+							continue;
+						found = 1;
+						*start_out = (unsigned long)start;
+						*sectors =
+							last >= start ?
+								(unsigned long)(last -
+										start +
+										1) :
+								0;
 					}
 				}
 				kfree(arr);
@@ -459,6 +474,41 @@ static unsigned long ext4_locate_partition(const block_device_t *bdev)
 	}
 	kfree(hdr);
 	return found;
+}
+
+/* Locate an ext4 filesystem on a device: try the whole device first (the
+ * legacy superfloppy / two-disk layout), then walk the GPT partition table and
+ * probe each partition's start.  Returns the partition's starting LBA (0 for a
+ * whole-device fs) or (unsigned long)-1 when no ext4 superblock is found.  This
+ * lets the kernel mount the ext4 root partition of a single GPT USB disk whose
+ * first partition is the FAT ESP.  *sectors: the partition's length (0: to
+ * the device's end). */
+static unsigned long ext4_locate_partition(const block_device_t *bdev,
+					   unsigned long *sectors)
+{
+	unsigned long start;
+
+	*sectors = 0; /* to the device's end */
+	if (ext4_probe_offset(bdev, 0)) {
+		kprintf("ext4: locate -> whole-device (ext4 magic at LBA0+1024)\n");
+		return 0;
+	}
+	if (ext4_gpt_part(bdev, 0, &start, sectors))
+		return start;
+	return (unsigned long)-1;
+}
+
+/* The partition the filesystem was found in on a whole disk may have grown
+ * since the mount: its length is read again (a resize asks first). */
+void ext4_part_refresh(ext4_fs_t *fs)
+{
+	unsigned long start, sectors;
+
+	if (!fs->part_lba_offset || !fs->part_sectors)
+		return; /* the device itself: its size is current */
+	if (ext4_gpt_part(fs->bdev, fs->part_lba_offset, &start, &sectors) &&
+	    sectors)
+		fs->part_sectors = sectors;
 }
 
 static int ext4_state_alloc(ext4_fs_t *fs);
@@ -480,7 +530,8 @@ static unsigned long ext4_sb_blocks_count(const ext4_super_block *sb)
  * sector size; the filesystem starts at sector `part_lba' of `bdev'. */
 static int ext4_sb_geometry_check(const ext4_super_block *sb, unsigned ss,
 				  const block_device_t *bdev,
-				  unsigned long part_lba)
+				  unsigned long part_lba,
+				  unsigned long part_sectors)
 {
 	/* Blocks of 1 KiB (log 0) to 64 KiB (log 6). */
 	if (sb->s_log_block_size > 6) {
@@ -537,9 +588,15 @@ static int ext4_sb_geometry_check(const ext4_super_block *sb, unsigned ss,
 	 * also bounds the group count, and with it the descriptor table. */
 	if (bdev->total_sectors) {
 		unsigned long dev_blocks = 0;
-		if (bdev->total_sectors > part_lba)
-			dev_blocks = (bdev->total_sectors - part_lba) /
-				     (bs / ss);
+		if (bdev->total_sectors > part_lba) {
+			unsigned long span = bdev->total_sectors - part_lba;
+
+			/* A partition found on a whole disk ends where its
+			 * table entry says. */
+			if (part_sectors && part_sectors < span)
+				span = part_sectors;
+			dev_blocks = span / (bs / ss);
+		}
 		if (blocks > dev_blocks) {
 			kprintf("ext4: block count %lu exceeds the device "
 				"(%lu blocks of %u bytes); not mounted\n",
@@ -562,6 +619,216 @@ static int ext4_sb_geometry_check(const ext4_super_block *sb, unsigned ss,
 		return ST_INVALID;
 	}
 	return ST_OK;
+}
+
+/* The incompatible features this driver reads.  inline_data is not one of
+ * them: a small file's bytes (or a small directory's entries) live in the
+ * inode itself, which neither the read paths (they map blocks) nor the
+ * write paths (they would turn i_block into a block map over the data)
+ * know -- such a filesystem would read as I/O errors. */
+#define EXT4_INCOMPAT_KNOWN                                                   \
+	(EXT4_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_RECOVER |     \
+	 EXT4_FEATURE_INCOMPAT_EXTENTS | EXT4_FEATURE_INCOMPAT_64BIT |        \
+	 EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_META_BG |      \
+	 EXT4_FEATURE_INCOMPAT_CSUM_SEED)
+
+static void ext4_ro_compat_names(uint32_t bits, char *buf, unsigned cap);
+
+/* The features of `fs' (just read, or replaced by a replayed superblock):
+ * ST_UNSUPPORTED for an incompatible one this driver cannot read; one it
+ * does not maintain for writing makes the mount read-only. */
+static int ext4_feature_check(ext4_fs_t *fs)
+{
+	if (fs->feature_incompat & ~EXT4_INCOMPAT_KNOWN) {
+		kprintf("ext4: unsupported incompat features 0x%x\n",
+			fs->feature_incompat & ~EXT4_INCOMPAT_KNOWN);
+		return ST_UNSUPPORTED;
+	}
+	/* Read-only-compatible features this driver does not maintain
+	 * (bigalloc, quota, project, verity, a pending orphan file, the
+	 * readonly flag, ...): the filesystem can be read, but a write that
+	 * ignored them would damage it -- mounted read-only. */
+	if (fs->feature_ro_compat & ~EXT4_RO_COMPAT_WRITABLE) {
+		uint32_t rest = fs->feature_ro_compat & ~EXT4_RO_COMPAT_WRITABLE;
+		char names[160];
+
+		ext4_ro_compat_names(rest, names, sizeof(names));
+		kprintf("ext4: read-only compatible features 0x%x (%s) not "
+			"supported for writing -> mounting read-only\n",
+			rest, names);
+		if (rest & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT)
+			kprintf("ext4: orphan_present: the filesystem was not "
+				"unmounted cleanly (removed or switched off while "
+				"in use) while files deleted but still open were "
+				"listed in its orphan file; freeing them is left to "
+				"a mount that processes the orphan file, which this "
+				"driver does not\n");
+		fs->read_only = 1;
+	}
+	return ST_OK;
+}
+
+/* Into the replayed superblock `sb', the error record of `old' (the one
+ * this mount read) where it is the newer: the first and last error of
+ * whichever saw its last error later, and the larger error count. */
+static void ext4_err_merge(ext4_super_block *sb, const ext4_super_block *old)
+{
+	uint64_t t_new = (uint64_t)sb->s_last_error_time |
+			 (uint64_t)sb->s_last_error_time_hi << 32;
+	uint64_t t_old = (uint64_t)old->s_last_error_time |
+			 (uint64_t)old->s_last_error_time_hi << 32;
+	uint32_t count = sb->s_error_count > old->s_error_count ?
+				 sb->s_error_count :
+				 old->s_error_count;
+
+	if (t_old >= t_new && (t_old || old->s_error_count)) {
+		sb->s_first_error_time = old->s_first_error_time;
+		sb->s_first_error_ino = old->s_first_error_ino;
+		sb->s_first_error_block = old->s_first_error_block;
+		mm_memcpy(sb->s_first_error_func, old->s_first_error_func,
+			  sizeof(sb->s_first_error_func));
+		sb->s_first_error_line = old->s_first_error_line;
+		sb->s_last_error_time = old->s_last_error_time;
+		sb->s_last_error_ino = old->s_last_error_ino;
+		sb->s_last_error_line = old->s_last_error_line;
+		sb->s_last_error_block = old->s_last_error_block;
+		mm_memcpy(sb->s_last_error_func, old->s_last_error_func,
+			  sizeof(sb->s_last_error_func));
+		sb->s_first_error_time_hi = old->s_first_error_time_hi;
+		sb->s_last_error_time_hi = old->s_last_error_time_hi;
+		sb->s_first_error_errcode = old->s_first_error_errcode;
+		sb->s_last_error_errcode = old->s_last_error_errcode;
+	}
+	sb->s_error_count = count;
+}
+
+/* The replay wrote the superblock's block: the superblock is read again
+ * and becomes this mount's.  A journal commits the superblock for many
+ * reasons -- a feature set the first time it is used (large_file,
+ * ext_attr, ...), the error record, the orphan list, a resize -- so any of
+ * its fields may have changed, and the new values are taken: the sizes
+ * (block, inode and group counts), the features (checked again as at the
+ * mount), everything else.  Only what this mount already built on and
+ * nothing in the format lets change -- the block and group geometry, the
+ * inode size and the checksum scheme -- must be what it was: a superblock
+ * that differs there is not this filesystem's, and is not mounted.  What
+ * this mount noted in its own copy (the state, the needs-recovery flag)
+ * stays, an error mark of either is kept, and so is the newer error
+ * record. */
+static int ext4_sb_reload(ext4_fs_t *fs)
+{
+	const block_device_t *bdev = fs->bdev;
+	unsigned ss = bdev->sector_size ? bdev->sector_size : 512;
+	uint8_t *raw = (uint8_t *)kalloc(sizeof(ext4_super_block));
+	int rc = ST_INVALID;
+	const uint32_t fixed_incompat = EXT4_FEATURE_INCOMPAT_64BIT |
+					EXT4_FEATURE_INCOMPAT_CSUM_SEED;
+	const uint32_t fixed_ro_compat = EXT4_FEATURE_RO_COMPAT_METADATA_CSUM |
+					 EXT4_FEATURE_RO_COMPAT_GDT_CSUM;
+
+	if (!raw)
+		return ST_NOMEM;
+	if (ext4_sb_read_raw(bdev, fs->part_lba_offset, raw) != ST_OK) {
+		kfree(raw);
+		return ST_IO;
+	}
+	ext4_super_block *sb = (ext4_super_block *)raw;
+	const ext4_super_block *old = &fs->sb_copy;
+	unsigned long old_blocks = fs->blocks_count;
+	uint32_t old_compat = old->s_feature_compat;
+	uint32_t old_ro = old->s_feature_ro_compat;
+	uint32_t old_incompat = old->s_feature_incompat;
+
+	if (sb->s_magic != EXT4_SUPER_MAGIC ||
+	    ext4_sb_geometry_check(sb, ss, bdev, fs->part_lba_offset,
+				   fs->part_sectors) !=
+		    ST_OK)
+		goto bad;
+	/* The journal's own checksums vouched for the block; a superblock
+	 * checksum lagging behind its contents (journaled while being
+	 * updated) is computed anew below, not held against it. */
+	if (sb->s_log_block_size != old->s_log_block_size ||
+	    sb->s_blocks_per_group != old->s_blocks_per_group ||
+	    sb->s_inodes_per_group != old->s_inodes_per_group ||
+	    sb->s_first_data_block != old->s_first_data_block ||
+	    sb->s_rev_level != old->s_rev_level ||
+	    sb->s_inode_size != old->s_inode_size ||
+	    sb->s_first_ino != old->s_first_ino ||
+	    sb->s_desc_size != old->s_desc_size ||
+	    sb->s_journal_inum != old->s_journal_inum ||
+	    ((sb->s_feature_incompat ^ old->s_feature_incompat) &
+	     fixed_incompat) ||
+	    ((sb->s_feature_ro_compat ^ old->s_feature_ro_compat) &
+	     fixed_ro_compat) ||
+	    ((sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_CSUM_SEED) &&
+	     sb->s_checksum_seed != old->s_checksum_seed) ||
+	    ((fs->has_metadata_csum &&
+	      !(sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_CSUM_SEED)) &&
+	     ext4_memcmp(sb->s_uuid, old->s_uuid, sizeof(sb->s_uuid)) != 0) ||
+	    ext4_sb_blocks_count(sb) < fs->blocks_count)
+		goto bad;
+	{
+		unsigned long blocks = ext4_sb_blocks_count(sb);
+		unsigned long groups =
+			(blocks - fs->first_data_block + fs->blocks_per_group -
+			 1) /
+			fs->blocks_per_group;
+
+		if (groups * fs->inodes_per_group != sb->s_inodes_count)
+			goto bad;
+	}
+	{
+		uint16_t state = old->s_state |
+				 (sb->s_state & (uint16_t)EXT4_ERROR_FS);
+		uint32_t recover = old->s_feature_incompat &
+				   EXT4_FEATURE_INCOMPAT_RECOVER;
+
+		/* The error record is stored in place, outside the journal:
+		 * the newer of the two stays, with the larger count. */
+		ext4_err_merge(sb, old);
+		mm_memcpy(&fs->sb_copy, sb, sizeof(fs->sb_copy));
+		fs->sb_copy.s_state = state;
+		fs->sb_copy.s_feature_incompat =
+			(sb->s_feature_incompat &
+			 ~EXT4_FEATURE_INCOMPAT_RECOVER) |
+			recover;
+		if (fs->has_metadata_csum)
+			fs->sb_copy.s_checksum = ext4_sb_csum(&fs->sb_copy);
+		/* The errors= policy, as the mount derives it. */
+		fs->errors_behavior =
+			fs->sb_copy.s_errors == EXT4_ERRORS_PANIC ?
+				EXT4_ERRORS_PANIC :
+				EXT4_ERRORS_RO;
+	}
+	fs->blocks_count = ext4_sb_blocks_count(&fs->sb_copy);
+	fs->inodes_count = fs->sb_copy.s_inodes_count;
+	fs->feature_compat = fs->sb_copy.s_feature_compat;
+	fs->feature_ro_compat = fs->sb_copy.s_feature_ro_compat;
+	fs->feature_incompat = fs->sb_copy.s_feature_incompat;
+	fs->groups_count =
+		(unsigned int)((fs->blocks_count - fs->first_data_block +
+				fs->blocks_per_group - 1) /
+			       fs->blocks_per_group);
+	if (fs->blocks_count != old_blocks)
+		kprintf("ext4: the journal held a resize: %lu blocks in %u "
+			"groups\n",
+			fs->blocks_count, fs->groups_count);
+	if (fs->feature_compat != old_compat ||
+	    fs->feature_ro_compat != old_ro ||
+	    ((fs->feature_incompat ^ old_incompat) &
+	     ~EXT4_FEATURE_INCOMPAT_RECOVER))
+		kprintf("ext4: the replayed superblock has the features "
+			"compat 0x%x ro_compat 0x%x incompat 0x%x\n",
+			fs->feature_compat, fs->feature_ro_compat,
+			fs->feature_incompat);
+	rc = ext4_feature_check(fs);
+	goto out;
+bad:
+	kprintf("ext4: the superblock the journal replayed does not match "
+		"the filesystem; not mounted\n");
+out:
+	kfree(raw);
+	return rc;
 }
 
 /* The group descriptors, the system zone built from them and the journal
@@ -630,9 +897,13 @@ static int ext4_mount_sb(const block_device_t *bdev, ext4_fs_t *out,
 	unsigned ss = bdev->sector_size ? bdev->sector_size : 512;
 
 	/* Find the ext4 filesystem (whole-device or a GPT partition). */
-	unsigned long part_lba = ext4_locate_partition(bdev);
-	if (part_lba == (unsigned long)-1)
+	unsigned long part_sectors;
+	unsigned long part_lba = ext4_locate_partition(bdev, &part_sectors);
+	if (part_lba == (unsigned long)-1) {
+		kprintf("ext4: %s: no ext4 superblock found; not mounted\n",
+			bdev->name ? bdev->name : "?");
 		return ST_NOT_FOUND;
+	}
 
 	/* The ext4 superblock is at byte offset 1024 relative to the
 	 * partition start (inside the first sector on a device with sectors
@@ -651,7 +922,8 @@ static int ext4_mount_sb(const block_device_t *bdev, ext4_fs_t *out,
 	}
 	/* The geometry is checked before any of it is used in a shift, a
 	 * division or a buffer size. */
-	if (ext4_sb_geometry_check(sb, ss, bdev, part_lba) != ST_OK) {
+	if (ext4_sb_geometry_check(sb, ss, bdev, part_lba, part_sectors) !=
+	    ST_OK) {
 		kfree(raw);
 		return ST_INVALID;
 	}
@@ -675,6 +947,7 @@ static int ext4_mount_sb(const block_device_t *bdev, ext4_fs_t *out,
 	ext4_probe_dev_sync(out);
 	out->part_lba_offset =
 		part_lba; /* 0 for whole-device, else GPT part start */
+	out->part_sectors = part_sectors;
 	out->block_size = 1024u << sb->s_log_block_size;
 	out->sectors_per_block = out->block_size / ss;
 	out->inode_size = (sb->s_rev_level == 0) ? EXT4_GOOD_OLD_INODE_SIZE :
@@ -751,42 +1024,12 @@ static int ext4_mount_sb(const block_device_t *bdev, ext4_fs_t *out,
 
 	kfree(raw);
 
-	/* Reject incompat features we cannot safely read.  inline_data is one
-	 * of them: a small file's bytes (or a small directory's entries) live
-	 * in the inode itself, which neither the read paths (they map blocks)
-	 * nor the write paths (they would turn i_block into a block map over
-	 * the data) know -- such a filesystem would read as I/O errors. */
-	uint32_t known_incompat =
-		EXT4_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_RECOVER |
-		EXT4_FEATURE_INCOMPAT_EXTENTS | EXT4_FEATURE_INCOMPAT_64BIT |
-		EXT4_FEATURE_INCOMPAT_FLEX_BG | EXT4_FEATURE_INCOMPAT_META_BG |
-		EXT4_FEATURE_INCOMPAT_CSUM_SEED;
-	if (out->feature_incompat & ~known_incompat) {
-		kprintf("ext4: unsupported incompat features 0x%x\n",
-			out->feature_incompat & ~known_incompat);
-		return ST_UNSUPPORTED;
-	}
-
-	/* Read-only-compatible features this driver does not maintain
-	 * (bigalloc, quota, project, verity, a pending orphan file, the
-	 * readonly flag, ...): the filesystem can be read, but a write that
-	 * ignored them would damage it -- mounted read-only. */
-	if (out->feature_ro_compat & ~EXT4_RO_COMPAT_WRITABLE) {
-		uint32_t rest = out->feature_ro_compat & ~EXT4_RO_COMPAT_WRITABLE;
-		char names[160];
-
-		ext4_ro_compat_names(rest, names, sizeof(names));
-		kprintf("ext4: read-only compatible features 0x%x (%s) not "
-			"supported for writing -> mounting read-only\n",
-			rest, names);
-		if (rest & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT)
-			kprintf("ext4: orphan_present: the filesystem was not "
-				"unmounted cleanly (removed or switched off while "
-				"in use) while files deleted but still open were "
-				"listed in its orphan file; freeing them is left to "
-				"a mount that processes the orphan file, which this "
-				"driver does not\n");
-		out->read_only = 1;
+	/* Incompatible features this driver cannot read refuse the mount;
+	 * read-only compatible ones it does not write make it read-only. */
+	{
+		int fc = ext4_feature_check(out);
+		if (fc != ST_OK)
+			return fc;
 	}
 
 	ext4_inode_cache_flush(fs); /* reset the parsed-inode cache */
@@ -912,8 +1155,15 @@ static int ext4_mount_sb(const block_device_t *bdev, ext4_fs_t *out,
 			 * recovered state. */
 			ext4_mbc_invalidate(fs);
 			ext4_inode_cache_flush(fs);
-			ext4_load_gdt(
-				out); /* GDT blocks may have been replayed   */
+			if (fs->st->sb_replayed) {
+				int sr = ext4_sb_reload(out);
+				if (sr != ST_OK)
+					return sr;
+			}
+			/* GDT blocks may have been replayed */
+			int gr = ext4_load_gdt(out);
+			if (gr != ST_OK)
+				return gr;
 			/* ... and with them the group layout. */
 			int lc = ext4_check_layout(out);
 			if (lc != ST_OK)
@@ -1140,12 +1390,22 @@ static void ext4_fs_release(ext4_fs_t *fs)
 		mm_buffercache_account(-cached);
 		if (st->gd_dirty)
 			kfree(st->gd_dirty);
+		if (st->sb_hold)
+			kfree(st->sb_hold);
 		if (st->wbounce)
 			kfree(st->wbounce);
 		if (st->gd_buf)
 			kfree(st->gd_buf);
 		if (st->ord_ino)
 			kfree(st->ord_ino);
+		/* The descriptor arrays a resize replaced. */
+		while (st->gdt_old) {
+			struct ext4_gdt_old *next = st->gdt_old->next;
+
+			kfree(st->gdt_old->arr);
+			kfree(st->gdt_old);
+			st->gdt_old = next;
+		}
 		kfree(st);
 		fs->st = NULL;
 	}
@@ -1311,11 +1571,11 @@ static void ext4_legacy_meta_check(ext4_fs_t *fs, unsigned g,
 	for (unsigned long t = itbl; t < itbl + itb; t++)
 		if (ext4_legacy_bit_in_use(fs, g, bm, t))
 			live++;
-	/* The primary descriptor table, right behind the superblock. */
+	/* The primary descriptor table. */
 	unsigned ndesc = ext4_gdt_blocks(fs);
 	for (unsigned nr = 0; nr < ndesc; nr++)
 		if (ext4_legacy_bit_in_use(fs, g, bm,
-					   fs->first_data_block + 1ul + nr))
+					   ext4_gdt_block_loc(fs, nr)))
 			live++;
 
 	if (dmg->n < EXT4_LEGACY_NAMED)

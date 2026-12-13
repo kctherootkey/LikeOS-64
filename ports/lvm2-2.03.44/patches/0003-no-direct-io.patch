@@ -1,0 +1,57 @@
+No O_DIRECT where the system has no direct I/O
+
+The label scan opens every device with O_DIRECT and O_NOATIME
+unconditionally, and the RAID superblock reader with O_DIRECT, although
+configure has a switch for systems without direct I/O (--disable-o_direct,
+O_DIRECT_SUPPORT) that the device I/O code (lib/device/dev-io.c) honours.
+The LikeOS libc defines neither flag: the kernel has no direct I/O.
+
+The label scan takes O_DIRECT only when O_DIRECT_SUPPORT is configured
+and O_NOATIME only when the headers define it, as dev-io.c does; the RAID
+superblock reader takes O_DIRECT when the headers define it.  On LikeOS a
+block device node is read and written without a page cache in between
+(every read and write reaches the device), so the scan sees what is on
+the disk, as it does with O_DIRECT elsewhere.
+
+--- a/lib/label/label.c	2026-12-12 10:44:14.915582184 +0100
++++ b/lib/label/label.c	2026-12-12 10:44:14.931250401 +0100
+@@ -509,8 +509,12 @@
+ 	name_sl = dm_list_item(name_list, struct dm_str_list);
+ 	name = name_sl->str;
+ 
++#ifdef O_DIRECT_SUPPORT
+ 	flags |= O_DIRECT;
++#endif
++#ifdef O_NOATIME
+ 	flags |= O_NOATIME;
++#endif
+ 
+ 	/*
+ 	 * FIXME: udev is a train wreck when we open RDWR and close, so we
+@@ -1853,8 +1857,12 @@
+ 		return 0;
+ 	}
+ 
++#ifdef O_DIRECT_SUPPORT
+ 	flags |= O_DIRECT;
++#endif
++#ifdef O_NOATIME
+ 	flags |= O_NOATIME;
++#endif
+ 	flags |= O_RDWR;
+ 
+ 	fd = open(name, flags, 0777);
+--- a/libdm/raid/raid_parser.c	2026-12-12 10:44:14.917209789 +0100
++++ b/libdm/raid/raid_parser.c	2026-12-12 10:44:14.931681830 +0100
+@@ -107,7 +107,11 @@
+ 		return 0;
+ 	}
+ 
++#ifdef O_DIRECT
+ 	fd = open(dev_path, O_EXCL | ((clear) ?  O_RDWR : O_RDONLY) | O_DIRECT);
++#else
++	fd = open(dev_path, O_EXCL | ((clear) ?  O_RDWR : O_RDONLY));
++#endif
+ 	if (fd < 0) {
+ 		log_sys_error("Failed to open RAID metadata volume", dev_path);
+ 		goto out;

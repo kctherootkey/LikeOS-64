@@ -232,6 +232,7 @@
 #define SYS_SYNCFS      439   /* (fd) */
 #define SYS_READLINKAT  440   /* (dirfd, path, buf, bufsiz) */
 #define SYS_PRCTL       441   /* (option, arg2, arg3, arg4, arg5) */
+#define SYS_FLOCK       442   /* (fd, operation) */
 #define SYS_TKILL       258   /* (tid, sig) signal ONE thread */
 #define SYS_TGKILL      259   /* (tgid, tid, sig) same, group-checked */
 #define SYS_PTRACE      408   /* (request, pid, addr, data) — see sys/ptrace.h */

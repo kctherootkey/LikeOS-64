@@ -272,7 +272,7 @@ int64_t sys_getprocmaps(uint64_t pid, uint64_t info_ptr,
 		/* The walk under the address space's own lock: the region
 		 * table is reallocated -- moved -- when it grows, and its
 		 * records change, under the write side of it. */
-		mm_read_lock(&mm->mmap_lock);
+		mm_owner_relock(t, &mm, false);
 		kinfo.pid = (int)t->id;
 		kinfo.tgid = t->tgid;
 		kinfo.brk_start = mm->brk_start;
@@ -340,14 +340,15 @@ int64_t sys_getprocinfo(uint64_t buf_ptr, uint64_t max_count)
 	    !validate_user_ptr(buf_ptr, max_count * sizeof(procinfo_t)))
 		return -EFAULT;
 
-	// Allocate a kernel-side buffer (limit to prevent DoS)
+	/* At most this many entries per call.  Each one is filled in a kernel
+	 * record of its own and copied out once the task-list lock is let go,
+	 * so the call never needs more than the one record: a buffer for the
+	 * whole listing was 15 MB of physically contiguous memory per call. */
 	if (max_count > 4096)
 		max_count = 4096;
-	size_t buf_size = max_count * sizeof(procinfo_t);
-	procinfo_t *kbuf = (procinfo_t *)kalloc(buf_size);
+	procinfo_t *kbuf = (procinfo_t *)kalloc(sizeof(procinfo_t));
 	if (!kbuf)
 		return -ENOMEM;
-	mm_memset(kbuf, 0, buf_size);
 
 	uint64_t freq = timer_get_frequency();
 	if (freq == 0)
@@ -417,8 +418,10 @@ int64_t sys_getprocinfo(uint64_t buf_ptr, uint64_t max_count)
 		 * from another. */
 		int may_read = (task_may_access(t, ACCESS_READ) == 0);
 		struct task_path *cwd_ref = NULL; /* dropped after the lock */
+		task_t *rss_task = NULL; /* pinned: its RSS is walked after the lock */
 
-		procinfo_t *p = &kbuf[count];
+		procinfo_t *p = kbuf;
+		mm_memset(p, 0, sizeof(*p));
 		p->pid = t->id;
 		p->ppid = sched_get_ppid(t);
 		p->tgid = t->tgid;
@@ -491,13 +494,15 @@ int64_t sys_getprocinfo(uint64_t buf_ptr, uint64_t max_count)
 			 * memory but keeps its address space looked like an
 			 * unbounded leak under the old number.
 			 *
-			 * Walked with g_task_list_lock held, which is what keeps
-			 * the tables alive: exit_mm_self() withdraws a root and
-			 * exec publishes a new one under this lock, and the
-			 * reaper unlinks a task under it before freeing
-			 * anything.  The hold is one address space long (a
-			 * few hundred microseconds for a large process), and
-			 * paid once per address space per call. */
+			 * The walk itself is done after the task-list lock is
+			 * let go, under the address space's own lock for
+			 * reading, which is what keeps the tables from being
+			 * freed (munmap and exit free them under the write
+			 * side), the same as /proc/<pid>/statm.  Walked under
+			 * the task-list lock it held that lock, with interrupts
+			 * off, for the whole walk of a browser's address space,
+			 * once per process per refresh -- and every wake on the
+			 * machine takes that lock. */
 			{
 				int hit = -1;
 				for (int c = 0; c < nrss; c++) {
@@ -507,19 +512,10 @@ int64_t sys_getprocinfo(uint64_t buf_ptr, uint64_t max_count)
 						break;
 					}
 				}
-				if (hit >= 0) {
+				if (hit >= 0)
 					p->rss = rss_cache[hit].rss;
-				} else {
-					p->rss = mm_count_resident_pages(
-						mm->pml4);
-					if (nrss < 64) {
-						rss_cache[nrss].pml4 = mm->pml4;
-						rss_cache[nrss].owner_id =
-							mm->id;
-						rss_cache[nrss].rss = p->rss;
-						nrss++;
-					}
-				}
+				else if (sched_task_pin(t))
+					rss_task = t;
 			}
 		}
 
@@ -558,16 +554,34 @@ int64_t sys_getprocinfo(uint64_t buf_ptr, uint64_t max_count)
 		/* Dropped with the lock and the interrupt flag given back:
 		 * the last reference frees the string (kfree). */
 		task_path_put(cwd_ref);
+		if (rss_task) {
+			task_t *mm = task_mm_owner(rss_task);
+
+			if (mm) {
+				mm_owner_relock(rss_task, &mm, false);
+				p->rss = mm->pml4 ? mm_count_resident_pages(
+							    mm->pml4) :
+						    0;
+				if (nrss < 64 && mm->pml4) {
+					rss_cache[nrss].pml4 = mm->pml4;
+					rss_cache[nrss].owner_id = mm->id;
+					rss_cache[nrss].rss = p->rss;
+					nrss++;
+				}
+				mm_read_unlock(&mm->mmap_lock);
+			}
+			sched_task_unpin(rss_task);
+		}
+		if (copy_to_user((void *)(buf_ptr +
+					  (uint64_t)count * sizeof(procinfo_t)),
+				 p, sizeof(*p)) != 0) {
+			kfree(kbuf);
+			return -EFAULT;
+		}
 		count++;
 	}
 
-	// Copy to user space
-	int err =
-		copy_to_user((void *)buf_ptr, kbuf, count * sizeof(procinfo_t));
 	kfree(kbuf);
-
-	if (err)
-		return err;
 	return count;
 }
 

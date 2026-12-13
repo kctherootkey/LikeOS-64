@@ -328,6 +328,10 @@ int do_mount(struct dev *d, uid_t uid, gid_t gid, int recover, char *out,
 		return -EBUSY;
 	}
 	t = fs_by_id(d->pr.fstype);
+	if (dev_member_reason(&d->pr)) {
+		*msg = dev_member_reason(&d->pr);
+		return -ENOTSUP;
+	}
 	if (!d->supported || !t || !t->kernel_type || !t->mount_opts) {
 		*msg = "unsupported file system";
 		return -ENOTSUP;
@@ -491,7 +495,8 @@ int do_eject(const char *disk, uid_t uid, const char **msg)
 	for (int i = 0; i < g_tab.n; i++) {
 		struct dev *d = &g_tab.d[i];
 
-		if (strcmp(d->disk, disk) != 0)
+		/* its volumes, and the logical volumes made of it */
+		if (!dev_on_disk(d, disk))
 			continue;
 		if (d->state != DS_READY) {
 			*msg = "the drive is being formatted";

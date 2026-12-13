@@ -1,0 +1,35 @@
+libdm: the LikeOS release is not a kernel interface level
+
+libdm reads uname()'s release as the version of the kernel's device-mapper
+interface: below 2.6.36 the control node's minor number is looked up in
+/proc/misc, below 2.6 several major numbers are expected, and a release
+whose first number is 0 is refused outright ("Could not determine kernel
+version used.").  LikeOS reports its own version there (0.2.x), so every
+lvm and dmsetup command failed before its first ioctl.
+
+The LikeOS device-mapper implements the current interface (fixed control
+node 10:236, one block major, the 4.x ioctls; DM_VERSION says which), so
+the library takes it as newer than every release it tests for.
+
+--- a/libdm/ioctl/libdm-iface.c	2026-12-12 10:42:14.145893713 +0100
++++ b/libdm/ioctl/libdm-iface.c	2026-12-12 10:42:14.157017265 +0100
+@@ -168,6 +168,19 @@
+ 		return;
+ 	}
+ 
++	/*
++	 * LikeOS: the release is the system's own version, not a level of
++	 * the device-mapper interface.  The kernel implements the current
++	 * interface (DM_VERSION reports it), so it is placed above every
++	 * release this library compares against.
++	 */
++	if (!strcmp(uts.sysname, "LikeOS")) {
++		_kernel_major = 6;
++		_kernel_minor = 0;
++		_kernel_release = 0;
++		return;
++	}
++
+ 	parts = sscanf(uts.release, "%u.%u.%u",
+ 		       &_kernel_major, &_kernel_minor, &_kernel_release);
+ 

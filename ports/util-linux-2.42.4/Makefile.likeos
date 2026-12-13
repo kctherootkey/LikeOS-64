@@ -27,9 +27,10 @@
 #   libfdisk   partition table editing (DOS/MBR, GPT, BSD, SGI, Sun)
 #
 # Programs (build/):
-#   /bin       lsblk
+#   /bin       lsblk getopt
 #   /sbin      blkid fdisk sfdisk wipefs blockdev blkdiscard findfs
 #   /usr/sbin  partx addpart delpart resizepart
+#   /usr/bin   logger (lvm2's lvresize_fs_helper logs through it)
 #
 # Copyright (C) 2026 The LikeOS Project
 
@@ -141,7 +142,7 @@ $(B)/sys-utils/%.o:    XFLAGS = -I$(S)/libuuid/src -I$(S)/libblkid/src \
 # ---- programs ----------------------------------------------------------------
 
 PROGS = lsblk blkid fdisk sfdisk wipefs partx addpart delpart resizepart \
-        blockdev blkdiscard findfs
+        blockdev blkdiscard findfs getopt logger
 TARGETS = $(addprefix $(B)/,$(PROGS))
 
 LSBLK_OBJ  = $(call obj,misc-utils/lsblk.c misc-utils/lsblk-mnt.c \
@@ -234,6 +235,12 @@ $(B)/addpart $(B)/delpart $(B)/resizepart $(B)/blockdev: $(B)/%: $(B)/disk-utils
 	$(LD) $(LDFLAGS) $(CRT1) $(filter-out $(CRT1),$^) $(LIBS) -o $@
 
 $(B)/blkdiscard: $(B)/sys-utils/blkdiscard.o $(LIBBLKID) $(LIBCOMMON) $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(filter-out $(CRT1),$^) $(LIBS) -o $@
+
+$(B)/getopt: $(B)/misc-utils/getopt.o $(LIBCOMMON) $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(filter-out $(CRT1),$^) $(LIBS) -o $@
+
+$(B)/logger: $(B)/misc-utils/logger.o $(LIBCOMMON) $(CRT1)
 	$(LD) $(LDFLAGS) $(CRT1) $(filter-out $(CRT1),$^) $(LIBS) -o $@
 
 unpack: $(SRC_STAMP)

@@ -81,6 +81,9 @@ struct blk_node {
 	struct devfs_node dn; /* registered with devfs; priv -> this */
 	uint32_t magic;
 	int kind; /* BLKNODE_DEV / BLKNODE_LINK */
+	/* A second block node of the device: a device-mapper disk's
+	 * /dev/mapper/<name> (blkdev_alias_update_locked). */
+	int alias;
 	block_device_t *bdev; /* the device it names (no reference) */
 	int registered;
 	refcount_t ref; /* registration + open handles */
@@ -172,6 +175,23 @@ static int blkdev_dir_ensure(int which)
 			g_link_dir_ok[which] = 1;
 	}
 	return g_link_dir_ok[which] ? 0 : -ENOSPC;
+}
+
+/* /dev/mapper, the directory of the device-mapper's nodes. */
+static struct devfs_node g_dir_mapper;
+static int g_dir_mapper_ok;
+
+int blkdev_mapper_dir_ensure(void)
+{
+	if (!g_dir_mapper_ok) {
+		mm_memset(&g_dir_mapper, 0, sizeof(g_dir_mapper));
+		ksnprintf(g_dir_mapper.path, sizeof(g_dir_mapper.path),
+			  "/dev/mapper");
+		g_dir_mapper.mode = 0755;
+		if (device_register_dir(&g_dir_mapper) == 0)
+			g_dir_mapper_ok = 1;
+	}
+	return g_dir_mapper_ok ? 0 : -ENOSPC;
 }
 
 void blkdev_nodes_init(void)
@@ -489,6 +509,19 @@ int blkdev_links_update_locked(block_device_t *bdev)
 		    blkdev_link_escape(id->label, esc, sizeof(esc)) == 0)
 			blkdev_link_add_locked(bdev, BLD_LABEL, esc);
 	}
+	/* by-id of a device-mapper disk: its map name and uuid */
+	if (d->kind == BLK_DISK_DM && !bdev->part) {
+		if (d->map_name[0] &&
+		    ksnprintf(name, sizeof(name), "dm-name-%s", d->map_name) <
+			    (int)sizeof(name) &&
+		    blkdev_link_escape(name, esc, sizeof(esc)) == 0)
+			blkdev_link_add_locked(bdev, BLD_ID, esc);
+		if (d->map_uuid[0] &&
+		    ksnprintf(name, sizeof(name), "dm-uuid-%s", d->map_uuid) <
+			    (int)sizeof(name) &&
+		    blkdev_link_escape(name, esc, sizeof(esc)) == 0)
+			blkdev_link_add_locked(bdev, BLD_ID, esc);
+	}
 	/* by-diskseq */
 	ksnprintf(name, sizeof(name), "%llu%s", (unsigned long long)d->diskseq,
 		  suffix);
@@ -528,7 +561,50 @@ int blkdev_node_add_locked(block_device_t *bdev)
 	bdev->flags |= BDEV_F_NODE;
 	if (!bdev->part && bdev->disk)
 		bdev->disk->node = &n->dn;
+	if (!bdev->part && bdev->disk && bdev->disk->kind == BLK_DISK_DM)
+		blkdev_alias_update_locked(bdev);
 	return blkdev_links_update_locked(bdev);
+}
+
+void blkdev_alias_update_locked(block_device_t *bdev)
+{
+	struct gendisk *d;
+	struct blk_node *n, *next;
+	int rc;
+
+	if (!bdev || !blk_bdev_is_extended(bdev) || bdev->part || !bdev->disk)
+		return;
+	d = bdev->disk;
+	for (n = g_nodes; n; n = next) {
+		next = n->next;
+		if (n->bdev == bdev && n->kind == BLKNODE_DEV && n->alias)
+			blknode_unregister_locked(n);
+	}
+	if (d->kind != BLK_DISK_DM || !d->map_alias || !d->map_name[0] ||
+	    !(bdev->flags & BDEV_F_NODE) || (bdev->flags & BDEV_F_DEAD))
+		return;
+	if (blkdev_mapper_dir_ensure())
+		return;
+	n = blknode_alloc(bdev, BLKNODE_DEV);
+	if (!n)
+		return;
+	if (ksnprintf(n->dn.path, sizeof(n->dn.path), "/dev/mapper/%s",
+		      d->map_name) >= (int)sizeof(n->dn.path)) {
+		blknode_free(n);
+		return;
+	}
+	n->alias = 1;
+	n->dn.mode = 0660;
+	n->dn.uid = 0;
+	n->dn.gid = DEVFS_GID_DISK;
+	n->dn.major = bdev->major;
+	n->dn.minor = bdev->minor;
+	n->dn.ops = &g_blkdev_node_ops;
+	n->dn.is_blk = 1;
+	rc = blknode_register_locked(n);
+	if (rc)
+		kprintf(BLK_LOG_PREFIX "%s: /dev/mapper/%s failed (%d)\n",
+			bdev->name, d->map_name, rc);
 }
 
 void blkdev_node_remove_locked(block_device_t *bdev)

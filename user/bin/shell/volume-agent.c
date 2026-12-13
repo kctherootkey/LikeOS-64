@@ -68,6 +68,7 @@ struct info {
 	uint64_t size;
 	struct devp_flags f; /* keys an older devd does not send: 0 */
 	int mounted;
+	int mapped; /* a mapped device (an LVM logical volume) */
 };
 
 struct vol {
@@ -457,6 +458,8 @@ static int parse_info(char **tok, int n, int first, struct info *in)
 		in->size = size;
 	v = devp_find(tok, n, first, "mounted", NULL);
 	in->mounted = v && devp_decode(tmp, sizeof(tmp), v) > 0;
+	v = devp_find(tok, n, first, "mapper", NULL);
+	in->mapped = v && devp_decode(tmp, sizeof(tmp), v) > 0;
 	return in->name[0] && in->disk[0] ? 0 : -1;
 }
 
@@ -485,7 +488,9 @@ static void device_seen(const struct info *in, int startup)
 		if (!d)
 			return;
 		d->seen = 1;
-		if (user_drive(in) && !d->usb) {
+		/* a logical volume is no drive of its own: the drives under
+		 * it have their sounds (its entry stays plain, never usb) */
+		if (user_drive(in) && !d->usb && !in->mapped) {
 			d->usb = 1;
 			d->medium = in->size > 0;
 			if (!startup && g_started && !in->f.optical) {

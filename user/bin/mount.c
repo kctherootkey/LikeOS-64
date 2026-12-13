@@ -22,7 +22,8 @@
  *   -r, -R, --read-only  the same as -o ro
  *   -w, --rw             the same as -o rw
  *   -f, --fake           do everything but the mount itself
- *   -n, --no-mtab        accepted; there is no /etc/mtab to update
+ *   -n, --no-mtab        accepted; /etc/mtab is the kernel's table (a link to
+ *                        /proc/self/mounts), there is nothing to update
  *   -v, --verbose        say what is done
  *   -l, --show-labels    accepted with a listing
  *   -h, --help, -V, --version
@@ -75,7 +76,7 @@ static void usage(FILE *f)
 		"Options:\n"
 		" -a, --all              mount all filesystems of /etc/fstab\n"
 		" -f, --fake             do everything but the mount itself\n"
-		" -n, --no-mtab          accepted (there is no /etc/mtab)\n"
+		" -n, --no-mtab          accepted (/etc/mtab is /proc/self/mounts)\n"
 		" -o, --options <list>   comma-separated mount options\n"
 		" -O, --test-opts <list> with -a: only lines with these options\n"
 		" -r, --read-only        mount read-only (-o ro)\n"

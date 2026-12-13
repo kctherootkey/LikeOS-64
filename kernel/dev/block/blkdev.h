@@ -1454,6 +1454,13 @@ struct blk_ops {
 	/* The disk is about to be freed / its last opener went: the
 	 * multipath head drops a path reference.  Optional. */
 	void (*disk_release)(struct gendisk *disk);
+	/* The whole-disk device lost its last user: its last open handle
+	 * was closed (blk_bdev_close) or its holder let go of it
+	 * (blk_bdev_unclaim) and it has neither now.  Called without any
+	 * block layer lock, in the closer's process context; the disk is
+	 * referenced by the caller for the duration.  A device-mapper device
+	 * with a deferred removal starts the removal from here.  Optional. */
+	void (*last_close)(struct gendisk *disk);
 };
 
 /* ==========================================================================
@@ -1470,6 +1477,12 @@ enum blk_disk_kind {
 	 * ("nvme0n1p1").  Kept in the registry list only (no sd/sr index
 	 * table).  disk->bus is "nvme". */
 	BLK_DISK_NVME = 2,
+	/* A device-mapper device (kernel/dev/md): named "dm-N" by its
+	 * driver, device numbers chosen by the driver (major 253, minor N;
+	 * disk_alloc_devt), never partitioned (GENHD_FL_NO_PART_SCAN), no
+	 * hardware identity.  Kept in the named list like NVMe disks.  May
+	 * be added with capacity 0 (no table loaded yet). */
+	BLK_DISK_DM = 3,
 };
 
 /* struct gendisk.flags */
@@ -1492,6 +1505,9 @@ enum blk_disk_kind {
 #define GENHD_FL_SUPPRESS_PART_SCAN (1u << 10)
 /* A zoned disk is not partitioned: set by the zone revalidation. */
 #define GENHD_FL_ZONED_NO_PART (1u << 11)
+/* disk_del_prepare() took the disk down for new users already; the
+ * disk_del() that follows finishes the removal. */
+#define GENHD_FL_DEL_PREPARED (1u << 12)
 /* Any of these: no partitions (the partition code tests this mask). */
 #define GENHD_FL_NO_PARTS                                         \
 	(GENHD_FL_NO_PART_SCAN | GENHD_FL_SUPPRESS_PART_SCAN |    \
@@ -1601,6 +1617,18 @@ struct gendisk {
 	/* genhd.c private: the list of named disks (registry mutex), in
 	 * index order. */
 	struct gendisk *named_next;
+
+	/* --- device-mapper disks (BLK_DISK_DM; "" otherwise).  The mapped
+	 * device's name and uuid, for /dev/disk/by-id/dm-name-<name> and
+	 * dm-uuid-<uuid>, and whether /dev/mapper/<name> -- a second block
+	 * node of the disk -- exists.  Changed with disk_set_map_ids()
+	 * (registry mutex); set directly before disk_add(). -------------- */
+	char map_name[128];
+	char map_uuid[129];
+	uint8_t map_alias; /* /dev/mapper/<map_name> wanted */
+	/* /sys/block/<disk>/dm/suspended (the device-mapper's, atomic) */
+	uint8_t map_suspended;
+	uint8_t pad_dm[5];
 };
 
 #define GENDISK_MAGIC 0x4B534944u /* "DISK" */
@@ -1618,6 +1646,14 @@ struct gendisk *disk_alloc(enum blk_disk_kind kind, const struct blk_ops *ops,
 struct gendisk *disk_alloc_named(enum blk_disk_kind kind,
 				 const struct blk_ops *ops, void *private_data,
 				 const char *name);
+/* A named disk whose device numbers the driver owns (BLK_DISK_DM: major
+ * 253, the driver's minor): `name' as for disk_alloc_named, `major':`minor'
+ * must not be in use by another disk.  NULL on -ENOMEM, a name in use, a
+ * device number in use or a kind other than BLK_DISK_DM.  May sleep. */
+struct gendisk *disk_alloc_devt(enum blk_disk_kind kind,
+				const struct blk_ops *ops, void *private_data,
+				const char *name, uint32_t major,
+				uint32_t minor);
 /* Give a named disk that is not added yet its final name (a driver that
  * learns the name only after allocating the disk).  0, -EINVAL, -EBUSY
  * (already added), -EEXIST (taken).  May sleep. */
@@ -1661,6 +1697,28 @@ int disk_add(struct gendisk *disk);
  * destroys the queue, drops the registry reference (the disk is freed --
  * ops->free_disk -- when the last reference goes).  May sleep. */
 void disk_del(struct gendisk *disk);
+/* The first half of disk_del(), for a driver that must know the disk is
+ * out of everybody's reach before it tears its own state down (and fails
+ * what it holds back) -- then calls disk_del() for the rest.  Under the
+ * registry mutex, in one step: with `only_unused', refuses with -EBUSY
+ * while the disk or a partition of it is open or held (mounted, claimed);
+ * otherwise marks it DEAD, so new opens, claims and requests fail with
+ * -ENODEV from here on.  0, -EBUSY, -EINVAL (not added, already being
+ * deleted).  May sleep. */
+int disk_del_prepare(struct gendisk *disk, int only_unused);
+/* Change a device-mapper disk's map name / uuid (NULL: keep) and whether
+ * /dev/mapper/<name> exists (`alias' 0/1, -1: keep); renames the
+ * /dev/mapper node and the dm-name-/dm-uuid- links.  0, -EINVAL.  May
+ * sleep (registry mutex). */
+int disk_set_map_ids(struct gendisk *disk, const char *name,
+		     const char *uuid, int alias);
+/* For drivers whose disk changes content without a media change (the
+ * device-mapper swapping in a table): probe the filesystem identity of a
+ * device again (logged, /dev/disk/by-uuid and by-label refreshed; reads
+ * the device: never with the registry mutex held) and publish a device
+ * event (DEVICE_EVENT_*).  May sleep. */
+void genhd_refresh_identity(block_device_t *bdev);
+void blk_devevent(block_device_t *bdev, uint32_t type);
 void disk_get(struct gendisk *disk); /* any context */
 void disk_put(struct gendisk *disk); /* may sleep when it is the last */
 /* Capacity changed (media change, HPA unlocked, revalidate): updates
@@ -1729,7 +1787,10 @@ struct blk_partition {
 	/* MBR */
 	uint8_t mbr_type; /* 0x83, 0x0c, 0xee ... */
 	uint8_t mbr_active;
-	uint8_t pad[6];
+	/* the "no filesystem recognized" line was logged (once per
+	 * partition device) */
+	uint8_t fsid_unknown_logged;
+	uint8_t pad[5];
 	/* by-partuuid text: GPT part_guid lowercase, or MBR "%08x-%02x"
 	 * (disk signature, partition number) */
 	char partuuid[BLK_GUID_STR_LEN];
@@ -2039,6 +2100,39 @@ int blkdev_node_add_locked(block_device_t *bdev);
 void blkdev_node_remove_locked(block_device_t *bdev);
 /* Re-create the identity links of a device after a rescan/identity probe. */
 int blkdev_links_update_locked(block_device_t *bdev);
+/* A device-mapper disk's /dev/mapper/<map_name> block node: removed and,
+ * when disk->map_alias is set and the disk has its /dev node, made again
+ * under the current name.  Registry mutex held. */
+void blkdev_alias_update_locked(block_device_t *bdev);
+/* Register /dev/mapper (once; later calls are no-ops).  0 / -ENOSPC.
+ * Registry mutex held, or before any disk exists (driver init). */
+int blkdev_mapper_dir_ensure(void);
+
+/* ==========================================================================
+ * Holders (blk_holder.c): which disks are stacked on which devices
+ *
+ * A stacking driver (the device-mapper) records that its disk `holder'
+ * uses the device `lower' (a whole disk or a partition).  The records are
+ * what /sys/block/<lower>/holders/<holder> (also in a partition's own
+ * directory) and /sys/block/<holder>/slaves/<lower> list.  A record is
+ * counted: adding the same pair again bumps it, each add needs its del.
+ * Each record holds a reference on both devices.  Adding a record that
+ * would close a cycle (the holder is below `lower' already) fails with
+ * -ELOOP.  May sleep (registry mutex). ==================================== */
+int blk_holder_link_add(block_device_t *lower, struct gendisk *holder);
+void blk_holder_link_del(block_device_t *lower, struct gendisk *holder);
+/* Does any record name `holder' (as the upper disk)?  Registry mutex. */
+int blk_holder_disk_has_slaves_locked(const struct gendisk *holder);
+/* Listing helpers for blk_sysfs.c (registry mutex held): the record with
+ * the smallest key >= `from' for `bdev' as the lower device (slaves 0)
+ * or for `bdev''s disk as the holder (slaves 1); its name and sysfs link
+ * target in out/link, its key + 1 in *next.  1 found, 0 none. */
+int blk_holder_list_locked(const block_device_t *bdev, int slaves,
+			   unsigned from, unsigned *next, char *out,
+			   size_t cap, char *link, size_t lcap);
+/* Lookup by name: 1 with the link target, 0 none.  Registry mutex. */
+int blk_holder_find_locked(const block_device_t *bdev, int slaves,
+			   const char *name, char *link, size_t lcap);
 
 /* The generic ioctl handler: ops->ioctl first (-ENOTTY falls through),
  * then BLK*, HDIO_GETGEO, the informational SG_* (SG_GET_VERSION_NUM,

@@ -15,7 +15,8 @@
 //       device/  model vendor rev serial wwid state queue_depth timeout
 //                type device_blocked iorequest_cnt iodone_cnt ioerr_cnt
 //       power/   state (rw: "suspend"/"off", "resume"/"on")
-//       holders/ slaves/ (empty: no stacked devices exist)
+//       holders/ slaves/ (links to the disks stacked on / below it)
+//       dm/      name uuid suspended use_blk_mq (device-mapper disks)
 //       subsystem -> ../../class/block
 //       <part>/  dev partition start size ro stat inflight alignment_offset
 //                discard_alignment uevent holders/ subsystem
@@ -60,6 +61,9 @@ enum {
 	DK_MQ, /* /sys/block/<disk>/mq: one directory per hardware queue */
 	DK_MQ_HCTX, /* mq/<n> */
 	DK_INTEGRITY, /* /sys/block/<disk>/integrity */
+	DK_HOLDERS, /* holders/: the disks stacked on this device */
+	DK_SLAVES, /* slaves/: the devices this disk is stacked on */
+	DK_DM, /* dm/: a device-mapper disk's name, uuid, state */
 };
 
 /* Attribute ids (file node arg2 bits 0..15) */
@@ -164,6 +168,10 @@ enum {
 	I_READ_VERIFY,
 	I_WRITE_GENERATE,
 	I_CAPABLE,
+	A_DM_NAME,
+	A_DM_UUID,
+	A_DM_SUSPENDED,
+	A_DM_USE_BLK_MQ,
 };
 
 enum { T_FILE = 1, T_DIR, T_LINK };
@@ -200,9 +208,17 @@ static const struct blk_attr g_disk_attrs[] = {
 	{ "integrity", DK_INTEGRITY, T_DIR, 0, NULL },
 	{ "device", DK_DEVICE, T_DIR, 0, NULL },
 	{ "power", DK_POWER, T_DIR, 0, NULL },
-	{ "holders", DK_EMPTY, T_DIR, 0, NULL },
-	{ "slaves", DK_EMPTY, T_DIR, 0, NULL },
+	{ "holders", DK_HOLDERS, T_DIR, 0, NULL },
+	{ "slaves", DK_SLAVES, T_DIR, 0, NULL },
+	{ "dm", DK_DM, T_DIR, 0, NULL },
 	{ "subsystem", 0, T_LINK, 0, "../../class/block" },
+};
+
+static const struct blk_attr g_dm_attrs[] = {
+	{ "name", A_DM_NAME, T_FILE, 0, NULL },
+	{ "uuid", A_DM_UUID, T_FILE, 0, NULL },
+	{ "suspended", A_DM_SUSPENDED, T_FILE, 0, NULL },
+	{ "use_blk_mq", A_DM_USE_BLK_MQ, T_FILE, 0, NULL },
 };
 
 static const struct blk_attr g_queue_attrs[] = {
@@ -310,7 +326,7 @@ static const struct blk_attr g_part_attrs[] = {
 	{ "alignment_offset", A_ALIGN, T_FILE, 0, NULL },
 	{ "discard_alignment", A_DISCARD_ALIGN, T_FILE, 0, NULL },
 	{ "uevent", A_UEVENT, T_FILE, 0, NULL },
-	{ "holders", DK_EMPTY, T_DIR, 0, NULL },
+	{ "holders", DK_HOLDERS, T_DIR, 0, NULL },
 	{ "subsystem", 0, T_LINK, 0, "../../../class/block" },
 };
 
@@ -340,6 +356,9 @@ static const struct blk_attr *blk_table(int kind, int *n)
 	case DK_INTEGRITY:
 		*n = NELEM(g_integrity_attrs);
 		return g_integrity_attrs;
+	case DK_DM:
+		*n = NELEM(g_dm_attrs);
+		return g_dm_attrs;
 	default:
 		*n = 0;
 		return NULL;
@@ -373,6 +392,8 @@ static int blk_attr_present(const struct gendisk *d, const struct blk_attr *a)
 {
 	if (a->type == T_DIR && a->id == DK_MQ)
 		return d && blk_queue_is_mq(d->queue);
+	if (a->type == T_DIR && a->id == DK_DM)
+		return d && d->kind == BLK_DISK_DM;
 	return 1;
 }
 
@@ -557,6 +578,22 @@ static long blk_attr_show(struct pfs_node *n, char *buf, long cap)
 	case A_HIDDEN:
 		r = pfs_printf(buf, cap, 0, "%d\n",
 			       (d->flags & GENHD_FL_HIDDEN) ? 1 : 0);
+		break;
+	case A_DM_NAME:
+		r = pfs_printf(buf, cap, 0, "%s\n", d->map_name);
+		break;
+	case A_DM_UUID:
+		r = pfs_printf(buf, cap, 0, "%s\n", d->map_uuid);
+		break;
+	case A_DM_SUSPENDED:
+		r = pfs_printf(buf, cap, 0, "%d\n",
+			       __atomic_load_n(&d->map_suspended,
+					       __ATOMIC_ACQUIRE) ?
+				       1 :
+				       0);
+		break;
+	case A_DM_USE_BLK_MQ:
+		r = pfs_printf(buf, cap, 0, "0\n");
 		break;
 	case A_EVENTS:
 		r = pfs_printf(buf, cap, 0, "%s\n",
@@ -1298,6 +1335,26 @@ static int blk_dir_list(struct pfs_node *dir, unsigned *cursor, char *name,
 	const struct blk_attr *t = blk_table(kind, &n);
 	unsigned c = *cursor;
 
+	if (kind == DK_HOLDERS || kind == DK_SLAVES) {
+		/* links to the stacked disks / the devices below, keyed by
+		 * their holder record */
+		char link[128];
+		block_device_t *b;
+		unsigned next = 0;
+		int found = 0;
+
+		blk_mutex_lock(&g_disk_registry_mutex);
+		b = blk_node_bdev_locked(dir);
+		if (b && blk_holder_list_locked(b, kind == DK_SLAVES, c, &next,
+						name, (size_t)cap, link,
+						sizeof(link))) {
+			*type = DT_LNK;
+			*cursor = next;
+			found = 1;
+		}
+		blk_mutex_unlock(&g_disk_registry_mutex);
+		return found;
+	}
 	if (kind == DK_MQ) {
 		/* one directory per hardware queue: 0, 1, ... */
 		struct gendisk *d = (struct gendisk *)dir->arg;
@@ -1322,7 +1379,8 @@ static int blk_dir_list(struct pfs_node *dir, unsigned *cursor, char *name,
 		 * driver names its device) depend on the disk: looked at
 		 * under the registry mutex. */
 		if (kind == DK_DISK && t[c].type == T_DIR &&
-		    (t[c].id == DK_MQ || t[c].id == DK_DEVICE)) {
+		    (t[c].id == DK_MQ || t[c].id == DK_DEVICE ||
+		     t[c].id == DK_DM)) {
 			blk_mutex_lock(&g_disk_registry_mutex);
 			present = d && genhd_disk_alive_locked(d) &&
 				  blk_attr_present(d, &t[c]);
@@ -1382,6 +1440,23 @@ static struct pfs_node *blk_dir_lookup(struct pfs_node *dir, const char *name)
 	const struct blk_attr *t = blk_table(kind, &n);
 	struct pfs_node *r = NULL;
 
+	if (kind == DK_HOLDERS || kind == DK_SLAVES) {
+		char link[128];
+		block_device_t *b;
+		int found;
+
+		blk_mutex_lock(&g_disk_registry_mutex);
+		b = blk_node_bdev_locked(dir);
+		found = b && blk_holder_find_locked(b, kind == DK_SLAVES, name,
+						    link, sizeof(link));
+		blk_mutex_unlock(&g_disk_registry_mutex);
+		if (!found)
+			return NULL;
+		r = pfs_node_new(dir->fs, dir, name, PFS_LINK);
+		if (r)
+			ksnprintf(r->link, sizeof(r->link), "%s", link);
+		return r;
+	}
 	if (kind == DK_MQ) {
 		/* mq/<n> */
 		unsigned int idx = 0;
@@ -1412,7 +1487,8 @@ static struct pfs_node *blk_dir_lookup(struct pfs_node *dir, const char *name)
 			int present = 1;
 
 			if (kind == DK_DISK && t[i].type == T_DIR &&
-			    (t[i].id == DK_MQ || t[i].id == DK_DEVICE)) {
+			    (t[i].id == DK_MQ || t[i].id == DK_DEVICE ||
+			     t[i].id == DK_DM)) {
 				blk_mutex_lock(&g_disk_registry_mutex);
 				present = d && genhd_disk_alive_locked(d) &&
 					  blk_attr_present(d, &t[i]);

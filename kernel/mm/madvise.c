@@ -90,7 +90,7 @@ int64_t sys_madvise(uint64_t addr, uint64_t length, uint64_t advice)
  * only asks about its own live mappings; an unmapped page simply reports
  * non-resident here.
  */
-static int64_t sys_mincore_walk(task_t *mm, uint64_t addr, uint64_t pages,
+static int64_t sys_mincore_walk(task_t *cur, uint64_t addr, uint64_t pages,
 				uint64_t vec)
 {
 	uint8_t kbuf[256];
@@ -101,12 +101,15 @@ static int64_t sys_mincore_walk(task_t *mm, uint64_t addr, uint64_t pages,
 		if (n > sizeof(kbuf))
 			n = sizeof(kbuf);
 
-		mm_read_lock(&mm->mmap_lock);
+		task_t *lm = mm_owner_lock(cur, false);
+
+		if (!lm)
+			return -EFAULT;
 		for (uint64_t i = 0; i < n; i++) {
 			uint64_t va = addr + ((done + i) << 12);
-			kbuf[i] = mm_virt_to_phys_in(mm->pml4, va) ? 1 : 0;
+			kbuf[i] = mm_virt_to_phys_in(lm->pml4, va) ? 1 : 0;
 		}
-		mm_read_unlock(&mm->mmap_lock);
+		mm_owner_unlock(lm, false);
 
 		if (copy_to_user((void *)(vec + done), kbuf, (size_t)n) != 0)
 			return -EFAULT;
@@ -133,5 +136,5 @@ int64_t sys_mincore(uint64_t addr, uint64_t length, uint64_t vec)
 	if (!validate_user_ptr(vec, pages))
 		return -EFAULT;
 
-	return sys_mincore_walk(mm, addr, pages, vec);
+	return sys_mincore_walk(cur, addr, pages, vec);
 }

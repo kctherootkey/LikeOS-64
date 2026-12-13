@@ -76,6 +76,8 @@ struct vfs_statfs {
 	unsigned long f_flags; /* mount flags (ST_RDONLY ...), set by the VFS */
 };
 
+struct task;
+
 typedef struct {
 	int (*open)(vfs_mount_t *m, const char *path, int flags,
 		    vfs_file_t **out);
@@ -249,6 +251,14 @@ typedef struct {
 	 * Optional: vfs_pwrite() falls back to seek/write/seek-back under the
 	 * handle's page-in flag for a filesystem without it. */
 	long (*write_at)(vfs_file_t *f, const void *buf, long bytes, long off);
+	/* An ioctl(2) request on a file of this filesystem that no layer
+	 * above handled (sockets, terminals, pipes and the device nodes have
+	 * their own).  0 or a positive result, or a negative errno.
+	 *
+	 * Optional: without it every such request fails with ENOTTY.  `argp'
+	 * is the caller's user pointer, `cur' the calling task. */
+	long (*ioctl)(vfs_file_t *f, unsigned long req, void *argp,
+		      struct task *cur);
 } vfs_ops_t;
 
 struct vfs_file {
@@ -598,6 +608,11 @@ int vfs_fs_permission(const char *path, unsigned long ino, int want);
 /* Flush every mounted filesystem's pending metadata + journal to disk
  * (sync(2)).  fs-independent. */
 int vfs_sync(void);
+/* Write back what is cached for every filesystem mounted from `bdev'
+ * (its page cache, inodes, the filesystem's own sync, the device's cache
+ * flush) -- what a stacking driver does before it suspends the device.
+ * ST_OK / ST_INVALID.  May sleep. */
+int vfs_sync_bdev(struct block_device *bdev);
 size_t vfs_size(vfs_file_t *f);
 vfs_file_t *
 vfs_dup(vfs_file_t *f); // Increment refcount and return same pointer

@@ -128,15 +128,20 @@ int ext4_pf_commit_for_space(ext4_fs_t *fs)
 	return fs->st->pf_n < before;
 }
 
-void ext4_free_blocks_run(ext4_fs_t *fs, unsigned long start,
-				 unsigned long len)
+/* bm: the caller's block-sized buffer for the bitmaps, or NULL for one
+ * allocated here. */
+static int ext4_free_run(ext4_fs_t *fs, unsigned long start,
+			 unsigned long len, uint8_t *bm)
 {
+	uint8_t *own = 0;
+	int rc = ST_OK;
+
 	/* Blocks outside the data area -- a damaged block map or extent --
 	 * are not freed: clearing their bits would hand metadata, or bits
 	 * past the end of the filesystem, to the next allocation. */
 	if (!ext4_blk_valid(fs, 0, start, len)) {
 		ext4_bad_block(fs, 0, "freeing blocks", start, len);
-		return;
+		return ST_INVALID;
 	}
 	ext4_pf_add(fs, start, len);
 	/* If the run being freed overlaps the write-back buffer, flush it first so the
@@ -144,7 +149,6 @@ void ext4_free_blocks_run(ext4_fs_t *fs, unsigned long start,
 	if (fs->st->wb_len > 0 && start < fs->st->wb_pbn + fs->st->wb_len &&
 	    fs->st->wb_pbn < start + len)
 		ext4_wb_flush(fs);
-	uint8_t *bm = 0;
 	while (len > 0) {
 		if (start < fs->first_data_block) {
 			start++;
@@ -171,9 +175,9 @@ void ext4_free_blocks_run(ext4_fs_t *fs, unsigned long start,
 		for (unsigned long k = 0; k < n; k++)
 			ext4_drop_journal_copy(fs, start + k);
 		if (!bm) {
-			bm = (uint8_t *)kalloc(fs->block_size);
+			bm = own = (uint8_t *)kalloc(fs->block_size);
 			if (!bm)
-				return;
+				return ST_NOMEM;
 		}
 		/* Group lock: this group's block-bitmap read-modify-write. */
 		ext4_bg_lock(fs, g);
@@ -182,9 +186,12 @@ void ext4_free_blocks_run(ext4_fs_t *fs, unsigned long start,
 		int lst = ext4_load_block_bitmap(fs, g, bm, &uninit);
 		if (lst == EXT4_BM_CORRUPT) {
 			ext4_bg_unlock(fs, g);
-			kfree(bm);
-			return;
+			if (own)
+				kfree(own);
+			return ST_INVALID;
 		}
+		if (lst != ST_OK && rc == ST_OK)
+			rc = lst;
 		if (lst == ST_OK) {
 			unsigned long init_free =
 				uninit ? ext4_bitmap_free_blocks(fs, g, bm) : 0;
@@ -216,8 +223,21 @@ void ext4_free_blocks_run(ext4_fs_t *fs, unsigned long start,
 		start += n;
 		len -= n;
 	}
-	if (bm)
-		kfree(bm);
+	if (own)
+		kfree(own);
+	return rc;
+}
+
+void ext4_free_blocks_run(ext4_fs_t *fs, unsigned long start,
+			  unsigned long len)
+{
+	ext4_free_run(fs, start, len, NULL);
+}
+
+int ext4_free_blocks_run_buf(ext4_fs_t *fs, unsigned long start,
+			     unsigned long len, uint8_t *bm)
+{
+	return ext4_free_run(fs, start, len, bm);
 }
 
 void ext4_free_block(ext4_fs_t *fs, unsigned long pbn)

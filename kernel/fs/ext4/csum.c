@@ -289,16 +289,76 @@ void ext4_inode_bitmap_csum_set(ext4_fs_t *fs, unsigned g,
 
 /* ---- read-side VERIFICATION (enforcement): recompute and compare ---- */
 
-/* Verify a directory leaf's metadata_csum tail.  Returns 1 if OK, or if there is
- * nothing to verify: an fs without metadata_csum, or a block that does NOT end
- * with a dirent-checksum tail (the fake entry inode=0/rec_len=12/ft=0xDE).  The
- * latter guard means an htree dx node (different tail layout), which our linear
- * reader may encounter, is left to e2fsck instead of false-positiving. */
+/* Is `blk' an htree index block -- the root (block 0 of an indexed
+ * directory) or an interior node -- rather than a leaf?  Read from its shape,
+ * which is unambiguous on a metadata_csum filesystem: an interior node opens
+ * with a fake entry spanning the whole block, the root with "." (12 bytes)
+ * and a ".." spanning the rest, and a leaf can do neither because its last
+ * 12 bytes belong to the checksum tail.  Returns the offset of the index's
+ * count/limit pair, or 0 for a leaf. */
+static unsigned ext4_dx_block_count_off(const ext4_fs_t *fs, const uint8_t *blk)
+{
+	uint32_t ino;
+	uint16_t rec;
+
+	mm_memcpy(&ino, blk, 4);
+	mm_memcpy(&rec, blk + 4, 2);
+	if (ino == 0 && rec == fs->block_size)
+		return 8; /* interior node */
+	if (rec == 12) {
+		const ext4_dx_root_info *ri =
+			(const ext4_dx_root_info *)(blk + 24);
+		uint16_t rec2;
+
+		mm_memcpy(&rec2, blk + 12 + 4, 2);
+		if (rec2 == fs->block_size - 12 && ri->reserved_zero == 0 &&
+		    ri->info_length == sizeof(ext4_dx_root_info))
+			return 32; /* root */
+	}
+	return 0;
+}
+
+/* Verify a directory block's metadata_csum.  Returns 1 if OK, or if there is
+ * nothing to verify.
+ *
+ * An htree index block is checked against its own checksum (the dx tail
+ * behind its entry array), never against the last 12 bytes of the block.
+ * Those bytes are left over from the leaf the block was before the
+ * directory was indexed: converting a directory moves its entries out of
+ * block 0 and clears the block up to the old tail, but not the tail itself,
+ * so the root of every indexed directory still ends in a well-formed
+ * dirent tail carrying the checksum of its former contents.  Verified as a
+ * leaf it fails every time.  An index block with no room for its tail (one
+ * written before checksums were enabled) is left to e2fsck.
+ *
+ * A leaf is checked when it ends with a dirent-checksum tail (the fake entry
+ * inode=0/rec_len=12/ft=0xDE). */
 int ext4_dir_csum_ok(const ext4_fs_t *fs, unsigned long dir_ino,
 			    uint32_t gen, const uint8_t *blk)
 {
 	if (!fs->has_metadata_csum)
 		return 1;
+	unsigned count_off = ext4_dx_block_count_off(fs, blk);
+	if (count_off) {
+		ext4_dx_countlimit cl;
+		ext4_dx_tail t;
+
+		mm_memcpy(&cl, blk + count_off, sizeof(cl));
+		if (cl.count > cl.limit ||
+		    count_off + (unsigned)cl.limit * 8 + sizeof(t) >
+			    fs->block_size)
+			return 1; /* no dx tail to check */
+		mm_memcpy(&t, blk + count_off + (unsigned)cl.limit * 8,
+			  sizeof(t));
+		uint32_t seed = ext4_inode_csum_seed(fs, dir_ino, gen);
+		uint32_t csum = ext4_crc32c(seed, blk,
+					    count_off + (unsigned)cl.count * 8);
+		uint32_t z = 0;
+
+		csum = ext4_crc32c(csum, &t.dt_reserved, 4);
+		csum = ext4_crc32c(csum, &z, 4);
+		return csum == t.dt_checksum;
+	}
 	const uint8_t *tail = blk + fs->block_size - EXT4_DIR_TAIL_SIZE;
 	uint32_t tino;
 	mm_memcpy(&tino, tail, 4);

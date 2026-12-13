@@ -937,8 +937,7 @@ static long tty_bg_pgrp_check(tty_t *tty, int sig)
 	if (!cur || cur->ctty != tty || tty->fg_pgid <= 0 || cur->pgid <= 0 ||
 	    cur->pgid == tty->fg_pgid)
 		return 0;
-	struct k_sigaction *act = &cur->signals.action[sig];
-	if (act->sa_handler == SIG_IGN ||
+	if (task_sighandler(cur, sig) == SIG_IGN ||
 	    sigismember_k(&cur->signals.blocked, sig))
 		return (sig == SIGTTIN) ? -EIO : 0;
 	sched_signal_pgrp(cur->pgid, sig);

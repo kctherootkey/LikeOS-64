@@ -16,6 +16,7 @@
 void blk_sysfs_init(void); /* kernel/dev/block/blk_sysfs.c */
 void usb_sysfs_init(void); /* kernel/dev/usb/usb_sysfs.c */
 void acpi_sysfs_init(void); /* kernel/hal/acpi_sysfs.c */
+void ext4_sysfs_init(void); /* kernel/fs/ext4/resize.c */
 
 static struct pfs g_sysfs;
 
@@ -653,6 +654,9 @@ void sysfs_init(void)
 	 * the USB controllers' slots and the ACPI namespace. */
 	usb_sysfs_init();
 	acpi_sysfs_init();
+	/* /sys/fs/ext4/features: what the ext4 driver offers that the
+	 * e2fsprogs tools ask about before using it (online resize). */
+	ext4_sysfs_init();
 	vfs_register_mount("/sys", pfs_ops(&g_sysfs), "sysfs", &g_sysfs,
 			   /* Shown as the conventional options, but not
 			    * enforced: a program re-executes itself through

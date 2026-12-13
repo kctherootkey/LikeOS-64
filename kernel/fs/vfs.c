@@ -20,6 +20,7 @@
 #include <kernel/uapi/bug.h>
 #include <kernel/ke/sched.h>
 #include <kernel/fs/fsnotify.h>
+#include <kernel/fs/flock.h>
 
 /* kernel/net/eventpoll.c: epoll items watching a file go before it does. */
 extern void eventpoll_release(void *entry);
@@ -309,7 +310,10 @@ static int vfs_hop_join(struct vfs_walk *w, task_t *cur, const char *op,
 			unsigned long ns_cs, unsigned long ns_end,
 			const char *target)
 {
-	const char *root = task_root(cur)[0] ? task_root(cur) : NULL;
+	/* Held for the join: a root shared with other threads (CLONE_FS)
+	 * can be replaced by one of them meanwhile. */
+	struct task_path *rp = task_path_ref(cur, TASK_PATH_ROOT);
+	const char *root = rp ? rp->s : NULL;
 	unsigned long rlen = root ? kstrlen(root) : 0, n = 0;
 	const char *rest = op + ns_end;
 	unsigned long tlen = kstrlen(target), restlen = kstrlen(rest);
@@ -380,6 +384,7 @@ static int vfs_hop_join(struct vfs_walk *w, task_t *cur, const char *op,
 #undef HOP_PUT
 out:
 	pathbuf_put(tmp);
+	task_path_put(rp);
 	return r;
 }
 
@@ -786,14 +791,21 @@ static const char *vfs_abspath(const char *path, char **bufp, int *err)
 		*err = ST_NOMEM;
 		return NULL;
 	}
-	const char *cwd = current_cwd(); /* absolute; "/" if unset */
+	/* The caller's working directory, held while it is copied: one
+	 * shared with other threads (CLONE_FS) can be changed by one of them
+	 * meanwhile. */
+	struct task_path *cwdp = task_path_ref(sched_current(), TASK_PATH_CWD);
+	const char *cwd = task_path_str(cwdp, "/");
 	size_t ci = 0;
 	while (cwd[ci]) {
-		if (ci >= PATHBUF_SIZE - 2)
+		if (ci >= PATHBUF_SIZE - 2) {
+			task_path_put(cwdp);
 			goto too_long;
+		}
 		buf[ci] = cwd[ci];
 		ci++;
 	}
+	task_path_put(cwdp);
 	if (ci == 0)
 		buf[ci++] = '/';
 	if (buf[ci - 1] != '/')
@@ -2876,6 +2888,11 @@ int vfs_close(vfs_file_t *f)
 	/* epoll sets watching this file let go of it first, while it is
 	 * still whole (an item is on one of its wait queues). */
 	eventpoll_release(f);
+
+	/* flock(2) locks belong to the open file description, and this is
+	 * its end: dropped here, before ->close frees the structure and its
+	 * address can name a new description. */
+	flock_release_owner(f);
 
 	/* Actually close when refcount reaches 0 (old was 1, now 0).
 	 *

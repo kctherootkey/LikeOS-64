@@ -2,6 +2,7 @@
 //
 // Copyright (C) 2026 The LikeOS Project
 
+#include <kernel/ke/rcu.h>
 #include <kernel/uapi/anonfd.h>
 #include <kernel/fs/devfs.h>
 #include <kernel/ke/sched.h>
@@ -17,17 +18,51 @@ static int64_t sys_dup_from(uint64_t oldfd, int from);
 
 /* The descriptor table is SHARED between the threads of a process
  * (CLONE_FILES), so the lock below serialises slot bookkeeping across them.
- * A task that owns its table privately has no files_struct and needs none. */
+ * A task that owns its table privately has no files_struct and needs none.
+ *
+ * Which table a task has can change while somebody else is looking at it: a
+ * process's first thread makes the private table a shared one, an exec gives
+ * up a table it shares with another process (files_exec_unshare()), and an
+ * exiting task drops its table.  So the lock taken is the table the task has
+ * AFTER the lock is held -- re-read under it, and retried when it moved -- and
+ * whether one was taken at all travels in `flags' (FDS_LOCKED, a bit the saved
+ * interrupt state never uses), instead of being decided again at unlock from a
+ * pointer that may have changed in between.  Whoever replaces or drops a
+ * task's table does it holding the old table's lock, so it cannot move under
+ * a holder. */
+#define FDS_LOCKED (1ULL << 63)
+
 void fds_lock(task_t *task, uint64_t *flags)
 {
-	if (task->files)
-		spin_lock_irqsave(&task->files->lock, flags);
+	for (;;) {
+		files_struct_t *f;
+
+		/* The table read here may be let go by its task, and freed,
+		 * before its lock is reached; it is freed only after a grace
+		 * period (files_struct_put()), and this is a reader until the
+		 * lock -- which holds interrupts off, a reader too -- is in
+		 * hand. */
+		rcu_read_lock();
+		f = rcu_dereference(task->files);
+		if (!f) {
+			rcu_read_unlock();
+			*flags = 0;
+			return;
+		}
+		spin_lock_irqsave(&f->lock, flags);
+		rcu_read_unlock();
+		if (__atomic_load_n(&task->files, __ATOMIC_ACQUIRE) == f) {
+			*flags |= FDS_LOCKED;
+			return;
+		}
+		spin_unlock_irqrestore(&f->lock, *flags);
+	}
 }
 
 void fds_unlock(task_t *task, uint64_t flags)
 {
-	if (task->files)
-		spin_unlock_irqrestore(&task->files->lock, flags);
+	if (flags & FDS_LOCKED)
+		spin_unlock_irqrestore(&task->files->lock, flags & ~FDS_LOCKED);
 }
 
 /* Install `file` in the lowest free descriptor >= `from` and return it, or
@@ -347,7 +382,7 @@ void fdput(vfs_file_t *entry)
  * `dst` is not reachable by anything else while this runs -- a child is not
  * scheduled until fork has finished with it -- so only `src` needs locking.
  */
-void fd_table_clone(task_t *dst, task_t *src)
+static void fd_table_copy(vfs_file_t **dtab, uint8_t *dflags, task_t *src)
 {
 	uint64_t pending[TASK_MAX_FDS / 64];
 	uint64_t flags;
@@ -358,8 +393,8 @@ void fd_table_clone(task_t *dst, task_t *src)
 	for (int i = 0; i < TASK_MAX_FDS; i++) {
 		vfs_file_t *e = task_fds(src)[i];
 
-		dst->fd_flags[i] = task_get_fd_flags(src, (unsigned)i);
-		dst->fd_table[i] = NULL;
+		dflags[i] = task_get_fd_flags(src, (unsigned)i);
+		dtab[i] = NULL;
 		if (!e)
 			continue;
 		if (pipe_is_end(e)) {
@@ -367,12 +402,12 @@ void fd_table_clone(task_t *dst, task_t *src)
 				/* Stands in for the duplicate until the second
 				 * pass, and carries the hold that keeps it
 				 * alive until then. */
-				dst->fd_table[i] = e;
+				dtab[i] = e;
 				pending[i / 64] |= 1ULL << (i % 64);
 			}
 			continue;
 		}
-		dst->fd_table[i] = fd_dup_entry(e);
+		dtab[i] = fd_dup_entry(e);
 	}
 	fds_unlock(src, flags);
 
@@ -381,13 +416,48 @@ void fd_table_clone(task_t *dst, task_t *src)
 
 		if (!(pending[i / 64] & (1ULL << (i % 64))))
 			continue;
-		held = (pipe_end_t *)dst->fd_table[i];
+		held = (pipe_end_t *)dtab[i];
 		/* A failed duplicate leaves the child without that descriptor,
 		 * which is what an out-of-memory fork has always done here --
 		 * never a slot naming somebody else's object. */
-		dst->fd_table[i] = (vfs_file_t *)pipe_dup_end(held);
+		dtab[i] = (vfs_file_t *)pipe_dup_end(held);
 		pipe_close_end(held);
 	}
+}
+
+void fd_table_clone(task_t *dst, task_t *src)
+{
+	fd_table_copy(dst->fd_table, dst->fd_flags, src);
+}
+
+/* exec, after its other threads are gone: a descriptor table still shared is
+ * shared with another PROCESS (a clone with CLONE_FILES and not CLONE_THREAD),
+ * and the close-on-exec pass and everything the new image does to its table
+ * must not reach into that process's.  Give the caller a copy of its own --
+ * each file is held again exactly as fork does it -- and let go of the shared
+ * one.  `spare' (may be NULL) is a table made beforehand; it is used or freed.
+ * 0, or -ENOMEM with nothing changed. */
+int files_exec_unshare(task_t *cur, files_struct_t *spare)
+{
+	files_struct_t *old = cur->files;
+	files_struct_t *nf;
+	uint64_t flags;
+
+	if (!old || __atomic_load_n(&old->refcount, __ATOMIC_SEQ_CST) <= 1) {
+		if (spare)
+			kfree(spare); /* never published */
+		return 0;
+	}
+	nf = spare ? spare : files_struct_create();
+	if (!nf)
+		return -ENOMEM;
+	fd_table_copy(nf->fd_table, nf->fd_flags, cur);
+	/* Under the old table's lock: see fds_lock(). */
+	spin_lock_irqsave(&old->lock, &flags);
+	__atomic_store_n(&cur->files, nf, __ATOMIC_RELEASE);
+	spin_unlock_irqrestore(&old->lock, flags);
+	files_struct_put(old);
+	return 0;
 }
 
 /* True for descriptors not backed by a real vfs_file_t: the stdio console dup

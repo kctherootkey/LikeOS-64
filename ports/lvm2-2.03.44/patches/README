@@ -1,0 +1,30 @@
+Patches applied to the pristine LVM2.2.03.44 tarball by ../unpack.sh.
+
+They apply with `patch -p1` from inside src/, in filename order.  Each one
+starts with a few lines of prose saying what it does and why, then the diff.
+
+  0001-libdm-likeos-interface-level.patch
+        libdevmapper reads the uname() release as a kernel version to pick
+        the device-mapper interface features it uses; the LikeOS release
+        (0.x) is not one, and libdm refused to run ("Could not determine
+        kernel version used").  On LikeOS it assumes the current interface.
+
+  0002-lvm-conf-no-udev.patch
+        The installed /etc/lvm/lvm.conf says explicitly that there is no
+        udev (no device list from udev, no udev synchronisation, no udev
+        rules: lvm makes /dev/<vg>/<lv> itself), no dmeventd monitoring,
+        that event activation is done by devd, and that I/O is
+        synchronous (io_engine = "sync"; "auto" would pick the threads
+        engine, whose blocked workers cannot be interrupted on LikeOS).
+
+  0003-no-direct-io.patch
+        The label scanner and the raid parser open devices without
+        O_DIRECT / O_NOATIME when the C library does not define them; the
+        LikeOS block device nodes are not cached, so every read already
+        goes to the device.
+
+  0004-path-max-from-limits-h.patch
+        PATH_MAX comes from <limits.h>, where the LikeOS C library
+        defines it, rather than from the kernel interface's limits header.
+
+Copyright (C) 2026 The LikeOS Project

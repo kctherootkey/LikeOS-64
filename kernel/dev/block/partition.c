@@ -1772,6 +1772,77 @@ static int fsid_iso9660(const uint8_t *b, size_t len,
 	return 1;
 }
 
+/* LUKS (version 1 and 2): magic "LUKS" BA BE at 0, the UUID as text at
+ * 168 (40 bytes), LUKS2's label at 24 (48 bytes).  An encrypted volume:
+ * named so lsblk, the logs and the volume manager can say what it is. */
+static int fsid_luks(const uint8_t *b, size_t len, struct blk_fs_identity *id)
+{
+	static const uint8_t magic[6] = { 'L', 'U', 'K', 'S', 0xBA, 0xBE };
+	uint16_t version;
+
+	if (len < 512 || !pt_memeq(b, magic, sizeof(magic)))
+		return 0;
+	version = (uint16_t)((b[6] << 8) | b[7]); /* big-endian */
+	fsid_set_type(id, "crypto_LUKS");
+	fsid_copy_trim(id->uuid, sizeof(id->uuid), b + 168, 40);
+	if (version == 2)
+		fsid_copy_trim(id->label, sizeof(id->label), b + 24, 48);
+	return 1;
+}
+
+/* BitLocker: OEM id "-FVE-FS-" where an NTFS volume has "NTFS    ".  The
+ * volume is encrypted; NTFS cannot read it. */
+static int fsid_bitlocker(const uint8_t *b, size_t len,
+			  struct blk_fs_identity *id)
+{
+	if (len < 512 || !pt_memeq(b + 3, "-FVE-FS-", 8))
+		return 0;
+	fsid_set_type(id, "BitLocker");
+	return 1;
+}
+
+/* LVM2 physical volume: a label "LABELONE" at the start of one of the
+ * first four 512-byte sectors, type "LVM2 001" at +24, and the PV header
+ * at +offset_xl (u32 at +20) whose first 32 bytes are the PV UUID, shown
+ * as 6-4-4-4-4-4-6 characters. */
+static int fsid_lvm2(const uint8_t *b, size_t len, struct blk_fs_identity *id)
+{
+	static const int groups[7] = { 6, 4, 4, 4, 4, 4, 6 };
+
+	for (uint32_t s = 0; s < 4; s++) {
+		const uint8_t *l = b + (size_t)s * 512;
+		uint32_t off;
+		const uint8_t *u;
+		int o = 0, k = 0;
+
+		if ((size_t)(s + 1) * 512 > len)
+			break;
+		if (!pt_memeq(l, "LABELONE", 8) || !pt_memeq(l + 24, "LVM2 001", 8))
+			continue;
+		/* the label records the sector it was written to */
+		if (pt_le64(l + 8) != s)
+			continue;
+		fsid_set_type(id, "LVM2_member");
+		off = pt_le32(l + 20);
+		if (off < 32 || (size_t)s * 512 + off + 32 > len)
+			return 1;
+		u = l + off;
+		for (int g = 0; g < 7; g++) {
+			if (g)
+				id->uuid[o++] = '-';
+			for (int c = 0; c < groups[g]; c++) {
+				uint8_t ch = u[k++];
+				id->uuid[o++] = (ch >= 0x20 && ch < 0x7F) ?
+							(char)ch :
+							'?';
+			}
+		}
+		id->uuid[o] = 0;
+		return 1;
+	}
+	return 0;
+}
+
 /* NTFS: OEM id "NTFS    ", 64-bit volume serial at 0x48. */
 static int fsid_ntfs(const uint8_t *b, size_t len, struct blk_fs_identity *id)
 {
@@ -1951,6 +2022,53 @@ static int fsid_fat(block_device_t *bdev, const uint8_t *b, size_t len,
 	return 1;
 }
 
+/* `n' bytes at `p' as hex into out (2n+1 bytes). */
+static void fsid_hex(char *out, const uint8_t *p, size_t n)
+{
+	size_t o = 0;
+
+	for (size_t i = 0; i < n; i++) {
+		out[o++] = g_hex[p[i] >> 4];
+		out[o++] = g_hex[p[i] & 15];
+	}
+	out[o] = 0;
+}
+
+/* A partition none of the probes knows: say so once, with what its first
+ * bytes and the place of the ext superblock magic hold, so the log tells
+ * what is there (an encryption or volume format, a damaged superblock,
+ * nothing at all) without a tool.  Extended containers hold EBRs, not a
+ * filesystem: not reported. */
+static void fsid_log_unknown(block_device_t *bdev, const uint8_t *buf,
+			     size_t len)
+{
+	struct blk_partition *p = blk_bdev_is_partition(bdev) ? bdev->part :
+							       NULL;
+	char head[33], sbm[33], ptype[40];
+
+	if (!p || (p->flags & PART_FL_EXTENDED))
+		return;
+	if (__atomic_exchange_n(&p->fsid_unknown_logged, 1, __ATOMIC_RELAXED))
+		return;
+	if (bdev->disk && bdev->disk->pt_type == BLK_PT_GPT)
+		blk_guid_to_str(&p->type_guid, ptype);
+	else
+		ksnprintf(ptype, sizeof(ptype), "0x%02x", p->mbr_type);
+	if (fsid_zero(buf, len)) {
+		kprintf(BLK_LOG_PREFIX "%s: no filesystem recognized (type %s, start sector %llu): the first %u KiB are zero\n",
+			bdev->name, ptype, (unsigned long long)p->start_lba,
+			(unsigned)(len / 1024));
+		return;
+	}
+	fsid_hex(head, buf, 16);
+	if (len >= 1088)
+		fsid_hex(sbm, buf + 1072, 16);
+	else
+		sbm[0] = 0;
+	kprintf(BLK_LOG_PREFIX "%s: no filesystem recognized (type %s, start sector %llu): bytes 0-15 %s, 1072-1087 %s\n",
+		bdev->name, ptype, (unsigned long long)p->start_lba, head, sbm);
+}
+
 int blk_probe_fs_identity(block_device_t *bdev, struct blk_fs_identity *out)
 {
 	uint8_t *buf;
@@ -1981,10 +2099,19 @@ int blk_probe_fs_identity(block_device_t *bdev, struct blk_fs_identity *out)
 		return rc == -ENOMEDIUM ? -ENOENT : -EIO;
 	}
 	len = (size_t)n * ss;
-	/* Order matters where signatures can coexist: an ISO hybrid image
-	 * carries an MBR and a FAT-looking boot sector as well; swap and ext
-	 * leave the first sector alone. */
-	if (fsid_iso9660(buf, len, out))
+	/* Order matters where signatures can coexist.  Containers first: an
+	 * LVM physical volume or an encrypted volume may keep a stale
+	 * filesystem signature from before it was made (outside the area its
+	 * creation wiped), and the container is what the data is.  Then an
+	 * ISO hybrid image, which carries an MBR and a FAT-looking boot
+	 * sector as well; swap and ext leave the first sector alone. */
+	if (fsid_lvm2(buf, len, out))
+		found = 1;
+	else if (fsid_luks(buf, len, out))
+		found = 1;
+	else if (fsid_bitlocker(buf, len, out))
+		found = 1;
+	else if (fsid_iso9660(buf, len, out))
 		found = 1;
 	else if (fsid_swap(buf, len, out))
 		found = 1;
@@ -1996,6 +2123,8 @@ int blk_probe_fs_identity(block_device_t *bdev, struct blk_fs_identity *out)
 		found = 1;
 	else if (fsid_fat(bdev, buf, len, out))
 		found = 1;
+	if (!found)
+		fsid_log_unknown(bdev, buf, len);
 	kfree(buf);
 	if (!found) {
 		mm_memset(out, 0, sizeof(*out));

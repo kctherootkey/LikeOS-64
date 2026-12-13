@@ -289,6 +289,34 @@ struct ext4_state {
 	 * them; see ext4_flush_thread). */
 	ext4_fs_t *commit_next;
 	int commit_busy;
+
+	/* Online resize (resize.c).  `resizing': one runs (the others are
+	 * refused with EBUSY).  `sb_journal': the next journal commit carries
+	 * the superblock's block as well, so that the geometry it changed and
+	 * the blocks describing it replay together.  `sb_replayed': the
+	 * mount's replay wrote that block (the superblock is read again).
+	 * The descriptor arrays a resize replaced stay allocated until the
+	 * unmount (gdt_old), and fs->gdt has room for gdt_cap groups. */
+	int resizing;
+	int sb_journal;
+	int sb_replayed;
+	/* While a geometry change is not committed: the superblock from
+	 * before it, whose sizes every direct store of the superblock uses
+	 * (ext4_sb_hold). */
+	int sb_held;
+	ext4_super_block *sb_hold;
+	/* A resize is changing the filesystem (rs_quiesce .. rs_window_end,
+	 * under the metadata lock): none of its blocks may be written on its
+	 * own, outside its commit. */
+	int rs_window;
+	/* The last journal flush kept its batch for want of memory (not for
+	 * an I/O error). */
+	int j_nomem;
+	struct ext4_gdt_old {
+		struct ext4_gdt_old *next;
+		void *arr;
+	} *gdt_old;
+	unsigned gdt_cap;
 };
 
 #define EXT4_T_ATIME 1u
@@ -306,6 +334,7 @@ static inline int ext4_is_ro(ext4_fs_t *fs)
 	return fs && fs->read_only;
 }
 
+#define EXT4_FEATURE_COMPAT_RESIZE_INODE 0x0010
 #define EXT4_FEATURE_COMPAT_SPARSE_SUPER2 0x0200
 
 /* The read-only-compatible features writes keep intact. */
@@ -569,6 +598,25 @@ int ext4_write_block_direct(ext4_fs_t *fs, unsigned long pbn,
 int ext4_write_block(ext4_fs_t *fs, unsigned long pbn, const void *buf);
 
 int ext4_write_super(ext4_fs_t *fs);
+/* Keep the superblock stored in place as it is now until the geometry
+ * change that follows is committed and its blocks are in place (ST_OK or
+ * ST_NOMEM); the checkpoint of that commit lets it go. */
+int ext4_sb_hold(ext4_fs_t *fs);
+void ext4_sb_hold_release(ext4_fs_t *fs);
+void ext4_sb_hold_settle(ext4_fs_t *fs);
+/* The fields a resize changes (sizes, counts, features), from `from' into
+ * `to'; `to' keeps its needs-recovery flag. */
+void ext4_sb_geometry_copy(ext4_super_block *to,
+			   const ext4_super_block *from);
+/* Room in the journal batch for `n' blocks (ST_OK or ST_NOMEM). */
+int ext4_ckpt_reserve(ext4_fs_t *fs, unsigned long n);
+/* Free the transaction and batch buffers beyond ordinary use. */
+void ext4_journal_trim(ext4_fs_t *fs);
+/* Blocks the filesystem's device -- its partition when it was found in one
+ * on a whole disk -- holds from the filesystem's start (0: unknown). */
+unsigned long ext4_dev_blocks(const ext4_fs_t *fs);
+/* Read the length of the GPT partition the filesystem sits in again. */
+void ext4_part_refresh(ext4_fs_t *fs);
 
 int ext4_dev_sync(ext4_fs_t *fs, const char *where);
 
@@ -590,6 +638,25 @@ unsigned ext4_gdt_blocks(const ext4_fs_t *fs);
 
 unsigned ext4_itable_blocks(const ext4_fs_t *fs);
 
+/* Does group `g' hold a superblock (the primary or a backup)? */
+int ext4_bg_has_super(const ext4_fs_t *fs, unsigned g);
+
+/* Descriptor blocks at the start of group `g' (behind its superblock copy):
+ * the whole table (without meta_bg; with it the first s_first_meta_bg
+ * blocks) in a group with a superblock, else the one block of its meta
+ * group in the first, second and last group of a meta group. */
+unsigned long ext4_bg_num_gdb(const ext4_fs_t *fs, unsigned g);
+
+/* Groups per flex group (1 without flex_bg). */
+unsigned long ext4_flex_size(const ext4_fs_t *fs);
+
+/* The block holding descriptor block `nr' of the (primary) table. */
+unsigned long ext4_gdt_block_loc(const ext4_fs_t *fs, unsigned long nr);
+
+/* Descriptor block `nr' as the in-memory descriptors have it (checksums
+ * set, slots past the last group zero) into `buf' (one block). */
+void ext4_gd_block_build(ext4_fs_t *fs, unsigned long nr, uint8_t *buf);
+
 int ext4_read_group_desc(ext4_fs_t *fs, unsigned int group,
 				ext4_group_desc *out);
 
@@ -598,6 +665,7 @@ unsigned long ext4_inode_table_block(ext4_fs_t *fs,
 
 int ext4_wb_flush(ext4_fs_t *fs); /* flush the data write-back buffer */
 
+int ext4_gd_dirty_reserve(ext4_fs_t *fs, unsigned long groups);
 void ext4_gd_dirty(ext4_fs_t *fs, unsigned g);
 
 void ext4_flush_meta(ext4_fs_t *fs);
@@ -679,6 +747,12 @@ int ext4_pf_commit_for_space(ext4_fs_t *fs);
 
 void ext4_free_blocks_run(ext4_fs_t *fs, unsigned long start,
 				 unsigned long len);
+/* With the caller's block-sized buffer for the bitmaps: ST_OK, or why
+ * (part of) the run could not be freed -- the error reading a block
+ * bitmap, or ST_INVALID for blocks outside the data area or a corrupt
+ * bitmap (reported). */
+int ext4_free_blocks_run_buf(ext4_fs_t *fs, unsigned long start,
+			     unsigned long len, uint8_t *bm);
 
 void ext4_free_block(ext4_fs_t *fs,
 			    unsigned long pbn); /* defined below */
@@ -927,6 +1001,24 @@ int ext4_xattr_set_ino(ext4_fs_t *fs, unsigned long ino, int index,
 			      const void *value, unsigned long size, int flags,
 			      int remove);
 
+/* ---- resize.c ---------------------------------------------------------- */
+
+/* The filesystem ioctls (vfs_ops_t.ioctl): online resize
+ * (EXT4_IOC_RESIZE_FS, EXT4_IOC_GROUP_EXTEND, EXT4_IOC_GROUP_ADD); every
+ * other request -ENOTTY.  A negative errno or 0. */
+long ext4_ioctl(vfs_file_t *f, unsigned long req, void *argp, task_t *cur);
+
+/* The block the superblock is in (1 with 1 KiB blocks, else 0). */
+static inline unsigned long ext4_sb_block_nr(const ext4_fs_t *fs)
+{
+	return fs->block_size == 1024 ? 1 : 0;
+}
+
+/* Fill `buf' (one block) with the superblock's block as it is to be stored:
+ * what the device has around the superblock, the in-memory superblock
+ * (checksummed) in its place.  ST_OK or an I/O status. */
+int ext4_sb_block_image(ext4_fs_t *fs, uint8_t *buf);
+
 /* ---- ops.c ------------------------------------------------------------- */
 
 int ext4_sync_fs(ext4_fs_t *fs);
@@ -937,7 +1029,9 @@ extern const vfs_ops_t ext4_vfs_ops;
 
 void ext4_txn_begin(ext4_fs_t *fs);
 
-void ext4_txn_capture(ext4_fs_t *fs, unsigned long pbn, const void *buf);
+int ext4_txn_capture(ext4_fs_t *fs, unsigned long pbn, const void *buf);
+/* Room in the running transaction for `n' blocks (ST_OK or ST_NOMEM). */
+int ext4_txn_reserve(ext4_fs_t *fs, unsigned long n);
 
 int ext4_txn_lookup(ext4_fs_t *fs, unsigned long pbn, void *buf);
 
@@ -958,6 +1052,9 @@ int ext4_journal_check(ext4_fs_t *fs);
 void ext4_ordered_add(ext4_fs_t *fs, unsigned long ino);
 
 void ext4_journal_flush(ext4_fs_t *fs); /* defined with the journal */
+
+/* The most metadata blocks one transaction can carry in the log. */
+unsigned long ext4_jtxn_max(ext4_fs_t *fs);
 
 void ext4_txn_flush(ext4_fs_t *fs); /* defined with the journal code */
 

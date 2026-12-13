@@ -75,7 +75,7 @@ static __inline int __cpu_count(const cpu_set_t* set) {
 int sched_yield(void);
 
 // Thread/process creation
-pid_t clone(int (*fn)(void*), void* stack, int flags, void* arg, ...);
+pid_t clone(int (*__fn)(void *), void *__stack, int __flags, void *__arg, ...);
 pid_t vfork(void);
 pid_t gettid(void);
 

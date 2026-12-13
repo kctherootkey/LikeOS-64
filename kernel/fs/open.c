@@ -125,7 +125,7 @@ int64_t sys_open(uint64_t pathname, uint64_t flags, uint64_t mode)
 		return ret;
 
 	const char *path = kpath;
-	if (path[0] != '/' || task_root(cur)[0]) {
+	if (path[0] != '/' || task_in_chroot(cur)) {
 		full = pathbuf_get();
 		if (!full) {
 			ret = -ENOMEM;
@@ -160,7 +160,7 @@ int64_t sys_openat(uint64_t dirfd, uint64_t pathname, uint64_t flags,
 		return ret;
 
 	const char *path = kpath;
-	if (kpath[0] != '/' || task_root(cur)[0]) {
+	if (kpath[0] != '/' || task_in_chroot(cur)) {
 		/* A jailed task's absolute paths must be canonicalised and
 		 * prefixed with the jail root; build_at_path does both (the
 		 * descriptor is ignored for an absolute path).  Otherwise an
@@ -340,7 +340,7 @@ int64_t sys_access(uint64_t pathname, uint64_t mode)
 		return ret;
 
 	const char *path = kpath;
-	if (path[0] != '/' || task_root(cur)[0]) {
+	if (path[0] != '/' || task_in_chroot(cur)) {
 		full = pathbuf_get();
 		if (!full) {
 			ret = -ENOMEM;
@@ -375,7 +375,7 @@ int64_t sys_faccessat(uint64_t dirfd, uint64_t pathname, uint64_t mode,
 		return ret;
 
 	const char *path = kpath;
-	if (kpath[0] != '/' || task_root(cur)[0]) {
+	if (kpath[0] != '/' || task_in_chroot(cur)) {
 		/* A jailed task's absolute paths must be canonicalised and
 		 * prefixed with the jail root; build_at_path does both.  An
 		 * absolute path otherwise stands as given. */
@@ -427,7 +427,16 @@ int64_t sys_chdir(uint64_t pathname)
 	ret = build_at_path(cur, AT_FDCWD, kpath, real, PATHBUF_SIZE);
 	if (ret != 0)
 		goto out;
-	ret = normalize_path(task_cwd(cur), kpath, full, PATHBUF_SIZE);
+	{
+		/* A working directory shared with other threads (CLONE_FS)
+		 * may be changed by one of them meanwhile: held for the
+		 * join. */
+		struct task_path *cwd = task_path_ref(cur, TASK_PATH_CWD);
+
+		ret = normalize_path(task_path_str(cwd, "/"), kpath, full,
+				     PATHBUF_SIZE);
+		task_path_put(cwd);
+	}
 	if (ret != 0)
 		goto out;
 	struct kstat st;
@@ -555,21 +564,25 @@ int64_t sys_getcwd(uint64_t buf, uint64_t size)
 	if (!validate_user_ptr(buf, size)) {
 		return -EFAULT;
 	}
-	const char *src = task_cwd(cur); /* (our own: holds still) */
+	/* Held while it is copied out: another thread sharing it (CLONE_FS)
+	 * may chdir meanwhile and drop the old one. */
+	struct task_path *cwd = task_path_ref(cur, TASK_PATH_CWD);
+	const char *src = task_path_str(cwd, "/");
 	size_t len = 0;
+	int64_t ret = (int64_t)buf;
 	while (src[len])
 		len++;
 	/* POSIX: EINVAL when size is 0, ERANGE when the path does not fit.
 	 * Callers retry with a bigger buffer on ERANGE and give up on EINVAL,
 	 * so reporting EINVAL for both made a long cwd unreadable. */
 	if (size == 0)
-		return -EINVAL;
-	if (len + 1 > size)
-		return -ERANGE;
-	if (copy_to_user((void *)buf, src, len + 1) < 0) {
-		return -EFAULT;
-	}
-	return (int64_t)buf;
+		ret = -EINVAL;
+	else if (len + 1 > size)
+		ret = -ERANGE;
+	else if (copy_to_user((void *)buf, src, len + 1) < 0)
+		ret = -EFAULT;
+	task_path_put(cwd);
+	return ret;
 }
 
 int64_t sys_umask(uint64_t mask)

@@ -58,6 +58,7 @@ void procfs_init(void);
 #include <kernel/ke/futex.h>
 #include <kernel/ke/rcu.h>
 #include <kernel/uapi/bug.h>
+#include <kernel/dev/md/dm.h>
 
 void system_startup(boot_info_t *boot_info);
 void kernel_main(boot_info_t *boot_info);
@@ -402,6 +403,9 @@ __no_stack_protector void continue_system_startup(void)
 	 * threads exist from here on and start running with the scheduler;
 	 * items queued before that wait for them. */
 	workqueue_init();
+	/* The device-mapper (kernel/dev/md): its I/O work queue, major 253,
+	 * /dev/mapper/control.  Mapped devices appear when userland asks. */
+	(void)dm_init();
 	/* The ACPI work queues: from here on the methods the SCI handler
 	 * defers and the EC's queries run in them, never in interrupt
 	 * context (whatever acpi_init deferred is queued first). */

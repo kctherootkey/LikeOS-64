@@ -11,6 +11,7 @@
 #include <kernel/ke/signal.h>
 #include <kernel/ke/cred.h>
 #include <kernel/ke/hrtimer.h>
+#include <kernel/ke/rcu_types.h>
 
 // Forward declaration
 struct vfs_file;
@@ -371,6 +372,12 @@ typedef struct mm_struct {
 
 // files_struct - Shared file descriptor table (for CLONE_FILES)
 typedef struct files_struct {
+	/* Freed a grace period after the last reference goes: fds_lock() may
+	 * have read a task's pointer to it just before the task let go, and
+	 * spins on the lock inside it.  First, because kfree_rcu() can only
+	 * free an object whose head lies within its first page -- behind the
+	 * descriptor array it was refused, and the table leaked. */
+	struct rcu_head rcu;
 	volatile int refcount; // Number of tasks sharing this fd table
 	spinlock_t lock; // Protects fd table operations
 	struct vfs_file *fd_table[TASK_MAX_FDS]; // File descriptor array
@@ -401,6 +408,7 @@ typedef void (*task_entry_t)(void *arg);
 /* The paths a task keeps (working directory, chroot root, executable) are
  * reference-counted strings of their own: kernel/ke/task_path.h. */
 struct task_path;
+struct fs_struct;
 
 typedef enum {
 	TASK_READY = 0,
@@ -560,6 +568,44 @@ typedef struct task {
 	 * waitpid(WUNTRACED/WCONTINUED). */
 	volatile int jc_stop_signo;
 	volatile int jc_continued;
+
+	/* ---- Group stop (job control) ------------------------------------
+	 *
+	 * A stop signal stops the PROCESS: every thread of it enters the stop
+	 * by itself, at its next return to user mode or in the sleep it is
+	 * in, and only when the last one has stopped does the process count
+	 * as stopped -- that is when its parent is told (jc_stop_signo, the
+	 * SIGCHLD).  A continue ends the stop for every thread at once.
+	 *
+	 * The process's part lives on its leader (moved by an exec that makes
+	 * another thread the leader), under g_task_list_lock:
+	 *   jc_gstop_signo  the stop signal of the stop in force, 0: none;
+	 *   jc_gstop_seq    which stop it is -- raised by every new stop and
+	 *                   by every continue, so a thread asked to join an
+	 *                   older one sees that it is over;
+	 *   jc_gstop_left   the threads still to stop;
+	 *   jc_gstop_done   all have stopped (and the parent has been told).
+	 * Each thread's part is jc_stop_pending: the jc_gstop_seq of the stop
+	 * it has still to join, 0 when it owes none.  Set by the thread that
+	 * starts the stop, cleared by the thread when it joins -- or leaves
+	 * the group.  A thread created during a stop is born stopped. */
+	volatile int jc_gstop_signo;
+	volatile uint32_t jc_gstop_seq;
+	volatile int jc_gstop_left;
+	volatile bool jc_gstop_done;
+	volatile uint32_t jc_stop_pending;
+	/* Set as this thread takes a stop signal off a queue (signal.c, under
+	 * the queue lock) and cleared by any continue of its process
+	 * (sig_proc_cancel_opposite_locked()): the stop it is about to enter
+	 * is entered only if no continue came in between. */
+	volatile int jc_stop_dequeued;
+	/* The sleeper sweep's memo of which threads are due a signal pending
+	 * on their process (sched_signal_shared_due_locked()): on a leader,
+	 * the pass that worked it out for its process; on a thread, the last
+	 * pass that found it the one to take such a signal.  Under
+	 * g_task_list_lock. */
+	uint64_t sig_due_sweep;
+	uint64_t sig_due_mark;
 
 	/* ---- Tracing (ptrace) --------------------------------------------
 	 *
@@ -752,17 +798,14 @@ typedef struct task {
 	// silently born root.  Enforcement consults cred.euid/egid/fsuid/etc.
 	cred_t cred;
 
-	/* File-mode creation mask.
+	/* File-mode creation mask, while this task has no shared filesystem
+	 * context (`fs' NULL); fs->umask otherwise.  Part of the filesystem
+	 * context, never global: a global mask would let one user's umask
+	 * change the modes of files another user creates.  The threads of a
+	 * process share one through CLONE_FS, so they cannot disagree about
+	 * it.  Always reached through task_umask()/task_set_umask().
 	 *
-	 * Per PROCESS, not per task and not global.  A global mask would let one
-	 * user's umask change the modes of files another user creates; a
-	 * per-task one would let two threads of the same process disagree about
-	 * it.  The value that counts is the thread-group leader's, reached
-	 * through task_umask()/task_set_umask(), so every thread of a process
-	 * shares one mask -- which is what a process-wide filesystem context
-	 * means.
-	 *
-	 * Inherited across fork/clone by the task-struct copy, and NOT reset by
+	 * Copied by fork and by a clone without CLONE_FS, and NOT reset by
 	 * execve: a shell that sets a mask expects the commands it runs to
 	 * inherit it. */
 	uint32_t umask;
@@ -934,7 +977,8 @@ typedef struct task {
 	uint64_t stime_us; // Time spent in kernel mode
 
 	/* Current working directory, canonical and absolute (inside the chroot
-	 * root): a task_path, as fs_exe.  NULL: "/". */
+	 * root): a task_path, as fs_exe.  NULL: "/".  Used only while `fs' is
+	 * NULL; see task_path.h. */
 	struct task_path *fs_cwd;
 
 	/* ppoll()/pselect() install a temporary signal mask for the duration of
@@ -953,6 +997,12 @@ typedef struct task {
 	 * ".." at "/", so a jailed task cannot escape upward.  Inherited across
 	 * fork and preserved across exec. */
 	struct task_path *fs_root; /* a task_path, as fs_exe; NULL: no jail */
+	/* The filesystem context -- working directory, root, umask -- shared
+	 * with other tasks (CLONE_FS), or NULL while this task keeps its own in
+	 * the three fields above.  Set by the task itself (its first CLONE_FS)
+	 * or by its creator, dropped at its exit; read under the task-path
+	 * lock.  See task_path.h. */
+	struct fs_struct *fs;
 
 	// Implicit console I/O flags (O_NONBLOCK etc., for when fd 0/1/2 are
 	// not backed by a real vfs_file but use the console TTY directly).
@@ -1048,7 +1098,7 @@ typedef struct task {
 	 *
 	 * group_ref counts the live thread task_t STRUCTURES pointing here
 	 * (the leader itself is not counted).  It is raised in
-	 * thread_group_add and dropped in sched_remove_task just before the
+	 * thread_group_link_locked and dropped in sched_remove_task just before the
 	 * thread's kfree, so it spans the whole exit, not just the running
 	 * life.  sched_remove_task refuses to destroy a leader while it is
 	 * non-zero; the last thread out re-queues the leader for reaping.
@@ -1180,6 +1230,63 @@ typedef struct task {
 	volatile bool destroy_deferred;
 	volatile int group_exit_code; // Exit code for exit_group()
 	volatile bool group_exiting; // Set when exit_group() is called
+	/* The signal the process is ending with (0: exit_group()).  Written
+	 * with group_exiting, by whoever set it first, under g_task_list_lock;
+	 * what waitpid() reports for the process (task_exit_status()). */
+	int group_term_sig;
+
+	/* exec in a threaded process (sched_exec_de_thread()).
+	 *
+	 * group_exec_task, on the leader, names the thread that is killing
+	 * the rest of the group so that it can exec.  Set and cleared under
+	 * g_task_list_lock.  While it is set no thread may be added to the
+	 * group, an exit_group() or a de-thread SIGKILL ends only the thread
+	 * that takes it, and a fatal signal from anywhere else aborts the
+	 * exec (group_fatal_sig records one that arrived during the wait).
+	 *
+	 * group_exit_inflight, on the leader, counts members that have left
+	 * the thread ring but may still be using the address space or the
+	 * descriptor table.  exit_counted is a task's place in that: 0 still
+	 * a member, 1 left the ring and counted, 2 released (address space
+	 * and descriptors given back).  exit_parked marks a task that has
+	 * given its address space back.  The exec waits for the ring to hold
+	 * only itself and the count to reach 0.
+	 *
+	 * dethread_victim marks a thread killed by an exec. */
+	struct task *volatile group_exec_task;
+	/* While the leader has exited and threads live on: one of them, the
+	 * one a signal to the process is given to (the leader is out of the
+	 * ring and runs no more).  Changed under g_task_list_lock and, inside
+	 * it, g_dead_thread_lock; read under either. */
+	struct task *volatile group_live_thread;
+	volatile int group_fatal_sig;
+	volatile int group_exit_inflight;
+	volatile int exit_counted;
+	volatile bool exit_parked;
+	/* A leader that exited while its threads live on keeps its address
+	 * space (pml4, mm) for them -- task_mm_owner() routes their faults and
+	 * their bookkeeping through it -- and the last thread out drops it.
+	 * Under g_task_list_lock. */
+	bool exit_mm_deferred;
+	volatile bool dethread_victim;
+	volatile bool dethread_kicked; /* woken by the exec, after the mark */
+	/* A leader killed by an exec whose death its tracer was not told of:
+	 * owed after all if the exec aborts. */
+	volatile bool dethread_unreported;
+	/* The PROCESS's processor time, on its leader, beyond what its live
+	 * tasks carry in utime_us/stime_us: proc_dead_* is that of its threads
+	 * that have gone -- folded in, under g_task_list_lock, the moment each
+	 * leaves the ring, so the total never steps back -- and, after an exec
+	 * by a thread that took the leader's place, the old leader's own.
+	 * proc_child_* is that of the children it has waited for, each with
+	 * its own waited-for children (RUSAGE_CHILDREN, times()' cutime and
+	 * cstime), added by the waitpid() that reaps the child.  Microseconds;
+	 * see task_proc_cputime().  Kept across exec; a new process starts at
+	 * zero. */
+	uint64_t proc_dead_utime_us;
+	uint64_t proc_dead_stime_us;
+	uint64_t proc_child_utime_us;
+	uint64_t proc_child_stime_us;
 
 	// Exit behavior
 	int exit_signal; // Signal to send parent on exit (SIGCHLD for processes, 0 for threads)
@@ -1255,6 +1362,24 @@ typedef struct task {
 	 * vfork_wait().  One flag is enough -- the thread sleeps for the whole
 	 * life of the borrowing child, so it never has two at once. */
 	volatile int vfork_done;
+	/* Borrower side: the lender's leader this vfork child first borrowed
+	 * from, pinned (sched_task_pin()) until this task_t is freed -- kept
+	 * even after vfork_mm_owner has moved on or been cut, because a lock
+	 * taken through the old route must still find it alive.  And the husk
+	 * it was moved to, if the lender exec'd meanwhile: one reference on
+	 * it, dropped at the same time. */
+	struct task *vfork_hold;
+	struct task *vfork_husk_hold;
+	/* Lender side, under g_vfork_lock: how many vfork children are routed
+	 * here; whether the release of the regions' files (writeback
+	 * included) was left to the last of them, the lender having gone
+	 * (or moved on, exec) first; and whether this is a husk -- a record
+	 * made at an exec to carry the old image's bookkeeping on for its
+	 * borrowers, never run, never listed, its pin_count the number of
+	 * borrowers holding it, freed by the last of them. */
+	int vfork_borrowers;
+	bool vfork_release_owed;
+	bool vfork_husk;
 
 	/* Fair scheduling (vruntime ordered): the processor time this
 	 * task has consumed, in TSC ticks, and when it was last put on a
@@ -1293,6 +1418,13 @@ typedef struct task {
 	 * (struct blk_plug on its stack; NULL outside one): flushed when it
 	 * finishes the batch or is about to sleep (kernel/dev/block). */
 	struct blk_plug *plug;
+	/* The device-mapper submission this task is inside (struct
+	 * dm_submit_frame on its stack, kernel/dev/md/dm_io.c; NULL outside
+	 * one): a request that reaches a mapped device from within it joins
+	 * the frame's list instead of being mapped in a nested call, so a
+	 * stack of mapped devices never nests deeper than one level.  Never
+	 * inherited. */
+	void *dm_submit_frame;
 	/* The path operation this task is inside (struct vfs_walk on its
 	 * stack, kernel/fs/vfs.c; NULL outside one): where a filesystem that
 	 * meets a symbolic link on the way hands the rest of the walk back,
@@ -1559,14 +1691,46 @@ int sched_claim_wake(task_t *t,
  * than leaving it for the reaper.  Idempotent; the task must already be
  * unrunnable.  Called from sched_exit_park(). */
 void exit_mm_self(task_t *task);
+/* The address space an exited leader kept for its threads, dropped once none
+ * is left.  Process context. */
+void exit_mm_drop_deferred(task_t *ldr);
 
-/* A vfork child has stopped using the address space it borrowed: cut the
- * bookkeeping route to the lender and wake the thread parked in vfork.
- * Idempotent, and a no-op for any other task.  Called at exec's point of no
- * return (elf_loader.c) once the CPU has left the borrowed tables, from
- * exit_mm_self(), and -- for an exit that never ran that -- as a backstop
- * from sched_remove_task(). */
+/* A vfork child has stopped running on the borrowed address space: wake the
+ * thread parked in vfork.  Idempotent, and a no-op for any other task.
+ * Called at exec's point of no return (elf_loader.c) once the CPU has left
+ * the borrowed tables, from exit_mm_self(), and -- for an exit that never ran
+ * that -- as a backstop from sched_remove_task(). */
 void vfork_release(task_t *child);
+
+/* The borrowed address-space bookkeeping (fork.c).
+ *
+ * vfork_borrow_begin(): `child' becomes a borrower of what `cur' uses now;
+ * caller holds g_task_list_lock.  vfork_borrow_end(): the borrower's process
+ * no longer uses the space (exec's point of no return, or the last of its
+ * threads gone) -- route cut, count dropped, and the last borrower of a
+ * lender that has gone does the release it was left (`pml4': the tables,
+ * still held by the caller).  vfork_hold_drop(): the task_t references, at
+ * the borrower's own destruction.  vfork_owner_owes_release(): asked by the
+ * lender's last thread out (or an exec taking the process over) -- true, and
+ * the release left to the borrowers, while any is still routed to it;
+ * vfork_owner_borrowed() only asks.  vfork_route_share_locked() /
+ * vfork_route_cut(): a borrower's route handed to the thread whose exec takes
+ * its process over.  vfork_lender_exec(): an exec of a lender with borrowers
+ * moves the old image's bookkeeping to a husk for them; 0 or -ENOMEM. */
+void vfork_borrow_begin(task_t *child, task_t *cur);
+void vfork_borrow_end(task_t *t, uint64_t *pml4);
+void vfork_hold_drop(task_t *t);
+bool vfork_owner_owes_release(task_t *owner);
+bool vfork_owner_borrowed(task_t *owner);
+void vfork_route_share_locked(task_t *from, task_t *to);
+void vfork_route_cut(task_t *from);
+int vfork_lender_exec(task_t *cur);
+/* The head of the task list, to walk it under g_task_list_lock. */
+task_t *sched_task_list_first_locked(void);
+/* The release a process's region records owe at its end -- writeback of shared
+ * file mappings from `pml4', then every reference a record holds -- over
+ * `owner's table.  Safe against several callers at once. */
+void task_mm_regions_release_exit(task_t *task, task_t *owner, uint64_t *pml4);
 
 /* Where a finished thread goes: releases its address space, then parks with
  * interrupts enabled until it is reaped.  Never returns. */
@@ -1634,6 +1798,9 @@ void sched_remove_child_locked(task_t *parent, task_t *child);
 /* Tell a task's parent it has finished (wake waitpid, send SIGCHLD, or reap it
  * when the parent ignores SIGCHLD).  Idempotent. */
 void sched_notify_parent_of_exit(task_t *task);
+/* How `t' ended, as its parent and tracer are told: the group's status for a
+ * leader whose process ended as a group, its own otherwise. */
+void task_exit_status(const task_t *t, int *term_sig, int *code);
 
 /* Threads signalled in one batch when a group is torn down. A larger group is
  * not a correctness problem: group_exiting is already set, so the stragglers go
@@ -1645,11 +1812,82 @@ void sched_notify_parent_of_exit(task_t *task);
  * that received it. */
 void sched_kill_thread_group(task_t *task, int exit_code);
 
+/* exec in a threaded process.
+ *
+ * sched_exec_de_thread(): called by execve once the new image is known to
+ * load, before anything of the old one is given up.  Kills every other thread
+ * of the caller's process and waits -- killably -- until they are off the
+ * address space and the descriptor table; a caller that is not the leader then
+ * takes over the leader's identity (pid, parent, children, session, timers),
+ * and the old leader disappears unreported.  0 on success, with the caller the
+ * only thread of its process; -EINTR when the process is ending instead (a
+ * group exit, a fatal signal, another exec that got there first), with SIGKILL
+ * pending on the caller.  *old_tid gets the caller's thread id from before.
+ *
+ * sched_exec_note_signal(): signal_send()'s side of it -- a fatal signal sent
+ * while an exec waits aborts that exec.  Lock-free; any context.
+ *
+ * sched_exec_forward_pinned(): for signal_send() on a leader that has already
+ * exited while such an exec waits -- the exec'ing thread, pinned, which the
+ * signal goes to instead; NULL otherwise.
+ *
+ * sched_signal_process_target_locked(): the task a signal to process `t'
+ * should go to -- the exec'ing thread while one is killing the rest of the
+ * process, `t' otherwise.  Caller holds g_task_list_lock. */
+int sched_exec_de_thread(uint32_t *old_tid);
+void sched_exec_note_signal(task_t *task, int sig);
+task_t *sched_exec_forward_pinned(task_t *task);
+task_t *sched_signal_process_target_locked(task_t *t);
+/* The thread of the process `ldr' leads that takes a signal `sig' sent to
+ * the process: the one sched_signal_process_target_locked() names, if it does
+ * not block it, otherwise the first live thread of the process that does not
+ * -- never a stopped one, even for a signal whose default action ends the
+ * process (that one waits for the continue) -- and while an exec kills the
+ * other threads, only the exec'ing one.  NULL when no thread takes it now:
+ * it waits on the process.  Caller holds g_task_list_lock. */
+task_t *sched_signal_process_pick_locked(task_t *ldr, int sig);
+/* Is a signal pending on `t's process that `t' is the thread to take (the
+ * one sched_signal_process_pick_locked() names)?  The sleeper sweep wakes a
+ * blocked thread for one, as for a signal of its own: a signal to the
+ * process wakes the thread chosen when it is sent, and this finds the next
+ * one when that thread blocks it or exits first.  `sweep' numbers the
+ * sweep's pass: the takers of a process are worked out once per pass, in
+ * one walk over its threads, however many of them ask.  Caller holds
+ * g_task_list_lock. */
+bool sched_signal_shared_due_locked(task_t *t, uint64_t sweep);
+/* At the point of no return of an exec, the other threads gone: the caller's
+ * table of dispositions made its own (a copy, when another process still
+ * shares it), so that resetting them for the new image touches nobody else.
+ * 0, or -ENOMEM. */
+int sighand_exec_unshare(task_t *cur, sighand_struct_t *spare);
+
 /* Enter a job-control stop.  Called ONLY by the stopping task itself, from its
  * signal-delivery point: a signaller marks the signal pending and wakes the
  * target, and the target comes here.  Returns once continued -- or at once,
  * with the stop cancelled, when a continue had already raced in. */
 void sched_do_signal_stop(task_t *t, int signo);
+/* A thread asked to join its process's group stop (jc_stop_pending) joins it:
+ * on its way back to user mode (sched_jc_park(), which parks it) or on its way
+ * to sleep in the kernel (sched_jc_park_sleeping(), from sched_schedule(),
+ * which turns the sleep into the stop and lets the caller switch away). */
+void sched_jc_park(task_t *t);
+void sched_jc_park_sleeping(task_t *t);
+/* A continue for the process `t' belongs to: the group stop it is in, or is
+ * entering, ends -- every thread of it in a job-control stop is resumed, and
+ * a parent that was told of the stop, or that the stop was under way, hears
+ * of the continue (once).  `t' is kept valid by the caller. */
+void sched_jc_continue(task_t *t);
+/* A new thread of `leader's process, linked and not yet released: born
+ * stopped (TASK_STOPPED, not queued) when the process is in a group stop --
+ * true then -- or left for the caller to queue.  Takes g_task_list_lock. */
+bool sched_jc_born_stopped(task_t *leader, task_t *child);
+/* The parent PROCESS of `child' -- its recorded parent, as long as any thread
+ * of that process lives (the parent's leader may have exited while its threads
+ * run on, and still holds the process's children) -- pinned, with the thread
+ * that answers for it (the leader, or one standing in for it) pinned in
+ * *rep.  NULL when there is none any more.  Unpin both with sched_task_unpin().
+ * Takes g_task_list_lock. */
+task_t *sched_parent_process_pin(task_t *child, task_t **rep);
 
 void sched_reparent_children(
 	task_t *task); // Reparent children to init (task 1)
@@ -1662,6 +1900,31 @@ void sched_signal_task(task_t *task, int sig);
  * sigwaitinfo()/signalfd() reader ever gets.  Pass NULL for the kernel's own
  * signals (tty ^C, SIGPIPE, hangup), which have no sender. */
 void sched_signal_task_from(task_t *task, int sig, task_t *sender);
+/* Same, with the siginfo the caller made (si_signo is set here). */
+void sched_signal_task_info(task_t *task, int sig, const siginfo_t *info);
+
+/* A signal to a PROCESS: kill() and its group forms, sigqueue(), the
+ * terminal's signals, the process's timers, a child's SIGCHLD.  The process
+ * is the one `member' belongs to (the caller keeps it valid), or, with
+ * `member' NULL, the one `pid' names, looked up where the signal is queued.
+ *
+ * SIGKILL and SIGSTOP are acted on at once, on the thread the process is
+ * represented by (sched_signal_process_target_locked()).  Anything else is
+ * queued on the process (task_signal_state: shared_pending) and the thread
+ * sched_signal_process_pick_locked() chooses is woken to take it; when every
+ * thread blocks it, it waits there for one that unblocks it, sigwait()s for
+ * it or reads it from a signalfd, whose queues are woken.  SIGCONT resumes
+ * every thread of a job-control stop and cancels the pending stops of the
+ * process and of each thread; a stop cancels a pending SIGCONT likewise.
+ *
+ * Any context (the terminal's signals come from interrupts, with `info'
+ * NULL: nothing is allocated then); no locks held.  0, or -ESRCH (no such
+ * process).  The _from form makes kill()'s siginfo naming `sender' (NULL: the
+ * kernel). */
+int sched_signal_process_info(task_t *member, int pid, int sig,
+			      const siginfo_t *info);
+int sched_signal_process_from(task_t *member, int pid, int sig,
+			      task_t *sender);
 
 // Record the /sbin/init task (PID 1).  Once set, the scheduler protects it
 // from ordinary signals and panics if it ever exits.
@@ -1696,8 +1959,12 @@ void sched_print_tasks(void); // Panic-safe: dump tasks via kprintf
 // Thread group operations
 void thread_group_init(
 	task_t *leader); // Initialize task as thread group leader
-void thread_group_add(task_t *leader, task_t *thread); // Add thread to group
-void thread_group_remove(task_t *thread);
+/* Adding a thread to a group, in sys_clone's two halves: the fields, then --
+ * under g_task_list_lock, refused with -EINTR while the group is ending or exec'ing
+ * or the creator has been killed -- the link into the ring. */
+void thread_group_prepare(task_t *leader, task_t *thread);
+int thread_group_link_locked(task_t *leader, task_t *thread, task_t *creator);
+bool thread_group_remove(task_t *thread);
 /* True if `t' is safe to dereference: non-NULL and a kernel address.  Used by
  * the thread-group ring walks, where a freed task_t reads back as the slab
  * poison -- non-NULL, non-canonical, and fatal to touch with the task-list
@@ -1719,14 +1986,24 @@ void sched_task_unpin(task_t *t);
  * the parent leaves a waiting worker thread asleep for good. */
 void sched_wake_wait_sleepers(task_t *proc);
 int thread_group_count(task_t *task); // Get number of threads in group
-void thread_group_signal_all(task_t *task,
-			     int sig); // Signal all threads in group
 
-// Iterate over all threads in a thread group
-#define for_each_thread(leader, t)                                            \
-	for ((t) = (leader); (t); (t) = ((t)->thread_group_next == (leader) ? \
-						 NULL :                       \
-						 (t)->thread_group_next))
+/* Where a walk over the live threads of `leader's process enters the ring.
+ * The leader while it is a member; once it has exited while its threads live
+ * on it is out of the ring, linked to itself, and the ring is entered through
+ * the thread that stands in for it (group_live_thread) -- NULL when none is
+ * left.  Caller holds g_task_list_lock, which keeps the answer stable. */
+static inline struct task *thread_group_walk_start(struct task *leader)
+{
+	return leader->exit_counted ? leader->group_live_thread : leader;
+}
+
+// Iterate over all live threads in a thread group (g_task_list_lock held)
+#define for_each_thread(leader, t)                                          \
+	for ((t) = thread_group_walk_start(leader); (t);                    \
+	     (t) = ((t)->thread_group_next ==                               \
+				    thread_group_walk_start(leader) ?       \
+			    NULL :                                          \
+			    (t)->thread_group_next))
 
 // ============================================================================
 // SHARED STRUCTURE MANAGEMENT
@@ -1746,8 +2023,6 @@ void files_struct_put(files_struct_t *files); // Decrement refcount, free if 0
 
 // sighand_struct operations
 sighand_struct_t *sighand_struct_create(void); // Create new sighand_struct
-sighand_struct_t *
-sighand_struct_clone(sighand_struct_t *src); // Clone (for fork)
 void sighand_struct_get(sighand_struct_t *sighand); // Increment refcount
 void sighand_struct_put(
 	sighand_struct_t *sighand); // Decrement refcount, free if 0
@@ -1808,11 +2083,27 @@ void task_list_add(task_t *t);
 // LOAD AVERAGE AND SYSTEM STATISTICS
 // ============================================================================
 void sched_calc_load(void); // Update load averages (call from timer)
-/* The calling process's file-mode creation mask, and a setter returning the
- * previous value.  Both resolve to the thread-group leader, so all threads of a
- * process see one mask. */
+/* The calling task's file-mode creation mask, and a setter returning the
+ * previous value.  Part of the filesystem context (task_path.h): shared by the
+ * tasks created with CLONE_FS -- all the threads of a process, so they see one
+ * mask -- and copied by fork(). */
 uint32_t task_umask(task_t *t);
 uint32_t task_set_umask(task_t *t, uint32_t mask);
+
+/* Processor time, in microseconds.  task_proc_cputime(): the whole of `t's
+ * process -- every thread, live or gone.  task_proc_child_cputime(): the
+ * children it has waited for, with theirs.  task_proc_reaped_child(): a
+ * child that waitpid() has just reaped -- its total with its own children's
+ * is added to `parent's process and returned (what wait4() reports).  A
+ * thread's own is its utime_us/stime_us.  Take the task-list lock. */
+/* Stall reports: TSC ticks in microseconds; and, from a task's own
+ * context, a report of a run-queue wait longer than the limit that it has
+ * not reported yet (cleared once reported). */
+void task_proc_cputime(task_t *t, uint64_t *utime_us, uint64_t *stime_us);
+void task_proc_child_cputime(task_t *t, uint64_t *utime_us,
+			     uint64_t *stime_us);
+void task_proc_reaped_child(task_t *parent, task_t *child, uint64_t *utime_us,
+			    uint64_t *stime_us);
 
 /* Whether a process's private state may be handed to the user who owns it.
  * Zero once an execve has raised its privileges through a set-id bit; see the

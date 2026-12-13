@@ -15,36 +15,31 @@ void ext4_txn_begin(ext4_fs_t *fs)
 	fs->st->txn.n = 0;
 }
 
-/* Buffer (or overwrite) a metadata block in the running transaction. */
-void ext4_txn_capture(ext4_fs_t *fs, unsigned long pbn, const void *buf)
+/* Room in the running transaction for `n' blocks: the slot arrays and a
+ * buffer in each of the first `n' slots.  ST_OK, or ST_NOMEM (whatever was
+ * added stays for later captures). */
+int ext4_txn_reserve(ext4_fs_t *fs, unsigned long n)
 {
-	/* A zero pbn here would be journaled as a block-0 tag and skipped (with a
-	 * warning) on replay — catch the writer at the source instead. */
-	WARN_ON_ONCE(pbn == 0);
-	for (unsigned i = 0; i < fs->st->txn.n; i++)
-		if (fs->st->txn.blk[i] == pbn) { /* re-dirtied in same op   */
-			mm_memcpy(fs->st->txn.data[i], buf, fs->block_size);
-			return;
-		}
-	if (fs->st->txn.n == fs->st->txn.cap) { /* grow the pointer arrays */
-		unsigned nc = fs->st->txn.cap ? fs->st->txn.cap * 2 : 16;
+	if (n > fs->st->txn.cap) {
+		unsigned long nc = fs->st->txn.cap ? fs->st->txn.cap : 16;
+
+		while (nc < n)
+			nc *= 2;
 		unsigned long *nb =
 			(unsigned long *)kalloc(nc * sizeof(unsigned long));
 		uint8_t **nd = (uint8_t **)kalloc(nc * sizeof(uint8_t *));
-		if (!nb || !nd) { /* OOM: degrade to direct  */
+		if (!nb || !nd) {
 			if (nb)
 				kfree(nb);
 			if (nd)
 				kfree(nd);
-			WARN_ON_ONCE(1);
-			ext4_write_block_direct(fs, pbn, buf);
-			return;
+			return ST_NOMEM;
 		}
-		for (unsigned i = 0; i < fs->st->txn.n; i++) {
-			nb[i] = fs->st->txn.blk[i];
+		for (unsigned i = 0; i < fs->st->txn.cap; i++) {
+			nb[i] = i < fs->st->txn.n ? fs->st->txn.blk[i] : 0;
 			nd[i] = fs->st->txn.data[i];
 		}
-		for (unsigned i = fs->st->txn.n; i < nc; i++)
+		for (unsigned long i = fs->st->txn.cap; i < nc; i++)
 			nd[i] = 0; /* alloc on demand */
 		if (fs->st->txn.blk)
 			kfree(fs->st->txn.blk);
@@ -52,18 +47,44 @@ void ext4_txn_capture(ext4_fs_t *fs, unsigned long pbn, const void *buf)
 			kfree(fs->st->txn.data);
 		fs->st->txn.blk = nb;
 		fs->st->txn.data = nd;
-		fs->st->txn.cap = nc;
+		fs->st->txn.cap = (unsigned)nc;
 	}
-	if (!fs->st->txn.data[fs->st->txn.n])
-		fs->st->txn.data[fs->st->txn.n] = (uint8_t *)kalloc(fs->block_size);
-	if (!fs->st->txn.data[fs->st->txn.n]) {
-		WARN_ON_ONCE(1);
-		ext4_write_block_direct(fs, pbn, buf);
-		return;
+	for (unsigned long i = fs->st->txn.n; i < n; i++) {
+		if (fs->st->txn.data[i])
+			continue;
+		fs->st->txn.data[i] = (uint8_t *)kalloc(fs->block_size);
+		if (!fs->st->txn.data[i])
+			return ST_NOMEM;
+	}
+	return ST_OK;
+}
+
+/* Buffer (or overwrite) a metadata block in the running transaction.
+ * ST_OK, or ST_NOMEM when there was no memory for it: ordinarily the block
+ * is then written to its place at once, but not by a resize under way
+ * (st->rs_window) -- its blocks would reach the disk ahead of the commit
+ * that makes them consistent (it reserved the room, so this does not
+ * happen). */
+int ext4_txn_capture(ext4_fs_t *fs, unsigned long pbn, const void *buf)
+{
+	/* A zero pbn here would be journaled as a block-0 tag and skipped (with a
+	 * warning) on replay — catch the writer at the source instead. */
+	WARN_ON_ONCE(pbn == 0);
+	for (unsigned i = 0; i < fs->st->txn.n; i++)
+		if (fs->st->txn.blk[i] == pbn) { /* re-dirtied in same op   */
+			mm_memcpy(fs->st->txn.data[i], buf, fs->block_size);
+			return ST_OK;
+		}
+	if (ext4_txn_reserve(fs, (unsigned long)fs->st->txn.n + 1) != ST_OK) {
+		if (fs->st->rs_window)
+			return ST_NOMEM;
+		WARN_ON_ONCE(1); /* OOM: degrade to direct */
+		return ext4_write_block_direct(fs, pbn, buf);
 	}
 	mm_memcpy(fs->st->txn.data[fs->st->txn.n], buf, fs->block_size);
 	fs->st->txn.blk[fs->st->txn.n] = pbn;
 	fs->st->txn.n++;
+	return ST_OK;
 }
 
 /* Read-your-writes: serve a block from the running transaction if buffered. */
@@ -115,35 +136,31 @@ int ext4_txn_lookup(ext4_fs_t *fs, unsigned long pbn, void *buf)
 /* (legacy circular-log epoch bound — superseded by EXT4_JOURNAL_BATCH) */
 #define EXT4_EPOCH_MAX_BLOCKS 32
 
-/* Merge one block into the epoch pending set (latest content wins). */
-static void ext4_ckpt_merge(ext4_fs_t *fs, unsigned long pbn, const void *buf)
+/* Room in the batch for `n' blocks: the slot arrays and a buffer in each
+ * of the first `n' slots.  ST_OK, or ST_NOMEM with the batch as it was
+ * (whatever was added stays for later merges). */
+int ext4_ckpt_reserve(ext4_fs_t *fs, unsigned long n)
 {
-	WARN_ON_ONCE(pbn == 0); /* see ext4_txn_capture */
-	for (unsigned i = 0; i < fs->st->ckpt.n; i++)
-		if (fs->st->ckpt.blk[i] == pbn) {
-			mm_memcpy(fs->st->ckpt.data[i], buf, fs->block_size);
-			return;
-		}
-	if (fs->st->ckpt.n == fs->st->ckpt.cap) {
-		unsigned nc = fs->st->ckpt.cap ? fs->st->ckpt.cap * 2 : 32;
+	if (n > fs->st->ckpt.cap) {
+		unsigned long nc = fs->st->ckpt.cap ? fs->st->ckpt.cap : 32;
+
+		while (nc < n)
+			nc *= 2;
 		unsigned long *nb =
 			(unsigned long *)kalloc(nc * sizeof(unsigned long));
 		uint8_t **nd = (uint8_t **)kalloc(nc * sizeof(uint8_t *));
-		if (!nb || !nd) { /* OOM: checkpoint now to drain, then
-                                           * write this block direct as a fallback */
+		if (!nb || !nd) {
 			if (nb)
 				kfree(nb);
 			if (nd)
 				kfree(nd);
-			WARN_ON_ONCE(1);
-			ext4_write_block_direct(fs, pbn, buf);
-			return;
+			return ST_NOMEM;
 		}
-		for (unsigned i = 0; i < fs->st->ckpt.n; i++) {
-			nb[i] = fs->st->ckpt.blk[i];
+		for (unsigned i = 0; i < fs->st->ckpt.cap; i++) {
+			nb[i] = i < fs->st->ckpt.n ? fs->st->ckpt.blk[i] : 0;
 			nd[i] = fs->st->ckpt.data[i];
 		}
-		for (unsigned i = fs->st->ckpt.n; i < nc; i++)
+		for (unsigned long i = fs->st->ckpt.cap; i < nc; i++)
 			nd[i] = 0;
 		if (fs->st->ckpt.blk)
 			kfree(fs->st->ckpt.blk);
@@ -151,18 +168,78 @@ static void ext4_ckpt_merge(ext4_fs_t *fs, unsigned long pbn, const void *buf)
 			kfree(fs->st->ckpt.data);
 		fs->st->ckpt.blk = nb;
 		fs->st->ckpt.data = nd;
-		fs->st->ckpt.cap = nc;
+		fs->st->ckpt.cap = (unsigned)nc;
 	}
-	if (!fs->st->ckpt.data[fs->st->ckpt.n])
-		fs->st->ckpt.data[fs->st->ckpt.n] = (uint8_t *)kalloc(fs->block_size);
-	if (!fs->st->ckpt.data[fs->st->ckpt.n]) {
+	for (unsigned long i = fs->st->ckpt.n; i < n; i++) {
+		if (fs->st->ckpt.data[i])
+			continue;
+		fs->st->ckpt.data[i] = (uint8_t *)kalloc(fs->block_size);
+		if (!fs->st->ckpt.data[i])
+			return ST_NOMEM;
+	}
+	return ST_OK;
+}
+
+/* Give back the block buffers of the running transaction and the batch
+ * beyond what ordinary operations use (a resize reserved more for its own
+ * transaction): the slots past both their fill and EXT4_JOURNAL_BATCH. */
+void ext4_journal_trim(ext4_fs_t *fs)
+{
+	unsigned keep = fs->st->txn.n > EXT4_JOURNAL_BATCH ? fs->st->txn.n :
+							       EXT4_JOURNAL_BATCH;
+
+	for (unsigned i = keep; i < fs->st->txn.cap; i++)
+		if (fs->st->txn.data[i]) {
+			kfree(fs->st->txn.data[i]);
+			fs->st->txn.data[i] = 0;
+		}
+	keep = fs->st->ckpt.n > EXT4_JOURNAL_BATCH ? fs->st->ckpt.n :
+						    EXT4_JOURNAL_BATCH;
+	for (unsigned i = keep; i < fs->st->ckpt.cap; i++)
+		if (fs->st->ckpt.data[i]) {
+			kfree(fs->st->ckpt.data[i]);
+			fs->st->ckpt.data[i] = 0;
+		}
+}
+
+/* Merge one block into the epoch pending set (latest content wins). */
+static int ext4_ckpt_merge_blk(ext4_fs_t *fs, unsigned long pbn,
+			       const void *buf);
+
+static int ext4_ckpt_merge(ext4_fs_t *fs, unsigned long pbn, const void *buf)
+{
+	WARN_ON_ONCE(pbn == 0); /* see ext4_txn_capture */
+	return ext4_ckpt_merge_blk(fs, pbn, buf);
+}
+
+/* The same for any block, block 0 included: the superblock's block, which
+ * a commit carries after a resize (ext4_journal_flush).  ST_OK, or
+ * ST_NOMEM when there was no memory for the block: ordinarily it is then
+ * written to its place at once (the batch cannot hold it), but not a block
+ * of a resize under way, nor the superblock that is to commit a resize --
+ * written before the commit, either would store part of a geometry change
+ * on its own. */
+static int ext4_ckpt_merge_blk(ext4_fs_t *fs, unsigned long pbn,
+			       const void *buf)
+{
+	for (unsigned i = 0; i < fs->st->ckpt.n; i++)
+		if (fs->st->ckpt.blk[i] == pbn) {
+			mm_memcpy(fs->st->ckpt.data[i], buf, fs->block_size);
+			return ST_OK;
+		}
+	if (ext4_ckpt_reserve(fs, (unsigned long)fs->st->ckpt.n + 1) !=
+	    ST_OK) {
+		if (fs->st->rs_window ||
+		    (fs->st->sb_journal && pbn == ext4_sb_block_nr(fs)))
+			return ST_NOMEM;
 		WARN_ON_ONCE(1);
 		ext4_write_block_direct(fs, pbn, buf);
-		return;
+		return ST_OK;
 	}
 	mm_memcpy(fs->st->ckpt.data[fs->st->ckpt.n], buf, fs->block_size);
 	fs->st->ckpt.blk[fs->st->ckpt.n] = pbn;
 	fs->st->ckpt.n++;
+	return ST_OK;
 }
 
 /* Read-your-writes across the epoch: serve a committed-but-not-checkpointed
@@ -251,6 +328,50 @@ void ext4_drop_journal_copy(ext4_fs_t *fs, unsigned long pbn)
  * run of sequence numbers, correct for cleanly-written journals.  ASYNC_COMMIT
  * and fast-commit are still not specially handled.
  * =================================================================== */
+
+/* Replay of the superblock's block (a resize commits it with the blocks of
+ * the new geometry): stored as it is -- in block 0 it holds what precedes
+ * the superblock too -- and the mount reads the superblock again after the
+ * replay.  Its block count, if it is a superblock that fits the device,
+ * becomes the bound for the tags that follow (the replay runs before
+ * anything else uses the geometry, and the mount re-derives all of it). */
+static int ext4_replay_sb_block(ext4_fs_t *fs, uint8_t *data)
+{
+	unsigned long nr = ext4_sb_block_nr(fs);
+	ext4_super_block *sb =
+		(ext4_super_block *)(data + (EXT4_SUPERBLOCK_OFFSET -
+					     nr * fs->block_size));
+	int st;
+
+	if (fs->read_only)
+		return ST_ROFS;
+	/* The journal's checksums vouched for the block; a superblock
+	 * checksum lagging behind its contents (journaled while being
+	 * updated) is stored computed anew, as the mount takes it. */
+	if (fs->has_metadata_csum && sb->s_magic == EXT4_SUPER_MAGIC)
+		sb->s_checksum = ext4_sb_csum(sb);
+	st = ext4_write_sectors(fs->bdev,
+				fs->part_lba_offset +
+					nr * fs->sectors_per_block,
+				fs->sectors_per_block, data);
+	if (st != ST_OK)
+		return st;
+	ext4_mbc_drop(fs, nr);
+	fs->st->sb_replayed = 1;
+	if (sb->s_magic == EXT4_SUPER_MAGIC) {
+		unsigned long n = sb->s_blocks_count_lo;
+		/* No further than the partition (or device) reaches. */
+		unsigned long dev = ext4_dev_blocks(fs);
+
+		if (sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT)
+			n |= (unsigned long)sb->s_blocks_count_hi << 32;
+		/* (A device of no known size bounds nothing, as for a
+		 * resize.) */
+		if (n > fs->blocks_count && (dev == 0 || n <= dev))
+			fs->blocks_count = n;
+	}
+	return ST_OK;
+}
 
 static inline uint16_t be16(uint16_t v)
 {
@@ -427,6 +548,7 @@ static int ext4_journal_pass(ext4_fs_t *fs, const journal_superblock_t *jsb,
 	uint32_t next_seq = be32(jsb->s_sequence);
 	unsigned long replayed = 0;
 	int rc = ST_OK;
+	unsigned long sb_nr = ext4_sb_block_nr(fs);
 
 	uint8_t *blk = (uint8_t *)kalloc(fs->block_size);
 	uint8_t *data = (uint8_t *)kalloc(fs->block_size);
@@ -528,10 +650,11 @@ static int ext4_journal_pass(ext4_fs_t *fs, const journal_superblock_t *jsb,
 							JBD2_MAGIC_NUMBER);
 						mm_memcpy(data, &m, 4);
 					}
-					if (target == 0) {
+					if (target == 0 && sb_nr != 0) {
 						/* An otherwise csum-valid descriptor should never
-						 * carry a block-0 tag (the writer refuses pbn 0);
-						 * log enough context to identify the source. */
+						 * carry a block-0 tag (the writer refuses pbn 0
+						 * outside the filesystem); log enough context to
+						 * identify the source. */
 						kprintf("ext4: journal seq %u tag %lu (of a %s descriptor at log block %lu) targets block 0 - skipped\n",
 							next_seq, data_idx,
 							tagbad ? "csum-BAD" :
@@ -554,9 +677,17 @@ static int ext4_journal_pass(ext4_fs_t *fs, const journal_superblock_t *jsb,
 							rc = ST_INVALID;
 							goto out;
 						}
-						if (ext4_write_block(fs, target,
-								     data) !=
-						    ST_OK) {
+						if (target == sb_nr) {
+							if (ext4_replay_sb_block(
+								    fs, data) !=
+							    ST_OK) {
+								rc = ST_IO;
+								goto out;
+							}
+						} else if (ext4_write_block(
+								   fs, target,
+								   data) !=
+							   ST_OK) {
 							rc = ST_IO;
 							goto out;
 						}
@@ -904,10 +1035,16 @@ int ext4_journal_recover(ext4_fs_t *fs, int *did_work, int dry)
 static int ext4_checkpoint(ext4_fs_t *fs, unsigned lo, unsigned hi)
 {
 	int failed = 0;
-	for (unsigned i = lo; i < hi; i++) /* 1. pending -> final     */
+	for (unsigned i = lo; i < hi; i++) { /* 1. pending -> final     */
+		/* The superblock's block (after a resize) is stored by
+		 * ext4_write_super below, from the same in-memory copy. */
+		if (fs->st->sb_journal &&
+		    fs->st->ckpt.blk[i] == ext4_sb_block_nr(fs))
+			continue;
 		if (ext4_write_block_direct(fs, fs->st->ckpt.blk[i],
 					    fs->st->ckpt.data[i]) != ST_OK)
 			failed = 1;
+	}
 	/* The superblock (free counts) rides the batch instead of being written on
      * every allocating op — it becomes durable here with the matching GDT/bitmaps,
      * so the on-disk super and group descriptors are always consistent at a flush
@@ -936,6 +1073,18 @@ static int ext4_checkpoint(ext4_fs_t *fs, unsigned lo, unsigned hi)
 		fs->sb_copy.s_free_blocks_count_lo = (uint32_t)fb;
 		fs->sb_copy.s_free_blocks_count_hi = (uint32_t)(fb >> 32);
 		fs->sb_copy.s_free_inodes_count = fi;
+	}
+	/* A superblock with a new geometry (it is the first block of the
+	 * first transaction) is stored in place only once the blocks that
+	 * describe it are there for good: a mount checks the groups it
+	 * describes before it replays the journal.  Until then the one
+	 * stored is the kept one (a failed flush fails the checkpoint: the
+	 * transaction stays in the log, and the next checkpoint stores it). */
+	if (lo == 0 && fs->st->sb_journal && fs->st->sb_held && !failed) {
+		if (ext4_dev_sync(fs, "checkpoint-geometry") == ST_OK)
+			ext4_sb_hold_release(fs);
+		else
+			failed = 1;
 	}
 	if (ext4_write_super(fs) != ST_OK)
 		failed = 1;
@@ -1228,7 +1377,7 @@ static unsigned long ext4_jlog_span(ext4_fs_t *fs)
 }
 
 /* The most metadata blocks one transaction can carry in this log. */
-static unsigned long ext4_jtxn_max(ext4_fs_t *fs)
+unsigned long ext4_jtxn_max(ext4_fs_t *fs)
 {
 	unsigned long lo = 0, hi = ext4_jlog_span(fs);
 
@@ -1411,6 +1560,7 @@ void ext4_journal_flush(ext4_fs_t *fs)
 {
 	if (!fs || !fs->j_enabled || !fs->j_sb_buf || ext4_journal_aborted(fs))
 		return;
+	fs->st->j_nomem = 0;
 	/* data=ordered: write the buffered file data to its final home AND make it
      * durable BEFORE this transaction commits the metadata that references those
      * blocks, so a crash can never expose stale block contents through committed
@@ -1450,6 +1600,7 @@ void ext4_journal_flush(ext4_fs_t *fs)
 	if (!db || !cpy) {
 		/* No buffer for the log blocks: keep the batch (it stays
 		 * readable from memory) and try again at the next flush. */
+		fs->st->j_nomem = 1;
 		if (db)
 			ext4_bput(fs, db);
 		if (cpy)
@@ -1467,6 +1618,49 @@ void ext4_journal_flush(ext4_fs_t *fs)
 		fs->feature_incompat |= EXT4_FEATURE_INCOMPAT_RECOVER;
 		ext4_write_super(fs);
 		ext4_dev_sync(fs, "set-recover");
+	}
+
+	/* A resize changed the geometry: the superblock goes into the
+	 * transaction with the descriptors, bitmaps and resize inode that
+	 * describe the new size, so that a replay applies all of it or none
+	 * of it.  First in the transaction: a replay reads the new block
+	 * count from it before it meets anything else. */
+	if (fs->st->sb_journal) {
+		if (ext4_sb_block_image(fs, cpy) != ST_OK) {
+			WARN_RATELIMIT(1, "ext4: cannot read the superblock's "
+					  "block for the journal");
+			ext4_bput(fs, db);
+			ext4_bput(fs, cpy);
+			return;
+		}
+		if (ext4_ckpt_merge_blk(fs, ext4_sb_block_nr(fs), cpy) !=
+		    ST_OK) {
+			/* The batch stays as it is, for the next flush. */
+			fs->st->j_nomem = 1;
+			WARN_RATELIMIT(1, "ext4: no memory to commit the "
+					  "superblock with the batch");
+			ext4_bput(fs, db);
+			ext4_bput(fs, cpy);
+			return;
+		}
+		/* Moved to the front, the blocks before it one up: the
+		 * resize's blocks, merged first, stay right behind it, in
+		 * the first transaction even if the batch is split. */
+		for (unsigned i = 1; i < fs->st->ckpt.n; i++) {
+			if (fs->st->ckpt.blk[i] != ext4_sb_block_nr(fs))
+				continue;
+			unsigned long tb = fs->st->ckpt.blk[i];
+			uint8_t *td = fs->st->ckpt.data[i];
+
+			for (unsigned k = i; k > 0; k--) {
+				fs->st->ckpt.blk[k] = fs->st->ckpt.blk[k - 1];
+				fs->st->ckpt.data[k] = fs->st->ckpt.data[k - 1];
+			}
+			fs->st->ckpt.blk[0] = tb;
+			fs->st->ckpt.data[0] = td;
+			break;
+		}
+		n = fs->st->ckpt.n;
 	}
 
 	/* 2. transaction(s), each committed and then checkpointed. */
@@ -1503,6 +1697,7 @@ void ext4_journal_flush(ext4_fs_t *fs)
 		if (lo == n) {
 			fs->st->ckpt.n = 0; /* batch closed */
 			fs->st->epoch_open = 0;
+			fs->st->sb_journal = 0;
 			ext4_pf_release(fs, pf_upto);
 		}
 	}
@@ -1544,7 +1739,19 @@ void ext4_txn_flush(ext4_fs_t *fs)
 
 	for (unsigned i = 0; i < n;
 	     i++) /* accumulate into the batch (in memory) */
-		ext4_ckpt_merge(fs, fs->st->txn.blk[i], fs->st->txn.data[i]);
+		if (ext4_ckpt_merge(fs, fs->st->txn.blk[i],
+				    fs->st->txn.data[i]) != ST_OK) {
+			/* A resize's transaction that the batch cannot
+			 * hold (it reserves the room first, so this does not
+			 * happen): never committed, and the filesystem stops
+			 * taking writes -- the error policy, as for any
+			 * metadata that cannot be stored. */
+			WARN_ON_ONCE(1);
+			ext4_fs_error(fs, "resize: no memory for its journal "
+					  "transaction",
+				      0);
+			return;
+		}
 	fs->st->epoch_open = 1;
 	fs->st->pf_merged = fs->st->pf_n; /* its frees ride this batch */
 

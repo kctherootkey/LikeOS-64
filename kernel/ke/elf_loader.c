@@ -20,6 +20,7 @@
 #include <kernel/ke/smp.h>
 #include <kernel/dev/rand/random.h>
 #include <kernel/uapi/bug.h>
+#include <kernel/ke/futex.h>
 
 // ============================================================================
 // VALIDATION
@@ -1031,6 +1032,92 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 		return 0;
 	}
 
+	/* What the process will need for itself once its other threads are
+	 * gone -- a descriptor table and a record of its signal handlers not
+	 * shared with another process -- taken now, while running out of
+	 * memory can still be reported (the de-thread is the point of no
+	 * return). */
+	files_struct_t *spare_files = NULL;
+	sighand_struct_t *spare_sighand = NULL;
+
+	if (cur->files)
+		spare_files = files_struct_create();
+	if (cur->sighand &&
+	    __atomic_load_n(&cur->sighand->refcount, __ATOMIC_SEQ_CST) > 1)
+		spare_sighand = sighand_struct_create();
+	if ((cur->files && !spare_files) ||
+	    (cur->sighand && cur->sighand->refcount > 1 && !spare_sighand)) {
+		if (spare_files)
+			kfree(spare_files);
+		if (spare_sighand)
+			kfree(spare_sighand);
+		for (int b = 0; b < 2; b++)
+			if (lr.backing[b])
+				vfs_close(lr.backing[b]);
+		mm_destroy_address_space(pml4);
+		return 0;
+	}
+
+	/* The new image is known to load.  Before anything of the old one is
+	 * given up, every other thread of the process goes: killed, and waited
+	 * for until none of them is running or using the address space or the
+	 * descriptor table (sched_exec_de_thread()).  A thread that is not the
+	 * leader comes back as the leader, under the process's pid.
+	 *
+	 * Whether the address space is a vfork lender's is decided before: the
+	 * vfork child is the process's leader, and when an exec in another of
+	 * its threads kills it, its exit lets the lender go -- after which
+	 * nothing on this side would say the space is not ours to destroy. */
+	bool lent = (cur->group_leader ? cur->group_leader : cur)
+			    ->vfork_mm_owner != NULL;
+
+	int dt = sched_exec_de_thread(NULL);
+	/* Both take their spare, used or not. */
+	int fr = dt ? 0 : files_exec_unshare(cur, spare_files);
+	int sr = dt ? 0 : sighand_exec_unshare(cur, spare_sighand);
+	/* vfork children still running on the old image keep it, and its
+	 * bookkeeping, through a husk (vfork_lender_exec()). */
+	int hr = (dt || fr || sr) ? 0 : vfork_lender_exec(cur);
+
+	if (dt != 0 || fr != 0 || sr != 0 || hr != 0) {
+		/* Killed instead (the process is ending), or -- a table that
+		 * came to be shared after the spares above were taken -- out
+		 * of memory for the process's own.  The new image goes either
+		 * way.  In the second case the other threads are already gone
+		 * and the old image cannot go on without them: past this
+		 * point there is no way back, the process ends. */
+		if (dt != 0) {
+			if (spare_files)
+				kfree(spare_files);
+			if (spare_sighand)
+				kfree(spare_sighand);
+		} else {
+			sigaddset_k_atomic(&cur->signals.pending, SIGKILL);
+		}
+		for (int b = 0; b < 2; b++)
+			if (lr.backing[b])
+				vfs_close(lr.backing[b]);
+		mm_destroy_address_space(pml4);
+		return 0;
+	}
+
+	/* set_tid_address()'s word belongs to the old image.  Written, as a
+	 * thread exit writes it, only while somebody else can still see that
+	 * memory -- the vfork lender -- and dropped either way. */
+	if (cur->clear_child_tid) {
+		uint64_t ctid = (uint64_t)cur->clear_child_tid;
+
+		if (lent) {
+			if (mm_user_addr_mapped(ctid, sizeof(int))) {
+				smap_disable();
+				*(volatile int *)ctid = 0;
+				smap_enable();
+			}
+			futex_wake_for_task(ctid, 1, cur);
+		}
+		cur->clear_child_tid = NULL;
+	}
+
 	/* Point of no return for a vfork child: from here the new image is
 	 * what this process becomes, so it stops being a borrower of its
 	 * parent's address space.  The bookkeeping route is cut NOW -- the
@@ -1042,11 +1129,26 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 	 * it was, and the child carries on in the borrowed space until it
 	 * exits (vfork_release() runs from exit_mm_self() then). */
 	mm_struct_t *borrowed = NULL;
+	/* The tables the old image's shared file mappings are written back
+	 * from, below -- whoever goes on to destroy them. */
+	uint64_t *old_tables = old;
 
-	if (cur->vfork_mm_owner) {
+	if (lent) {
+		/* Done with the lender's bookkeeping -- and, if the lender has
+		 * gone, the last to use it: its release, from the tables still
+		 * held through `borrowed'. */
+		vfork_borrow_end(cur, old_tables);
 		borrowed = cur->mm;
 		cur->mm = NULL;
-		cur->vfork_mm_owner = NULL;
+		old = NULL;
+	} else if (cur->mm &&
+		   __atomic_load_n(&cur->mm->refcount, __ATOMIC_SEQ_CST) > 1) {
+		/* Still held by something besides this, the process's only
+		 * thread: not this exec's to take apart.  Leave it to its
+		 * last holder, like a borrowed one, and go on with a plain
+		 * address space of our own. */
+		borrowed = cur->mm;
+		cur->mm = NULL;
 		old = NULL;
 	}
 
@@ -1125,8 +1227,9 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 			 * mapping goes to the file (written once the lock
 			 * below is released), read from the old tables while
 			 * they still exist. */
-			if (r->in_use && old)
-				mm_region_writeback_queue(old, r, r->start,
+			if (r->in_use && old_tables)
+				mm_region_writeback_queue(old_tables, r,
+							  r->start,
 							  r->start + r->length);
 			if (r->in_use)
 				mm_region_ref_drop(r);
@@ -1184,9 +1287,12 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 		 * (one reference, freed twice), and releasing can sleep, which
 		 * must never happen holding this lock.
 		 *
-		 * It matters here because exec does NOT stop the other threads
-		 * of the process first: they are still running, still using
-		 * their descriptors, and were racing this loop.
+		 * The other threads of the process are gone by now
+		 * (sched_exec_de_thread()) and the table is this process's
+		 * alone (files_exec_unshare()), but it can still be reached
+		 * from outside -- a /proc reader taking a reference through
+		 * it -- and that must find each slot either still there or
+		 * already empty.
 		 *
 		 * fd_release_entry() knows what each kind of entry needs, so
 		 * the per-kind ladder that used to be written out here -- and
@@ -1204,11 +1310,11 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 
 	mm_switch_address_space(pml4);
 	if (borrowed) {
-		/* The space just left is the lender's: still in use, and not
-		 * changed by anything here, so there is nothing to invalidate
-		 * and nothing to destroy.  Drop the reference taken at clone
-		 * (never the last one: the parked thread holds its own) and
-		 * let the parent go. */
+		/* The space just left is the lender's (or still held
+		 * elsewhere): in use, and not changed by anything here, so
+		 * there is nothing to invalidate and nothing to destroy.
+		 * Drop this task's reference and let a vfork parent go (a
+		 * no-op for anything but a vfork child). */
 		mm_struct_put(borrowed);
 		vfork_release(cur);
 	} else {

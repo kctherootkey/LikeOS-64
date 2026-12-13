@@ -18,6 +18,7 @@
  * Copyright (C) 2026 The LikeOS Project
  */
 
+#include <kernel/ke/rcu.h>
 #include <kernel/ke/task_path.h>
 #include <kernel/fs/file.h>
 #include <kernel/ke/sched.h>
@@ -396,6 +397,14 @@ int sched_alloc_task_id(void)
 	return id;
 }
 
+/* exec in a threaded process: see sched_exec_de_thread(). */
+static void task_group_exec_fields_reset(task_t *t);
+static void exit_release_done(task_t *t);
+static void task_finish_deferred_close(task_t *t);
+static void task_put_leader_ref(task_t *ldr);
+static void sched_kill_wake(task_t *task);
+static void task_ptrace_notify_tracer_of_exit(task_t *t);
+
 /* Incarnation numbers, for links that outlive the task they point at.
  *
  * A pid on its own is not a safe way to name a task across time: it identifies
@@ -589,8 +598,18 @@ static void task_close_open_files(task_t *task)
 				task->fd_table[i] = NULL;
 			}
 		}
-		files_struct_put(task->files);
-		task->files = NULL;
+		{
+			/* Dropped under its lock, so that somebody else
+			 * holding this task's table (fds_lock() on it) is done
+			 * with it first -- see fds_lock(). */
+			files_struct_t *f = task->files;
+			uint64_t ffl;
+
+			spin_lock_irqsave(&f->lock, &ffl);
+			__atomic_store_n(&task->files, NULL, __ATOMIC_RELEASE);
+			spin_unlock_irqrestore(&f->lock, ffl);
+			files_struct_put(f);
+		}
 	} else {
 		for (int i = 0; i < TASK_MAX_FDS; i++) {
 			if (task->fd_table[i]) {
@@ -657,6 +676,12 @@ static void task_close_open_files(task_t *task)
 		if (owner->nr_threads != 0)
 			return;
 
+		/* A vfork child still running on this address space uses these
+		 * records (task_mm_owner() routes it here): the last of the
+		 * borrowers does the release instead (vfork_borrow_end()). */
+		if (vfork_owner_owes_release(owner))
+			return;
+
 		/* The page tables these records describe.  Still in place: the
 		 * address space is released later, in exit_mm_self() -- and for
 		 * a thread the tables are the group's shared ones, the same the
@@ -669,87 +694,96 @@ static void task_close_open_files(task_t *task)
 		if (!pml4)
 			pml4 = owner->pml4;
 
-		for (uint32_t i = 0; i < owner->mmap_capacity; i++) {
-			mmap_region_t *r = &owner->mmap_regions[i];
-			vfs_file_t *f = NULL;
-			/* asked while the record still names its file */
-			bool wb = r->in_use && mm_region_writes_back(r);
+		task_mm_regions_release_exit(task, owner, pml4);
+	}
+}
 
-			/* Take the reference OUT of the slot, atomically, and
-			 * close only what this thread actually took.
-			 *
-			 * The table belongs to the leader and is shared, but
-			 * the test above is `owner->nr_threads != 0' -- and
-			 * several threads of one group exit at once, which is
-			 * exactly what a fatal signal or exit_group() does.
-			 * More than one of them observes the count at zero and
-			 * every one of those runs this loop over the SAME
-			 * table, with no lock.  Reading `r->file' and clearing
-			 * it as two separate steps let two threads both see the
-			 * same pointer and both release it: one reference,
-			 * closed twice.  Seen as "vfs_close refcount underflow"
-			 * on a file-backed mapping while a threaded program was
-			 * exiting.
-			 *
-			 * An exchange makes the slot the arbiter: whoever swaps
-			 * the pointer out owns it, everyone else gets NULL and
-			 * skips.  No new lock, and it does not matter how many
-			 * threads run this. */
-			if (r->in_use)
-				f = __atomic_exchange_n(&r->file, NULL,
-							__ATOMIC_ACQ_REL);
-			if (f) {
-				/* Crash-abandon safety: if this task died
-				 * holding the file's page-in flag (its exit was
-				 * abandoned mid fault, e.g. a kernel oops), the
-				 * fork-family faulters sharing the handle would
-				 * spin forever.  Clear it while the file is
-				 * still pinned by our reference. */
-				if (f->pagein_busy &&
-				    (f->pagein_owner == (int64_t)task->id ||
-				     f->pagein_owner == (int64_t)owner->id)) {
-					f->pagein_owner = -1;
-					__atomic_clear(&f->pagein_busy,
-						       __ATOMIC_RELEASE);
-				}
-				/* A shared file mapping: what the process
-				 * stored into it goes to the file now, while
-				 * its pages are still mapped -- by the one
-				 * thread that took the file. */
-				if (wb)
-					mm_region_writeback_exit(pml4, r, f);
-				vfs_close(f);
+/* The release a process's region records owe at its end (see
+ * task_close_open_files()): the last thread out does it, or -- when a vfork
+ * child was still running on the address space then -- the last borrower
+ * (vfork_borrow_end()). */
+void task_mm_regions_release_exit(task_t *task, task_t *owner, uint64_t *pml4)
+{
+	for (uint32_t i = 0; i < owner->mmap_capacity; i++) {
+		mmap_region_t *r = &owner->mmap_regions[i];
+		vfs_file_t *f = NULL;
+		/* asked while the record still names its file */
+		bool wb = r->in_use && mm_region_writes_back(r);
+
+		/* Take the reference OUT of the slot, atomically, and
+		 * close only what this thread actually took.
+		 *
+		 * The table belongs to the leader and is shared, but
+		 * the test above is `owner->nr_threads != 0' -- and
+		 * several threads of one group exit at once, which is
+		 * exactly what a fatal signal or exit_group() does.
+		 * More than one of them observes the count at zero and
+		 * every one of those runs this loop over the SAME
+		 * table, with no lock.  Reading `r->file' and clearing
+		 * it as two separate steps let two threads both see the
+		 * same pointer and both release it: one reference,
+		 * closed twice.  Seen as "vfs_close refcount underflow"
+		 * on a file-backed mapping while a threaded program was
+		 * exiting.
+		 *
+		 * An exchange makes the slot the arbiter: whoever swaps
+		 * the pointer out owns it, everyone else gets NULL and
+		 * skips.  No new lock, and it does not matter how many
+		 * threads run this. */
+		if (r->in_use)
+			f = __atomic_exchange_n(&r->file, NULL,
+						__ATOMIC_ACQ_REL);
+		if (f) {
+			/* Crash-abandon safety: if this task died
+			 * holding the file's page-in flag (its exit was
+			 * abandoned mid fault, e.g. a kernel oops), the
+			 * fork-family faulters sharing the handle would
+			 * spin forever.  Clear it while the file is
+			 * still pinned by our reference. */
+			if (f->pagein_busy &&
+			    (f->pagein_owner == (int64_t)task->id ||
+			     f->pagein_owner == (int64_t)owner->id)) {
+				f->pagein_owner = -1;
+				__atomic_clear(&f->pagein_busy,
+					       __ATOMIC_RELEASE);
 			}
-			/* The file is not all a record holds.  A device
-			 * mapping's record also pins the driver object behind
-			 * it (mm_region_ref_hold/drop), and this loop, which
-			 * took the file by hand, left that reference in the
-			 * slot -- then cleared in_use, so mm_regions_free() at
-			 * reap skipped the slot and nothing ever dropped it.
-			 * Every GPU buffer a process still had mapped when it
-			 * died stayed allocated for good: its pages, handles
-			 * and descriptors correctly released, the object itself
-			 * pinned by a record nobody would look at again.  A
-			 * browser lost hundreds of megabytes of buffers per
-			 * session that way (gem_stats: objects-live climbing
-			 * with handles-held flat).
-			 *
-			 * The canonical drop takes the object out of the slot
-			 * with the same exchange the file got above, so the
-			 * threads racing this loop still release it once.
-			 *
-			 * With the page tables: the entries are about to go
-			 * wholesale with the address space, never through
-			 * munmap, so this is the last chance to read the dirty
-			 * bits a watched mapping's writes left in them.  The
-			 * harvest that used to sit in exit_mm_self() for this
-			 * ran after this loop had emptied the records and never
-			 * read anything. */
-			if (r->in_use)
-				mm_region_retire(r, pml4);
-			r->in_use = false;
-			r->lazy = false;
+			/* A shared file mapping: what the process
+			 * stored into it goes to the file now, while
+			 * its pages are still mapped -- by the one
+			 * thread that took the file. */
+			if (wb)
+				mm_region_writeback_exit(pml4, r, f);
+			vfs_close(f);
 		}
+		/* The file is not all a record holds.  A device
+		 * mapping's record also pins the driver object behind
+		 * it (mm_region_ref_hold/drop), and this loop, which
+		 * took the file by hand, left that reference in the
+		 * slot -- then cleared in_use, so mm_regions_free() at
+		 * reap skipped the slot and nothing ever dropped it.
+		 * Every GPU buffer a process still had mapped when it
+		 * died stayed allocated for good: its pages, handles
+		 * and descriptors correctly released, the object itself
+		 * pinned by a record nobody would look at again.  A
+		 * browser lost hundreds of megabytes of buffers per
+		 * session that way (gem_stats: objects-live climbing
+		 * with handles-held flat).
+		 *
+		 * The canonical drop takes the object out of the slot
+		 * with the same exchange the file got above, so the
+		 * threads racing this loop still release it once.
+		 *
+		 * With the page tables: the entries are about to go
+		 * wholesale with the address space, never through
+		 * munmap, so this is the last chance to read the dirty
+		 * bits a watched mapping's writes left in them.  The
+		 * harvest that used to sit in exit_mm_self() for this
+		 * ran after this loop had emptied the records and never
+		 * read anything. */
+		if (r->in_use)
+			mm_region_retire(r, pml4);
+		r->in_use = false;
+		r->lazy = false;
 	}
 }
 
@@ -950,11 +984,13 @@ static void dead_thread_reap(void)
              * /bin/<cmd>) hangs. */
 			vfs_release_locks_for_task(dead->id);
 
-			if (dead->fds_pending_close) {
-				dead->fds_pending_close = false;
-				task_close_open_files(dead);
-				sysv_sem_exit(dead);
-			}
+			/* The process's semaphore undo is not this task's to
+			 * run: sched_mark_task_exited() ran it when the last
+			 * thread of the process left.  Running it here as
+			 * well undid the adjustments of a process that was
+			 * still alive whenever one of its threads had died
+			 * from interrupt context. */
+			task_finish_deferred_close(dead);
 		}
 		sched_remove_task(dead);
 	}
@@ -2174,6 +2210,7 @@ static void task_init_common(task_t *t)
 	t->stime_us = 0;
 	t->fs_cwd = NULL; /* "/" (task_path.h) */
 	t->fs_root = NULL;
+	t->fs = NULL; /* its own context, in the fields above */
 	// Credentials policy (mirrors the conventional inheritance model):
 	//   - kernel tasks (bootstrap/idle/kernel threads) run with privileged
 	//     (root) credentials — they execute kernel code with full access;
@@ -2187,7 +2224,7 @@ static void task_init_common(task_t *t)
 		task_t *creator = sched_current();
 		if (creator) {
 			t->cred = creator->cred; // inherit the spawning task
-			t->umask = creator->umask;
+			t->umask = task_umask(creator);
 		} else {
 			cred_init_root(&t->cred); // no creator yet (early boot)
 			t->umask = 0022;
@@ -2255,6 +2292,7 @@ static void task_init_common(task_t *t)
 	t->destroy_deferred = false;
 	t->group_exit_code = 0;
 	t->group_exiting = false;
+	task_group_exec_fields_reset(t);
 	t->exit_signal = SIGCHLD; // Default for processes
 
 	// CLONE_CHILD_CLEARTID support
@@ -2638,6 +2676,10 @@ static __attribute__((no_stack_protector)) void __sched_schedule(void)
 			__atomic_thread_fence(__ATOMIC_SEQ_CST);
 			if (me->ptrace_group_stop)
 				task_ptrace_group_park_sleeping(me);
+			/* The same for a group stop (job control) it has
+			 * still to join (sched_jc_park_sleeping()). */
+			if (me->jc_stop_pending && me->state == TASK_BLOCKED)
+				sched_jc_park_sleeping(me);
 		}
 	}
 
@@ -3573,7 +3615,12 @@ void sched_reparent_children(task_t *task)
 	while (child) {
 		task_t *nxt = child->next_sibling;
 
-		if (child->state == TASK_ZOMBIE) {
+		/* A zombie LEADER whose threads still run is not a finished
+		 * process: it is handed on like a live child, to be reported
+		 * when its last thread leaves -- or to be taken over by one of
+		 * them that execs. */
+		if (child->state == TASK_ZOMBIE &&
+		    !(child->group_leader == child && child->nr_threads > 0)) {
 			child->parent = reaper; /* keep the field consistent */
 			child->next_sibling = NULL;
 			if (nz < REPARENT_ZOMBIE_MAX)
@@ -3632,9 +3679,41 @@ void exit_mm_self(task_t *task)
 		return; /* already done */
 	}
 
+	/* A leader whose threads live on: their faults and their bookkeeping
+	 * go through it (task_mm_owner()), its root included, so it keeps the
+	 * address space for them -- off it, on the kernel's tables -- and the
+	 * last of them lets it go (exit_mm_drop_deferred()).  The same for the
+	 * vfork children still running on it: they are routed here too, and
+	 * the last of them lets it go (vfork_borrow_end()).  Decided under the
+	 * task-list lock, which their leaving the group is counted under, and
+	 * the borrowers under vfork_owner_owes_release()'s lock: either one is
+	 * still counted and will see the mark, or none is and the leader goes
+	 * on below. */
+	if (task->group_leader == task) {
+		uint64_t lflags;
+		bool keep;
+
+		spin_lock_irqsave(&g_task_list_lock, &lflags);
+		keep = task->nr_threads > 0 ||
+		       vfork_owner_borrowed(task);
+		if (keep)
+			task->exit_mm_deferred = true;
+		spin_unlock_irqrestore(&g_task_list_lock, lflags);
+		if (keep) {
+			mm_switch_address_space(g_kernel_pml4);
+			vfork_release(task);
+			return;
+		}
+	}
+
 	/* An address space reached through a shared record must be the same
 	 * one the task points at, or the wrong tables get taken apart. */
 	WARN_ON(mm && mm->pml4 && mm->pml4 != pml4);
+
+	/* A vfork child (the last of its process here): done with the
+	 * borrowed bookkeeping, while it still holds the tables a release left
+	 * to it writes back from. */
+	vfork_borrow_end(task, pml4);
 
 	/* The tables are about to be freed wholesale rather than unmapped
 	 * range by range.  A watched device mapping's dirty bits were read
@@ -3699,10 +3778,51 @@ void exit_mm_self(task_t *task)
 
 	task->in_exit_teardown = false;
 
+	/* The last thread of a process whose leader went first: the
+	 * leader's hold on the address space goes with it. */
+	if (task->group_leader && task->group_leader != task)
+		exit_mm_drop_deferred(task->group_leader);
+
 	/* Off the borrowed address space now -- CR3 is the kernel's and the
 	 * reference is dropped -- so the thread parked in vfork can have it
 	 * back.  A no-op for anything but a vfork child. */
 	vfork_release(task);
+}
+
+/* Drop the address space a leader kept for its threads (exit_mm_self()), once
+ * none is left -- by whichever gets here first after that: the last thread,
+ * or an exec that took the process over.  Process context. */
+void exit_mm_drop_deferred(task_t *ldr)
+{
+	mm_struct_t *lmm = NULL;
+	uint64_t *lpml4 = NULL;
+	uint64_t lflags;
+
+	if (!task_ptr_ok(ldr))
+		return;
+	spin_lock_irqsave(&g_task_list_lock, &lflags);
+	if (ldr->exit_mm_deferred && ldr->nr_threads == 0 &&
+	    !vfork_owner_borrowed(ldr)) {
+		ldr->exit_mm_deferred = false;
+		lmm = ldr->mm;
+		lpml4 = ldr->pml4;
+		ldr->mm = NULL;
+		ldr->pml4 = NULL;
+	}
+	spin_unlock_irqrestore(&g_task_list_lock, lflags);
+	/* A leader that was a vfork child: its process is done with the
+	 * borrowed space now (still held, by the references below). */
+	if (lmm || lpml4)
+		vfork_borrow_end(ldr, lpml4 ? lpml4 : lmm->pml4);
+	if (lmm) {
+		uint64_t *shared = lmm->pml4;
+
+		mm_struct_put(lmm);
+		if (lpml4 && lpml4 != shared)
+			mm_destroy_address_space(lpml4);
+	} else if (lpml4) {
+		mm_destroy_address_space(lpml4);
+	}
 }
 
 /*
@@ -3717,7 +3837,22 @@ __attribute__((noreturn)) void sched_exit_park(void)
 {
 	task_t *me = sched_current();
 
-	WARN_ON_ONCE(me && !me->has_exited && me->state != TASK_ZOMBIE);
+	/* A task parking that was never marked exited: name it and the path
+	 * that sent it here. */
+	if (me && !me->has_exited && me->state != TASK_ZOMBIE) {
+		task_t *l = me->group_leader;
+
+		WARN_RATELIMIT(1, "pid %d tgid %d '%s' parks unexited from %p: state %d exit_lock %d exit_code %d term_sig %d dethread_victim %d leader %d group_exiting %d group_exec %p in_exit_path %d",
+			       me->id, me->tgid, me->comm,
+			       __builtin_return_address(0), (int)me->state,
+			       (int)me->exit_lock, me->exit_code,
+			       me->term_sig, (int)me->dethread_victim,
+			       task_ptr_ok(l) ? l->id : -1,
+			       task_ptr_ok(l) ? (int)l->group_exiting : -1,
+			       task_ptr_ok(l) ? (void *)l->group_exec_task :
+						NULL,
+			       (int)me->in_exit_path);
+	}
 
 	/* Interrupts on before anything else.  One of the ways in here is the
 	 * tail of an interrupt that was about to return to user code, so they
@@ -3730,6 +3865,26 @@ __attribute__((noreturn)) void sched_exit_park(void)
 
 	exit_mm_self(me);
 
+	/* Off its process's address space now; off its descriptor table too,
+	 * unless closing it had to wait for process context (the reaper does
+	 * it then, see task_finish_deferred_close()). */
+	if (me) {
+		__atomic_store_n(&me->exit_parked, true, __ATOMIC_SEQ_CST);
+		if (!__atomic_load_n(&me->fds_pending_close, __ATOMIC_SEQ_CST)) {
+			exit_release_done(me);
+		} else {
+			/* The close is left to whoever comes first; an exec
+			 * waiting for this thread may be the one, and it
+			 * looks at exit_parked only when woken. */
+			task_t *ldr = me->group_leader ? me->group_leader : me;
+
+			if (__atomic_load_n(&ldr->group_exec_task,
+					    __ATOMIC_SEQ_CST))
+				sched_wake_channel(
+					(void *)&ldr->group_exit_inflight);
+		}
+	}
+
 	/* Genuinely finished: restore the state the exit path borrowed and let
 	 * the scheduler retire it.  Nothing of this task's own runs again. */
 	if (me) {
@@ -3741,6 +3896,44 @@ __attribute__((noreturn)) void sched_exit_park(void)
 		sched_schedule(); /* should not return */
 		__asm__ volatile("sti; hlt");
 	}
+}
+
+/* A task that left its group's ring (thread_group_remove()) has now given
+ * back everything an exec in its process waits for: its address space and its
+ * share of the descriptor table.  Lets go of its filesystem context too --
+ * nothing of it resolves a path any more, and an exec deciding whether that
+ * context is shared with another process (task_fs_shared_outside()) must not
+ * count the dead.  Counts it out of group_exit_inflight, once, and wakes the
+ * exec if one is waiting (sched_exec_de_thread()). */
+static void exit_release_done(task_t *t)
+{
+	task_t *ldr;
+	int counted = 1;
+
+	if (!t || !__atomic_compare_exchange_n(&t->exit_counted, &counted, 2,
+					       false, __ATOMIC_SEQ_CST,
+					       __ATOMIC_SEQ_CST))
+		return;
+	task_fs_exit(t);
+	/* Valid: this task holds its leader's group_ref until it is freed,
+	 * and it is not freed before this. */
+	ldr = t->group_leader ? t->group_leader : t;
+	__atomic_sub_fetch(&ldr->group_exit_inflight, 1, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&ldr->group_exec_task, __ATOMIC_SEQ_CST))
+		sched_wake_channel((void *)&ldr->group_exit_inflight);
+}
+
+/* The descriptor close sched_mark_task_exited() had to leave for process
+ * context (it ran with interrupts off), done once -- whoever gets here first:
+ * the reaper, or an exec waiting for this task.  Then the task counts as
+ * released if it has also given its address space back. */
+static void task_finish_deferred_close(task_t *t)
+{
+	if (__atomic_exchange_n(&t->fds_pending_close, false,
+				__ATOMIC_SEQ_CST))
+		task_close_open_files(t);
+	if (__atomic_load_n(&t->exit_parked, __ATOMIC_SEQ_CST))
+		exit_release_done(t);
 }
 
 void sched_remove_task(task_t *task)
@@ -3911,10 +4104,16 @@ void sched_remove_task(task_t *task)
 	 * its filesystem locks, so an unmount waiting for these finds the
 	 * instance unlocked. */
 	vfs_mnt_release_task(task);
-	if (task->fds_pending_close) {
-		task->fds_pending_close = false;
+	if (__atomic_exchange_n(&task->fds_pending_close, false,
+				__ATOMIC_SEQ_CST))
 		task_close_open_files(task);
-	}
+
+	/* A vfork child whose process never ran exit_mm_self() still borrows:
+	 * its borrowing ends here, while it is still listed (a lender's exec
+	 * moves the routes it finds on the list) and still holds the tables a
+	 * release left to it writes back from. */
+	vfork_borrow_end(task, task->pml4 ? task->pml4 :
+			       (task->mm ? task->mm->pml4 : NULL));
 
 	// Remove from global task list
 	uint64_t flags;
@@ -3946,8 +4145,7 @@ void sched_remove_task(task_t *task)
 	 * exit marked from interrupt context) still holds its lender parked:
 	 * the spin above has established it runs nowhere, so let go here.
 	 * The reference it holds on the shared record is dropped just below
-	 * like any other thread's, and cannot be the last one -- the parked
-	 * thread holds its own until it exits. */
+	 * like any other thread's (its borrowing was ended above). */
 	vfork_release(task);
 
 	// Release mm_struct (deferred from sched_mark_task_exited).
@@ -3990,6 +4188,10 @@ void sched_remove_task(task_t *task)
 				       KERNEL_STACK_SIZE);
 	}
 
+	/* Off every CPU, address space and descriptors gone: released, if
+	 * the park never said so (it normally has; this is idempotent). */
+	exit_release_done(task);
+
 	/* Release this thread's hold on its leader's task_t.  Done HERE, at the
 	 * last possible moment, because everything above may still follow
 	 * task->group_leader (the deferred fd close does).  If we are the last
@@ -4009,32 +4211,12 @@ void sched_remove_task(task_t *task)
 	{
 		task_t *ldr = task->group_leader;
 
-		if (ldr && ldr != task && task_ptr_ok(ldr)) {
-			uint64_t gflags;
-			spin_lock_irqsave(&g_dead_thread_lock, &gflags);
-			if (ldr->group_ref > 0 && --ldr->group_ref == 0 &&
-			    ldr->destroy_deferred) {
-				ldr->destroy_deferred = false;
-				if (ldr->on_dead_queue) {
-					/* Already held by a reap pass that has
-					 * yet to call sched_remove_task on it.
-					 * That call now finds group_ref at zero
-					 * and destroys it; queuing it a second
-					 * time here would destroy it twice. */
-				} else {
-					/* Same list, same reason it can no
-					 * longer overflow: dropping a leader
-					 * here leaked its whole address
-					 * space. */
-					ldr->dead_next = g_dead_head;
-					g_dead_head = ldr;
-					g_dead_thread_count++;
-					ldr->on_dead_queue = true;
-				}
-			}
-			spin_unlock_irqrestore(&g_dead_thread_lock, gflags);
-		}
+		if (ldr && ldr != task && task_ptr_ok(ldr))
+			task_put_leader_ref(ldr);
 	}
+	/* And a vfork child's on the lender it borrowed from (and the husk it
+	 * was moved to), kept to this point for the same reason. */
+	vfork_hold_drop(task);
 
 	/* The region table is a separate allocation now, and every task owns
 	 * one -- including a thread's empty one.  Released here, with the
@@ -4043,6 +4225,8 @@ void sched_remove_task(task_t *task)
 	/* Its working directory, root and executable path (references:
 	 * readers elsewhere may hold their own). */
 	task_paths_release(task);
+	/* What was still queued for it: nothing can queue more now. */
+	signal_cleanup_task(task);
 	if (task->signals.sigfd_wq) {
 		/* epoll sets watching a signalfd registered on this queue
 		 * (kernel/net/eventpoll.c) leave it before it goes. */
@@ -4051,6 +4235,15 @@ void sched_remove_task(task_t *task)
 		eventpoll_wq_free(task->signals.sigfd_wq);
 		kfree(task->signals.sigfd_wq);
 		task->signals.sigfd_wq = NULL;
+	}
+	if (task->signals.sigfd_proc_wq) {
+		/* The process's queue, on a leader that still has it (an exec
+		 * that made another thread the leader took it along). */
+		extern void eventpoll_wq_free(struct wait_queue_head *h);
+
+		eventpoll_wq_free(task->signals.sigfd_proc_wq);
+		kfree(task->signals.sigfd_proc_wq);
+		task->signals.sigfd_proc_wq = NULL;
 	}
 	/* From this instant, any pointer to this task_t is stale; the enqueue
 	 * check keys on this. */
@@ -4130,17 +4323,16 @@ task_t *sched_fork_current(void)
 	 * copy-on-write page -- deciding the page is unshared and making it
 	 * writable again -- between our marking it and our taking the
 	 * reference.  Parent and child would then share a writable page. */
-	task_t *mm_owner = task_mm_owner(cur);
+	task_t *mm_owner = mm_owner_lock(cur, true);
 	uint64_t *child_pml4;
 
-	mm_write_lock(&mm_owner->mmap_lock);
 	if (has_shared) {
 		child_pml4 = mm_clone_address_space_with_shared(
 			cur->pml4, cur->mmap_regions, cur->mmap_capacity);
 	} else {
 		child_pml4 = mm_clone_address_space(cur->pml4);
 	}
-	mm_write_unlock(&mm_owner->mmap_lock);
+	mm_owner_unlock(mm_owner, true);
 	if (!child_pml4) {
 		kfree(child);
 		return NULL;
@@ -4162,8 +4354,22 @@ task_t *sched_fork_current(void)
 	 * none is taken yet, so a failure before the child is listed has
 	 * nothing to give back (task_paths_fork below takes them). */
 	task_paths_clear(child);
+	/* Its own lifetime, not the creator's.  The copy took the creator's
+	 * pin count with it -- pins other code holds on the CREATOR, owned by
+	 * nobody here -- and a task created while its creator was pinned (a
+	 * live vfork child pins its lender for its whole life) could never be
+	 * freed: sched_remove_task() deferred it for a pin no unpin would ever
+	 * drop, and it held its leader's group_ref with it.  Thousands of
+	 * them collected on the task list, which every wake walks. */
+	child->pin_count = 0;
+	child->condemned = false;
+	child->reaped = false;
+	child->on_dead_queue = false;
+	child->destroy_deferred = false;
+	child->dead_next = NULL;
 	child->blk_cpl_ctx = NULL; /* the creator's stack, not ours */
 	child->plug = NULL; /* likewise */
+	child->dm_submit_frame = NULL; /* likewise */
 	child->vfs_walk = NULL; /* likewise */
 	mm_memset(child->mnt_held, 0, sizeof(child->mnt_held)); /* the parent's */
 	child->wq_worker = NULL; /* a pool's worker, the child is not */
@@ -4175,9 +4381,7 @@ task_t *sched_fork_current(void)
 	 * Take it from the OWNER: a CLONE_VM thread holds an empty table by
 	 * design (its lookups route to the group leader), so forking from one
 	 * copied nothing and the child died on its first lazy page. */
-	task_t *mm_src = task_mm_owner(cur);
-
-	if (!mm_regions_clone_ref(child, mm_src)) {
+	if (!mm_regions_clone_ref_of(child, cur)) {
 		mm_free_guarded_kstack(k_stack_mem, KERNEL_STACK_SIZE);
 		mm_destroy_address_space(child_pml4);
 		kfree(child);
@@ -4187,9 +4391,13 @@ task_t *sched_fork_current(void)
 	/* The rest of the leader-only address-space state, from the same
 	 * place: a thread's own copies are stale by design, and the child is
 	 * about to become an owner in its own right. */
-	child->brk_start = mm_src->brk_start;
-	child->brk = mm_src->brk;
-	child->mmap_base = mm_src->mmap_base;
+	{
+		task_t *mm_src = task_mm_owner(cur);
+
+		child->brk_start = mm_src->brk_start;
+		child->brk = mm_src->brk;
+		child->mmap_base = mm_src->mmap_base;
+	}
 
 	/* Fresh address space, fresh lock -- the copy took the parent's, which
 	 * another thread in the group may have held at that instant. */
@@ -4247,6 +4455,11 @@ task_t *sched_fork_current(void)
 	child->vfork_parent_id = 0;
 	child->vfork_parent_incarnation = 0;
 	child->vfork_done = 0;
+	child->vfork_hold = NULL;
+	child->vfork_husk_hold = NULL;
+	child->vfork_borrowers = 0;
+	child->vfork_release_owed = false;
+	child->vfork_husk = false;
 
 	/* Fresh kernel-stack canary: the wholesale copy above duplicated the
 	 * parent's.  The child's kernel context is only the hand-built
@@ -4270,6 +4483,15 @@ task_t *sched_fork_current(void)
 	child->term_sig = 0;
 	child->sigmask_restore_pending = 0;
 	child->jc_continued = 0;
+	/* Nor any part in its creator's group stop: a new process has none,
+	 * and a new thread is born stopped by its creator if the process is
+	 * in one (sched_jc_born_stopped()). */
+	child->jc_gstop_signo = 0;
+	child->jc_gstop_seq = 0;
+	child->jc_gstop_left = 0;
+	child->jc_gstop_done = false;
+	child->jc_stop_pending = 0;
+	child->jc_stop_dequeued = 0;
 	child->id = sched_alloc_task_id();
 	child->pml4 = child_pml4;
 	child->state = TASK_READY;
@@ -4372,7 +4594,7 @@ task_t *sched_fork_current(void)
 
 	/* Nothing can fail the child from here: its own references to the
 	 * parent's working directory, root and executable path. */
-	task_paths_fork(child, cur);
+	task_paths_fork(child, cur, 0);
 
 	// Add to global task list
 	uint64_t flags;
@@ -4405,7 +4627,12 @@ uint32_t sched_get_ppid(task_t *task)
 	proc = task->group_leader ? task->group_leader : task;
 	if (!task_ptr_ok(proc) || !proc->parent)
 		return 0;
-	return proc->parent->id;
+	/* The parent's tgid, not its task id: the two differ only for the
+	 * moment an exec in one of the parent's threads takes over the
+	 * parent's identity (sched_exec_de_thread()), and the tgid is the
+	 * one that does not move. */
+	return proc->parent->tgid ? (uint32_t)proc->parent->tgid :
+				    (uint32_t)proc->parent->id;
 }
 
 void sched_reap_zombies(task_t *parent)
@@ -4627,23 +4854,54 @@ int sched_wake_channel_once(void *channel, int max)
  */
 #define SLEEPER_WAKE_BATCH 32
 
+/* An exec waiting for its siblings to die (sched_exec_de_thread()) whose
+ * process was sent a fatal signal meanwhile.  signal_send() only notes that
+ * (group_fatal_sig): it can be called with the task-list lock held -- this
+ * very sweep sends SIGALRM that way -- and waking the exec needs that lock.
+ * Under g_task_list_lock. */
+static bool dethread_wait_cancelled(task_t *t)
+{
+	task_t *ldr = t->group_leader;
+
+	if (!ldr || !task_ptr_ok(ldr))
+		return false;
+	return ldr->group_exec_task == t &&
+	       t->wait_channel == (void *)&ldr->group_exit_inflight &&
+	       (ldr->group_fatal_sig != 0 || ldr->group_exiting);
+}
+
+/* Numbers the sweep's passes (sched_signal_shared_due_locked()).  Under
+ * g_task_list_lock. */
+static uint64_t g_sleeper_sweep_seq;
+
 void sched_wake_expired_sleepers(uint64_t current_tick)
 {
 	int first_pass = 1;
 
 	for (;;) {
 		task_t *to_wake[SLEEPER_WAKE_BATCH];
-		int nwake = 0;
-		uint64_t flags;
+		task_t *alarm[SLEEPER_WAKE_BATCH];
+		int nwake = 0, nalarm = 0;
+		uint64_t flags, sweep;
 
 		spin_lock_irqsave(&g_task_list_lock, &flags);
+		sweep = ++g_sleeper_sweep_seq;
 		for (task_t *t = g_task_list_head; t; t = t->next) {
 			/* Once per tick per task, whatever the batch is doing:
-			 * these are the POSIX interval timers, and a task the
-			 * batch cannot fit still has to have its SIGALRM
-			 * accounted or the signal is lost outright. */
-			if (first_pass)
-				signal_check_timers(t, current_tick);
+			 * these are the POSIX interval timers.  A process owed
+			 * its SIGALRM is pinned and sent it once the lock is
+			 * let go (sending takes it); one this pass has no room
+			 * for is looked at again at the next tick, its timer
+			 * not yet expired.  Pinned BEFORE the expiry is taken:
+			 * an expiry consumed for a task that then cannot be
+			 * pinned would be a SIGALRM never sent. */
+			if (first_pass && nalarm < SLEEPER_WAKE_BATCH &&
+			    signal_timers_due(t) && sched_task_pin(t)) {
+				if (signal_check_timers(t, current_tick))
+					alarm[nalarm++] = t;
+				else
+					sched_task_unpin(t);
+			}
 
 			if (nwake >= SLEEPER_WAKE_BATCH) {
 				/* The first pass keeps walking anyway -- it
@@ -4655,13 +4913,34 @@ void sched_wake_expired_sleepers(uint64_t current_tick)
 				break;
 			}
 
+			/* SIGKILL ends any stop.  A stop taken in the task's
+			 * own context can be committed just after a kill
+			 * looked for it and found it still running -- an exec
+			 * killing the other threads of its process kicks each
+			 * of them once -- and would then hold until something
+			 * else ended it.  Caught here within a tick, claimed
+			 * as the kill path claims a stop. */
+			if (t->state == TASK_STOPPED) {
+				if (t->has_exited ||
+				    !sigismember_k(&t->signals.pending,
+						   SIGKILL) ||
+				    !sched_claim_wake(t, TASK_STOPPED))
+					continue;
+				t->ptrace_stopped = 0;
+				t->ptrace_stop_signo = 0;
+				t->ptrace_stop_is_group = 0;
+				to_wake[nwake++] = t;
+				continue;
+			}
 			if (t->state != TASK_BLOCKED)
 				continue;
 			/* A deadline that has passed, or a signal that must be
 			 * delivered -- both mean "stop waiting". */
 			if (!((t->wakeup_tick != 0 &&
 			       current_tick >= t->wakeup_tick) ||
-			      signal_pending(t)))
+			      signal_pending_private(t) ||
+			      sched_signal_shared_due_locked(t, sweep) ||
+			      dethread_wait_cancelled(t)))
 				continue;
 			if (!sched_claim_wake(t, TASK_BLOCKED))
 				continue;
@@ -4675,6 +4954,12 @@ void sched_wake_expired_sleepers(uint64_t current_tick)
 		 * them that every other caller would have to honour. */
 		for (int i = 0; i < nwake; i++)
 			sched_enqueue_ready(to_wake[i]);
+		/* The SIGALRMs, with no description: nothing may be allocated
+		 * here, in the timer interrupt. */
+		for (int i = 0; i < nalarm; i++) {
+			sched_signal_process_info(alarm[i], 0, SIGALRM, NULL);
+			sched_task_unpin(alarm[i]);
+		}
 
 		first_pass = 0;
 		if (nwake < SLEEPER_WAKE_BATCH)
@@ -4725,9 +5010,48 @@ void sched_wake_expired_sleepers(uint64_t current_tick)
  *
  * kptr_plausible() rejects the poison and every other value that is not a
  * kernel address, before the read that would fault. */
+task_t *sched_task_list_first_locked(void)
+{
+	return g_task_list_head;
+}
+
 bool task_ptr_ok(const task_t *t)
 {
 	return t && kptr_plausible((uint64_t)(uintptr_t)t);
+}
+
+/* Start the end of `ldr's process with this status (exit_group()'s code, or
+ * 128 + the fatal signal), unless it has already started -- the first one
+ * fixes what the parent is told.  Caller holds g_task_list_lock. */
+static bool group_exit_start_locked(task_t *ldr, int code, int sig)
+{
+	if (ldr->group_exiting)
+		return false;
+	ldr->group_exit_code = code;
+	ldr->group_term_sig = sig;
+	__atomic_store_n(&ldr->group_exiting, true, __ATOMIC_SEQ_CST);
+	return true;
+}
+
+/* Does `task', taking a fatal signal while one of its siblings is killing the
+ * group to exec, die alone?  Caller holds g_task_list_lock.
+ *
+ * The exec's own kill does: that is what it is for.  It set SIGKILL pending on
+ * every sibling under this lock when it claimed the group, and nothing sets it
+ * again, so a thread dying of SIGKILL with the bit clear took THAT one.  With
+ * the bit set again, the SIGKILL it took was an earlier one, sent before the
+ * claim -- a kill of the process, which the exec must not swallow.
+ *
+ * A core-dumping signal ends only its thread during an exec, as a fault in a
+ * thread that is being killed anyway should.  Any other fatal signal ends the
+ * process, and the exec with it. */
+static bool group_dies_alone_locked(task_t *task, int sig)
+{
+	if (sig == SIGKILL)
+		return task->dethread_victim &&
+		       !sigismember_k(&task->signals.pending, SIGKILL);
+	return sig > 0 && sig < NSIG &&
+	       sig_default_action(sig) == SIG_DFL_CORE;
 }
 
 void sched_kill_thread_group(task_t *task, int exit_code)
@@ -4736,11 +5060,13 @@ void sched_kill_thread_group(task_t *task, int exit_code)
 		return;
 
 	task_t *leader = task->group_leader ? task->group_leader : task;
+	int sig = (exit_code > 128 && exit_code < 128 + NSIG) ?
+			  exit_code - 128 :
+			  0;
 
-	/* Validated BEFORE the two writes below, which are made with no lock
-	 * held: group_leader is a bare pointer and nothing clears it in the
-	 * surviving threads, so a leader that has already been reaped is
-	 * written straight into freed memory -- and then walked from. */
+	/* group_leader is a bare pointer and nothing clears it in the
+	 * surviving threads, so a leader that has already been reaped would
+	 * be written straight into freed memory -- and then walked from. */
 	if (!task_ptr_ok(leader)) {
 		WARN_ON_ONCE(1);
 		kprintf("BUG: pid %d group_leader is unusable (%p) - group not killed\n",
@@ -4748,16 +5074,26 @@ void sched_kill_thread_group(task_t *task, int exit_code)
 		return;
 	}
 
-	leader->group_exiting = true;
-	leader->group_exit_code = exit_code;
-
 	task_t *targets[TASK_GROUP_KILL_MAX];
 	int n = 0;
 	uint64_t flags;
 
 	spin_lock_irqsave(&g_task_list_lock, &flags);
+	/* Another thread is killing the group to exec: see
+	 * group_dies_alone_locked().  Otherwise the process ends, and an exec
+	 * in progress ends with it -- its thread is in the ring and is
+	 * signalled below like every other. */
+	if (leader->group_exec_task && leader->group_exec_task != task &&
+	    !leader->group_exiting && group_dies_alone_locked(task, sig)) {
+		spin_unlock_irqrestore(&g_task_list_lock, flags);
+		return;
+	}
+	group_exit_start_locked(leader, exit_code, sig);
 	{
-		task_t *t = leader;
+		/* From this thread, not from the leader: a leader that has
+		 * already exited is out of the ring, and a walk from it finds
+		 * nobody. */
+		task_t *t = task;
 		int guard = 0;
 
 		do {
@@ -4769,21 +5105,12 @@ void sched_kill_thread_group(task_t *task, int exit_code)
 			    n < TASK_GROUP_KILL_MAX && sched_task_pin(t))
 				targets[n++] = t;
 			t = t->thread_group_next;
-			/* A ring that does not lead back to its leader is
-			 * broken, and following it dereferences whatever it
-			 * happens to point at.  That matters far more here
-			 * than it looks: this walk runs with the task-list
-			 * lock held and interrupts off, where a fault cannot
-			 * be recovered from -- the processor wedges still
-			 * holding the lock and takes the whole machine with
-			 * it, instead of one process dying.  Observed as a
-			 * read of address 0x80 (a NULL task's has_exited)
-			 * while killing a process that had just been sent a
-			 * fatal signal.
-			 *
-			 * Stop and say so.  Whatever broke the ring is a
-			 * separate defect; it must not be able to cost the
-			 * system. */
+			/* A ring that does not lead back to where it started
+			 * is broken, and following it dereferences whatever
+			 * it happens to point at -- with the task-list lock
+			 * held and interrupts off, where a fault wedges the
+			 * processor still holding the lock.  Stop and say so;
+			 * whatever broke the ring must not cost the system. */
 			if (!task_ptr_ok(t) ||
 			    ++guard > TASK_GROUP_KILL_MAX * 4) {
 				WARN_ON_ONCE(1);
@@ -4791,7 +5118,7 @@ void sched_kill_thread_group(task_t *task, int exit_code)
 					leader->id, (void *)t, guard);
 				break;
 			}
-		} while (t != leader);
+		} while (t != task);
 	}
 	spin_unlock_irqrestore(&g_task_list_lock, flags);
 
@@ -4803,6 +5130,694 @@ void sched_kill_thread_group(task_t *task, int exit_code)
 		sched_signal_task(targets[i], SIGKILL);
 		sched_task_unpin(targets[i]);
 	}
+}
+
+/* ============================================================================
+ * exec in a threaded process
+ *
+ * An exec replaces the whole process, so before anything of the old image is
+ * given up every other thread has to be gone: not running, and off the address
+ * space and the descriptor table the exec is about to take apart.
+ *
+ *   claim   Under g_task_list_lock the exec'ing thread names itself in its
+ *           leader's group_exec_task -- refused if the process is already
+ *           ending, or another exec got there first -- and sets SIGKILL
+ *           pending on every other thread of the ring.  From then on no
+ *           thread can be added (thread_group_link_locked()), and a thread
+ *           that takes a fatal signal dies alone (group_dies_alone_locked()),
+ *           except for a signal that would have ended the process anyway.
+ *   kick    Each of them is woken, in batches, the way a SIGKILL wakes a task.
+ *   wait    Killable, on the leader's group_exit_inflight: until the ring is
+ *           the caller alone and every task that left it has given back its
+ *           address space and descriptors (exit_release_done()).  A group
+ *           exit, a fatal signal to the process or a SIGKILL to the caller
+ *           ends it with -EINTR.
+ *   switch  A caller that is not the leader becomes it (dethread_take_leader).
+ * ========================================================================== */
+
+/* A signal that ends the process, pending on `t' or on its process: SIGKILL
+ * (its own), or one whose action is the default terminate and that `t'
+ * neither blocks nor has a tracer to intercept.  Core-dumping ones do not
+ * count during an exec (see group_dies_alone_locked()).  The signal, or 0.
+ * Under g_task_list_lock. */
+static int dethread_fatal_pending(task_t *t)
+{
+	kernel_sigset_t all;
+
+	if (sigismember_k(&t->signals.pending, SIGKILL))
+		return SIGKILL;
+	if (t->tracer_pid != 0)
+		return 0;
+	signal_pending_union(t, &all);
+	for (int s = 1; s < NSIG; s++) {
+		if (!sigismember_k(&all, s) ||
+		    sigismember_k(&t->signals.blocked, s))
+			continue;
+		if (sig_default_action(s) == SIG_DFL_TERM &&
+		    task_sighandler(t, s) == SIG_DFL)
+			return s;
+	}
+	return 0;
+}
+
+void sched_exec_note_signal(task_t *task, int sig)
+{
+	task_t *ldr;
+	int none = 0;
+
+	if (!task || sig <= 0 || sig >= NSIG)
+		return;
+	if (sig != SIGKILL &&
+	    (sig_default_action(sig) != SIG_DFL_TERM || task->tracer_pid != 0 ||
+	     sigismember_k(&task->signals.blocked, sig) ||
+	     task_sighandler(task, sig) != SIG_DFL))
+		return;
+	ldr = task->group_leader ? task->group_leader : task;
+	if (!task_ptr_ok(ldr))
+		return;
+	/* Paired with the claim in sched_exec_de_thread(), which publishes
+	 * group_exec_task and then reads the pending bits: the caller set its
+	 * bit before this, so one side or the other sees the signal. */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (!__atomic_load_n(&ldr->group_exec_task, __ATOMIC_SEQ_CST))
+		return;
+	/* Noted only.  The exec notices it at its next wake -- the next
+	 * sibling to finish dying, or within a tick (dethread_wait_cancelled()):
+	 * this may run with the task-list lock held. */
+	__atomic_compare_exchange_n(&ldr->group_fatal_sig, &none, sig, false,
+				    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+/* A signal that reaches a leader which has already exited while an exec in
+ * another of its threads waits for the rest of the process to go: the
+ * exec'ing thread takes the leader's place and its thread id, so what is
+ * sent to that id now is meant for it.  Returned pinned, NULL for anything
+ * else -- in particular for a leader that has exited with no exec under way.
+ *
+ * Read under g_dead_thread_lock, which a task is condemned under before it
+ * can be freed: the exec'ing thread clears group_exec_task before it can
+ * exit, so a pointer still seen here is one that has not been condemned yet.
+ * The caller may hold g_task_list_lock (the sleeper sweep sends SIGALRM that
+ * way), which comes before g_dead_thread_lock. */
+task_t *sched_exec_forward_pinned(task_t *task)
+{
+	task_t *e;
+	uint64_t fl;
+
+	if (!task || task->group_leader != task)
+		return NULL;
+	spin_lock_irqsave(&g_dead_thread_lock, &fl);
+	e = __atomic_load_n(&task->group_exec_task, __ATOMIC_SEQ_CST);
+	/* Only for an exec.  A leader that has simply gone while its threads
+	 * live on keeps what is sent to it as a thread -- a tgkill() naming it
+	 * is queued on it and never acted on -- and a signal to the process
+	 * finds a live thread by itself (sched_signal_process_info()). */
+	if (e == task || (e && (!task_ptr_ok(e) || e->condemned)))
+		e = NULL;
+	if (e)
+		e->pin_count++;
+	spin_unlock_irqrestore(&g_dead_thread_lock, fl);
+	return e;
+}
+
+task_t *sched_signal_process_target_locked(task_t *t)
+{
+	task_t *exec;
+
+	if (!t || t->group_leader != t)
+		return t;
+	exec = t->group_exec_task;
+	/* A leader that has exited while its threads live on: one of them. */
+	if (!exec)
+		exec = t->group_live_thread;
+	return (exec && exec != t) ? exec : t;
+}
+
+/* Would `x' take a signal `sig' sent to its process, now?  Not when it is on
+ * its way out (exited, out of the ring, being destroyed, or killed: SIGKILL
+ * pending on it), when it blocks the signal, or when it is stopped.  A stopped
+ * thread takes nothing, not even a signal whose default action ends the
+ * process: that one waits, pending, until a continue -- only SIGKILL ends a
+ * stop (it takes its own path).  Caller holds g_task_list_lock. */
+static bool sig_proc_takes(task_t *x, int sig)
+{
+	if (!task_ptr_ok(x) || x->has_exited || x->exit_counted ||
+	    x->condemned || x->state == TASK_ZOMBIE)
+		return false;
+	if (sigismember_k(&x->signals.pending, SIGKILL) ||
+	    sigismember_k(&x->signals.blocked, sig))
+		return false;
+	return x->state != TASK_STOPPED;
+}
+
+task_t *sched_signal_process_pick_locked(task_t *ldr, int sig)
+{
+	task_t *first, *start, *x;
+	int guard = 0;
+
+	if (!task_ptr_ok(ldr) || sig <= 0 || sig >= NSIG)
+		return NULL;
+	first = sched_signal_process_target_locked(ldr);
+	/* The named thread (the leader, or the thread that stands in for it)
+	 * when it will take the signal.  While an exec kills the other
+	 * threads, only the exec'ing one: it is the process now. */
+	if (sig_proc_takes(first, sig))
+		return first;
+	if (ldr->group_exec_task)
+		return NULL;
+	start = ldr->exit_counted ? ldr->group_live_thread : ldr;
+	if (!task_ptr_ok(start))
+		return NULL;
+	x = start;
+	do {
+		if (x != first && sig_proc_takes(x, sig))
+			return x;
+		x = x->thread_group_next;
+	} while (task_ptr_ok(x) && x != start && ++guard < 1000000);
+	return NULL;
+}
+
+/* Does `sig', as `t's process has it disposed, end the process when nothing
+ * intercepts it (default action Term or Core, untraced)? */
+static bool sig_proc_fatal(task_t *t, int sig, const struct k_sigaction *act)
+{
+	int da = sig_default_action(sig);
+
+	return act->sa_handler == SIG_DFL &&
+	       (da == SIG_DFL_TERM || da == SIG_DFL_CORE) &&
+	       t->tracer_pid == 0;
+}
+
+bool sched_signal_shared_due_locked(task_t *t, uint64_t sweep)
+{
+	kernel_sigset_t sh;
+	task_t *ldr;
+
+	if (!task_ptr_ok(t))
+		return false;
+	signal_shared_pending_get(t, &sh);
+	signandset_k(&sh, &sh, &t->signals.blocked);
+	if (sigisemptyset_k(&sh))
+		return false;
+	ldr = t->group_leader ? t->group_leader : t;
+	if (!task_ptr_ok(ldr))
+		return false;
+	/* The first of its threads to ask in this pass works out, for every
+	 * signal pending on the process, the thread that takes it, and marks
+	 * those; the others only read their mark.  Asked per thread and per
+	 * signal, each answer was a walk over all the threads: quadratic in
+	 * their number, every tick, for as long as the signal waited. */
+	if (ldr->sig_due_sweep != sweep) {
+		kernel_sigset_t all;
+
+		ldr->sig_due_sweep = sweep;
+		signal_shared_pending_get(ldr, &all);
+		for (int s = 1; s < NSIG; s++) {
+			task_t *x;
+
+			if (!sigismember_k(&all, s))
+				continue;
+			x = sched_signal_process_pick_locked(ldr, s);
+			if (x)
+				x->sig_due_mark = sweep;
+		}
+	}
+	return t->sig_due_mark == sweep;
+}
+
+/* Give up a thread's hold on its leader's task_t (see group_ref in struct
+ * task), handing a leader whose destruction was postponed for it back to the
+ * reaper when this was the last hold. */
+static void task_put_leader_ref(task_t *ldr)
+{
+	uint64_t gflags;
+
+	spin_lock_irqsave(&g_dead_thread_lock, &gflags);
+	if (ldr->group_ref > 0 && --ldr->group_ref == 0 &&
+	    ldr->destroy_deferred) {
+		ldr->destroy_deferred = false;
+		if (ldr->on_dead_queue) {
+			/* Already held by a reap pass that has yet to call
+			 * sched_remove_task on it.  That call now finds
+			 * group_ref at zero and destroys it; queuing it a
+			 * second time here would destroy it twice. */
+		} else {
+			/* Same list, same reason it can no longer overflow:
+			 * dropping a leader here leaked its whole address
+			 * space. */
+			ldr->dead_next = g_dead_head;
+			g_dead_head = ldr;
+			g_dead_thread_count++;
+			ldr->on_dead_queue = true;
+		}
+	}
+	spin_unlock_irqrestore(&g_dead_thread_lock, gflags);
+}
+
+/* Wake every thread the claim marked, in pinned batches: the wake takes run
+ * queue locks and may interrupt another CPU, so it cannot be done under the
+ * task-list lock.  A thread is woken once (dethread_kicked); one that goes back
+ * to sleep before acting on its SIGKILL is woken again by the periodic sweep,
+ * like any blocked task with a signal pending. */
+static void dethread_kick(task_t *cur)
+{
+	for (;;) {
+		task_t *batch[TASK_GROUP_KILL_MAX];
+		int n = 0, guard = 0;
+		bool more = false;
+		uint64_t fl;
+
+		spin_lock_irqsave(&g_task_list_lock, &fl);
+		for (task_t *t = cur->thread_group_next; t != cur;
+		     t = t->thread_group_next) {
+			if (!task_ptr_ok(t) || ++guard > 1000000) {
+				WARN_ON_ONCE(1);
+				break;
+			}
+			if (!t->dethread_victim || t->dethread_kicked)
+				continue;
+			if (n == TASK_GROUP_KILL_MAX) {
+				more = true;
+				break;
+			}
+			t->dethread_kicked = true;
+			if (sched_task_pin(t))
+				batch[n++] = t;
+		}
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+
+		for (int i = 0; i < n; i++) {
+			sched_kill_wake(batch[i]);
+			sched_task_unpin(batch[i]);
+		}
+		if (!more)
+			break;
+	}
+}
+
+/* The caller becomes the leader of its process: it takes the pid, the place
+ * among its parent's children, the children, the session and process group,
+ * the timers and the address-space bookkeeping, and the old leader -- dead, and
+ * released -- is handed to the reaper without its parent ever hearing of it.
+ * The caller is alone in the ring, nothing of the group is in flight, and
+ * group_exec_task still names it.  Sleeps (the address-space locks). */
+static void dethread_take_leader(task_t *cur, task_t *ldr)
+{
+	uint64_t fl, wfl;
+	uint32_t pid = ldr->id, tid = cur->id;
+
+	/* Identity, parenthood and the group, in one step for every observer:
+	 * a pid lookup (under the task-list lock) and a parent's waitpid (under
+	 * g_wait_lock) see either the old leader or the caller under the pid,
+	 * never neither.  g_wait_lock nests inside g_task_list_lock here and
+	 * in sched_wake_wait_sleepers(); only the latter takes a lock inside
+	 * it (g_dead_thread_lock, for its pins). */
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	/* Borrowing a vfork lender's address space is the process's state:
+	 * the caller gets the route now -- unused while it is not the leader
+	 * (task_mm_owner() asks the leader) -- and the old leader loses it
+	 * once the caller is, below, in this same section of the task-list
+	 * lock that a lender's exec moves routes under. */
+	vfork_route_share_locked(ldr, cur);
+	/* The signals sent to the process and still pending go with it.
+	 * Moved in this section of the task-list lock, which every signal to
+	 * a process is queued under (and found by pid under), so each one is
+	 * queued on the old leader before or on the caller after; ahead of
+	 * g_wait_lock, which nests nothing.  The old leader's own pending
+	 * signals die with it, as any killed thread's do. */
+	signal_shared_move_locked(cur, ldr);
+	spin_lock_irqsave(&g_wait_lock, &wfl);
+
+	cur->id = pid;
+	cur->tgid = (int)pid;
+	ldr->id = tid;
+	if (g_init_task == ldr)
+		g_init_task = cur;
+
+	{
+		task_t *par = ldr->parent;
+
+		cur->parent = par;
+		cur->next_sibling = NULL;
+		if (par && task_ptr_ok(par)) {
+			bool found = false;
+
+			if (par->first_child == ldr) {
+				par->first_child = cur;
+				found = true;
+			} else {
+				for (task_t *c = par->first_child; c;
+				     c = c->next_sibling) {
+					if (c->next_sibling == ldr) {
+						c->next_sibling = cur;
+						found = true;
+						break;
+					}
+				}
+			}
+			if (found)
+				cur->next_sibling = ldr->next_sibling;
+			else
+				sched_add_child_locked(par, cur);
+		}
+		ldr->parent = NULL;
+		ldr->next_sibling = NULL;
+	}
+	cur->first_child = ldr->first_child;
+	ldr->first_child = NULL;
+	for (task_t *c = cur->first_child; c; c = c->next_sibling)
+		c->parent = cur;
+
+	cur->exit_signal = ldr->exit_signal;
+	ldr->exit_signal = 0;
+	cur->pgid = ldr->pgid;
+	cur->sid = ldr->sid;
+	cur->ctty = ldr->ctty;
+	cur->dumpable = ldr->dumpable;
+	cur->login_uid = ldr->login_uid;
+	cur->login_session = ldr->login_session;
+	cur->start_tick = ldr->start_tick;
+	/* The job-control state is the process's: an unread report, and a
+	 * group stop under way -- the caller's own request to join it stays
+	 * valid, as the sequence number goes with it. */
+	cur->jc_stop_signo = ldr->jc_stop_signo;
+	cur->jc_continued = ldr->jc_continued;
+	cur->jc_gstop_signo = ldr->jc_gstop_signo;
+	cur->jc_gstop_seq = ldr->jc_gstop_seq;
+	cur->jc_gstop_left = ldr->jc_gstop_left;
+	cur->jc_gstop_done = ldr->jc_gstop_done;
+	ldr->jc_stop_signo = 0;
+	ldr->jc_continued = 0;
+	ldr->jc_gstop_signo = 0;
+	ldr->jc_gstop_left = 0;
+	ldr->jc_gstop_done = false;
+
+	/* alarm() and the interval timers are the process's and survive the
+	 * exec; they are kept on the leader, which is now this task. */
+	signal_itimers_move(cur, ldr);
+
+	/* And so is the vfork parent waiting for it. */
+	if (ldr->vfork_parent_id && !cur->vfork_parent_id) {
+		cur->vfork_parent_id = ldr->vfork_parent_id;
+		cur->vfork_parent_incarnation = ldr->vfork_parent_incarnation;
+	}
+	ldr->vfork_parent_id = 0;
+	ldr->vfork_parent_incarnation = 0;
+
+	/* What the caller traces now names it by its new pid; the old leader's
+	 * own tracer link goes with it (its exit has already detached what
+	 * IT traced). */
+	for (task_t *t = g_task_list_head; t; t = t->next) {
+		if (t->tracer_pid == (int)tid &&
+		    t->tracer_incarnation == cur->incarnation)
+			t->tracer_pid = (int)pid;
+	}
+	ldr->tracer_pid = 0;
+	ldr->tracer_incarnation = 0;
+
+	/* The group: the caller is its leader and only member. */
+	cur->group_leader = cur;
+	cur->thread_group_next = cur;
+	cur->thread_group_prev = cur;
+	cur->nr_threads = 1;
+	cur->group_ref = 0;
+	cur->destroy_deferred = false;
+	cur->group_exiting = false;
+	cur->group_exit_code = 0;
+	cur->group_term_sig = 0;
+	cur->group_exec_task = NULL;
+	cur->group_fatal_sig = 0;
+	cur->group_exit_inflight = 0;
+
+	/* The process's processor time stays the process's: what its gone
+	 * threads used (the victims were folded in as they left the ring),
+	 * what the waited-for children used, and the old leader's own, which
+	 * nothing else counts from here on.  The caller's own stays its own:
+	 * as the leader it is counted directly.  One step under the task-list
+	 * lock, as every reader adds it up (task_proc_cputime()). */
+	cur->proc_dead_utime_us = ldr->proc_dead_utime_us + ldr->utime_us;
+	cur->proc_dead_stime_us = ldr->proc_dead_stime_us + ldr->stime_us;
+	cur->proc_child_utime_us = ldr->proc_child_utime_us;
+	cur->proc_child_stime_us = ldr->proc_child_stime_us;
+	ldr->proc_dead_utime_us = 0;
+	ldr->proc_dead_stime_us = 0;
+	ldr->proc_child_utime_us = 0;
+	ldr->proc_child_stime_us = 0;
+	ldr->nr_threads = 0;
+	__atomic_store_n(&ldr->group_exec_task, NULL, __ATOMIC_SEQ_CST);
+	ldr->reaped = true;
+
+	spin_unlock_irqrestore(&g_wait_lock, wfl);
+	vfork_route_cut(ldr);
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	/* A signal queued on the old leader just before the move was
+	 * announced (or is about to be) on a queue the old leader no longer
+	 * has: announce what is pending once more on the queue that moved, a
+	 * spurious wake costing nothing. */
+	signal_proc_notify(cur);
+
+	{
+		/* The old leader's stand-in for the process (the caller, or
+		 * nobody) is not needed any more: the process is the caller's
+		 * now, and the caller is its leader and in no ring but its
+		 * own.  Outside g_wait_lock, which nests nothing. */
+		uint64_t gfl;
+
+		spin_lock_irqsave(&g_dead_thread_lock, &gfl);
+		ldr->group_live_thread = NULL;
+		cur->group_live_thread = NULL;
+		spin_unlock_irqrestore(&g_dead_thread_lock, gfl);
+	}
+	/* An old leader that exited before the exec kept the address space for
+	 * its threads; the only one left is the caller, which holds its own. */
+	exit_mm_drop_deferred(ldr);
+
+	/* The address-space bookkeeping moves to the new owner.  Both locks,
+	 * taken as the new pid: a reader that resolved the owner before the
+	 * switch holds the old leader's, one that resolved it after holds the
+	 * caller's, and each finds a consistent table under it.  Nothing else
+	 * of the process runs: the caller is its only thread.
+	 *
+	 * Unless vfork children still run on the old image: then the old
+	 * leader keeps it all for them -- its records, its break, the address
+	 * space (exit_mm_drop_deferred() waits for them) -- and the last of
+	 * them does the release the process's end owes (vfork_borrow_end()).
+	 * The caller starts from its own empty table; the new image's state is
+	 * set by the exec. */
+	bool lent_on = vfork_owner_owes_release(ldr);
+
+	mm_write_lock(&ldr->mmap_lock);
+	mm_write_lock(&cur->mmap_lock);
+	if (!lent_on) {
+		mmap_region_t *regions = cur->mmap_regions;
+		uint32_t capacity = cur->mmap_capacity;
+		uint32_t hwm = cur->mmap_hwm;
+
+		cur->mmap_regions = ldr->mmap_regions;
+		cur->mmap_capacity = ldr->mmap_capacity;
+		cur->mmap_hwm = ldr->mmap_hwm;
+		cur->mmap_hint = ldr->mmap_hint;
+		cur->mmap_gap_hint = ldr->mmap_gap_hint;
+		ldr->mmap_regions = regions;
+		ldr->mmap_capacity = capacity;
+		ldr->mmap_hwm = hwm;
+		ldr->mmap_hint = 0;
+		ldr->mmap_gap_hint = 0;
+		cur->brk_start = ldr->brk_start;
+		cur->brk = ldr->brk;
+		cur->mmap_base = ldr->mmap_base;
+	}
+	/* (The auxiliary vector's place is already the new image's: the
+	 * stack was built, by this thread, before the de-thread.)
+	 *
+	 * Moved on, on both, past anything a reader noted: one that noted
+	 * the old leader's value and re-reads through the new owner sees a
+	 * different one. */
+	__atomic_store_n(&cur->exec_gen,
+			 __atomic_add_fetch(&ldr->exec_gen, 1,
+					    __ATOMIC_SEQ_CST),
+			 __ATOMIC_SEQ_CST);
+	mm_write_unlock(&cur->mmap_lock);
+	mm_write_unlock(&ldr->mmap_lock);
+
+	/* The caller held the old leader's task_t as a thread of its group;
+	 * it no longer is one.  Then the old leader goes to the reaper -- it is
+	 * nobody's child, so nothing else would ever free it. */
+	task_put_leader_ref(ldr);
+	dead_thread_queue(ldr);
+}
+
+int sched_exec_de_thread(uint32_t *old_tid)
+{
+	task_t *cur = sched_current();
+	task_t *ldr;
+	uint64_t fl;
+	int fsig = 0, guard = 0;
+
+	if (!cur)
+		return -EINTR;
+	ldr = cur->group_leader ? cur->group_leader : cur;
+	if (old_tid)
+		*old_tid = cur->id;
+
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	/* Lost before it started: the process is ending, or another thread's
+	 * exec already claimed it (and so killed this one). */
+	if (ldr->group_exiting || ldr->group_exec_task ||
+	    sigismember_k(&cur->signals.pending, SIGKILL)) {
+		sigaddset_k_atomic(&cur->signals.pending, SIGKILL);
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		return -EINTR;
+	}
+	if (ldr == cur && cur->thread_group_next == cur &&
+	    __atomic_load_n(&ldr->group_exit_inflight, __ATOMIC_SEQ_CST) == 0) {
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		goto single;
+	}
+
+	/* Announce the exec, then look at what is already pending: a signal
+	 * sent meanwhile is either seen here or sees the announcement
+	 * (sched_exec_note_signal()). */
+	ldr->group_fatal_sig = 0;
+	__atomic_store_n(&ldr->group_exec_task, cur, __ATOMIC_SEQ_CST);
+	for (task_t *t = cur->thread_group_next; t != cur;
+	     t = t->thread_group_next) {
+		if (!task_ptr_ok(t) || ++guard > 1000000) {
+			WARN_ON_ONCE(1);
+			break;
+		}
+		fsig = dethread_fatal_pending(t);
+		if (fsig)
+			break;
+	}
+	if (fsig) {
+		/* A signal that ends the process was already on its way to
+		 * one of its threads: the process ends, as it would have had
+		 * this exec come a moment later. */
+		__atomic_store_n(&ldr->group_exec_task, NULL, __ATOMIC_SEQ_CST);
+		group_exit_start_locked(ldr, 128 + fsig, fsig);
+		sigaddset_k_atomic(&cur->signals.pending, SIGKILL);
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		sched_kill_thread_group(cur, 128 + fsig);
+		return -EINTR;
+	}
+	guard = 0;
+	for (task_t *t = cur->thread_group_next; t != cur;
+	     t = t->thread_group_next) {
+		if (!task_ptr_ok(t) || ++guard > 1000000)
+			break;
+		t->dethread_victim = true;
+		t->dethread_kicked = false;
+		t->jc_stop_pending = 0;
+		sigaddset_k_atomic(&t->signals.pending, SIGKILL);
+	}
+	/* A trace stop of the process asked this thread to join it before
+	 * the claim: that stop ends with the threads being killed, and the
+	 * exec reports a stop of its own.  Left set, the mark would park this
+	 * thread silently on its way out of the exec, with nothing left to
+	 * release it.  No new mark comes while the exec runs
+	 * (task_ptrace_group_stop_siblings). */
+	if (cur->ptrace_group_stop == PTRACE_GSTOP_SILENT)
+		cur->ptrace_group_stop = 0;
+	/* A group stop on its way when the exec began loses every thread but
+	 * this one: the share this thread owes is all that is left of it, and
+	 * it pays it on its return to user mode, in the new image.  One it
+	 * does not owe ends here -- left waiting for threads that are being
+	 * killed, it would never complete, and a thread created after the
+	 * exec would be born stopped by it. */
+	if (ldr->jc_gstop_signo && !ldr->jc_gstop_done) {
+		if (cur->jc_stop_pending &&
+		    cur->jc_stop_pending == ldr->jc_gstop_seq) {
+			ldr->jc_gstop_left = 1;
+		} else {
+			uint32_t seq = ldr->jc_gstop_seq + 1;
+
+			ldr->jc_gstop_seq = seq ? seq : 1;
+			ldr->jc_gstop_signo = 0;
+			ldr->jc_gstop_left = 0;
+			cur->jc_stop_pending = 0;
+		}
+	}
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+
+	dethread_kick(cur);
+
+	for (;;) {
+		spin_lock_irqsave(&g_task_list_lock, &fl);
+		if (sigismember_k(&cur->signals.pending, SIGKILL) ||
+		    ldr->group_exiting || ldr->group_fatal_sig)
+			break;
+		if (cur->thread_group_next == cur &&
+		    __atomic_load_n(&ldr->group_exit_inflight,
+				    __ATOMIC_SEQ_CST) == 0)
+			break;
+		/* An old leader that exited from interrupt context has its
+		 * descriptor close still to do, and as nobody's thread and
+		 * nobody's finished child nothing would ever do it.  The
+		 * other threads are reaped like any dead thread. */
+		if (ldr != cur && ldr->exit_parked &&
+		    ldr->fds_pending_close) {
+			spin_unlock_irqrestore(&g_task_list_lock, fl);
+			task_finish_deferred_close(ldr);
+			continue;
+		}
+		cur->wait_channel = (void *)&ldr->group_exit_inflight;
+		cur->wakeup_tick = 0;
+		task_set_blocked(cur);
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		sched_schedule();
+		cur->wait_channel = NULL;
+	}
+
+	if (sigismember_k(&cur->signals.pending, SIGKILL) ||
+	    ldr->group_exiting || ldr->group_fatal_sig) {
+		/* Aborted: the process ends instead, with the signal that
+		 * ended it. */
+		fsig = ldr->group_fatal_sig ? ldr->group_fatal_sig : SIGKILL;
+		group_exit_start_locked(ldr, 128 + fsig, fsig);
+		__atomic_store_n(&ldr->group_exec_task, NULL, __ATOMIC_SEQ_CST);
+		/* The old leader is the process's leader again, whose death
+		 * its parent is told of. */
+		if (ldr != cur)
+			__atomic_store_n(&ldr->dethread_victim, false,
+					 __ATOMIC_SEQ_CST);
+		sigaddset_k_atomic(&cur->signals.pending, SIGKILL);
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		/* init's leader killed for an exec that did not happen: PID 1
+		 * is ending, which the check in sched_mark_task_exited() let
+		 * pass for the exec's sake. */
+		if (ldr != cur && ldr == g_init_task && ldr->has_exited)
+			panic("init (PID 1) terminated by signal %d - system halted",
+			      fsig);
+		/* Its tracer, if its death went unreported for the exec. */
+		if (ldr != cur &&
+		    __atomic_exchange_n(&ldr->dethread_unreported, false,
+					__ATOMIC_SEQ_CST))
+			task_ptrace_notify_tracer_of_exit(ldr);
+		return -EINTR;
+	}
+
+	if (ldr == cur) {
+		/* (The killed threads' processor time is already the
+		 * process's: folded in as each left the ring.) */
+		__atomic_store_n(&ldr->group_exec_task, NULL, __ATOMIC_SEQ_CST);
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+	} else {
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		/* The robust futexes it holds name it by the thread id it is
+		 * about to give up: released first, under that id. */
+		exit_robust_list(cur);
+		cur->robust_list = NULL;
+		dethread_take_leader(cur, ldr);
+	}
+
+single:
+	/* A robust futex held by the old image is held by nothing now, and
+	 * the list lived in memory that is about to go. */
+	exit_robust_list(cur);
+	cur->robust_list = NULL;
+	cur->robust_list_len = 0;
+	return 0;
 }
 
 /* Wake every thread of `proc`'s process that is parked in waitpid().
@@ -4826,23 +5841,39 @@ void sched_wake_wait_sleepers(task_t *proc)
 	if (!task_ptr_ok(leader))
 		return;
 
-	spin_lock_irqsave(&g_task_list_lock, &flags);
-	{
-		task_t *t = leader;
-		int guard = 0;
+	/* Every thread of the process, found by its leader on the task list
+	 * rather than around the ring: a leader that has exited is out of the
+	 * ring while its threads live on (and wait for children), and the ring
+	 * is entered from the leader.  Only threads that are asleep in a wait
+	 * are taken -- the check is repeated under g_wait_lock below, where
+	 * the sleeper decided to sleep -- so the batch holds the waiters, not
+	 * the whole process. */
+	/* The state is read under g_wait_lock as well -- the lock the waiter
+	 * rescans its children and goes to sleep under (sys_waitpid).  Read
+	 * under the task-list lock alone, a waiter that had rescanned before
+	 * the child finished but not yet published its sleep was passed over,
+	 * and slept on with nothing left to wake it.  g_wait_lock nests inside
+	 * g_task_list_lock, as in dethread_take_leader(); the pin below takes
+	 * g_dead_thread_lock inside it, which nothing holds when it takes
+	 * g_wait_lock. */
+	uint64_t wl;
 
-		do {
-			/* Pinned during the walk for the same reason the kill
-			 * path pins: every dereference below happens with the
-			 * task-list lock dropped, and a sibling reaped in that
-			 * window would be read out of a page-poisoned task_t. */
-			if (n < WAIT_WAKE_MAX && sched_task_pin(t))
-				cand[n++] = t;
-			t = t->thread_group_next;
-			if (!task_ptr_ok(t) || ++guard > WAIT_WAKE_MAX)
-				break;
-		} while (t != leader);
+	spin_lock_irqsave(&g_task_list_lock, &flags);
+	spin_lock_irqsave(&g_wait_lock, &wl);
+	for (task_t *t = g_task_list_head; t && n < WAIT_WAKE_MAX;
+	     t = t->next) {
+		if (t != leader && t->group_leader != leader)
+			continue;
+		if (t->state != TASK_BLOCKED || t->wait_channel != t)
+			continue;
+		/* Pinned during the walk for the same reason the kill path
+		 * pins: every dereference below happens with the task-list
+		 * lock dropped, and a thread reaped in that window would be
+		 * read out of a page-poisoned task_t. */
+		if (sched_task_pin(t))
+			cand[n++] = t;
 	}
+	spin_unlock_irqrestore(&g_wait_lock, wl);
 	spin_unlock_irqrestore(&g_task_list_lock, flags);
 
 	for (int i = 0; i < n; i++) {
@@ -4967,6 +5998,17 @@ static inline int ptrace_may_freeze(const task_t *t)
 	return !t->mm_rdepth && !t->fs_held && !t->sleep_locks_held;
 }
 
+/* Is the process of `t' in the middle of an exec that kills its other
+ * threads?  No trace stop may freeze a thread of it meanwhile: the thread
+ * that execs waits for the others to die, and a victim's stop would park
+ * it with nothing left to release it once that victim is gone. */
+static inline int ptrace_exec_dethreading(const task_t *t)
+{
+	const task_t *l = t->group_leader ? t->group_leader : t;
+
+	return __atomic_load_n(&l->group_exec_task, __ATOMIC_SEQ_CST) != NULL;
+}
+
 /* Is the process tracing `t' its own parent (PTRACE_TRACEME, or a parent
  * that attached)?  Tracers are recorded by their process -- the group
  * leader's id. */
@@ -4985,7 +6027,7 @@ static inline int ptrace_tracer_is_parent(const task_t *t)
 static inline int current_traced_stop_allowed(task_t *t)
 {
 	return t->tracer_pid != 0 && !t->ptrace_exiting &&
-	       !sigismember_k(&t->signals.pending, SIGCONT);
+	       !signal_is_pending(t, SIGCONT);
 }
 
 /* Tell the tracer of a recorded trace stop of `t'.  CLD_TRAPPED is what
@@ -5000,7 +6042,8 @@ static void ptrace_notify_tracer(task_t *tracer, task_t *t, int signo)
 	ci.si_code = CLD_TRAPPED;
 	ci.si_pid = t->id;
 	ci.si_status = signo;
-	signal_send(tracer, SIGCHLD, &ci);
+	/* To the tracer's PROCESS, for any of its threads to take. */
+	signal_send_process(tracer, SIGCHLD, &ci);
 	sched_wake_wait_sleepers(tracer);
 }
 
@@ -5035,10 +6078,15 @@ static task_t *ptrace_group_join_locked(task_t *w)
 void task_ptrace_group_stop_siblings(task_t *t)
 {
 	task_t *leader;
-	task_t *w;
+	task_t *w, *start;
 	int guard = 0;
 
 	if (!t || t->tracer_pid == 0)
+		return;
+
+	/* A thread that is being killed does not stop, so nor does its
+	 * process for it. */
+	if (signal_is_pending(t, SIGKILL))
 		return;
 
 	leader = t->group_leader ? t->group_leader : t;
@@ -5053,10 +6101,31 @@ void task_ptrace_group_stop_siblings(task_t *t)
 	task_t *notify = NULL, *notify_t = NULL;
 
 	spin_lock_irqsave(&g_task_list_lock, &flags);
-	w = leader;
+	/* Nobody is frozen while an exec kills the other threads: the thread
+	 * that execs sleeps until they are gone, and frozen in that sleep it
+	 * would stay so once the stop's own thread has died -- no event of
+	 * its own to report, and no thread left for a resume to name.  The
+	 * claim of the exec is made under this lock, so the stop either
+	 * comes first (and the exec'ing thread, not yet asleep for the exec,
+	 * drops its mark at the claim) or sees it here. */
+	if (leader->group_exec_task) {
+		spin_unlock_irqrestore(&g_task_list_lock, flags);
+		return;
+	}
+	/* Entered where the live threads are: through the thread standing in
+	 * for a leader that has exited while the others run on. */
+	w = thread_group_walk_start(leader);
+	if (!w) {
+		spin_unlock_irqrestore(&g_task_list_lock, flags);
+		return;
+	}
+	start = w;
 	do {
+		/* One being killed is not stopped either: it is on its way
+		 * out, and its SIGKILL would only end the stop again. */
 		if (w != t && !w->has_exited && w->privilege != TASK_KERNEL &&
-		    !w->ptrace_exiting && !w->ptrace_stopped) {
+		    !w->ptrace_exiting && !w->ptrace_stopped &&
+		    !signal_is_pending(w, SIGKILL)) {
 			task_state_t asleep = TASK_BLOCKED;
 			task_t *tr = NULL;
 			/* The state is read ONCE and decided on.  A thread
@@ -5129,7 +6198,7 @@ void task_ptrace_group_stop_siblings(task_t *t)
 			WARN_ON_ONCE(1);
 			break;
 		}
-	} while (w != leader);
+	} while (w != start);
 	spin_unlock_irqrestore(&g_task_list_lock, flags);
 
 	/* A sibling that owed a SIGSTOP report made it by joining: tell the
@@ -5150,7 +6219,7 @@ void task_ptrace_group_stop_siblings(task_t *t)
 void task_ptrace_group_resume(task_t *t)
 {
 	task_t *leader;
-	task_t *w;
+	task_t *w, *start;
 	int guard = 0;
 
 	if (!t)
@@ -5160,7 +6229,11 @@ void task_ptrace_group_resume(task_t *t)
 	if (!task_ptr_ok(leader))
 		return;
 
-	w = leader;
+	/* The live threads, entered as the stop above enters them. */
+	w = thread_group_walk_start(leader);
+	if (!w)
+		return;
+	start = w;
 	do {
 		if (w != t && !w->has_exited) {
 			/* The quiet mark ends with the stop; an owed SIGSTOP
@@ -5187,7 +6260,7 @@ void task_ptrace_group_resume(task_t *t)
 			WARN_ON_ONCE(1);
 			break;
 		}
-	} while (w != leader);
+	} while (w != start);
 }
 
 /*
@@ -5233,6 +6306,15 @@ void task_ptrace_group_park_sleeping(task_t *t)
 		return;
 
 	spin_lock_irqsave(&g_task_list_lock, &flags);
+	/* Nor while it is being killed, or while an exec kills the other
+	 * threads of its process (task_ptrace_group_stop_siblings): the stop
+	 * it was asked to join is over for it. */
+	if (t->ptrace_group_stop == PTRACE_GSTOP_SILENT &&
+	    (signal_is_pending(t, SIGKILL) || ptrace_exec_dethreading(t))) {
+		t->ptrace_group_stop = 0;
+		spin_unlock_irqrestore(&g_task_list_lock, flags);
+		return;
+	}
 	if (t->ptrace_group_stop == PTRACE_GSTOP_SILENT && t->tracer_pid != 0 &&
 	    __atomic_compare_exchange_n(&t->state, &asleep, TASK_STOPPED, false,
 					__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -5261,6 +6343,14 @@ void task_ptrace_group_park(task_t *t)
 
 	spin_lock_irqsave(&g_task_list_lock, &flags);
 	if (t->ptrace_group_stop != PTRACE_GSTOP_SILENT || t->tracer_pid == 0) {
+		spin_unlock_irqrestore(&g_task_list_lock, flags);
+		return;
+	}
+	/* Being killed, or its process in an exec that kills the other
+	 * threads: no longer part of the stop it was asked to join (see
+	 * task_ptrace_group_park_sleeping). */
+	if (signal_is_pending(t, SIGKILL) || ptrace_exec_dethreading(t)) {
+		t->ptrace_group_stop = 0;
 		spin_unlock_irqrestore(&g_task_list_lock, flags);
 		return;
 	}
@@ -5686,11 +6776,14 @@ static void task_ptrace_notify_tracer_of_exit(task_t *t)
 		siginfo_t ci;
 
 		mm_memset(&ci, 0, sizeof(ci));
+		int tsig, tcode;
+
+		task_exit_status(t, &tsig, &tcode);
 		ci.si_signo = SIGCHLD;
-		ci.si_code = t->term_sig != 0 ? CLD_KILLED : CLD_EXITED;
+		ci.si_code = tsig != 0 ? CLD_KILLED : CLD_EXITED;
 		ci.si_pid = t->id;
-		ci.si_status = t->term_sig != 0 ? t->term_sig : t->exit_code;
-		signal_send(tracer_proc, SIGCHLD, &ci);
+		ci.si_status = tsig != 0 ? tsig : tcode;
+		signal_send_process(tracer_proc, SIGCHLD, &ci);
 	}
 	sched_wake_wait_sleepers(tracer_proc);
 }
@@ -5775,11 +6868,19 @@ int task_reap_trace_stop(task_t *tracer, int64_t pid_sel, int *status)
 		if (t->has_exited) {
 			if (t->parent == tracer)
 				continue;
+			/* A leader killed by an exec in one of its threads is
+			 * not a death to report: that thread goes on as the
+			 * process, under the same pid. */
+			if (t->dethread_victim && t->group_leader == t)
+				continue;
 			if (status) {
-				if (t->term_sig != 0)
-					*status = t->term_sig & 0x7F;
+				int tsig, tcode;
+
+				task_exit_status(t, &tsig, &tcode);
+				if (tsig != 0)
+					*status = tsig & 0x7F;
 				else
-					*status = (t->exit_code & 0xFF) << 8;
+					*status = (tcode & 0xFF) << 8;
 			}
 			t->tracer_pid = 0;
 			t->tracer_incarnation = 0;
@@ -5810,14 +6911,75 @@ int task_reap_trace_stop(task_t *tracer, int64_t pid_sel, int *status)
 	return found_pid;
 }
 
+/* How `t' ended, as its parent and its tracer are told.  A process that ended
+ * as a group -- exit_group(), or a fatal signal -- reports the group's status
+ * through its leader, whichever thread took the signal or made the call: the
+ * leader itself may have been killed by the group exit, or have left with
+ * pthread_exit() long before. */
+void task_exit_status(const task_t *t, int *term_sig, int *code)
+{
+	if (t->group_leader == t && t->group_exiting) {
+		*term_sig = t->group_term_sig;
+		*code = t->group_exit_code;
+	} else {
+		*term_sig = t->term_sig;
+		*code = t->exit_code;
+	}
+}
+
+task_t *sched_parent_process_pin(task_t *child, task_t **rep)
+{
+	task_t *parent, *pl, *r;
+	uint64_t fl;
+
+	*rep = NULL;
+	if (!child)
+		return NULL;
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	parent = child->parent;
+	if (!parent || !task_ptr_ok(parent) || parent == &g_bootstrap_task) {
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		return NULL;
+	}
+	/* Alive is the PROCESS being alive, not the task recorded as the
+	 * parent: a leader that has exited while its threads run on keeps the
+	 * process's children, and those threads wait for them and take the
+	 * process's SIGCHLD.  The thread answering for the process is the
+	 * leader, or the thread standing in for it once it has gone. */
+	pl = parent->group_leader && task_ptr_ok(parent->group_leader) ?
+		     parent->group_leader :
+		     parent;
+	r = sched_signal_process_target_locked(pl);
+	if (pl->reaped || pl->condemned || pl->group_exiting ||
+	    !task_ptr_ok(r) || r->has_exited || r->state == TASK_ZOMBIE ||
+	    !sched_task_pin(parent)) {
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		return NULL;
+	}
+	if (!sched_task_pin(r)) {
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		sched_task_unpin(parent);
+		return NULL;
+	}
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	*rep = r;
+	return parent;
+}
+
 void sched_notify_parent_of_exit(task_t *task)
 {
+	task_t *parent, *prep;
+
 	if (!task || task->exit_signal == 0)
 		return;
 
-	task_t *parent = task->parent;
-
-	if (!parent || parent->has_exited)
+	/* The parent process as long as any of its threads lives: its leader
+	 * having exited is no reason to keep the news from the threads that
+	 * wait for its children.  Pinned, with the thread that answers for
+	 * the process (whose disposition table is the live one -- an exited
+	 * leader has given its table up), for everything below. */
+	parent = sched_parent_process_pin(task, &prep);
+	if (!parent)
 		return;
 
 	/*
@@ -5830,11 +6992,16 @@ void sched_notify_parent_of_exit(task_t *task)
 	 * root menu without ever calling wait().  Reparenting cannot help: the
 	 * parent is alive and simply never asks.
 	 */
-	if (parent->sighand) {
-		struct k_sigaction *sa = &parent->sighand->action[SIGCHLD];
+	{
+		/* The parent PROCESS's disposition, whichever table it is
+		 * in.  (Only a process whose threads shared a table used to
+		 * be looked at, so a single-threaded parent ignoring SIGCHLD
+		 * was left with a zombie for every child.) */
+		struct k_sigaction sa;
 
-		if (sa->sa_handler == SIG_IGN ||
-		    (sa->sa_flags & SA_NOCLDWAIT)) {
+		task_sigaction_get(prep, SIGCHLD, &sa);
+		if (sa.sa_handler == SIG_IGN ||
+		    (sa.sa_flags & SA_NOCLDWAIT)) {
 			/* Unlink first: waitpid() must not be able to find a
 			 * task that is about to be freed.  Clearing exit_signal
 			 * routes it to dead_thread_queue at the next switch,
@@ -5856,7 +7023,33 @@ void sched_notify_parent_of_exit(task_t *task)
 			 * already happened.  Any thread of it may be the one
 			 * waiting, so this goes through the whole group. */
 			sched_wake_wait_sleepers(parent);
+			sched_task_unpin(prep);
+			sched_task_unpin(parent);
 			return;
+		}
+	}
+
+	/* The SIGCHLD's description, made before anybody is woken: the wake can
+	 * have a waitpid() on another processor reap `task' -- a leader whose
+	 * last thread is telling its parent here is not running this path
+	 * itself, so nothing keeps its task_t once it is reaped. */
+	siginfo_t ci;
+	int csig = task->exit_signal;
+
+	mm_memset(&ci, 0, sizeof(ci));
+	{
+		int tsig, tcode;
+
+		task_exit_status(task, &tsig, &tcode);
+		ci.si_signo = csig;
+		ci.si_pid = (int32_t)task->id;
+		ci.si_uid = task->cred.uid;
+		if (tsig != 0) {
+			ci.si_code = CLD_KILLED;
+			ci.si_status = tsig;
+		} else {
+			ci.si_code = CLD_EXITED;
+			ci.si_status = tcode & 0xFF;
 		}
 	}
 
@@ -5878,22 +7071,11 @@ void sched_notify_parent_of_exit(task_t *task)
 	sched_wake_wait_sleepers(parent);
 
 	/* ...and signal one that instead polls and relies on a SIGCHLD handler.
-	 * Both are needed; see the note at the other call site. */
-	{
-		siginfo_t ci;
-
-		mm_memset(&ci, 0, sizeof(ci));
-		ci.si_signo = task->exit_signal;
-		ci.si_pid = (int32_t)task->id;
-		if (task->term_sig != 0) {
-			ci.si_code = CLD_KILLED;
-			ci.si_status = task->term_sig;
-		} else {
-			ci.si_code = CLD_EXITED;
-			ci.si_status = task->exit_code & 0xFF;
-		}
-		signal_send(parent, task->exit_signal, &ci);
-	}
+	 * Both are needed; see the note at the other call site.  To the parent
+	 * PROCESS, for any of its threads to take. */
+	signal_send_process(parent, csig, &ci);
+	sched_task_unpin(prep);
+	sched_task_unpin(parent);
 }
 
 void sched_mark_task_exited(task_t *task, int status)
@@ -5904,7 +7086,10 @@ void sched_mark_task_exited(task_t *task, int status)
 	// PID 1 must never die.  If /sbin/init exits, returns from main, or is
 	// killed by a fatal fault, the system has lost its fundamental process
 	// manager; halt loudly rather than continue.
-	if (g_init_task && task == g_init_task) {
+	// (A leader killed by an exec in another of its threads is not init
+	// ending: that thread carries PID 1 on, see dethread_take_leader().)
+	if (g_init_task && task == g_init_task &&
+	    !__atomic_load_n(&task->dethread_victim, __ATOMIC_SEQ_CST)) {
 		panic("init (PID 1) terminated with status %d - system halted",
 		      status);
 	}
@@ -5924,43 +7109,21 @@ void sched_mark_task_exited(task_t *task, int status)
 	 * will never be taken now: an exiting thread parks nowhere. */
 	task->ptrace_group_stop = 0;
 
-	task->exit_code = status;
+	/* A thread killed by an exec in another thread leaves as a thread
+	 * that called _exit(0) would: that is how its death is reported to a
+	 * tracer, and it is no signal death of the process -- which goes on
+	 * in the new image.  Unless the process is ending after all. */
+	{
+		task_t *ldr = task->group_leader ? task->group_leader : task;
 
-	/* POSIX hangup: when a session leader with a controlling terminal
-	 * exits, the terminal's foreground process group receives SIGHUP —
-	 * this is what cleans up a dead login/pane session's leftover
-	 * processes instead of leaving them pinned to the tty. */
-	if (task->privilege == TASK_USER && task->ctty &&
-	    task->sid == task->id) {
-		if (task->ctty->fg_pgid > 0)
-			sched_signal_pgrp(task->ctty->fg_pgid, SIGHUP);
-		/* Release the terminal along with the session that owned it.
-		 * A terminal belongs to one session at a time, so leaving the
-		 * dead session's id on it would stop the NEXT session from
-		 * acquiring it -- after a logout, the getty that replaces the
-		 * shell could never take the console back. */
-		if (task->ctty->sid == task->sid) {
-			task->ctty->sid = 0;
-			task->ctty->fg_pgid = 0;
-		}
-		/* ...and the session's other members lose it as their
-		 * controlling terminal.  A process left behind by a login
-		 * must not go on reaching the terminal through /dev/tty, nor
-		 * make itself its foreground -- the next login's keystrokes,
-		 * its password first, would be read there. */
-		{
-			tty_t *tty = task->ctty;
-			int sid = task->sid;
-			uint64_t tfl;
-
-			spin_lock_irqsave(&g_task_list_lock, &tfl);
-			for (task_t *t = g_task_list_head; t; t = t->next) {
-				if (t != task && t->sid == sid && t->ctty == tty)
-					t->ctty = NULL;
-			}
-			spin_unlock_irqrestore(&g_task_list_lock, tfl);
+		if (task->dethread_victim && task_ptr_ok(ldr) &&
+		    !ldr->group_exiting) {
+			status = 0;
+			task->term_sig = 0;
 		}
 	}
+
+	task->exit_code = status;
 
 	// ========================================================================
 	// THREAD GROUP EXIT HANDLING
@@ -5986,9 +7149,13 @@ void sched_mark_task_exited(task_t *task, int status)
 		uint64_t ctid = (uint64_t)task->clear_child_tid;
 
 		if (mm_user_addr_mapped(ctid, sizeof(int))) {
-			smap_disable();
-			*(volatile int *)ctid = 0;
-			smap_enable();
+			/* Only when the write cannot fault (see
+			 * mm_user_write_ready()). */
+			if (mm_user_write_ready(ctid, sizeof(int))) {
+				smap_disable();
+				*(volatile int *)ctid = 0;
+				smap_enable();
+			}
 		} else if (task->pml4 && (ctid & 3) == 0) {
 			/* Not in THIS CPU's address space, so reach the word
 			 * through the dying task's own page table and write it
@@ -6062,7 +7229,52 @@ void sched_mark_task_exited(task_t *task, int status)
 	}
 
 	// Remove from thread group
-	thread_group_remove(task);
+	bool group_dead = thread_group_remove(task);
+
+	/* POSIX hangup: when a session leader with a controlling terminal
+	 * exits -- the PROCESS, so with its last thread, and never when an
+	 * exec in one of its threads takes the others away -- the terminal's
+	 * foreground process group receives SIGHUP —
+	 * this is what cleans up a dead login/pane session's leftover
+	 * processes instead of leaving them pinned to the tty. */
+	/* The session and terminal are the process's, kept on its leader:
+	 * the last thread out may be another thread, whose own copies are
+	 * whatever they were when it was created. */
+	task_t *sess = (task->group_leader && task_ptr_ok(task->group_leader)) ?
+			       task->group_leader :
+			       task;
+
+	if (group_dead && sess->privilege == TASK_USER && sess->ctty &&
+	    sess->sid == sess->id) {
+		if (sess->ctty->fg_pgid > 0)
+			sched_signal_pgrp(sess->ctty->fg_pgid, SIGHUP);
+		/* Release the terminal along with the session that owned it.
+		 * A terminal belongs to one session at a time, so leaving the
+		 * dead session's id on it would stop the NEXT session from
+		 * acquiring it -- after a logout, the getty that replaces the
+		 * shell could never take the console back. */
+		if (sess->ctty->sid == sess->sid) {
+			sess->ctty->sid = 0;
+			sess->ctty->fg_pgid = 0;
+		}
+		/* ...and the session's other members lose it as their
+		 * controlling terminal.  A process left behind by a login
+		 * must not go on reaching the terminal through /dev/tty, nor
+		 * make itself its foreground -- the next login's keystrokes,
+		 * its password first, would be read there. */
+		{
+			tty_t *tty = sess->ctty;
+			int sid = sess->sid;
+			uint64_t tfl;
+
+			spin_lock_irqsave(&g_task_list_lock, &tfl);
+			for (task_t *t = g_task_list_head; t; t = t->next) {
+				if (t != sess && t->sid == sid && t->ctty == tty)
+					t->ctty = NULL;
+			}
+			spin_unlock_irqrestore(&g_task_list_lock, tfl);
+		}
+	}
 
 	/* Advisory record locks belong to the PROCESS, so they must be gone the
 	 * moment it terminates -- NOT when its zombie is finally reaped.
@@ -6076,9 +7288,11 @@ void sched_mark_task_exited(task_t *task, int status)
 	 * (sched_remove_task still calls vfs_release_locks_for_task at reap for
 	 * the filesystem-level locks; releasing here is idempotent.) */
 	{
-		task_t *ldr = task->group_leader;
-		if (!ldr || ldr->nr_threads == 0) {
+		if (group_dead) {
 			frlock_release_for_task((uint32_t)task->tgid);
+			/* timer_create()'s timers are the process's: they end
+			 * with it (left, they kept their slots for good). */
+			signal_exec_drop_timers(task);
 			/* the semaphore adjustments the process asked to have
 			 * undone: now, before its parent can see it gone */
 			sysv_sem_exit(task);
@@ -6114,9 +7328,18 @@ void sched_mark_task_exited(task_t *task, int status)
 	{
 		task_t *ldr = task->group_leader;
 
-		if (ldr && ldr != task && ldr->has_exited &&
-		    ldr->nr_threads == 0 && ldr->exit_signal != 0)
-			sched_notify_parent_of_exit(ldr);
+		/* The leader's children too, which it kept while its threads
+		 * ran: they belong to the process, and any of its threads
+		 * could wait for them.  has_exited is read after the count
+		 * went down (under the task-list lock), and the leader reads
+		 * the count after setting it (below): one of the two hands
+		 * them on, possibly both -- which moves an empty list. */
+		if (ldr && ldr != task && group_dead &&
+		    __atomic_load_n(&ldr->has_exited, __ATOMIC_SEQ_CST)) {
+			sched_reparent_children(ldr);
+			if (ldr->exit_signal != 0)
+				sched_notify_parent_of_exit(ldr);
+		}
 	}
 
 	/* Close all open fds.  CRITICAL: vfs_close on a regular file calls
@@ -6137,11 +7360,24 @@ void sched_mark_task_exited(task_t *task, int status)
 	}
 
 	if (task->sighand) {
-		sighand_struct_put(task->sighand);
+		/* Off the table under the disposition lock first: a sender
+		 * on another CPU may be reading it through this task. */
+		sighand_struct_t *sh;
+		uint64_t sfl;
+
+		sigactions_lock(&sfl);
+		sh = task->sighand;
 		task->sighand = NULL;
+		sigactions_unlock(sfl);
+		sighand_struct_put(sh);
 	}
 
-	sched_reparent_children(task);
+	/* A thread has no children of its own (they hang off the leader).  A
+	 * leader whose threads still run keeps its children for the process:
+	 * the last thread out hands them on (above), or an exec in one of the
+	 * threads inherits them along with the process's identity. */
+	if (task != task->group_leader)
+		sched_reparent_children(task);
 
 	// Disable interrupts for the critical section of state changes
 	uint64_t irq_flags = local_irq_save();
@@ -6184,6 +7420,14 @@ void sched_mark_task_exited(task_t *task, int status)
 
 	local_irq_restore(irq_flags);
 
+	/* The leader of a process that has ended with it: its children go to
+	 * the reaper now.  Decided after has_exited is visible, paired with
+	 * the last-thread-out check above. */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (task == task->group_leader &&
+	    __atomic_load_n(&task->nr_threads, __ATOMIC_SEQ_CST) == 0)
+		sched_reparent_children(task);
+
 	/* Tell the parent, through the one function that knows the policy:
 	 * wake a waitpid() sleeper, queue the SIGCHLD for a parent that polls
 	 * and relies on a handler instead (an sshd session stayed open after
@@ -6205,7 +7449,23 @@ void sched_mark_task_exited(task_t *task, int status)
 	 * Before the parent, because telling the parent can wake a waitpid()
 	 * that reaps this very task on another CPU -- and everything below
 	 * reads it. */
-	task_ptrace_notify_tracer_of_exit(task);
+	/* Not for a leader killed by an exec in one of its threads: that
+	 * thread carries the process -- and its pid -- on, and the old leader
+	 * simply disappears. */
+	if (!(__atomic_load_n(&task->dethread_victim, __ATOMIC_SEQ_CST) &&
+	      task == task->group_leader)) {
+		task_ptrace_notify_tracer_of_exit(task);
+	} else {
+		/* Unless the exec aborts after all, which clears the mark and
+		 * then claims this; whichever side comes second reports. */
+		__atomic_store_n(&task->dethread_unreported, true,
+				 __ATOMIC_SEQ_CST);
+		if (!__atomic_load_n(&task->dethread_victim,
+				     __ATOMIC_SEQ_CST) &&
+		    __atomic_exchange_n(&task->dethread_unreported, false,
+					__ATOMIC_SEQ_CST))
+			task_ptrace_notify_tracer_of_exit(task);
+	}
 
 	if (should_notify_parent)
 		sched_notify_parent_of_exit(task);
@@ -6215,81 +7475,430 @@ void sched_mark_task_exited(task_t *task, int status)
 // SIGNAL DELIVERY
 // ============================================================================
 
-/* Enter a job-control stop.  Runs in the STOPPING task's own context, from its
- * signal-delivery point, which is the only context that may set this state.
+static void sig_proc_cancel_opposite_locked(task_t *ldr, int sig,
+					    pending_signal_t **dead);
+static bool sig_proc_resume(task_t *ldr);
+
+/* ---- Group stop -------------------------------------------------------------
  *
- * The parent is told FIRST, before the state changes -- the opposite of the
- * order every other notification here uses, and for a reason that was found
- * the hard way.  This runs with preemption live, and a timer landing between
- * `state = TASK_STOPPED' and anything after it parks the task through the
- * preemption path, which never returns here: whatever had not run yet simply
- * never runs.  With the notification last, that was a task stopped with NO
- * recorded event -- nothing for waitpid() to report, so the parent slept for
- * ever, and no continue ever came because nobody knew there was a stop to
- * continue.  (The observed corpse: TASK_STOPPED, no jobctl event, and a
- * preempt frame whose RIP sat in the delivery machinery.)  Announced first,
- * the worst any interleaving can do is report a stop the task is still
- * entering -- which is what the old signaller-side stop reported always, and
- * which waitpid()'s consumers already accept.
+ * A stop signal stops the whole PROCESS.  The thread that takes the signal
+ * starts the stop (sched_do_signal_stop()); every other thread of the process
+ * is asked to join it (jc_stop_pending) and joins by itself, in its own
+ * context -- at its next return to user mode (sched_jc_park()) or, if it goes
+ * to sleep in the kernel first, at that sleep (sched_jc_park_sleeping()).  A
+ * thread already asleep where it may be frozen (holding no sleeping lock) is
+ * stopped where it sleeps by the thread that starts the stop: the claim that
+ * turns its sleep into the stop is the compare-and-swap a waker uses, so the
+ * two cannot both win, and its wait re-checks its condition when the stop
+ * ends, as after any wake.  The signaller never writes another task's state
+ * any other way -- see the note at sched_signal_stop_request().
  *
- * The state transition itself runs with interrupts off so this CPU's timer
- * cannot split it, and then a continue that raced the announcement is honoured
- * rather than slept through: a parent that reaps the stop and continues it can
- * do both before this task has parked, and that continue -- a wake aimed at
- * TASK_STOPPED plus a queued SIGCONT -- would find the task not yet stopped
- * (wake lost) and then parked with the continue signal pending (nothing left
- * to wake it).  A pending continue at commit time therefore CANCELS the stop,
- * the conventional rule: the two describe opposite states and only the newer
- * one is true.  The continue is announced in the stop's place, because the
- * eager announcement in the SIGCONT sender only fires when its wake claims a
- * task that already parked. */
+ * The process counts as stopped when the last thread has joined (or left the
+ * group instead), and only then is its parent told: the stop is recorded for
+ * waitpid(WUNTRACED) on the leader and SIGCHLD (CLD_STOPPED) is sent, once.
+ * A continue (sched_jc_continue()) ends the stop, joined or not: it raises
+ * the stop's sequence number, which turns every outstanding request to join
+ * into a stale one, and resumes every thread in a job-control stop.
+ *
+ * Joining is one step under g_task_list_lock with interrupts off: the count,
+ * the state and the record go together, and the parent is told before
+ * interrupts come back on.  A preemption landing between a TASK_STOPPED that
+ * is already written and the notification would park the task with the
+ * notification never made -- and a parent nobody tells never continues it. */
+
+/* The task whose record holds `t's process state (the group stop, the
+ * job-control reports): its leader, which outlives every thread. */
+static task_t *jc_leader(task_t *t)
+{
+	task_t *l = t->group_leader;
+
+	return (l && task_ptr_ok(l)) ? l : t;
+}
+
+/* Does `t' take part in a group stop of its process?  A user thread still in
+ * the ring that has not begun to exit.  One that has begun leaves the ring
+ * soon, and thread_group_remove() counts it then if it had been asked. */
+static bool jc_member(task_t *t)
+{
+	return task_ptr_ok(t) && t->privilege == TASK_USER && !t->has_exited &&
+	       !t->exit_counted && t->state != TASK_ZOMBIE &&
+	       !__atomic_load_n(&t->exit_lock, __ATOMIC_ACQUIRE);
+}
+
+/* Is the stop `t' was asked to join still the one in force (and the process
+ * not ending)?  A request that is not -- a continue came, or the process is
+ * exiting -- is dropped.  Caller holds g_task_list_lock. */
+static bool jc_owes_locked(task_t *t, task_t *ldr)
+{
+	uint32_t seq = t->jc_stop_pending;
+	task_t *exec = ldr->group_exec_task;
+
+	if (!seq)
+		return false;
+	/* While one thread's exec is killing the others nobody stops: the
+	 * others are dying, and the exec'ing thread is not frozen in the
+	 * middle of the exec -- it keeps its share of a stop already under
+	 * way and stops once it returns to user mode in the new image
+	 * (sched_exec_de_thread() left that share as the only one owed). */
+	if (exec) {
+		if (t != exec)
+			t->jc_stop_pending = 0;
+		return false;
+	}
+	if (ldr->jc_gstop_signo && ldr->jc_gstop_seq == seq &&
+	    !ldr->group_exiting && !t->has_exited)
+		return true;
+	t->jc_stop_pending = 0;
+	return false;
+}
+
+/* `t' is stopped as far as the group stop is concerned (or has left the
+ * group): one thread fewer to wait for.  True when it was the last -- the
+ * process is stopped now, recorded here for waitpid(), and the caller tells
+ * the parent (jc_tell_parent()) once the lock is let go.  Caller holds
+ * g_task_list_lock. */
+static bool jc_count_locked(task_t *t, task_t *ldr)
+{
+	t->jc_stop_pending = 0;
+	if (ldr->jc_gstop_left > 0 && --ldr->jc_gstop_left == 0 &&
+	    !ldr->jc_gstop_done) {
+		ldr->jc_gstop_done = true;
+		/* The new report replaces an unread continue: the process is
+		 * stopped now, which is all a parent asking can be told. */
+		ldr->jc_stop_signo = ldr->jc_gstop_signo;
+		ldr->jc_continued = 0;
+		return true;
+	}
+	return false;
+}
+
+/* Tell the parent of the process `ldr' leads of a job-control change already
+ * recorded on it: SIGCHLD with CLD_STOPPED (`stopped') or CLD_CONTINUED, and
+ * a wake for a waitpid() asleep in any of its threads.  Safe with interrupts
+ * off and from interrupt context; no lock held. */
+static void jc_tell_parent(task_t *ldr, int signo, int stopped)
+{
+	signal_jobctl_tell_parent(ldr, signo, stopped);
+}
+
+/* Park the calling task in its job-control stop, the state already written:
+ * the interrupts the caller turned off come back on and the processor is
+ * given up.  A continue that has already claimed the task back simply has it
+ * picked again. */
+static void jc_park_commit(task_t *t, uint64_t irqf)
+{
+	local_irq_restore(irqf);
+	if (t == sched_current())
+		sched_schedule();
+}
+
+/* Join, as the thread `t' itself, the group stop it was asked to join: the
+ * caller is on its way back to user mode, where parking is safe.  A traced
+ * thread's share is a stop its tracer is told about -- the group stop as the
+ * trace machinery models it (sched_do_signal_stop()). */
+void sched_jc_park(task_t *t)
+{
+	task_t *ldr;
+	uint64_t irqf;
+	bool joined = false, last = false, traced = false;
+	int signo = 0;
+
+	if (!t || !__atomic_load_n(&t->jc_stop_pending, __ATOMIC_ACQUIRE) ||
+	    t->privilege != TASK_USER)
+		return;
+
+	irqf = local_irq_save();
+	spin_lock(&g_task_list_lock);
+	ldr = jc_leader(t);
+	if (jc_owes_locked(t, ldr)) {
+		signo = ldr->jc_gstop_signo;
+		traced = current_traced_stop_allowed(t);
+		joined = true;
+		last = jc_count_locked(t, ldr);
+		if (!traced) {
+			if (t->on_rq)
+				rq_remove(t);
+			t->state = TASK_STOPPED;
+		}
+	}
+	spin_unlock(&g_task_list_lock);
+	/* The parent learns of the stop only from the thread that completes
+	 * it; a parent that also traces the thread hears it from the trace
+	 * stop instead (as sched_do_signal_stop()). */
+	if (last && !(traced && ptrace_tracer_is_parent(t)))
+		jc_tell_parent(ldr, signo, 1);
+	if (!joined) {
+		local_irq_restore(irqf);
+		return;
+	}
+	if (traced) {
+		local_irq_restore(irqf);
+		task_ptrace_stop_info(t, signo, 0, 0, PTRACE_STOP_NO_SIGINFO);
+		return;
+	}
+	jc_park_commit(t, irqf);
+}
+
+/* The same for a thread going to sleep in the kernel (sched_schedule(), which
+ * switches away afterwards): the sleep becomes its stop, claimed from
+ * TASK_BLOCKED exactly as the thread starting the stop claims a sibling that
+ * is already asleep.  Not while it holds a sleeping lock (it would keep it for
+ * the whole stop), and not when traced: those stop at their next return to
+ * user.  A waker that claimed it first wins, and it stops there too. */
+void sched_jc_park_sleeping(task_t *t)
+{
+	task_state_t asleep = TASK_BLOCKED;
+	task_t *ldr;
+	uint64_t irqf;
+	bool last = false;
+	int signo = 0;
+
+	if (!t || !__atomic_load_n(&t->jc_stop_pending, __ATOMIC_ACQUIRE) ||
+	    t->privilege != TASK_USER || t->tracer_pid != 0 ||
+	    !ptrace_may_freeze(t))
+		return;
+
+	irqf = local_irq_save();
+	spin_lock(&g_task_list_lock);
+	ldr = jc_leader(t);
+	if (jc_owes_locked(t, ldr) &&
+	    __atomic_compare_exchange_n(&t->state, &asleep, TASK_STOPPED,
+					false, __ATOMIC_ACQ_REL,
+					__ATOMIC_ACQUIRE)) {
+		signo = ldr->jc_gstop_signo;
+		last = jc_count_locked(t, ldr);
+	}
+	spin_unlock(&g_task_list_lock);
+	if (last)
+		jc_tell_parent(ldr, signo, 1);
+	local_irq_restore(irqf);
+}
+
+/* Enter a job-control stop: the thread `t', in its own context at its
+ * signal-delivery point, has just taken a stop signal whose action is the
+ * default.  It starts the group stop of its process -- or joins the one
+ * already under way -- and parks.  Returns once continued, or at once when
+ * there is nothing to stop for: a continue sent since the signal was taken
+ * (it cleared jc_stop_dequeued, which is what makes the two orders the only
+ * two), or a process that is ending. */
 void sched_do_signal_stop(task_t *t, int signo)
 {
+	task_t *ldr;
+	uint64_t irqf;
+	bool joined = false, last = false;
+
 	if (!t)
 		return;
 
-	/* The parent's job-control notification is made below for an untraced
-	 * task, and for a traced one only if its tracer is someone else: a
-	 * parent that is also the tracer is told by the trace stop, and was
-	 * shown the one stop twice. */
-	if (current_traced_stop_allowed(t) && !ptrace_tracer_is_parent(t))
-		signal_notify_jobctl(t, signo, 1);
+	/* Nothing to stop for in a process that is ending -- as a whole, or
+	 * every thread but one of it, killed by an exec (which no stop may
+	 * freeze half-way) -- or in a thread that is being killed.  Decided
+	 * before the traced case, which would otherwise freeze the exec'ing
+	 * thread through the trace machinery.  Checked again under the lock
+	 * below for the untraced stop; a traced one that races with the
+	 * exec's claim is refused by the trace stop itself (the claim kills
+	 * the thread first). */
+	ldr = jc_leader(t);
+	if (__atomic_load_n(&ldr->group_exiting, __ATOMIC_SEQ_CST) ||
+	    __atomic_load_n(&ldr->group_exec_task, __ATOMIC_SEQ_CST) ||
+	    t->has_exited || signal_is_pending(t, SIGKILL)) {
+		__atomic_store_n(&t->jc_stop_dequeued, 0, __ATOMIC_SEQ_CST);
+		return;
+	}
 
 	/* A traced task's job-control stop is a stop its TRACER is told
 	 * about and releases -- a group stop, with no siginfo (GETSIGINFO
 	 * answers EINVAL, which is how a tracer tells it from a signal stop)
-	 * -- and the whole process stops with it.  As a plain job-control
-	 * stop the tracer never heard of it, and a thread asked to join a
-	 * trace stop of its process parked in it instead and was waited for
-	 * in vain.  A continue already pending cancels it, as below. */
+	 * -- and the whole process stops with it, through the trace
+	 * machinery.  The parent hears of it here unless it is the tracer
+	 * too: a parent that is also the tracer is told by the trace stop,
+	 * and was shown the one stop twice.  A continue already pending
+	 * cancels it (current_traced_stop_allowed()). */
 	if (current_traced_stop_allowed(t)) {
+		__atomic_store_n(&t->jc_stop_dequeued, 0, __ATOMIC_SEQ_CST);
+		if (!ptrace_tracer_is_parent(t))
+			signal_notify_jobctl(t, signo, 1);
 		task_ptrace_stop_info(t, signo, 0, 0, PTRACE_STOP_NO_SIGINFO);
 		return;
 	}
-	signal_notify_jobctl(t, signo, 1);
 
-	uint64_t irqf = local_irq_save();
-
-	if (t->on_rq)
-		rq_remove(t);
-	t->state = TASK_STOPPED;
-
-	if (sigismember_k(&t->signals.pending, SIGCONT)) {
-		t->state = TASK_RUNNING;
+	irqf = local_irq_save();
+	spin_lock(&g_task_list_lock);
+	ldr = jc_leader(t);
+	if (!__atomic_exchange_n(&t->jc_stop_dequeued, 0, __ATOMIC_SEQ_CST) ||
+	    ldr->group_exiting || ldr->group_exec_task || t->has_exited) {
+		/* Continued since the signal was taken, or ending -- the
+		 * process as a whole, or every thread but one of it, killed
+		 * by an exec (which no stop may freeze half-way). */
+		spin_unlock(&g_task_list_lock);
 		local_irq_restore(irqf);
-		signal_notify_jobctl(t, SIGCONT, 0);
 		return;
 	}
+	if (!jc_owes_locked(t, ldr)) {
+		/* A new stop.  Every other thread of the process is asked to
+		 * join it -- except one already in a job-control stop, which
+		 * has nothing left to do -- and one asleep where it may be
+		 * frozen is stopped where it sleeps.  The request is published,
+		 * with a full barrier, BEFORE its state is looked at: a thread
+		 * going to sleep publishes its state and then reads the request
+		 * (sched_schedule()), so either it stops itself or the claim
+		 * here finds it asleep. */
+		task_t *start, *x;
+		uint32_t seq;
+		int left = 1, guard = 0;
 
-	local_irq_restore(irqf);
+		seq = ldr->jc_gstop_seq + 1;
+		if (seq == 0)
+			seq = 1;
+		ldr->jc_gstop_seq = seq;
+		ldr->jc_gstop_signo = signo;
+		ldr->jc_gstop_done = false;
+		t->jc_stop_pending = seq;
+		start = ldr->exit_counted ? ldr->group_live_thread : ldr;
+		x = start;
+		while (task_ptr_ok(x)) {
+			if (x != t && jc_member(x) && !x->dethread_victim &&
+			    !(x->state == TASK_STOPPED && !x->ptrace_stopped)) {
+				task_state_t asleep = TASK_BLOCKED;
 
+				__atomic_store_n(&x->jc_stop_pending, seq,
+						 __ATOMIC_SEQ_CST);
+				if (x->tracer_pid == 0 && ptrace_may_freeze(x) &&
+				    __atomic_compare_exchange_n(
+					    &x->state, &asleep, TASK_STOPPED,
+					    false, __ATOMIC_SEQ_CST,
+					    __ATOMIC_SEQ_CST)) {
+					/* Asleep in the kernel: stopped
+					 * where it sleeps. */
+					x->jc_stop_pending = 0;
+				} else {
+					left++;
+					/* Running elsewhere: interrupted, so
+					 * it reaches its return to user now
+					 * (harmless if it is not there). */
+					if (g_smp_initialized &&
+					    x->state == TASK_RUNNING &&
+					    x->on_cpu != this_cpu_id())
+						smp_send_reschedule(x->on_cpu);
+				}
+			}
+			x = x->thread_group_next;
+			if (x == start || ++guard > 1000000)
+				break;
+		}
+		ldr->jc_gstop_left = left;
+	} else {
+		/* Asked to join a stop already under way: the signal taken
+		 * now is one more reason for the same stop. */
+	}
+	if (jc_owes_locked(t, ldr)) {
+		signo = ldr->jc_gstop_signo;
+		joined = true;
+		last = jc_count_locked(t, ldr);
+		if (t->on_rq)
+			rq_remove(t);
+		t->state = TASK_STOPPED;
+	}
+	spin_unlock(&g_task_list_lock);
+	if (last)
+		jc_tell_parent(ldr, signo, 1);
+	if (!joined) {
+		local_irq_restore(irqf);
+		return;
+	}
 	/* Giving up the CPU is not optional: returning through the delivery
 	 * path reaches the IRETQ, and a "stopped" task would carry on
-	 * executing user code.  A preemption landing in the window since the
-	 * restore parks the task just as well -- and now with its event
-	 * already on record. */
-	if (t == sched_current())
-		sched_schedule();
+	 * executing user code. */
+	jc_park_commit(t, irqf);
+}
+
+void sched_jc_continue(task_t *t)
+{
+	pending_signal_t *dead = NULL;
+	task_t *ldr;
+	bool was = false, partial = false, any;
+	uint64_t fl;
+
+	if (!t)
+		return;
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	ldr = jc_leader(t);
+	if (!sched_task_pin(ldr)) {
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		return;
+	}
+	/* The stops pending anywhere in the process go, and so does a stop
+	 * taken and not yet entered (jc_stop_dequeued). */
+	sig_proc_cancel_opposite_locked(ldr, SIGCONT, &dead);
+	if (ldr->jc_gstop_signo) {
+		uint32_t seq = ldr->jc_gstop_seq + 1;
+
+		ldr->jc_gstop_seq = seq ? seq : 1;
+		if (ldr->jc_gstop_done) {
+			/* Stopped: the parent hears of the continue, and an
+			 * unread stop report is void -- the process is not
+			 * stopped any more. */
+			ldr->jc_continued = 1;
+			ldr->jc_stop_signo = 0;
+			was = true;
+		} else {
+			/* Still on its way: the process never counted as
+			 * stopped, so there is nothing to report -- neither
+			 * the stop nor its end.  The threads that had joined
+			 * are resumed all the same. */
+			partial = true;
+		}
+		ldr->jc_gstop_signo = 0;
+		ldr->jc_gstop_left = 0;
+		ldr->jc_gstop_done = false;
+	}
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+
+	any = sig_proc_resume(ldr);
+	if (partial)
+		any = false;
+	if (any && !was) {
+		/* A thread that stopped outside a group stop of the process
+		 * (a traced one, released to a job-control stop by its tracer
+		 * going) is continued all the same. */
+		spin_lock_irqsave(&g_task_list_lock, &fl);
+		ldr->jc_continued = 1;
+		ldr->jc_stop_signo = 0;
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+	}
+	if (was || any)
+		jc_tell_parent(ldr, SIGCONT, 0);
+	sched_task_unpin(ldr);
+	signal_free_nodes(dead);
+}
+
+bool sched_jc_born_stopped(task_t *leader, task_t *child)
+{
+	bool stopped = false, last = false;
+	int signo = 0;
+	uint64_t fl;
+
+	if (!leader || !child)
+		return false;
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	/* Under the lock a continue ends the stop under: either the stop is
+	 * over and the caller queues the thread, or the thread is in the ring
+	 * as stopped and the continue resumes it with the rest.  A stop begun
+	 * since the thread joined the ring counted it among the threads to
+	 * wait for: it is stopped now, which is its share. */
+	if (leader->jc_gstop_signo && !leader->group_exiting &&
+	    !child->has_exited) {
+		signo = leader->jc_gstop_signo;
+		if (jc_owes_locked(child, leader))
+			last = jc_count_locked(child, leader);
+		child->jc_stop_pending = 0;
+		child->state = TASK_STOPPED;
+		stopped = true;
+	}
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	if (last)
+		jc_tell_parent(leader, signo, 1);
+	return stopped;
 }
 
 /* Ask `task' to stop.  It stops ITSELF; this only makes it go and look.
@@ -6380,6 +7989,39 @@ static void sched_signal_stop_request(task_t *task, int sig, siginfo_t *info)
 	}
 }
 
+/* Get a task that has SIGKILL pending to act on it: out of any sleep or stop,
+ * onto a run queue, or -- running on another CPU -- interrupted, so that it
+ * takes the signal at its next return towards user mode. */
+static void sched_kill_wake(task_t *task)
+{
+	if (sched_claim_wake(task, TASK_BLOCKED) ||
+	    sched_kill_claim_stopped(task)) {
+		sched_enqueue_ready(task);
+	} else if (task->state == TASK_READY) {
+		/* READY but not on a CPU right now.  Unlike a BLOCKED
+		 * task it holds no sleeping-context kernel locks (those
+		 * are only held while sleeping) — there is nothing to
+		 * orphan, it just has to get SCHEDULED so it can dequeue
+		 * and dispatch the already-pending SIGKILL at its next
+		 * return-to-user (irqentry_exit).  Re-enqueue it: a
+		 * harmless no-op when it is already on its runqueue, but
+		 * this RECOVERS a task that has fallen off every runqueue
+		 * — exactly how a CPU-bound child could otherwise ignore
+		 * SIGKILL forever.  sched_enqueue_ready() also kicks the
+		 * target's CPU with a reschedule IPI when that CPU is
+		 * remote, so delivery is prompt, not load-dependent. */
+		sched_enqueue_ready(task);
+	} else if (g_smp_initialized && task->state == TASK_RUNNING &&
+		   task->on_cpu != this_cpu_id()) {
+		/* RUNNING on another CPU: nudge it so the pending SIGKILL
+		 * is delivered at its next return-to-user (irqentry_exit)
+		 * rather than waiting for its next timer tick.  The IPI
+		 * lands on the target itself; the fatal path schedules it
+		 * away directly, so no unrelated task is disturbed. */
+		smp_send_reschedule(task->on_cpu);
+	}
+}
+
 void sched_signal_task(task_t *task, int sig)
 {
 	/* No named sender: the kernel's own signals -- ^C from the terminal,
@@ -6395,9 +8037,31 @@ void sched_signal_task(task_t *task, int sig)
  * handed whatever was recorded here, which is why every such record used to
  * report ssi_pid == 0.  A sender is only ever passed from the syscall that is
  * running in that process's own context. */
+/* kill()'s siginfo: SI_USER, naming `sender' (NULL: the kernel). */
+static void sig_user_info(siginfo_t *info, int sig, task_t *sender)
+{
+	mm_memset(info, 0, sizeof(*info));
+	info->si_signo = sig;
+	info->si_code = SI_USER;
+	if (sender && sender->privilege == TASK_USER) {
+		/* The PROCESS, not the thread: si_pid is what the receiver
+		 * would kill() back, and the real uid is what POSIX names. */
+		info->si_pid = sender->tgid ? sender->tgid : sender->id;
+		info->si_uid = sender->cred.uid;
+	}
+}
+
 void sched_signal_task_from(task_t *task, int sig, task_t *sender)
 {
-	if (!task)
+	siginfo_t info;
+
+	sig_user_info(&info, sig, sender);
+	sched_signal_task_info(task, sig, &info);
+}
+
+void sched_signal_task_info(task_t *task, int sig, const siginfo_t *infop)
+{
+	if (!task || !infop)
 		return;
 
 	// Skip already-exited/zombie tasks.  A cross-CPU kill or exception
@@ -6413,24 +8077,16 @@ void sched_signal_task_from(task_t *task, int sig, task_t *sender)
 	// fault signals (CORE, e.g. SIGSEGV) are allowed through so a genuine
 	// init crash still reaches sched_mark_task_exited and panics.
 	if (g_init_task && task == g_init_task) {
-		struct k_sigaction *ia = &task->signals.action[sig];
-		if (ia->sa_handler == SIG_DFL) {
+		if (task_sighandler(task, sig) == SIG_DFL) {
 			int da = sig_default_action(sig);
 			if (da == SIG_DFL_TERM || da == SIG_DFL_STOP)
 				return;
 		}
 	}
 
-	siginfo_t info;
-	mm_memset(&info, 0, sizeof(info));
+	siginfo_t info = *infop;
+
 	info.si_signo = sig;
-	info.si_code = SI_USER;
-	if (sender && sender->privilege == TASK_USER) {
-		/* The PROCESS, not the thread: si_pid is what the receiver
-		 * would kill() back, and the real uid is what POSIX names. */
-		info.si_pid = sender->tgid ? sender->tgid : sender->id;
-		info.si_uid = sender->cred.uid;
-	}
 
 	if (sig == SIGKILL) {
 		signal_send(task, sig, &info);
@@ -6468,32 +8124,7 @@ void sched_signal_task_from(task_t *task, int sig, task_t *sender)
 		 * interruptible wait loops return -EINTR, the timer sweep
 		 * re-wakes it while blocked, and it exits at its own next
 		 * delivery point with all locks released. */
-		if (sched_claim_wake(task, TASK_BLOCKED) ||
-		    sched_kill_claim_stopped(task)) {
-			sched_enqueue_ready(task);
-		} else if (task->state == TASK_READY) {
-			/* READY but not on a CPU right now.  Unlike a BLOCKED
-			 * task it holds no sleeping-context kernel locks (those
-			 * are only held while sleeping) — there is nothing to
-			 * orphan, it just has to get SCHEDULED so it can dequeue
-			 * and dispatch the already-pending SIGKILL at its next
-			 * return-to-user (irqentry_exit).  Re-enqueue it: a
-			 * harmless no-op when it is already on its runqueue, but
-			 * this RECOVERS a task that has fallen off every runqueue
-			 * — exactly how a CPU-bound child could otherwise ignore
-			 * SIGKILL forever.  sched_enqueue_ready() also kicks the
-			 * target's CPU with a reschedule IPI when that CPU is
-			 * remote, so delivery is prompt, not load-dependent. */
-			sched_enqueue_ready(task);
-		} else if (g_smp_initialized && task->state == TASK_RUNNING &&
-			   task->on_cpu != this_cpu_id()) {
-			/* RUNNING on another CPU: nudge it so the pending SIGKILL
-			 * is delivered at its next return-to-user (irqentry_exit)
-			 * rather than waiting for its next timer tick.  The IPI
-			 * lands on the target itself; the fatal path schedules it
-			 * away directly, so no unrelated task is disturbed. */
-			smp_send_reschedule(task->on_cpu);
-		}
+		sched_kill_wake(task);
 		return;
 	}
 
@@ -6593,22 +8224,11 @@ void sched_signal_task_from(task_t *task, int sig, task_t *sender)
 	}
 
 	if (sig == SIGCONT) {
-		/* A continue ends a job-control stop, never a trace stop: the
-		 * tracer releases those.  Decided under the lock trace stops
-		 * are recorded under, so a stop entered at this moment is seen
-		 * as one -- released by SIGCONT, a traced thread ran on with
-		 * its tracer believing it stopped. */
-		uint64_t lf;
-		int resumed;
-
-		spin_lock_irqsave(&g_task_list_lock, &lf);
-		resumed = !task->ptrace_stopped &&
-			  sched_claim_wake(task, TASK_STOPPED);
-		spin_unlock_irqrestore(&g_task_list_lock, lf);
-		if (resumed) {
-			sched_enqueue_ready(task);
-			signal_notify_jobctl(task, sig, 0);
-		}
+		/* A continue sent to one thread continues its whole PROCESS,
+		 * as one sent to the process does: the stop is the process's
+		 * (sched_jc_continue()).  It ends a job-control stop, never a
+		 * trace stop -- the tracer releases those. */
+		sched_jc_continue(task);
 		signal_send(task, sig, &info);
 		return;
 	}
@@ -6618,12 +8238,12 @@ void sched_signal_task_from(task_t *task, int sig, task_t *sender)
 		return;
 	}
 
-	struct k_sigaction *act = &task->signals.action[sig];
+	sighandler_t handler = task_sighandler(task, sig);
 
-	if (act->sa_handler == SIG_IGN)
+	if (handler == SIG_IGN)
 		return;
 
-	if (act->sa_handler != SIG_DFL) {
+	if (handler != SIG_DFL) {
 		signal_send(task, sig, &info);
 		if (sched_claim_wake(task, TASK_BLOCKED))
 			sched_enqueue_ready(task);
@@ -6692,8 +8312,9 @@ void sched_signal_task_from(task_t *task, int sig, task_t *sender)
 		 * releases its locks, and dies at its own next delivery point
 		 * (syscall exit / IRQ return).  The timer sweep re-wakes
 		 * BLOCKED tasks with pending signals until that happens. */
-		if (sched_claim_wake(task, TASK_BLOCKED) ||
-		    sched_claim_stopped_not_traced(task)) {
+		/* Not out of a stop: a fatal signal other than SIGKILL waits,
+		 * pending, until the process is continued. */
+		if (sched_claim_wake(task, TASK_BLOCKED)) {
 			sched_enqueue_ready(task);
 		} else if (task->state == TASK_READY) {
 			/* READY: holds no sleeping-context kernel locks, so
@@ -6732,33 +8353,355 @@ void sched_signal_task_from(task_t *task, int sig, task_t *sender)
 	}
 }
 
-/* kill(-1, sig): every process the caller is allowed to signal, except itself,
- * init and the kernel's own threads.  Returns 0 if at least one target was
- * signalled, -ESRCH if there were none. */
+/* ============================================================================
+ * Signals to a process (sched_signal_process_info(), described in sched.h)
+ * ========================================================================== */
+
+/* What the thread chosen to take a signal to its process is woken for. */
+enum sig_proc_wake {
+	SIGP_NONE, /* nothing to act on (ignored, or a default continue) */
+	SIGP_HANDLER, /* a handler to run */
+	SIGP_FATAL, /* the default action ends the process */
+	SIGP_STOP, /* the default action stops it */
+};
+
+/* The leader of the process a signal is for: `member's, or that of the task
+ * `pid' names.  NULL when there is no such process any more.  Caller holds
+ * g_task_list_lock. */
+static task_t *sig_proc_find_locked(task_t *member, int pid)
+{
+	task_t *t = member, *ldr;
+
+	if (!t) {
+		if (pid <= 0)
+			return NULL;
+		t = sched_find_task_by_id_locked((uint32_t)pid);
+		if (!t || t->reaped || t->condemned)
+			return NULL;
+	}
+	if (!task_ptr_ok(t))
+		return NULL;
+	ldr = t->group_leader ? t->group_leader : t;
+	/* A leader that is reaped is a process that is gone -- or one whose
+	 * pid an exec in another thread has handed to that thread, which
+	 * leaves only threads that are being killed in its group. */
+	if (!task_ptr_ok(ldr) || ldr->reaped || ldr->condemned)
+		return NULL;
+	return ldr;
+}
+
+/* Cancel the stops (for a SIGCONT) or the SIGCONT (for a stop) pending on the
+ * process `ldr' leads and on every one of its threads, the descriptions onto
+ * *dead.  A SIGCONT also cancels a stop signal already taken by a thread that
+ * has not entered the stop yet (jc_stop_dequeued, set as the signal is taken,
+ * cleared here after the flush: either the stop signal was still queued and
+ * is gone, or it was taken and its stop is called off).  Caller holds
+ * g_task_list_lock. */
+static void sig_proc_cancel_opposite_locked(task_t *ldr, int sig,
+					    pending_signal_t **dead)
+{
+	kernel_sigset_t flush;
+	task_t *start, *x;
+	int guard = 0;
+
+	if (!signal_opposite_set(sig, &flush))
+		return;
+	signal_flush_locked(ldr, 1, &flush, dead);
+	signal_flush_locked(ldr, 0, &flush, dead);
+	if (sig == SIGCONT)
+		__atomic_store_n(&ldr->jc_stop_dequeued, 0, __ATOMIC_SEQ_CST);
+	start = ldr->exit_counted ? ldr->group_live_thread : ldr;
+	if (!task_ptr_ok(start))
+		return;
+	x = start;
+	do {
+		if (x != ldr) {
+			signal_flush_locked(x, 0, &flush, dead);
+			if (sig == SIGCONT)
+				__atomic_store_n(&x->jc_stop_dequeued, 0,
+						 __ATOMIC_SEQ_CST);
+		}
+		x = x->thread_group_next;
+	} while (task_ptr_ok(x) && x != start && ++guard < 1000000);
+}
+
+/* SIGCONT to the process `ldr' leads (pinned by the caller): every thread of
+ * it in a job-control stop is resumed -- a trace stop is its tracer's to end.
+ * Claimed under the lock trace stops are recorded under, in pinned batches
+ * woken outside it.  Whether any thread was resumed. */
+static bool sig_proc_resume(task_t *ldr)
+{
+	bool any = false;
+
+	for (;;) {
+		task_t *batch[TASK_GROUP_KILL_MAX];
+		task_t *start, *x;
+		int n = 0, guard = 0;
+		bool more = false;
+		uint64_t fl;
+
+		spin_lock_irqsave(&g_task_list_lock, &fl);
+		start = ldr->exit_counted ? ldr->group_live_thread : ldr;
+		x = start;
+		while (task_ptr_ok(x)) {
+			if (x->state == TASK_STOPPED && !x->ptrace_stopped &&
+			    !x->has_exited) {
+				if (n == TASK_GROUP_KILL_MAX) {
+					more = true;
+					break;
+				}
+				if (sched_task_pin(x)) {
+					if (sched_claim_wake(x, TASK_STOPPED))
+						batch[n++] = x;
+					else
+						sched_task_unpin(x);
+				}
+			}
+			x = x->thread_group_next;
+			if (x == start || ++guard > 1000000)
+				break;
+		}
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+
+		for (int i = 0; i < n; i++) {
+			sched_enqueue_ready(batch[i]);
+			sched_task_unpin(batch[i]);
+		}
+		if (n)
+			any = true;
+		if (!more)
+			break;
+	}
+	return any;
+}
+
+/* Get the thread chosen for a signal to its process going, for `what': out
+ * of a sleep (never out of a stop: the signal waits for the continue), back
+ * onto a run queue, or -- running on another processor --
+ * interrupted, so that it takes the signal at its next return towards user
+ * mode.  The current thread takes it on its own way out. */
+static void sig_proc_wake(task_t *t, enum sig_proc_wake what)
+{
+	if (what == SIGP_NONE)
+		return;
+	/* The running task acts on the signal on its way out of the kernel.
+	 * Not one caught between task_set_blocked() and the switch (a send
+	 * from an interrupt that came in just then): it would go to sleep
+	 * with the signal pending, until the next tick's sweep. */
+	if (t == sched_current() && t->state == TASK_RUNNING)
+		return;
+	if (sched_claim_wake(t, TASK_BLOCKED)) {
+		t->wait_channel = NULL;
+		t->wakeup_tick = 0;
+		sched_enqueue_ready(t);
+	} else if (what != SIGP_HANDLER && t->state == TASK_READY) {
+		/* READY: it only has to get scheduled -- re-enqueued, a no-op
+		 * when it is on its run queue, and the recovery of one that
+		 * has fallen off every queue (see sched_kill_wake()). */
+		sched_enqueue_ready(t);
+	} else if (g_smp_initialized && t->state == TASK_RUNNING &&
+		   t->on_cpu != this_cpu_id()) {
+		smp_send_reschedule(t->on_cpu);
+	}
+}
+
+int sched_signal_process_info(task_t *member, int pid, int sig,
+			      const siginfo_t *infop)
+{
+	pending_signal_t *node = NULL, *dead = NULL;
+	task_t *ldr, *rep, *taker = NULL;
+	enum sig_proc_wake what = SIGP_NONE;
+	struct k_sigaction act;
+	siginfo_t info;
+	bool resume = false;
+	uint64_t fl;
+	int ret = 0;
+
+	if (sig <= 0 || sig >= NSIG)
+		return -EINVAL;
+	if (infop)
+		info = *infop;
+	else
+		sig_user_info(&info, sig, NULL);
+	info.si_signo = sig;
+	/* Every signal to the process that comes with a description keeps
+	 * it: a realtime one is queued once per send, and any blocked one may
+	 * be read with sigwaitinfo() or from a signalfd by any thread.
+	 * Allocated before the lock; a standard signal already pending does
+	 * not need it. */
+	if (sig != SIGKILL && sig != SIGSTOP && infop)
+		node = signal_node_alloc(sig, &info);
+
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	ldr = sig_proc_find_locked(member, pid);
+	if (!ldr) {
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		signal_free_nodes(node);
+		return -ESRCH;
+	}
+	rep = sched_signal_process_target_locked(ldr);
+	/* A process that is ending, or whose threads have all gone, takes the
+	 * signal and discards it -- the sender cannot know, and is entitled
+	 * to success. */
+	if (ldr->group_exiting || !task_ptr_ok(rep) || rep->has_exited ||
+	    rep->state == TASK_ZOMBIE || !sched_task_pin(ldr)) {
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		signal_free_nodes(node);
+		return 0;
+	}
+
+	if (sig == SIGKILL || sig == SIGSTOP) {
+		/* At once, on the thread the process is represented by: the
+		 * kill ends the whole process from there, and the stop is the
+		 * one job control has always acted on. */
+		bool pinned = sched_task_pin(rep);
+
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		if (pinned) {
+			sched_signal_task_info(rep, sig, &info);
+			sched_task_unpin(rep);
+		}
+		sched_task_unpin(ldr);
+		return 0;
+	}
+
+	/* The process's disposition, as it stands now (a copy). */
+	task_sigaction_get(rep, sig, &act);
+
+	/* init cannot be ended or stopped by a signal it has no handler for
+	 * (see sched_signal_task_info()); a fault-class one still gets
+	 * through. */
+	if (ldr == g_init_task && act.sa_handler == SIG_DFL &&
+	    (sig_default_action(sig) == SIG_DFL_TERM ||
+	     sig_default_action(sig) == SIG_DFL_STOP))
+		goto unlock;
+
+	/* Ahead of the ignore check, deliberately: the disposition decides
+	 * whether the ARRIVING signal is delivered, not whether the one it
+	 * supersedes stays queued.  A program that ignores SIGCONT still has
+	 * its pending stops cancelled by one, and is still resumed. */
+	sig_proc_cancel_opposite_locked(ldr, sig, &dead);
+	resume = sig == SIGCONT;
+
+	{
+		bool fatal = sig_proc_fatal(rep, sig, &act);
+		int da = sig_default_action(sig);
+		bool ignored = act.sa_handler == SIG_IGN ||
+			       (act.sa_handler == SIG_DFL &&
+				(da == SIG_DFL_IGN || da == SIG_DFL_CONT));
+
+		taker = sched_signal_process_pick_locked(ldr, sig);
+		/* An ignored signal a thread would take now is discarded.
+		 * One that every thread blocks is kept: the disposition that
+		 * counts is the one in force when it is finally taken, and a
+		 * blocked signal is one somebody may mean to read --
+		 * sigwait(), a signalfd. */
+		if (ignored && taker)
+			goto unlock;
+		signal_queue_shared_locked(ldr, sig, &node);
+		if (taker) {
+			/* An exec waiting for the other threads to go is
+			 * aborted by a signal that ends the process. */
+			sched_exec_note_signal(taker, sig);
+			if (act.sa_handler != SIG_DFL && act.sa_handler != SIG_IGN)
+				what = SIGP_HANDLER;
+			else if (fatal)
+				what = SIGP_FATAL;
+			else if (da == SIG_DFL_STOP)
+				what = SIGP_STOP;
+			else if (taker->tracer_pid != 0)
+				/* Traced: whatever its default action, the
+				 * signal is a delivery stop its tracer is to
+				 * see now, not at the next tick. */
+				what = SIGP_HANDLER;
+			if (what == SIGP_NONE || !sched_task_pin(taker))
+				taker = NULL;
+		}
+	}
+unlock:
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+
+	/* A continue resumes the process even when it is ignored. */
+	if (resume)
+		sched_jc_continue(ldr);
+	if (taker) {
+		sig_proc_wake(taker, what);
+		sched_task_unpin(taker);
+	}
+	/* sigwait()ers and signalfd readers and pollers of the process. */
+	signal_proc_notify(ldr);
+	sched_task_unpin(ldr);
+	signal_free_nodes(node);
+	signal_free_nodes(dead);
+	return ret;
+}
+
+int sched_signal_process_from(task_t *member, int pid, int sig,
+			      task_t *sender)
+{
+	siginfo_t info;
+
+	sig_user_info(&info, sig, sender);
+	return sched_signal_process_info(member, pid, sig, &info);
+}
+
+/* kill()'s checks for the process `pid', then the signal (sig 0: the checks
+ * alone).  0, -ESRCH or -EPERM. */
+static int sig_pid_checked(int pid, int sig, task_t *sender)
+{
+	task_t *t;
+	uint64_t fl;
+	int r;
+
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	t = sched_find_task_by_id_locked((uint32_t)pid);
+	if (t && (t->reaped || t->condemned || !sched_task_pin(t)))
+		t = NULL;
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	if (!t)
+		return -ESRCH;
+	r = t->privilege == TASK_KERNEL ? -EPERM : signal_permission(t, sig);
+	if (r == 0 && sig != 0)
+		sched_signal_process_from(NULL, pid, sig, sender);
+	sched_task_unpin(t);
+	return r;
+}
+
+/* kill(-1, sig): every process the caller is allowed to signal, except its
+ * own, init and the kernel's own threads -- each PROCESS once, whatever
+ * number of threads it has.  Returns 0 if at least one target was signalled,
+ * -ESRCH if there were none. */
 int sched_signal_all(task_t *sender, int sig)
 {
-	uint64_t flags;
-	spin_lock_irqsave(&g_task_list_lock, &flags);
 #define MAX_BROADCAST_TARGETS 64
-	task_t *targets[MAX_BROADCAST_TARGETS];
-	int count = 0;
+	int targets[MAX_BROADCAST_TARGETS];
+	int count = 0, delivered = 0;
+	int self = sender ? (sender->tgid ? sender->tgid : sender->id) : 0;
+	uint64_t flags;
+
+	spin_lock_irqsave(&g_task_list_lock, &flags);
 	for (task_t *t = g_task_list_head; t && count < MAX_BROADCAST_TARGETS;
 	     t = t->next) {
-		if (t == sender || t == g_init_task)
+		int tgid = t->tgid ? t->tgid : t->id;
+		int dup = 0;
+
+		if (tgid == self || t == g_init_task ||
+		    (g_init_task && t->group_leader == g_init_task))
 			continue;
-		if (t->state == TASK_ZOMBIE || t->privilege == TASK_KERNEL)
+		if (t->state == TASK_ZOMBIE || t->privilege == TASK_KERNEL ||
+		    t->reaped || t->condemned)
 			continue;
-		targets[count++] = t;
+		for (int i = 0; i < count && !dup; i++)
+			dup = targets[i] == tgid;
+		if (!dup)
+			targets[count++] = tgid;
 	}
 	spin_unlock_irqrestore(&g_task_list_lock, flags);
-	int delivered = 0;
 	for (int i = 0; i < count; i++) {
 		/* Same credential rule as a targeted kill; a process we may not
 		 * signal is skipped rather than failing the whole call. */
-		if (signal_permission(targets[i], sig) != 0)
-			continue;
-		sched_signal_task_from(targets[i], sig, sender);
-		delivered++;
+		if (sig_pid_checked(targets[i], sig, sender) == 0)
+			delivered++;
 	}
 	return delivered ? 0 : -ESRCH;
 }
@@ -6766,62 +8709,40 @@ int sched_signal_all(task_t *sender, int sig)
 // Collect targets first to avoid holding task_list_lock during signal delivery
 #define MAX_PGRP_TARGETS 32
 
-/* Snapshot the signallable members of `pgid` (zombies and kernel threads are
- * not members for signalling purposes).  Delivery takes other locks, so it runs
- * with the task-list lock dropped, against this snapshot. */
-static int pgrp_collect_targets(int pgid, task_t **out, int max)
+/* Snapshot the processes in `pgid` (zombies and kernel threads are not
+ * members for signalling purposes), by pid.  Delivery takes other locks, so it
+ * runs with the task-list lock dropped, against this snapshot -- of pids, not
+ * of task pointers, which nothing would keep valid meanwhile.
+ *
+ * ONE entry per process, not one per thread.  Every thread of a process
+ * carries the same pgid, so taking every match sent ^C to each thread
+ * separately: a program with four threads got four SIGINTs, and under a
+ * debugger, four stops in a row.  A signal sent to a process group is sent to
+ * each PROCESS once; which of its threads takes it is decided where it is
+ * queued (sched_signal_process_info()).  A process whose leader has exited
+ * while its threads live on is still found through them. */
+static int pgrp_collect_targets(int pgid, int *out, int max)
 {
 	uint64_t flags;
-	spin_lock_irqsave(&g_task_list_lock, &flags);
 	int count = 0;
+
+	spin_lock_irqsave(&g_task_list_lock, &flags);
 	for (task_t *t = g_task_list_head; t && count < max; t = t->next) {
+		int tgid = t->tgid ? t->tgid : t->id;
+		int dup = 0;
+
 		if (t->pgid != pgid || t->state == TASK_ZOMBIE ||
-		    t->privilege == TASK_KERNEL)
+		    t->privilege == TASK_KERNEL || t->reaped || t->condemned)
 			continue;
-
-		/* ONE task per process, not one per thread.
-		 *
-		 * Every thread of a process carries the same pgid, so taking
-		 * every match sent ^C to each thread separately: a program
-		 * with four threads got four SIGINTs, and under a debugger,
-		 * four stops in a row.  A signal sent to a process group is
-		 * delivered to each PROCESS once -- which thread handles it is
-		 * the kernel's business, and the leader is the one every other
-		 * part of this system already names.
-		 *
-		 * A thread group whose leader has exited but whose threads
-		 * live on still needs the signal, so the first surviving
-		 * member stands in for it. */
-		task_t *leader = t->group_leader ? t->group_leader : t;
-		int already = 0;
-
-		for (int i = 0; i < count; i++) {
-			task_t *o = out[i];
-			task_t *ol = o->group_leader ? o->group_leader : o;
-
-			if (ol == leader) {
-				already = 1;
-				break;
-			}
-		}
-		if (already)
-			continue;
-
-		out[count++] = (task_ptr_ok(leader) && !leader->has_exited &&
-				leader->state != TASK_ZOMBIE) ?
-				       leader :
-				       t;
+		for (int i = 0; i < count && !dup; i++)
+			dup = out[i] == tgid;
+		if (!dup)
+			out[count++] = tgid;
 	}
 	spin_unlock_irqrestore(&g_task_list_lock, flags);
 	return count;
 }
 
-/* Kernel-originated group signal: ^C/^Z on the tty, SIGTTIN/SIGTTOU on a
- * background tty access, SIGHUP on hangup.  These are the kernel's own signals
- * and are delivered unconditionally — the task that happens to be current when
- * the tty driver runs is not the sender, so a credential check here would be
- * meaningless as well as wrong.  A signal a user process asked for goes through
- * sched_signal_pgrp_checked() instead. */
 /*
  * Does process group `pgid' belong to session `sid'?
  *
@@ -6869,15 +8790,22 @@ int sched_pgrp_in_session(int pgid, int sid)
 	return found_any ? -1 : 0;
 }
 
+/* Kernel-originated group signal: ^C/^Z on the tty, SIGTTIN/SIGTTOU on a
+ * background tty access, SIGHUP on hangup.  These are the kernel's own signals
+ * and are delivered unconditionally — the task that happens to be current when
+ * the tty driver runs is not the sender, so a credential check here would be
+ * meaningless as well as wrong.  A signal a user process asked for goes through
+ * sched_signal_pgrp_checked() instead. */
 void sched_signal_pgrp(int pgid, int sig)
 {
 	if (pgid <= 0)
 		return;
-	task_t *targets[MAX_PGRP_TARGETS];
+	int targets[MAX_PGRP_TARGETS];
 	int count = pgrp_collect_targets(pgid, targets, MAX_PGRP_TARGETS);
-	for (int i = 0; i < count; i++) {
-		sched_signal_task(targets[i], sig);
-	}
+	/* Sent with no description: nothing may be allocated in the
+	 * terminal's interrupt. */
+	for (int i = 0; i < count; i++)
+		sched_signal_process_info(NULL, targets[i], sig, NULL);
 }
 
 /* kill(2)'s group forms (pid == 0 and pid < -1).  Same credential rule as a
@@ -6890,17 +8818,14 @@ int sched_signal_pgrp_checked(int pgid, int sig)
 {
 	if (pgid <= 0)
 		return -ESRCH;
-	task_t *targets[MAX_PGRP_TARGETS];
+	int targets[MAX_PGRP_TARGETS];
 	int count = pgrp_collect_targets(pgid, targets, MAX_PGRP_TARGETS);
 	if (count == 0)
 		return -ESRCH;
 	int delivered = 0;
 	for (int i = 0; i < count; i++) {
-		if (signal_permission(targets[i], sig) != 0)
-			continue;
-		if (sig != 0)
-			sched_signal_task_from(targets[i], sig, sched_current());
-		delivered++;
+		if (sig_pid_checked(targets[i], sig, sched_current()) == 0)
+			delivered++;
 	}
 	return delivered ? 0 : -EPERM;
 }
@@ -7040,8 +8965,12 @@ void sched_dump_tasks(struct tty *tty)
 		snaps[nsnaps].jc_cont = t->jc_continued;
 		snaps[nsnaps].refus = t->sp0_refusals;
 		snaps[nsnaps].aff = t->cpu_affinity;
-		snaps[nsnaps].pend =
-			(uint32_t)t->signals.pending.sig[0];
+		{
+			kernel_sigset_t pend;
+
+			signal_pending_union(t, &pend);
+			snaps[nsnaps].pend = (uint32_t)pend.sig[0];
+		}
 		nsnaps++;
 	}
 	spin_unlock_irqrestore(&g_task_list_lock, flags);
@@ -7763,10 +9692,33 @@ void thread_group_init(task_t *leader)
 	leader->exit_signal = SIGCHLD; // Process exit sends SIGCHLD to parent
 	leader->group_exiting = false;
 	leader->group_exit_code = 0;
+	task_group_exec_fields_reset(leader);
 }
 
-// Add a thread to an existing thread group
-void thread_group_add(task_t *leader, task_t *thread)
+/* The exec and exit-accounting fields of a task that is just being made, or
+ * just being made a leader: nothing in flight, nothing killed, no exec. */
+static void task_group_exec_fields_reset(task_t *t)
+{
+	t->group_term_sig = 0;
+	t->group_exec_task = NULL;
+	t->group_live_thread = NULL;
+	t->group_fatal_sig = 0;
+	t->group_exit_inflight = 0;
+	t->exit_counted = 0;
+	t->exit_parked = false;
+	t->dethread_victim = false;
+	t->dethread_kicked = false;
+	t->dethread_unreported = false;
+	t->proc_dead_utime_us = 0;
+	t->proc_dead_stime_us = 0;
+	t->proc_child_utime_us = 0;
+	t->proc_child_stime_us = 0;
+}
+
+/* Make `thread' a member of `leader's group, without linking it into the ring
+ * yet: the fields every new thread needs before anything may follow its
+ * group_leader pointer.  thread_group_link_locked() publishes it. */
+void thread_group_prepare(task_t *leader, task_t *thread)
 {
 	if (!leader || !thread)
 		return;
@@ -7782,33 +9734,123 @@ void thread_group_add(task_t *leader, task_t *thread)
 	thread->destroy_deferred = false;
 	thread->exit_signal = 0; // Threads don't send signals on exit
 	thread->group_exiting = false;
+	thread->group_exit_code = 0;
+	thread->nr_threads = 0;
+	task_group_exec_fields_reset(thread);
+	thread->thread_group_next = thread;
+	thread->thread_group_prev = thread;
+}
 
-	// Insert into circular list (after leader)
-	uint64_t flags;
-	spin_lock_irqsave(&g_task_list_lock, &flags);
+/* Link a prepared thread into its leader's ring.  Caller holds
+ * g_task_list_lock.  Refused (-EINTR) while the process is ending or one of
+ * its threads is killing the others to exec, and when the creating thread has
+ * itself been killed: a thread added then would outlive the kill that was
+ * meant to take every thread, or run on in an address space that is about to
+ * be replaced. */
+int thread_group_link_locked(task_t *leader, task_t *thread, task_t *creator)
+{
+	if (!leader || !thread)
+		return -EINVAL;
+	if (leader->group_exiting || leader->group_exec_task ||
+	    (creator && sigismember_k(&creator->signals.pending, SIGKILL)))
+		return -EINTR;
 
-	thread->thread_group_next = leader->thread_group_next;
-	thread->thread_group_prev = leader;
-	leader->thread_group_next->thread_group_prev = thread;
-	leader->thread_group_next = thread;
+	/* Inserted after a member of the live ring.  That is the leader while
+	 * it is one; a leader that has exited while its threads live on is
+	 * out of the ring and linked to itself, and a thread put next to it
+	 * would make a second ring of the two that no walk over the live
+	 * threads (a kill, a group stop, an exec) ever reaches.  The creator
+	 * is in the middle of clone, so it is still a member; failing that,
+	 * the thread standing in for the leader.  The counts stay on the
+	 * leader either way. */
+	task_t *at = leader;
+
+	if (leader->exit_counted) {
+		at = creator;
+		if (!at || at->exit_counted || at->group_leader != leader) {
+			WARN_ON_ONCE(creator != NULL);
+			at = leader->group_live_thread;
+		}
+		if (!at)
+			return -EINTR;
+	}
+	thread->thread_group_next = at->thread_group_next;
+	thread->thread_group_prev = at;
+	at->thread_group_next->thread_group_prev = thread;
+	at->thread_group_next = thread;
 	leader->nr_threads++;
 	/* The structure reference, held until this thread's task_t is freed —
 	 * see the group_ref comment in struct task. */
 	leader->group_ref++;
-
-	spin_unlock_irqrestore(&g_task_list_lock, flags);
+	return 0;
 }
 
-// Remove a thread from its thread group
-void thread_group_remove(task_t *thread)
+/* Remove a thread from its thread group.  True if it was the last one: the
+ * process has ended with it.
+ *
+ * From here until exit_release_done() the thread is counted in its leader's
+ * group_exit_inflight: out of the ring, but still able to touch the address
+ * space and the descriptor table, which an exec waiting for the group to empty
+ * has to know about (sched_exec_de_thread()). */
+bool thread_group_remove(task_t *thread)
 {
+	bool group_dead, jc_last = false;
+	int jc_signo = 0;
+
 	if (!thread || !thread->group_leader)
-		return;
+		return false;
 
 	task_t *leader = thread->group_leader;
 
 	uint64_t flags;
 	spin_lock_irqsave(&g_task_list_lock, &flags);
+
+	/* Once only: a second removal would count the group down twice. */
+	if (thread->exit_counted) {
+		spin_unlock_irqrestore(&g_task_list_lock, flags);
+		return false;
+	}
+	thread->exit_counted = 1;
+	__atomic_add_fetch(&leader->group_exit_inflight, 1, __ATOMIC_SEQ_CST);
+
+	/* A thread asked to join a group stop that leaves instead is one
+	 * fewer to wait for: the stop may be complete now, and its parent
+	 * told (below, without the lock) -- left waiting for it, the process
+	 * would never count as stopped. */
+	if (jc_owes_locked(thread, leader)) {
+		jc_signo = leader->jc_gstop_signo;
+		jc_last = jc_count_locked(thread, leader);
+	}
+	thread->jc_stop_pending = 0;
+
+	/* The thread a signal to the process goes to once the leader is gone
+	 * from the ring: the leader's neighbour when the leader leaves first,
+	 * the next one along when that one leaves, nobody when the last does.
+	 * Updated under g_dead_thread_lock as well, which is what a reader
+	 * that cannot take this lock pins it under (see group_live_thread). */
+	{
+		task_t *next = thread->thread_group_next;
+		uint64_t gfl;
+
+		spin_lock_irqsave(&g_dead_thread_lock, &gfl);
+		if (thread == leader)
+			leader->group_live_thread = next != thread ? next : NULL;
+		else if (leader->group_live_thread == thread)
+			leader->group_live_thread =
+				(next != thread && next != leader) ? next :
+								     NULL;
+		spin_unlock_irqrestore(&g_dead_thread_lock, gfl);
+	}
+
+	/* Its processor time becomes the process's dead time in the same step
+	 * that takes it out of the ring the live threads are summed over, so
+	 * the process's total never goes back (task_proc_cputime()).  Not the
+	 * leader's: its task_t stays for as long as the process does, and is
+	 * counted directly. */
+	if (thread != leader) {
+		leader->proc_dead_utime_us += thread->utime_us;
+		leader->proc_dead_stime_us += thread->stime_us;
+	}
 
 	// Remove from circular list
 	thread->thread_group_prev->thread_group_next =
@@ -7820,6 +9862,7 @@ void thread_group_remove(task_t *thread)
 	if (leader->nr_threads > 0) {
 		leader->nr_threads--;
 	}
+	group_dead = leader->nr_threads == 0;
 
 	/* The leader is NOT replaced when it leaves first, and must not be.
 	 *
@@ -7850,6 +9893,92 @@ void thread_group_remove(task_t *thread)
 	thread->thread_group_prev = thread;
 
 	spin_unlock_irqrestore(&g_task_list_lock, flags);
+	/* (Not for a process that has just ended with it: its exit is the
+	 * news.) */
+	if (jc_last && !group_dead)
+		jc_tell_parent(leader, jc_signo, 1);
+	return group_dead;
+}
+
+void task_proc_cputime(task_t *t, uint64_t *utime_us, uint64_t *stime_us)
+{
+	uint64_t u = 0, st = 0, fl;
+	task_t *ldr, *start;
+	int guard = 0;
+
+	if (t) {
+		spin_lock_irqsave(&g_task_list_lock, &fl);
+		ldr = t->group_leader ? t->group_leader : t;
+		/* The leader's own, live or gone, and the threads that have
+		 * gone; then every thread still in the ring.  The ring is
+		 * entered from the leader while it is a member, from the
+		 * thread that stands in for it once it has left (a leader
+		 * that exited while its threads live on). */
+		u = ldr->proc_dead_utime_us + ldr->utime_us;
+		st = ldr->proc_dead_stime_us + ldr->stime_us;
+		start = ldr->exit_counted ? ldr->group_live_thread : ldr;
+		if (start) {
+			task_t *x = start;
+
+			do {
+				if (x != ldr) {
+					u += x->utime_us;
+					st += x->stime_us;
+				}
+				x = x->thread_group_next;
+			} while (x && x != start && ++guard < 1000000);
+		}
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+	}
+	if (utime_us)
+		*utime_us = u;
+	if (stime_us)
+		*stime_us = st;
+}
+
+void task_proc_child_cputime(task_t *t, uint64_t *utime_us,
+			     uint64_t *stime_us)
+{
+	uint64_t u = 0, st = 0, fl;
+
+	if (t) {
+		task_t *ldr = t->group_leader ? t->group_leader : t;
+
+		spin_lock_irqsave(&g_task_list_lock, &fl);
+		u = ldr->proc_child_utime_us;
+		st = ldr->proc_child_stime_us;
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+	}
+	if (utime_us)
+		*utime_us = u;
+	if (stime_us)
+		*stime_us = st;
+}
+
+void task_proc_reaped_child(task_t *parent, task_t *child, uint64_t *utime_us,
+			    uint64_t *stime_us)
+{
+	uint64_t cu, cs, gu, gs, fl;
+
+	/* The child's process has ended: every thread of it has left the
+	 * ring and been folded in, so this is its final total. */
+	task_proc_cputime(child, &cu, &cs);
+	task_proc_child_cputime(child, &gu, &gs);
+	cu += gu;
+	cs += gs;
+	if (parent) {
+		task_t *ldr = parent->group_leader ? parent->group_leader :
+						     parent;
+
+		spin_lock_irqsave(&g_task_list_lock, &fl);
+		ldr->proc_child_utime_us += cu;
+		ldr->proc_child_stime_us += cs;
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+	}
+	if (utime_us)
+		*utime_us = cu;
+	if (stime_us)
+		*stime_us = cs;
 }
 
 // Get number of threads in a thread group
@@ -7858,21 +9987,6 @@ int thread_group_count(task_t *task)
 	if (!task || !task->group_leader)
 		return 1;
 	return task->group_leader->nr_threads;
-}
-
-// Signal all threads in a thread group
-void thread_group_signal_all(task_t *task, int sig)
-{
-	if (!task || !task->group_leader)
-		return;
-
-	task_t *leader = task->group_leader;
-	task_t *t = leader;
-
-	do {
-		sched_signal_task(t, sig);
-		t = t->thread_group_next;
-	} while (t != leader);
 }
 
 // ============================================================================
@@ -8122,7 +10236,8 @@ void files_struct_put(files_struct_t *files)
 				files->fd_table[i] = NULL;
 			}
 		}
-		kfree(files);
+		/* After a grace period: see the rcu field. */
+		kfree_rcu(files, rcu);
 	}
 }
 
@@ -8152,31 +10267,6 @@ sighand_struct_t *sighand_struct_create(void)
 	return sighand;
 }
 
-// Clone a sighand_struct (for fork - copies signal handlers)
-sighand_struct_t *sighand_struct_clone(sighand_struct_t *src)
-{
-	if (!src)
-		return NULL;
-
-	sighand_struct_t *sighand =
-		(sighand_struct_t *)kalloc(sizeof(sighand_struct_t));
-	if (!sighand)
-		return NULL;
-
-	sighand->refcount = 1;
-	spinlock_init(&sighand->lock, "sighand");
-
-	uint64_t flags;
-	spin_lock_irqsave(&src->lock, &flags);
-
-	for (int i = 0; i < 65; i++) {
-		sighand->action[i] = src->action[i];
-	}
-
-	spin_unlock_irqrestore(&src->lock, flags);
-	return sighand;
-}
-
 // Increment sighand_struct reference count
 void sighand_struct_get(sighand_struct_t *sighand)
 {
@@ -8195,6 +10285,36 @@ void sighand_struct_put(sighand_struct_t *sighand)
 	if (old == 1) {
 		kfree(sighand);
 	}
+}
+
+int sighand_exec_unshare(task_t *cur, sighand_struct_t *spare)
+{
+	sighand_struct_t *old = cur->sighand;
+	uint64_t fl;
+
+	/* Still shared after the other threads are gone: with another process
+	 * (a CLONE_SIGHAND vfork child), or with dead threads not reaped yet.
+	 * A table of its own, so the dispositions exec resets are not the
+	 * other process's.  `spare', made before the point of no return, is
+	 * used or freed. */
+	if (!old || __atomic_load_n(&old->refcount, __ATOMIC_SEQ_CST) <= 1) {
+		if (spare)
+			kfree(spare); /* never published */
+		return 0;
+	}
+	sighand_struct_t *sh = spare ? spare : sighand_struct_create();
+
+	if (!sh)
+		return -ENOMEM;
+	/* A copy of what is in force, put in place in one step: a sender on
+	 * another CPU reads the dispositions through this task. */
+	sigactions_lock(&fl);
+	for (int i = 0; i < NSIG; i++)
+		sh->action[i] = old->action[i];
+	cur->sighand = sh;
+	sigactions_unlock(fl);
+	sighand_struct_put(old);
+	return 0;
 }
 
 // ============================================================================
@@ -8312,43 +10432,23 @@ void sched_calc_load(void)
 	spin_unlock_irqrestore(&g_loadavg_lock, flags);
 }
 
-/* The umask belongs to the PROCESS.  Both accessors resolve to the thread-group
- * leader so that every thread of a process shares one mask: a thread calling
- * umask() changes it for all of them, which is what a shared filesystem context
- * means.  A task with no leader yet (the earliest boot tasks) answers for
- * itself. */
-static inline task_t *task_umask_owner(task_t *t)
+/* What belongs to the PROCESS rather than to one of its threads is kept on
+ * the thread-group leader.  A task with no leader yet (the earliest boot
+ * tasks) answers for itself.  (The umask is not among them: it is part of the
+ * filesystem context, task_path.c.) */
+static inline task_t *task_proc_owner(task_t *t)
 {
 	if (!t)
 		return NULL;
 	return t->group_leader ? t->group_leader : t;
 }
 
-uint32_t task_umask(task_t *t)
-{
-	task_t *o = task_umask_owner(t);
-	return o ? (o->umask & 0777) : 0022u;
-}
-
-uint32_t task_set_umask(task_t *t, uint32_t mask)
-{
-	task_t *o = task_umask_owner(t);
-	uint32_t old;
-
-	if (!o)
-		return 0022u;
-	old = o->umask & 0777;
-	o->umask = mask & 0777;
-	return old;
-}
-
-/* Dumpability belongs to the PROCESS for the same reason the umask does, and
- * one more: what it protects is the address space, and every thread of a
- * process shares that.  A per-thread answer would let a caller pick the
- * thread that says yes.  Resolved through the same leader lookup. */
+/* Dumpability belongs to the PROCESS: what it protects is the address space,
+ * and every thread of a process shares that.  A per-thread answer would let a caller pick the
+ * thread that says yes.  Resolved through the leader lookup above. */
 int task_dumpable(task_t *t)
 {
-	task_t *o = task_umask_owner(t);
+	task_t *o = task_proc_owner(t);
 	/* Default to dumpable: a task with no leader yet is early boot, and
 	 * nothing has raised its privileges. */
 	return o ? (o->dumpable != 0) : 1;
@@ -8356,7 +10456,7 @@ int task_dumpable(task_t *t)
 
 void task_set_dumpable(task_t *t, int dumpable)
 {
-	task_t *o = task_umask_owner(t);
+	task_t *o = task_proc_owner(t);
 
 	if (o)
 		o->dumpable = dumpable ? 1u : 0u;

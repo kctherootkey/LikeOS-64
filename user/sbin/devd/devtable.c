@@ -2,9 +2,12 @@
 //
 // Built from /sys/block (one directory per disk, one subdirectory per
 // partition; device/type 5 names an optical drive, ro a write-protected
-// medium), /dev/disk/by-id (usb-* links name USB storage), the partition
-// tables of built-in disks (firmware and recovery partitions) and the mount
-// table.  A rescan builds a complete new table, carries over what is known
+// medium; a dm/ directory a mapped device -- an LVM logical volume -- which
+// is a volume of the kind of the drives under it, dm.c), /dev/disk/by-id
+// (usb-* links name USB storage), the partition tables of built-in disks
+// (firmware and recovery partitions) and the mount table.  A physical
+// volume that appears is handed to lvm.c, which activates its volume
+// group.  A rescan builds a complete new table, carries over what is known
 // about devices that did not change (probe results, the ejected mark),
 // probes the rest, and sends ADDED / REMOVED / CHANGED events for every
 // difference -- so the order the kernel's events arrive in does not matter:
@@ -83,6 +86,11 @@ long dev_format_line(struct devp_line *l, const char *prefix,
 	devp_line_kv_int(l, "readonly", d->readonly ? 1 : 0);
 	devp_line_kv_int(l, "optical", d->optical ? 1 : 0);
 	devp_line_kv_int(l, "internal", d->internal ? 1 : 0);
+	/* mapped devices: the device-mapper name; LVM's volume group and
+	 * logical volume ("" otherwise) */
+	devp_line_kv(l, "mapper", d->dm ? d->dm_name : "");
+	devp_line_kv(l, "vg", d->vg);
+	devp_line_kv(l, "lv", d->lv);
 	return devp_line_end(l);
 }
 
@@ -252,8 +260,8 @@ static int part_cmp(const void *a, const void *b)
 	return x->partno - y->partno;
 }
 
-/* One disk and its partitions into g_new. */
-static void scan_disk(const char *name, const char *force, int all)
+/* One disk and its partitions into g_new; the disk's entry, or NULL. */
+static struct dev *scan_disk(const char *name, const char *force, int all)
 {
 	char path[DEVD_PATH_MAX], buf[64];
 	struct part_tmp parts[MAX_PARTS];
@@ -268,7 +276,7 @@ static void scan_disk(const char *name, const char *force, int all)
 
 	memset(&pt, 0, sizeof(pt));
 	if (g_new.n >= DEVD_MAX_DEVS)
-		return;
+		return NULL;
 	d = &g_new.d[g_new.n];
 	memset(d, 0, sizeof(*d));
 	strlcpy_d(d->name, name, sizeof(d->name));
@@ -278,10 +286,10 @@ static void scan_disk(const char *name, const char *force, int all)
 	snprintf(path, sizeof(path), "/sys/block/%s/dev", name);
 	if (read_attr(path, buf, sizeof(buf)) <= 0 ||
 	    parse_devnum(buf, &d->major, &d->minor))
-		return; /* going away */
+		return NULL; /* going away */
 	snprintf(path, sizeof(path), "/sys/block/%s/size", name);
 	if (sys_u64(path, &sectors) || sectors > (UINT64_MAX >> 9))
-		return;
+		return NULL;
 	d->size = sectors << 9;
 	snprintf(path, sizeof(path), "/sys/block/%s/removable", name);
 	d->removable = sys_u64(path, &v) == 0 && v == 1;
@@ -304,7 +312,7 @@ static void scan_disk(const char *name, const char *force, int all)
 	snprintf(path, sizeof(path), "/sys/block/%s", name);
 	dir = opendir(path);
 	if (!dir)
-		return;
+		return NULL;
 	while ((e = readdir(dir)) && np < MAX_PARTS) {
 		struct part_tmp *p = &parts[np];
 		size_t nl = strlen(name);
@@ -341,7 +349,7 @@ static void scan_disk(const char *name, const char *force, int all)
 	qsort(parts, (size_t)np, sizeof(parts[0]), part_cmp);
 	if (g_new.n + 1 + np > DEVD_MAX_DEVS) {
 		log_warn("too many devices; %s left out", name);
-		return;
+		return NULL;
 	}
 	d->nparts = np;
 	d->sig = fnv(fnv(fnv(fnv(1469598103934665603ULL, d->diskseq), d->size),
@@ -419,6 +427,7 @@ static void scan_disk(const char *name, const char *force, int all)
 		}
 		g_new.n++;
 	}
+	return d;
 }
 
 /* ---- the mount table ------------------------------------------------------- */
@@ -591,54 +600,109 @@ static void assign_mounts(struct devtab *t, const struct mnt_ent *m, int nm)
 	}
 }
 
-/* The device "/" is on (0:0 when unknown) and whether the mount table
- * could be read: without it nothing tells which built-in disk the system
- * uses, so all of them count as the system's. */
-struct sys_view {
-	uint32_t root_major, root_minor;
-	int mounts_known;
-};
-
+/* The system flags (policy.c, also through mapped devices), what can be
+ * mounted, and the state of every entry.  `sv': the device "/" is on (0:0
+ * when unknown) and whether the mount table could be read -- without it
+ * nothing tells which built-in disk the system uses, so all of them count
+ * as the system's. */
 static void compute_flags(struct devtab *t, const struct sys_view *sv)
 {
-	for (int i = 0; i < t->n; i++) {
-		struct dev *disk = &t->d[i];
-		int sys = 0;
+	int cut = 0;
 
-		if (disk->kind != DEV_DISK)
+	/* a mapped device made of more disks than devd lists: which disks
+	 * have anything stacked on them (the system flags count all of
+	 * them as under it) */
+	for (int k = 0; k < t->n; k++)
+		cut |= t->d[k].dm && t->d[k].lower_more;
+	for (int k = 0; cut && k < t->n; k++) {
+		struct dev *disk = &t->d[k];
+
+		if (disk->kind != DEV_DISK || disk->dm)
 			continue;
-		for (int k = 0; k < t->n; k++) {
-			const struct dev *e = &t->d[k];
-
-			if (strcmp(e->disk, disk->name) != 0)
-				continue;
-			if (e->foreign_mount)
-				sys = 1;
-			if ((sv->root_major || sv->root_minor) &&
-			    e->major == sv->root_major &&
-			    e->minor == sv->root_minor)
-				sys = 1;
-		}
-		if (!sv->mounts_known && disk->internal)
-			sys = 1;
-		for (int k = 0; k < t->n; k++) {
-			struct dev *d = &t->d[k];
-
-			if (strcmp(d->disk, disk->name) != 0)
-				continue;
-			/* a firmware or recovery partition is reported as
-			 * the system's: nobody is offered it */
-			d->system = sys || d->reserved;
-			d->supported = dev_is_volume(d) && fs_supported(&d->pr);
-			if (format_busy(d->name))
-				d->state = DS_FORMATTING;
-			else if (d->kind == DEV_DISK &&
-				 format_disk_busy(d->name))
-				d->state = DS_BUSY;
-			else
-				d->state = DS_READY;
-		}
+		disk->held = dm_held("/sys/block", disk->name, NULL);
+		for (int i = 0; i < t->n && !disk->held; i++)
+			if (t->d[i].kind == DEV_PART &&
+			    strcmp(t->d[i].disk, disk->name) == 0)
+				disk->held = dm_held("/sys/block", disk->name,
+						     t->d[i].name);
 	}
+	dev_system_compute(t->d, t->n, sv);
+	for (int k = 0; k < t->n; k++) {
+		struct dev *d = &t->d[k];
+
+		d->supported = dev_is_volume(d) && fs_supported(&d->pr);
+		if (format_busy(d->name))
+			d->state = DS_FORMATTING;
+		else if (d->kind == DEV_DISK && format_disk_busy(d->name))
+			d->state = DS_BUSY;
+		else
+			d->state = DS_READY;
+	}
+}
+
+/* ---- mapped devices ------------------------------------------------------------ */
+
+static int same_lowers(const struct dev *a, const struct dev *b)
+{
+	if (a->nlower != b->nlower)
+		return 0;
+	for (int i = 0; i < a->nlower; i++)
+		if (strcmp(a->lower[i], b->lower[i]) != 0)
+			return 0;
+	return 1;
+}
+
+/* A mapped device into g_new, after the disks: an LVM logical volume (or
+ * another mapped device) is a volume of its own, of the kind of the drives
+ * it is made of.  The parts of logical volumes are left out. */
+static void scan_mapped(const char *name, const char *force, int all)
+{
+	char leaf[DEVD_DM_LEAF_MAX][DEVD_NAME_MAX];
+	struct dm_info di;
+	struct dev *d, *od;
+	int nleaf;
+
+	if (dm_read("/sys/block", name, &di) < 0 || di.hidden)
+		return;
+	d = scan_disk(name, force, all);
+	if (!d)
+		return;
+	d->dm = 1;
+	d->dm_lvm = di.lvm;
+	strlcpy_d(d->dm_name, di.name, sizeof(d->dm_name));
+	strlcpy_d(d->vg, di.vg, sizeof(d->vg));
+	strlcpy_d(d->lv, di.lv, sizeof(d->lv));
+	nleaf = dm_leaves("/sys/block", name, leaf,
+			  (int)(sizeof(leaf) / sizeof(leaf[0])));
+	dm_lower_disks(d, g_new.d, g_new.n, leaf, nleaf);
+	/* a full list may have left some out */
+	if (nleaf >= (int)(sizeof(leaf) / sizeof(leaf[0])))
+		d->lower_more = 1;
+	/* the physical volumes of an active logical volume: their volume
+	 * group (shown with them; a format is refused while it is active) */
+	for (int i = 0; d->dm_lvm && d->vg[0] && i < nleaf; i++)
+		for (int k = 0; k < g_new.n; k++) {
+			struct dev *pv = &g_new.d[k];
+
+			if (pv->dm || strcmp(pv->name, leaf[i]) != 0)
+				continue;
+			if (!strcmp(pv->pr.fstype, "LVM2_member") &&
+			    !pv->vg[0])
+				strlcpy_d(pv->vg, d->vg, sizeof(pv->vg));
+			break;
+		}
+	/* its own read-only flag (ro), as scan_disk() read it */
+	dev_classify_mapped(d, g_new.d, g_new.n, d->readonly);
+	/* Its drives all gone (a USB drive unplugged under an active
+	 * logical volume): it stays until LVM removes it, but like an
+	 * ejected drive it is offered to nobody -- until they are back. */
+	od = old_find(name, d->major, d->minor);
+	if (nleaf > 0 && d->nlower == 0)
+		d->ejected = 1;
+	else if (od && od->nlower == 0 && d->nlower > 0)
+		d->ejected = 0;
+	else if (od && !same_lowers(od, d))
+		d->ejected = 0;
 }
 
 static int same_ent(const struct dev *a, const struct dev *b)
@@ -666,6 +730,7 @@ void tab_rescan(const char *force, int all)
 	struct dirent *e;
 	int nm;
 	char names[DEVD_MAX_DEVS][DEVD_NAME_MAX];
+	int mapped[DEVD_MAX_DEVS];
 	int nn = 0;
 	struct sys_view sv;
 	struct stat rst;
@@ -684,8 +749,18 @@ void tab_rescan(const char *force, int all)
 
 	read_usb_links();
 	g_new.n = 0;
+	/* disks first: mapped devices take their kind from them */
+	for (int i = 0; i < nn; i++) {
+		char p[DEVD_PATH_MAX];
+
+		snprintf(p, sizeof(p), "/sys/block/%s/dm", names[i]);
+		mapped[i] = access(p, F_OK) == 0;
+		if (!mapped[i])
+			scan_disk(names[i], force, all);
+	}
 	for (int i = 0; i < nn; i++)
-		scan_disk(names[i], force, all);
+		if (mapped[i])
+			scan_mapped(names[i], force, all);
 	qsort(g_new.d, (size_t)g_new.n, sizeof(g_new.d[0]), ent_cmp);
 
 	/* forget the USB notes of disks that are gone */
@@ -766,6 +841,7 @@ void tab_rescan(const char *force, int all)
 			log_info("%s added (%s)", g_new.d[k].name,
 				 g_new.d[k].pr.fstype);
 			send_event("ADDED", &g_new.d[k]);
+			lvm_device_seen(NULL, &g_new.d[k]);
 		}
 	}
 	for (int k = 0; k < g_new.n; k++) {
@@ -777,6 +853,7 @@ void tab_rescan(const char *force, int all)
 				o = &g_tab.d[i];
 		if (!o)
 			continue;
+		lvm_device_seen(o, &g_new.d[k]);
 		if (dev_format_line(&a, "X", o) != dev_format_line(&b, "X",
 								    &g_new.d[k]) ||
 		    memcmp(a.buf, b.buf, a.len) != 0)
