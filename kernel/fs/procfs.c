@@ -481,17 +481,19 @@ static long show_mem(struct pfs_node *n, uint64_t off, char *buf, long cap)
 	return done ? done : -EIO;
 }
 
-/* /proc/<pid>/fd/<n>: symlink to what the descriptor refers to. */
-static void fd_target(task_t *t, int fd, char *out, size_t cap)
+/* /proc/<pid>/fd/<n>: symlink to what the descriptor refers to.  False when
+ * the descriptor is not open: the file is looked at only through the
+ * hold taken on it here, so a descriptor closed since it was listed -- by
+ * another thread, or by the process's exit -- is simply not there. */
+static bool fd_target(task_t *t, int fd, char *out, size_t cap)
 {
 	vfs_file_t *f = fdget(t, fd);
 
 	if (!f) {
-		if (task_fd_is_console(t, fd))
-			ksnprintf(out, cap, "/dev/console");
-		else
-			out[0] = 0;
-		return;
+		if (!task_fd_is_console(t, fd))
+			return false;
+		ksnprintf(out, cap, "/dev/console");
+		return true;
 	}
 	uintptr_t mk = (uintptr_t)f;
 	if (mk >= 1 && mk <= 3) {
@@ -510,6 +512,7 @@ static void fd_target(task_t *t, int fd, char *out, size_t cap)
 		ksnprintf(out, cap, "anon_inode:[unknown]");
 	}
 	fdput(f);
+	return true;
 }
 
 static int fd_list(struct pfs_node *dir, unsigned *cursor, char *name,
@@ -544,25 +547,27 @@ static struct pfs_node *fd_lookup(struct pfs_node *dir, const char *name)
 	PROC_TASK(t) = proc_task((int)dir->arg2);
 	int fd;
 
-	if (!t || !parse_pid(name, &fd) || fd >= TASK_MAX_FDS)
-		return NULL;
-	rcu_read_lock(); /* see fd_list() */
-	bool open_fd = task_fds(t)[fd] || task_fd_is_console(t, fd);
-	rcu_read_unlock();
-	if (!open_fd)
+	if (!t || !parse_pid(name, &fd) || fd < 0 || fd >= TASK_MAX_FDS)
 		return NULL;
 	if (proc_may_access(t, ACCESS_READ_MEM) != 0)
 		return NULL;
-	struct pfs_node *n = pfs_node_new(dir->fs, dir, name, PFS_LINK);
-	if (!n)
-		return NULL;
 	/* The path a file was opened by is up to a whole path long. */
 	char *target = pathbuf_get();
-	if (!target) {
-		pfs_node_put(n);
+	if (!target)
+		return NULL;
+	/* Whether the descriptor is open is what the hold on its file says,
+	 * taken once: a separate look at the table beforehand could
+	 * find it open and the file gone by the time it was read, and the
+	 * link then pointed nowhere (an empty target). */
+	if (!fd_target(t, fd, target, PATHBUF_SIZE)) {
+		pathbuf_put(target);
 		return NULL;
 	}
-	fd_target(t, fd, target, PATHBUF_SIZE);
+	struct pfs_node *n = pfs_node_new(dir->fs, dir, name, PFS_LINK);
+	if (!n) {
+		pathbuf_put(target);
+		return NULL;
+	}
 	if (pfs_set_link(n, target) != ST_OK) {
 		pfs_node_put(n);
 		n = NULL;

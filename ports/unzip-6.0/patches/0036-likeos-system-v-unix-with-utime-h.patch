@@ -1,0 +1,61 @@
+LikeOS: a System V-style Unix with <utime.h>.
+
+UnZip's headers recognise the systems they know by their predefined
+macros: on the build host's own system one of those makes it SYSV
+(dirent, time and utime handling of a modern Unix), and <utime.h> is
+included for the declaration of utime().  LikeOS programs are compiled
+with __LIKEOS__ and without the build host's macros, so neither happened
+and unix/unix.c failed on the undeclared utime().  This adds __LIKEOS__
+to the systems that are SYSV and to those that include <utime.h>, and
+gives the system its name in the "unzip -v" build report.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/unix/unix.c
++++ b/unix/unix.c
+@@ -1567,6 +1567,9 @@
+       " (NeXTStep for Intel)",
+ #  endif
+ #else              /* the next dozen or so are somewhat order-dependent */
++#ifdef __LIKEOS__
++      " (LikeOS)",
++#else
+ #ifdef LINUX
+ #  ifdef __ELF__
+       " (Linux ELF)",
+@@ -1695,6 +1698,7 @@
+ #endif /* SCO Unix */
+ #endif /* Minix */
+ #endif /* Linux */
++#endif /* LikeOS */
+ #endif /* NeXT */
+ #endif /* Amdahl */
+ #endif /* Cray */
+--- a/unix/unxcfg.h
++++ b/unix/unxcfg.h
+@@ -123,7 +123,8 @@
+ 
+ #if (defined(BSD4_4) || (defined(SYSV) && defined(MODERN)))
+ #  include <unistd.h>           /* this includes utime.h on SGIs */
+-#  if (defined(BSD4_4) || defined(linux) || defined(__GLIBC__))
++#  if (defined(BSD4_4) || defined(linux) || defined(__GLIBC__) || \
++       defined(__LIKEOS__))
+ #    include <utime.h>
+ #    define GOT_UTIMBUF
+ #  endif
+--- a/unzpriv.h
++++ b/unzpriv.h
+@@ -177,11 +177,11 @@
+ #    define SYSV
+ #  endif
+ #endif /* __SVR4 || __svr4__ || sgi || __hpux */
+-#if (defined(LINUX) || defined(__QNX__))
++#if (defined(LINUX) || defined(__QNX__) || defined(__LIKEOS__))
+ #  ifndef SYSV
+ #    define SYSV
+ #  endif
+-#endif /* LINUX || __QNX__ */
++#endif /* LINUX || __QNX__ || __LIKEOS__ */
+ 
+ #if (defined(ultrix) || defined(__ultrix) || defined(bsd4_2))
+ #  if (!defined(BSD) && !defined(SYSV))

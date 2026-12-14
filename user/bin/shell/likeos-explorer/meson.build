@@ -71,6 +71,7 @@ inc = include_directories('src')
 backend = static_library('explorer-backend',
   files(
     'src/backend/ex-apps.c',
+    'src/backend/ex-archive.c',
     'src/backend/ex-bookmarks.c',
     'src/backend/ex-devd.c',
     'src/backend/ex-devd-proto.c',
@@ -144,6 +145,50 @@ ui_sources = files(
 executable('likeos-explorer', [files('src/main.c'), ui_sources],
   dependencies : [services_dep],
   install : true)
+
+# LikeOS Archiver (src/archiver): packing and unpacking, the archive
+# viewer, the Archive menu's commands.  libarchive does the work in the
+# process, 7-Zip's 7zz (when installed) as a child for rar and encrypted
+# 7z.  Cross builds name the static libarchive and its compression
+# libraries (libarchive_include, libarchive_static); host builds take
+# libarchive from pkg-config.
+if get_option('libarchive_include') != ''
+  archive_dep = declare_dependency(
+    compile_args : ['-I' + get_option('libarchive_include')],
+    link_args : get_option('libarchive_static') +
+      ['-lz', '-lcrypto', '-pthread', '-Wl,--gc-sections'])
+else
+  archive_dep = dependency('libarchive', version : '>= 3.6')
+endif
+
+archiver_engine = static_library('archiver-engine',
+  files(
+    'src/archiver/ar-7z.c',
+    'src/archiver/ar-engine.c',
+    'src/archiver/ar-la.c',
+  ),
+  include_directories : inc,
+  dependencies : [backend_dep, archive_dep])
+archiver_engine_dep = declare_dependency(link_with : archiver_engine,
+  include_directories : inc,
+  dependencies : [backend_dep, archive_dep])
+
+executable('likeos-archiver',
+  files(
+    'src/archiver/ar-main.c',
+    'src/archiver/ar-ui.c',
+    'src/archiver/ar-ui-add.c',
+    'src/archiver/ar-ui-extract.c',
+    'src/archiver/ar-ui-progress.c',
+    'src/archiver/ar-ui-viewer.c',
+    'src/ui/ex-style.c',
+    'src/ui/widgets/lx-breadcrumb.c',
+  ),
+  dependencies : [archiver_engine_dep, gtk_dep],
+  install : true)
+
+install_data('data/likeos-archiver.desktop',
+  install_dir : get_option('datadir') / 'applications')
 
 install_data('data/likeos-explorer.desktop',
   install_dir : get_option('datadir') / 'applications')

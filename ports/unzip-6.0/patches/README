@@ -1,0 +1,106 @@
+Patches applied to the pristine Info-ZIP UnZip 6.0 tarball by ../unpack.sh.
+
+They apply with `patch -p1` from inside src/, in filename order.  Each one
+starts with a few lines of prose saying what it does and why, then the diff.
+0001 - 0035 are Debian's series for unzip 6.0-32 (debian/patches), in
+Debian's order and with their headers kept; Info-ZIP has made no release
+since 6.0 (2009), so the distributions' fixes are the maintained unzip.
+Debian's this-is-debian-unzip.patch (its name in the version banner) is
+the one left out.  0036 is LikeOS's.
+
+Security fixes:
+
+  0008-cve-2014-8139-crc-overflow.patch
+        CVE-2014-8139: heap overflow in the CRC32 check of extra fields.
+  0009-cve-2014-8140-test-compr-eb.patch
+        CVE-2014-8140: out-of-bounds write in test_compr_eb().
+  0010-cve-2014-8141-getzip64data.patch
+        CVE-2014-8141: out-of-bounds reads in getZip64Data().
+  0011-cve-2014-9636-test-compr-eb.patch
+        CVE-2014-9636: heap overflow through STORED extra fields whose
+        "compressed" size exceeds the uncompressed one.
+  0013-cve-2015-7696.patch
+        CVE-2015-7696: heap overflow in the decryption header check.
+  0014-cve-2015-7697.patch
+        CVE-2015-7697: endless loop on empty bzip2 data.
+  0015-fix-integer-underflow-csiz-decrypted.patch
+        Unsigned underflow of the compressed size of a short encrypted
+        member.
+  0017-cve-2014-9913-unzip-buffer-overflow.patch
+        CVE-2014-9913: buffer overflow printing a large compression
+        method number in unzip -v listings.
+  0018-cve-2016-9844-zipinfo-buffer-overflow.patch
+        CVE-2016-9844: the same in zipinfo.
+  0019-cve-2018-1000035-unzip-buffer-overflow.patch
+        CVE-2018-1000035: heap overflow building the password prompt for
+        encrypted members (long archive or member names).
+  0021-cve-2019-13232-fix-bug-in-undefer-input.patch
+  0022-cve-2019-13232-zip-bomb-with-overlapped-entries.patch
+  0023-cve-2019-13232-do-not-raise-alert-for-misplaced-central-directory.patch
+  0024-cve-2019-13232-fix-bug-in-uzbunzip2.patch
+  0025-cve-2019-13232-fix-bug-in-uzinflate.patch
+        CVE-2019-13232: zip bombs made of overlapped entries are refused
+        ("invalid zip file with overlapped components"), with the input
+        bookkeeping fixes that keep the check from firing on valid
+        archives (small bzip2/deflate members, a central directory at the
+        start of the file).
+  0027-cve-2022-0529-and-cve-2022-0530.patch
+        CVE-2022-0529, CVE-2022-0530: overflows converting Unicode
+        (UTF-8 extra field) file names; a corrupt name is an error.
+  0031-can-2026-2034440.patch
+        Heap out-of-bounds read in the Unix "ux" extra field handler.
+  0032-can-2026-2034443.patch
+        Stack out-of-bounds write in zipinfo's SmartZip extra field
+        handler.
+  0033-can-2026-2034442.patch
+        Heap overflow in memextract() for STORED data.
+  0035-harden-parsing-of-up-extra-field.patch
+        Length checks on the Unicode path ("up") extra field.
+
+Other fixes:
+
+  0001-manpages-in-section-1-not-in-section-1l.patch
+        The manual pages are in section 1, not 1L.
+  0002-include-unistd-for-kfreebsd.patch
+        unix/unxcfg.h includes <unistd.h> on every Unix.
+  0003-handle-pkware-verification-bit.patch
+        Archives with PKWARE's verification bit set no longer get their
+        file modes from the checksum bytes.
+  0004-fix-uid-gid-handling.patch
+        unzip -X restores owner and group again (the extra-field reader
+        was handed the values instead of their addresses).
+  0005-initialize-the-symlink-flag.patch
+        A regular file following a symbolic link is not taken for a link.
+  0006-increase-size-of-cfactorstr.patch
+        The compression-factor string of unzip -v holds its longest value.
+  0007-allow-greater-hostver-values.patch
+        zipinfo does not crash on a "made by" version of 100 or more.
+  0012-remove-build-date.patch
+        unzip -v no longer prints the build date (reproducible builds).
+  0016-restore-unix-timestamps-accurately.patch
+        The Unix timestamps extra field is used, not ignored.
+  0020-fix-warning-messages-on-big-files.patch
+        Correct offsets (all 64 bits) in the messages about large files.
+  0026-zipgrep-avoid-test-errors.patch
+  0030-fix-zipgrep.patch
+        zipgrep fixes.  zipgrep is not installed on LikeOS (it needs
+        egrep); kept with the series.
+  0028-handle-windows-zip64-files.patch
+        ZIP64 archives with an invalid "total number of disks" field (as
+        some Windows versions write them) are read.
+  0029-drop-conflicting-declarations.patch
+        unix/unxcfg.h no longer declares gmtime() and localtime() itself
+        (old-style declarations that conflict with <time.h>).
+  0034-print-newline-on-interrupt.patch
+        A newline after a prompt interrupted by Ctrl-C.
+
+LikeOS:
+
+  0036-likeos-system-v-unix-with-utime-h.patch
+        UnZip recognises the systems it knows by their predefined macros;
+        LikeOS programs are compiled with __LIKEOS__ only, so unzip was
+        neither SYSV nor included <utime.h>, and unix/unix.c failed on the
+        undeclared utime().  __LIKEOS__ is added to the SYSV systems and
+        to those with <utime.h>, and "unzip -v" names the system LikeOS.
+
+Copyright (C) 2026 The LikeOS Project

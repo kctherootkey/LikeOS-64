@@ -1,0 +1,35 @@
+Patches applied to the pristine 7-Zip 26.06 source tarball by ../unpack.sh.
+
+They apply with `patch -p1` from inside src/, in filename order.  Each one
+starts with a few lines of prose saying what it does and why, then the diff.
+Both are Debian's (7zip 26.06+dfsg-1, debian/patches), re-made for the CRLF
+line endings of the release tarball; their headers are kept.
+
+  0001-Disable-local-echo-display-when-in-input-passwords-C.patch
+        (Debian 0003) The password prompt of 7zz (a, x, t ... with -p and
+        no password given) echoed the password on the terminal: upstream
+        turns the echo off on Windows only.  This turns it off through
+        termios while the password is read.
+
+  0002-Add-note-for-unexpected-recursive-operations-behavio.patch
+        (Debian 0005) The usage text notes that wildcards in file names
+        recurse into subdirectories unless -r- is given (Debian bug
+        1091693).
+
+Not taken from Debian's series: its build-flag and assembler patches
+(0001, 0006, 0007, 0008, 0009, 0010: LikeOS builds without the asmc
+assembler code, with its own flags); 0002 (getcwd: it drops the PATH_MAX
+buffer and keeps only the getcwd(NULL, 0) call, which upstream compiles
+for glibc and macOS only -- without __GLIBC__ the current directory would
+never be found); 0004 (legacy zip name code pages from the locale: it
+converts through iconv(3), and the LikeOS libc's iconv has no CP437/CP850
+... tables, so it would change nothing).
+
+The RAR decoder (CPP/7zip/Compress/Rar*) is unRAR code and carries the
+unRAR license restriction (src/DOC/License.txt, src/DOC/unRarLicense.txt):
+the code may be used to handle RAR archives but must not be used to
+develop a RAR (WinRAR) compatible archiver, i.e. to re-create the RAR
+compression algorithm.  7zz reads and extracts RAR archives only; it
+cannot create them.  The port does not modify that code.
+
+Copyright (C) 2026 The LikeOS Project

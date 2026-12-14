@@ -307,9 +307,11 @@ done
 # The file manager (user/bin/shell/likeos-explorer, installed into the sysroot
 # like the media player above), and the test program for its
 # file-management backend -- run on the system itself it checks the real
-# filesystems, inotify and the Trash, not the build host's.  Its schema and
-# desktop entry arrive with everyone else's below.
-for b in likeos-explorer explorer-backend-test; do
+# filesystems, inotify and the Trash, not the build host's -- and LikeOS
+# Archiver, built in the same project (the Archive menu's commands and the
+# archive viewer).  Their schema and desktop entries arrive with everyone
+# else's below.
+for b in likeos-explorer explorer-backend-test likeos-archiver; do
 	[ -f "$SYSROOT/usr/bin/$b" ] || continue
 	cp "$SYSROOT/usr/bin/$b" "$DEST/usr/bin/$b"
 	staged=$((staged + 1))

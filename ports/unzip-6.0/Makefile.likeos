@@ -1,0 +1,110 @@
+# Makefile.likeos - build Info-ZIP UnZip 6.0 for LikeOS
+#
+# The tarball is unpacked and patched by unpack.sh into src/ (Debian's
+# patch series: the CVE fixes for overflows, zip bombs and bad extra
+# fields, see patches/README).  UnZip has no autoconf configure; what
+# unix/configure would pass as -D options, and what Debian adds, is config.h
+# in this directory, force-included into every source.  The object lists are
+# unix/Makefile's (OBJS for unzip, OBJF for funzip, which compiles some
+# sources a second time with -DFUNZIP).
+#
+# Results, in build/, installed to /usr/bin:
+#   unzip      list, test and extract zip archives (asks for the password of
+#              encrypted members, bzip2 members, Zip64, UTF-8 names); also
+#              installed as the link zipinfo (unzip -Z), as upstream and
+#              Debian install it
+#   funzip     extract the first member of an archive from a pipe
+# Not built: unzipsfx (the self-extractor stub) and zipgrep (an upstream
+# script that needs egrep, which the system does not have).
+#
+# -O2 and -Wall as Debian builds it.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+CC = gcc
+LD = ld
+
+LIBC_DIR = ../../user/lib/libc
+RTLD_DIR = ../../user/lib/rtld
+BZ2_DIR = ../bzip2-1.0.8/build
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*.patch)
+S := src
+B := build
+O := $(B)/obj
+
+GCC_INC := $(shell $(CC) -print-file-name=include)
+
+# -nostdinc: only the LikeOS libc headers and gcc's own (stddef.h, stdarg.h
+# ...) are visible, so a header the libc lacks fails here instead of being
+# taken silently from the build host.  The host gcc's __linux__ & co. are
+# undefined: UnZip must not take the code paths of another system.
+CFLAGS = -O2 -nostdlib -nostdinc -fstack-protector-strong \
+	-mno-red-zone -fPIE -fno-common \
+	-D__LIKEOS__ -U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
+	-isystem $(LIBC_DIR)/include -isystem $(GCC_INC) \
+	-include config.h -I$(S) -I$(BZ2_DIR)/include \
+	-Werror=implicit-function-declaration -Werror=implicit-int -Wall
+
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+	-z now -z relro -z noexecstack -rpath /lib \
+	-dynamic-linker /lib/ld-likeos.so -L$(LIBC_DIR) -L$(RTLD_DIR)
+CRT1 = $(LIBC_DIR)/crt1.o
+LIBGCC := $(shell $(CC) -print-libgcc-file-name)
+LIBS = -lc -l:ld-likeos.so $(LIBGCC)
+
+# unix/Makefile's lists ($M is unix: unix/unix.c).
+OBJS = unzip crc32 crypt envargs explode extract fileio globals inflate \
+	list match process ttyio ubz2err unreduce unshrink zipinfo unix
+OBJF = funzip crc32 cryptf globalsf inflatef ttyiof
+
+obj = $(addprefix $(O)/,$(addsuffix .o,$(1)))
+
+TARGETS = $(B)/unzip $(B)/funzip
+
+.SUFFIXES:
+
+all: $(SRC_STAMP)
+	$(MAKE) -f Makefile.likeos programs
+
+programs: $(TARGETS)
+
+# Re-unpack whenever the tarball or a patch changes; the old build goes
+# with the old sources.
+$(SRC_STAMP): unzip60.tar.gz $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	rm -rf $(B)
+	@touch $@
+
+HDRS = config.h Makefile.likeos $(wildcard $(S)/*.h $(S)/unix/*.h)
+
+$(O)/unix.o: $(S)/unix/unix.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(O)/%f.o: $(S)/%.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DFUNZIP -c $< -o $@
+
+$(O)/%.o: $(S)/%.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/unzip: $(call obj,$(OBJS)) $(BZ2_DIR)/lib/libbz2.a $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(call obj,$(OBJS)) \
+		$(BZ2_DIR)/lib/libbz2.a $(LIBS) -o $@
+
+$(B)/funzip: $(call obj,$(OBJF)) $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(call obj,$(OBJF)) $(LIBS) -o $@
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B)
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+.PHONY: all programs unpack clean distclean
+.SECONDARY:

@@ -1,0 +1,86 @@
+// LikeOS Archiver (likeos-archiver): its own parts.
+//
+// The dialogs are Explorer's (dialog.ex-properties for the Unpack and Add
+// dialogs and the progress window, dialog.ex-ask for the questions) and the
+// viewer is an Explorer window (window.likeos-explorer); this adds what the
+// archiver has beyond them: the progress window's figures, current file,
+// bar and report, the notes under the fields, and the viewer's pages for
+// reading and for an archive that cannot be opened.
+//
+// Copyright (C) 2026 The LikeOS Project
+
+dialog.ar-dialog {
+  // A line of help under a field, and the one saying what is wrong.
+  label.ar-note { font-size: $type-caption + 0.5pt; }
+  label.ar-warning-note { color: $color-critical; font-size: $type-caption + 0.5pt; }
+  combobox { min-width: 240px; }
+  entry.ar-password image.right { color: $color-text-secondary; -gtk-icon-style: symbolic; }
+
+  // A message box's details behind its toggle.
+  expander.ar-details-expander {
+    margin-bottom: $space-m;
+    title { color: $ops-link; }
+  }
+  label.ar-details { color: $color-text-secondary; font-size: $type-caption + 0.5pt; }
+
+  // A question with many answers (replace a file): narrower buttons.
+  .ex-ask-footer.ar-compact button {
+    min-width: 0;
+    padding-left: $space-m;
+    padding-right: $space-m;
+  }
+}
+
+// The progress window: the figures in two columns on a card, the current
+// file in the secondary colour, the bar as Explorer's operations show it
+// (amber while paused), then the report when something went wrong.
+dialog.ar-progress {
+  label.ar-figure-key { color: $color-text-secondary; }
+  label.ar-figure { font-feature-settings: "tnum"; }
+  label.ar-error-count { color: $color-critical; font-weight: $weight-strong; }
+  separator.ar-figures-gap {
+    min-width: 1px;
+    margin: 0 $space-m;
+    background-color: $color-separator;
+  }
+  label.ar-current {
+    margin: $space-m 2px $space-xs 2px;
+    color: $color-text-secondary;
+  }
+  progressbar.ar-bar {
+    margin: 0 2px;
+    &.horizontal trough, trough {
+      min-height: 6px;
+      border: none;
+      border-radius: 3px;
+      background-color: $ops-bar-trough;
+      background-image: none;
+    }
+    progress {
+      min-height: 6px;
+      border: none;
+      border-radius: 3px;
+      background-color: $ops-bar;
+      background-image: none;
+    }
+    &.paused progress { background-color: $ops-bar-paused; }
+  }
+  .ar-report-card { padding: 0; }
+  textview.ar-report, textview.ar-report text {
+    background-color: $color-card;
+    color: $color-text;
+    font-size: $type-caption + 0.5pt;
+  }
+}
+
+// The viewer: a spinner and a line while the archive is read; for one that
+// cannot be read, the reason in the middle of the window.
+window.ar-viewer {
+  .ar-viewer-message {
+    padding: $space-xl;
+    label.ar-error-title { font-size: $type-subtitle; font-weight: $weight-strong; }
+    .ex-dim { color: $color-text-secondary; }
+    spinner { color: $color-accent; }
+  }
+  .ex-statusbar label { color: $color-text-secondary; }
+}

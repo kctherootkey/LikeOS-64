@@ -933,6 +933,24 @@ static void dead_thread_reap(void)
 	if (g_dead_thread_count == 0)
 		return; // Fast path – no lock needed
 
+	/* Not from inside another operation.  This runs on whatever task
+	 * resumes from a switch, and that task may have gone to sleep in the
+	 * middle of a filesystem or address-space operation, holding its
+	 * locks.  A dead task's deferred close and mapping write-back would
+	 * then enter the filesystem as that task -- the locks granted as its
+	 * own nested holds, half-way through its own update.  The queue keeps:
+	 * the next switch from a task holding nothing, or the idle loop, reaps
+	 * it. */
+	{
+		task_t *cur = sched_current();
+
+		if (cur && (__atomic_load_n(&cur->fs_held, __ATOMIC_RELAXED) > 0 ||
+			    __atomic_load_n(&cur->fs_rdepth, __ATOMIC_RELAXED) > 0 ||
+			    __atomic_load_n(&cur->sleep_locks_held, __ATOMIC_RELAXED) > 0 ||
+			    __atomic_load_n(&cur->mm_rdepth, __ATOMIC_RELAXED) > 0))
+			return;
+	}
+
 	task_t *list;
 
 	uint64_t flags;
@@ -981,8 +999,20 @@ static void dead_thread_reap(void)
              * dead owner can never run fat32_io_unlock, so without this
              * the next fat32_close → pagecache_flush_file blocks forever
              * and every subsequent FS op (including execve reading
-             * /bin/<cmd>) hangs. */
-			vfs_release_locks_for_task(dead->id);
+             * /bin/<cmd>) hangs.
+             *
+             * Only for a task that will not run again.  One that is
+             * still executing its exit path -- reapable since its
+             * has_exited, e.g. by its parent's waitpid() -- holds the
+             * locks of the work it is doing there (the write-back of a
+             * shared file mapping, a close) and gives them back itself:
+             * taking them from it let another task into the filesystem
+             * beside it and discarded its running transaction, which
+             * left block bitmaps not matching their checksums.  It is
+             * put back on the queue below (sched_remove_task()), and
+             * its locks are seen to once it has parked. */
+			if (!task_still_exiting(dead))
+				vfs_release_locks_for_task(dead->id);
 
 			/* The process's semaphore undo is not this task's to
 			 * run: sched_mark_task_exited() ran it when the last
@@ -3994,7 +4024,7 @@ void sched_remove_task(task_t *task)
 	 * finish, because in_exit_teardown also keeps the scheduler handing it
 	 * the CPU.  on_dead_queue stays set (it is never cleared), so this
 	 * requeues without letting anything else queue it twice. */
-	if (task->in_exit_path || task->in_exit_teardown) {
+	if (task_still_exiting(task)) {
 		uint64_t tflags;
 
 		spin_lock_irqsave(&g_dead_thread_lock, &tflags);
@@ -7386,11 +7416,15 @@ void sched_mark_task_exited(task_t *task, int status)
 	if (task->on_rq)
 		rq_remove(task);
 
+	/* Still executing the rest of this path -- see task->in_exit_path.
+	 * Published BEFORE has_exited: whoever finds the task exited (a
+	 * waitpid() on another processor, which hands it to the reaper) must
+	 * also find it still exiting, or it takes the locks of the work left
+	 * here from it (task_still_exiting()). */
+	__atomic_store_n(&task->in_exit_path, true, __ATOMIC_RELEASE);
 	// Signal to waitpid and other observers that exit processing is complete.
-	task->has_exited = true;
+	__atomic_store_n(&task->has_exited, true, __ATOMIC_RELEASE);
 	task->state = TASK_ZOMBIE;
-	/* Still executing the rest of this path -- see task->in_exit_path. */
-	task->in_exit_path = true;
 	// NOTE: Do NOT set task->sp = 0 here! The task might still be running
 	// on another CPU and will crash when trying to save context. The zombie
 	// state check in scheduler functions prevents it from being scheduled.

@@ -1843,9 +1843,18 @@ static int signal_select(task_t *task, siginfo_t *info,
 			 * carried on running with TASK_STOPPED written on it.
 			 * The whole stop -- leaving the run queue, the state,
 			 * the parent's event and giving up the CPU -- is one
-			 * step, and sched_do_signal_stop() is it. */
+			 * step, and sched_do_signal_stop() is it.
+			 *
+			 * And back round the loop once it returns, as after a
+			 * tracer's stop: whatever ended the stop -- a SIGKILL
+			 * above all -- or arrived during it is pending now and
+			 * is taken here, before the task goes back to user
+			 * mode.  Returning instead let a process stopped by
+			 * raise(SIGSTOP) and then killed run on into its next
+			 * instruction, and an _exit(0) there ended it as an
+			 * exit with status 0 rather than a death by SIGKILL. */
 			sched_do_signal_stop(task, signum);
-			return 0;
+			continue;
 		case SIG_DFL_CONT:
 			/* Nothing left to do: the continue took effect when it
 			 * was sent (sched_jc_continue()), which is also where

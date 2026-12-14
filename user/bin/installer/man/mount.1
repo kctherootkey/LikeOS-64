@@ -259,7 +259,23 @@ octal; default 0755).
 .PP
 Anything else is the file system's own option and passed on to it.
 .B ext4
-has none.
+takes
+.B norecovery
+(or
+.BR noload :
+mount read-only without replaying the journal) and
+.B recovery=ask
+(a journal that needs replaying fails the mount with "Structure needs
+cleaning" instead of being replayed; a mount without the option replays it).
+.B ntfs
+takes
+.B recover
+(replay an unclean journal, which is otherwise left alone and the volume
+mounted read-only) and
+.B recovery=ask
+(an unclean journal that
+.B recover
+would replay fails the mount the same way).
 .B vfat
 takes
 .BI uid= n

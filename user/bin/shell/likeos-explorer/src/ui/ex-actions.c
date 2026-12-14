@@ -899,6 +899,42 @@ static void a_set_wallpaper(GSimpleAction *a, GVariant *p, gpointer w)
 	g_free(path);
 }
 
+/* ---- archives ----------------------------------------------------------------- */
+
+/* The Archive submenu: LikeOS Archiver, a program of its own, does the work
+ * in its own window (the dialogs, the 7-Zip-style progress window); the
+ * folder shows what it makes as the folder monitor reports it. */
+static void a_archive(GSimpleAction *a, GVariant *p, gpointer w)
+{
+	/* The arguments ex_archive_menu() gave the item: "--extract-here",
+	 * "--add tar.gz". */
+	char **args = g_strsplit(g_variant_get_string(p, NULL), " ", -1);
+	GPtrArray *items = ex_selection_get(ex_tab_selection(tab(w)));
+	GPtrArray *argv = g_ptr_array_new_with_free_func(g_free);
+	GError *e = NULL;
+
+	g_ptr_array_add(argv, g_strdup("likeos-archiver"));
+	for (char **x = args; *x; x++)
+		if (**x)
+			g_ptr_array_add(argv, g_strdup(*x));
+	g_strfreev(args);
+	g_ptr_array_add(argv, g_strdup("--"));
+	for (guint i = 0; i < items->len; i++) {
+		char *path = g_file_get_path(ex_file_get_file(g_ptr_array_index(items, i)));
+
+		if (path)
+			g_ptr_array_add(argv, path);
+	}
+	g_ptr_array_add(argv, NULL);
+	if (!g_spawn_async(NULL, (char **)argv->pdata, NULL, G_SPAWN_SEARCH_PATH, NULL,
+			   NULL, NULL, &e)) {
+		ex_window_show_error(EX_WINDOW(w), "LikeOS Archiver could not be started",
+				     e->message);
+		g_error_free(e);
+	}
+	g_ptr_array_unref(argv);
+}
+
 typedef struct {
 	ExWindow *w;
 	guint left;
@@ -1267,6 +1303,7 @@ static const GActionEntry entries[] = {
 	{ "sort-order", a_sort_order, "s", "'ascending'" },
 	{ "right-pane", a_right_pane, "s", "'none'" },
 	{ "set-wallpaper", a_set_wallpaper },
+	{ "archive", a_archive, "s" },
 	{ "rotate-right", a_rotate_right },
 	{ "rotate-left", a_rotate_left },
 	{ "home-filter", a_home_filter, "s", "'all'" },
@@ -1390,6 +1427,7 @@ void ex_actions_update(ExWindow *w)
 	enable(w, "pin", (has && dirs) || (!has && kind == EX_LOC_FOLDER));
 	enable(w, "favorite", has && !trash);
 	enable(w, "share", has && !trash);
+	enable(w, "archive", has && !trash);
 	enable(w, "select-all", kind != EX_LOC_HOME && kind != EX_LOC_COMPUTER);
 	enable(w, "select-none", has);
 	enable(w, "invert-selection", kind != EX_LOC_HOME && kind != EX_LOC_COMPUTER);

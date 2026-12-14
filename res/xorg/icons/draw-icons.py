@@ -739,6 +739,72 @@ def folder_icon(emblem=None, open_=False):
 	return draw
 
 
+# A compressed folder (an archive): the folder with a zip band down it, a
+# strip of amber with the teeth along its middle and the pull below them.
+ZIP_BAND = ('#f8cd4f', '#e39d00')
+ZIP_EDGE = '#b37800'
+ZIP_TEETH = '#8c5a00'
+ZIP_PULL = ('#a86e00', '#774a00')
+
+
+def zip_band(cv, top, bottom):
+	"""The zip, from top to bottom (design units), across what is
+	already drawn."""
+	if cv.px == 16:
+		cv.path(rr(cv.u(8), top, cv.u(11), bottom, 0),
+			fill=cv.vgrad(top, bottom, *ZIP_BAND))
+		y = round(top * cv.k)
+		pixels(cv, ['#..', '.#.', '#..', '.#.', '###', '#.#', '###'],
+			8, y, ZIP_TEETH)
+		return
+	bw = cv.pick(None, cv.u(4), cv.u(6), 11)
+	bx0 = cv.q(34 - bw / 2)
+	bx1 = bx0 + bw
+	cx = (bx0 + bx1) / 2
+	cv.path(rr(bx0, top, bx1, bottom, 0),
+		fill=cv.vgrad(top, bottom, *ZIP_BAND))
+	if cv.master:
+		for x in (bx0 + 0.5, bx1 - 0.5):
+			cv.path('M%s %sV%s' % (n(x), n(top), n(bottom)),
+				stroke=ZIP_EDGE, sw=1, op=0.55, cap='butt')
+	# The pull: where the teeth end.
+	pw = cv.pick(None, cv.u(4), cv.u(4), 8)
+	ph = cv.pick(None, cv.u(5), cv.u(7), 13)
+	py0 = cv.q(cv.pick(None, 34, 34, 34))
+	# The teeth, left and right of the middle in turn.
+	t = cv.pick(None, cv.u(1), cv.u(2), 3.4)
+	step = cv.pick(None, cv.u(2), cv.u(2), 3.6)
+	y = top + cv.pick(None, cv.u(1), cv.u(1), 1.5)
+	i = 0
+	teeth = []
+	while y + step / 2 <= py0 - cv.pick(None, 0, cv.u(1), 1):
+		x = cx - t if i % 2 == 0 else cx
+		if cv.px == 24:
+			x = cx - t if i % 2 == 0 else cx
+		teeth.append(rr(x, y, x + t, y + step / 2, 0))
+		y += step / 2
+		i += 1
+	if teeth:
+		cv.path(''.join(teeth), fill=ZIP_TEETH)
+	pr = cv.pick(None, cv.u(1), cv.u(1), 2.2)
+	cv.path(rr(cv.q(cx - pw / 2), py0, cv.q(cx - pw / 2) + pw, py0 + ph, pr),
+		fill=cv.vgrad(py0, py0 + ph, *ZIP_PULL))
+	if cv.px != 24:
+		hw = cv.pick(None, None, cv.u(2), 3)
+		hh = cv.pick(None, None, cv.u(3), 5)
+		hx = cv.q(cx - hw / 2) if not cv.master else cx - hw / 2
+		hy = py0 + cv.pick(None, None, cv.u(2), 3.5)
+		cv.path(rr(hx, hy, hx + hw, hy + hh, cv.pick(0, 0, 0, 1.2)),
+			fill=ZIP_BAND[0])
+
+
+def compressed_folder(cv):
+	"""An archive: the closed folder, zipped."""
+	fx0, fy0, fx1, fy1 = folder_shape(cv)
+	top = cv.q(13) if cv.px != 16 else cv.q(12)
+	zip_band(cv, top, fy1)
+
+
 # ---------------------------------------------------------------------------
 # Document pages.
 # ---------------------------------------------------------------------------
@@ -2179,6 +2245,30 @@ def a_files(cv):
 	cv.add('</g>')
 
 
+def a_archiver(cv):
+	"""LikeOS Archiver: a white tile holding a small zipped folder."""
+	tile(cv, '#ffffff', '#dfe6f1', light=True)
+	if cv.px == 16:
+		tile_pixels(cv, ['###.......', '#####++###', '++++++++++',
+				 '#####++###', '#####++###', '#####++###'],
+			    ACCENT)
+		place_pixels(cv, ['##', '##', '##', '##', '##'],
+			     (cv.u(1), cv.u(3), cv.u(15), cv.u(15)), ZIP_BAND[1])
+		return
+	s = 0.62
+	ox = 32 - 32 * s
+	oy = 33 - 31 * s
+	cv.add('<g transform="translate(%s %s) scale(%s)">' % (n(ox), n(oy),
+							       n(s)))
+	sub = Cv(None)
+	sub.ids = cv.ids + 100
+	compressed_folder(sub)
+	cv.ids = sub.ids
+	cv.defs.extend(sub.defs)
+	cv.add('\n'.join(sub.body))
+	cv.add('</g>')
+
+
 def a_terminal(cv):
 	b = tile(cv, '#3a4459', '#141a26')
 	x0, y0, x1, y1 = b
@@ -2608,7 +2698,7 @@ ICONS = {
 		'audio-x-generic': doc_icon(T_AUDIO, None, c_audio,
 					    band_glyph=bg_note),
 		'application-pdf': doc_icon(T_PDF, 'PDF', c_lines(T_PDF)),
-		'package-x-generic': doc_icon(T_ZIP, 'ZIP', c_zip),
+		'package-x-generic': compressed_folder,
 		'application-x-executable': doc_icon(T_SLATE, 'APP',
 						     c_gear(T_SLATE)),
 		'application-x-sharedlib': doc_icon(T_SLATE, 'LIB',
@@ -2640,6 +2730,7 @@ ICONS = {
 	},
 	'apps': {
 		'system-file-manager': a_files,
+		'likeos-archiver': a_archiver,
 		'utilities-terminal': a_terminal,
 		'accessories-calculator': a_calculator,
 		'accessories-text-editor': a_text_editor,

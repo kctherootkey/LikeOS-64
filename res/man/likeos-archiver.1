@@ -1,0 +1,91 @@
+LIKEOS-ARCHIVER(1)               User Commands              LIKEOS-ARCHIVER(1)
+
+NAME
+       likeos-archiver - open, unpack and make archives
+
+SYNOPSIS
+       likeos-archiver [--open] archive
+       likeos-archiver --extract-dialog | --extract-here | --extract-to-folder
+       archive...
+       likeos-archiver --add-dialog file...
+       likeos-archiver --add format file...
+       likeos-archiver --probe file
+
+DESCRIPTION
+       likeos-archiver is LikeOS Archiver, the program behind the Archive menu
+       of LikeOS Explorer and of the desktop, and the window a double click on
+       an archive opens.
+
+       It  reads  zip  (with its AES and ZipCrypto encryption), tar (plain and
+       compressed with gzip, xz, zstd, bzip2, lzma,  lzip  or  compress),  the
+       single  compressed  files (.gz, .xz, .zst, .bz2, .lzma, .lz, .Z), cpio,
+       ISO images, cab and lha through libarchive, and rar (every version, en-
+       crypted too), 7z (encrypted too) and arj through 7-Zip  (7zz(1)),  when
+       it  is  installed.   It  writes  zip, 7z, tar, tar.gz, tar.xz, tar.zst,
+       tar.bz2 and the single compressed files.
+
+COMMANDS
+       [--open] archive
+              The viewer: the archive's contents browsed  like  a  folder.   A
+              double click on a file unpacks it into a private folder (removed
+              with  the  window)  and  opens it; an archive inside the archive
+              opens in a viewer of its own.  Unpack all, Unpack selected, Test
+              archive, Add files (for zip, tar and 7z) and Properties  are  in
+              the  command  bar; items dragged out are unpacked where they are
+              dropped.  A password is asked for when needed and kept while the
+              window is open.
+
+       --extract-dialog archive...
+              Asks where and how to unpack: the destination,  whether  into  a
+              new folder named after the archive, full or no paths, what to do
+              with  names  already taken (ask, overwrite, skip, rename the un-
+              packed file, rename the existing one), the password, and whether
+              to move the archive to the Trash afterwards.
+
+       --extract-here archive...
+              Unpacks each archive into its own folder as it is.
+
+       --extract-to-folder archive...
+              Unpacks each archive into a new folder beside  it,  named  after
+              the  archive  without its extension ("name (2)" when taken).  An
+              archive holding a single folder of that very name is not  nested
+              twice.
+
+       --add-dialog file...
+              Asks  what archive to make: its name and folder, the format, the
+              compression level, what to do with an archive of that  name  al-
+              ready there, a password (zip: AES-256 or ZipCrypto; 7z: AES-256,
+              the  names  hidden  on request) and whether to move the files to
+              the Trash once the archive has been tested.
+
+       --add format file...
+              Packs at once, beside the files:  one  file  as  file.format,  a
+              folder  or  several items as name.tar.format for the single com-
+              pressed formats (gz, xz, zst, bz2), several  items  named  after
+              their  folder.   format  is one of zip, 7z, tar, tar.gz, tar.xz,
+              tar.zst, tar.bz2, gz, xz, zst, bz2.
+
+       --probe file
+              Prints the kind of archive file is and exits 0, or exits 1  when
+              it is none.  The name and the content must agree.
+
+SAFETY
+       Nothing  is  written  outside the destination: absolute paths, ".." and
+       links leading out are refused and reported.  Device  nodes  and  set-id
+       bits  are  only  unpacked by root.  Files are written under a temporary
+       name and renamed when complete, so a file being replaced survives until
+       its replacement is whole; the archive being read is never  overwritten.
+       What a cancelled job made is removed, unless kept on request.
+
+EXIT STATUS
+       0  when everything was done, 1 when done with errors, 2 when it failed,
+       3 when cancelled, 64 for a wrong command line.
+
+ENVIRONMENT
+       AR_7ZIP
+              The 7-Zip program to run instead of 7zz.
+
+SEE ALSO
+       likeos-explorer(1), 7zz(1), tar(1), unzip(1)
+
+LikeOS                           December 2026              LIKEOS-ARCHIVER(1)

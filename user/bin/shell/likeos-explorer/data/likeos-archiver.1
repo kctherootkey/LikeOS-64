@@ -1,0 +1,108 @@
+.\" likeos-archiver.1 - manual page for LikeOS Archiver.
+.\"
+.\" The troff source.  man(1) on this system reads pre-formatted pages, so
+.\" the installed copy is res/man/likeos-archiver.1, rendered from this file
+.\" with
+.\"   GROFF_NO_SGR=1 groff -t -e -mandoc -Tascii -rLL=78n -rLT=78n \
+.\"     data/likeos-archiver.1 | col -bx > res/man/likeos-archiver.1
+.\"
+.\" Copyright (C) 2026 The LikeOS Project
+.TH LIKEOS-ARCHIVER 1 "December 2026" "LikeOS" "User Commands"
+.SH NAME
+likeos-archiver \- open, unpack and make archives
+.SH SYNOPSIS
+.B likeos-archiver
+.RB [ \-\-open ]
+.I archive
+.br
+.B likeos-archiver
+\fB\-\-extract\-dialog\fR | \fB\-\-extract\-here\fR | \fB\-\-extract\-to\-folder\fR \fIarchive\fR...
+.br
+.B likeos-archiver
+\fB\-\-add\-dialog\fR \fIfile\fR...
+.br
+.B likeos-archiver
+\fB\-\-add\fR \fIformat file\fR...
+.br
+.B likeos-archiver \-\-probe
+.I file
+.SH DESCRIPTION
+.B likeos-archiver
+is LikeOS Archiver, the program behind the
+.B Archive
+menu of LikeOS Explorer and of the desktop, and the window a double click on
+an archive opens.
+.PP
+It reads zip (with its AES and ZipCrypto encryption), tar (plain and
+compressed with gzip, xz, zstd, bzip2, lzma, lzip or compress), the single
+compressed files (.gz, .xz, .zst, .bz2, .lzma, .lz, .Z), cpio, ISO images,
+cab and lha through libarchive, and rar (every version, encrypted too), 7z
+(encrypted too) and arj through 7-Zip
+.RB ( 7zz (1)),
+when it is installed.  It writes zip, 7z, tar, tar.gz, tar.xz, tar.zst,
+tar.bz2 and the single compressed files.
+.SH COMMANDS
+.TP
+.RB [ \-\-open ] " \fIarchive\fR"
+The viewer: the archive's contents browsed like a folder.  A double click on a
+file unpacks it into a private folder (removed with the window) and opens it;
+an archive inside the archive opens in a viewer of its own.  Unpack all,
+Unpack selected, Test archive, Add files (for zip, tar and 7z) and Properties
+are in the command bar; items dragged out are unpacked where they are dropped.
+A password is asked for when needed and kept while the window is open.
+.TP
+.BI \-\-extract\-dialog " archive" ...
+Asks where and how to unpack: the destination, whether into a new folder
+named after the archive, full or no paths, what to do with names already
+taken (ask, overwrite, skip, rename the unpacked file, rename the existing
+one), the password, and whether to move the archive to the Trash afterwards.
+.TP
+.BI \-\-extract\-here " archive" ...
+Unpacks each archive into its own folder as it is.
+.TP
+.BI \-\-extract\-to\-folder " archive" ...
+Unpacks each archive into a new folder beside it, named after the archive
+without its extension ("name (2)" when taken).  An archive holding a single
+folder of that very name is not nested twice.
+.TP
+.BI \-\-add\-dialog " file" ...
+Asks what archive to make: its name and folder, the format, the compression
+level, what to do with an archive of that name already there, a password
+(zip: AES-256 or ZipCrypto; 7z: AES-256, the names hidden on request) and
+whether to move the files to the Trash once the archive has been tested.
+.TP
+.BI \-\-add " format file" ...
+Packs at once, beside the files: one file as
+.IR file . format ,
+a folder or several items as
+.IR name .tar. format
+for the single compressed formats (gz, xz, zst, bz2), several items named
+after their folder.
+.I format
+is one of zip, 7z, tar, tar.gz, tar.xz, tar.zst, tar.bz2, gz, xz, zst, bz2.
+.TP
+.BI \-\-probe " file"
+Prints the kind of archive
+.I file
+is and exits 0, or exits 1 when it is none.  The name and the content must
+agree.
+.SH SAFETY
+Nothing is written outside the destination: absolute paths, ".." and links
+leading out are refused and reported.  Device nodes and set-id bits are only
+unpacked by root.  Files are written under a temporary name and renamed when
+complete, so a file being replaced survives until its replacement is whole;
+the archive being read is never overwritten.  What a cancelled job made is
+removed, unless kept on request.
+.SH EXIT STATUS
+0 when everything was done, 1 when done with errors, 2 when it failed, 3 when
+cancelled, 64 for a wrong command line.
+.SH ENVIRONMENT
+.TP
+.B AR_7ZIP
+The 7-Zip program to run instead of
+.BR 7zz .
+.SH SEE ALSO
+.BR likeos-explorer (1),
+.BR 7zz (1),
+.BR tar (1),
+.BR unzip (1)

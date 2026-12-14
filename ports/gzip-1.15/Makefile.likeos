@@ -1,0 +1,139 @@
+# Makefile.likeos - build GNU gzip 1.15 for LikeOS
+#
+# The tarball is unpacked and patched by unpack.sh into src/.  configure is
+# not run: what it decides for the LikeOS libc is recorded in this directory
+# (likeos-survey.sh records it, see there) as
+#   config.h       copied to build/lib/config.h
+#   config.subst   the values config.status would substitute; config-status.sh
+#                  makes build/Makefile and build/lib/Makefile from upstream's
+#                  Makefile.in with them, as config.status would
+# and upstream's own Makefiles then build gnulib (build/lib/libgzip.a, with
+# the replacement headers gnulib's rules generate), the program and its
+# scripts.  The compiler, its flags and the link are this file's, passed in
+# as the CC/CFLAGS/CPPFLAGS/LDFLAGS/LIBS values; dependency tracking is off
+# (as with configure --disable-dependency-tracking): build/ is made afresh
+# when the sources or the configuration (config.h, config.subst, this file)
+# change.
+#
+# Results, in build/:
+#   gzip       the program, installed to /bin (beside tar, which runs it for
+#              -z) with the links gunzip (= gzip -d) and zcat (= gzip -dc):
+#              gzip acts on the name it is started under, so upstream's
+#              gunzip and zcat scripts are not needed
+#   zgrep zegrep zfgrep zless zmore zforce znew gzexe
+#              upstream's scripts, installed to /usr/bin; /bin/sh runs them
+#              and they call gzip, grep, less, more ... through PATH.  zdiff
+#              and zcmp are not installed: they need diff(1), which the
+#              system does not have
+#
+# Copyright (C) 2026 The LikeOS Project
+
+CC = gcc
+
+ROOT := $(abspath ../..)
+LIBC_DIR = $(ROOT)/user/lib/libc
+RTLD_DIR = $(ROOT)/user/lib/rtld
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*.patch)
+S := $(abspath src)
+B := $(abspath build)
+
+GCC_INC := $(shell $(CC) -print-file-name=include)
+LIBGCC := $(shell $(CC) -print-libgcc-file-name)
+
+# -nostdinc: only the LikeOS libc headers and gcc's own (stddef.h, stdarg.h
+# ...) are visible, so a header the libc lacks fails here instead of being
+# taken silently from the build host.  The host gcc's own __linux__ & co.
+# are undefined, as config.h was surveyed: gnulib and gzip must not take the
+# code paths of another system.
+GZIP_CFLAGS = -O2 -nostdlib -nostdinc -fno-builtin -fstack-protector-strong \
+	-mno-red-zone -ffreestanding -fPIE -fno-common \
+	-D_GNU_SOURCE -D__LIKEOS__ \
+	-U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
+	-isystem $(LIBC_DIR)/include -isystem $(GCC_INC) \
+	-Werror=implicit-function-declaration -Werror=implicit-int
+# The link, through the gcc driver as upstream's Makefiles do it: no start
+# files or libraries of the build host, crt1.o first, the libc last.
+GZIP_LDFLAGS = -nostdlib -nostartfiles -pie \
+	-Wl,-T,$(ROOT)/user/bin/user_dyn.lds -Wl,--hash-style=gnu \
+	-Wl,-z,now -Wl,-z,relro -Wl,-rpath,/lib \
+	-Wl,-dynamic-linker,/lib/ld-likeos.so \
+	-L$(LIBC_DIR) -L$(RTLD_DIR) $(LIBC_DIR)/crt1.o
+GZIP_LIBS = -lc -l:ld-likeos.so $(LIBGCC)
+
+# What config.status works out per Makefile, and the build's own values.
+# The scripts are made for the installed system: /bin/sh runs them (the
+# survey's shell is the build host's bash) and grep is found through PATH.
+SUBST_COMMON = top_builddir=$(1) top_build_prefix=$(2) \
+	abs_top_srcdir=$(S) abs_top_builddir=$(B) top_srcdir=$(S) \
+	INSTALL="install -c" MKDIR_P="mkdir -p" \
+	CC="$(CC)" CPP="$(CC) -E" CFLAGS="$(GZIP_CFLAGS)" \
+	CPPFLAGS= LDFLAGS="$(GZIP_LDFLAGS)" LIBS="$(GZIP_LIBS)" \
+	SHELL=/bin/sh GREP=grep \
+	AMDEP_TRUE="\#" AMDEP_FALSE= am__fastdepCC_TRUE="\#" \
+	am__fastdepCC_FALSE= AMDEPBACKSLASH= AM_DEFAULT_VERBOSITY=1
+subst_for = srcdir=$(S)/$(1) abs_srcdir=$(S)/$(1) builddir=. \
+	abs_builddir=$(B)/$(1) configure_input="Generated from $(1)/Makefile.in by config-status.sh."
+
+SCRIPTS = zgrep zegrep zfgrep zless zmore zforce znew gzexe
+
+.SUFFIXES:
+
+all: $(SRC_STAMP)
+	$(MAKE) -f Makefile.likeos programs
+
+programs: $(B)/gzip $(addprefix $(B)/,$(SCRIPTS))
+
+# Re-unpack whenever the tarball or a patch changes; the old build goes
+# with the old sources.
+$(SRC_STAMP): gzip-1.15.tar.xz $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	rm -rf $(B)
+	@touch $@
+
+# config.status's outputs.  config.status itself is only a name the
+# Makefiles' header rules depend on: it is made first, so nothing it is a
+# prerequisite of looks out of date against it.  Without dependency
+# tracking nothing would recompile for a changed configuration, so the
+# build starts over.
+$(B)/config.status: $(SRC_STAMP) config.subst config.h config-status.sh \
+		Makefile.likeos
+	rm -rf $(B)
+	@mkdir -p $(B)/lib
+	printf '#!/bin/sh\n# The configuration is config.h and config.subst of the port.\nexit 0\n' >$@
+	chmod 755 $@
+
+$(B)/lib/config.h: config.h $(B)/config.status
+	cp config.h $@
+	@touch $(B)/lib/stamp-h1
+
+$(B)/Makefile: $(S)/Makefile.in $(B)/config.status config.subst config-status.sh
+	$(SHELL) ./config-status.sh config.subst $< $@ \
+		$(call SUBST_COMMON,.,) srcdir=$(S) abs_srcdir=$(S) builddir=. \
+		abs_builddir=$(B) configure_input="Generated from Makefile.in by config-status.sh."
+
+$(B)/lib/Makefile: $(S)/lib/Makefile.in $(B)/config.status config.subst config-status.sh
+	$(SHELL) ./config-status.sh config.subst $< $@ \
+		$(call SUBST_COMMON,..,../) $(call subst_for,lib)
+
+# Upstream's order: gnulib (with its generated headers), the generated
+# sources of the top directory (its BUILT_SOURCES), then gzip and its
+# scripts.
+$(B)/.built: $(B)/lib/config.h $(B)/Makefile $(B)/lib/Makefile
+	$(MAKE) -C $(B)/lib all
+	$(MAKE) -C $(B) version.h version.c
+	$(MAKE) -C $(B) gzip $(SCRIPTS)
+	@touch $@
+
+$(B)/gzip $(addprefix $(B)/,$(SCRIPTS)): $(B)/.built
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B)
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+.PHONY: all programs unpack clean distclean

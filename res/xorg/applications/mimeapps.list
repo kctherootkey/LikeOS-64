@@ -118,3 +118,43 @@ video/mp4=mediaplayer.desktop
 video/x-matroska=mediaplayer.desktop
 video/webm=mediaplayer.desktop
 video/ogg=mediaplayer.desktop
+
+# Archives and compressed files open in the LikeOS Archiver's viewer
+# (likeos-archiver --open, in Explorer's meson project): every type its
+# desktop entry claims.  Explorer and the PCManFM desktop both ask this file
+# on a double click, so an archive opens the same way on either.
+application/zip=likeos-archiver.desktop
+application/x-zip-compressed=likeos-archiver.desktop
+application/x-7z-compressed=likeos-archiver.desktop
+application/vnd.rar=likeos-archiver.desktop
+application/x-rar=likeos-archiver.desktop
+application/x-rar-compressed=likeos-archiver.desktop
+application/x-tar=likeos-archiver.desktop
+application/x-ustar=likeos-archiver.desktop
+application/x-compressed-tar=likeos-archiver.desktop
+application/x-xz-compressed-tar=likeos-archiver.desktop
+application/x-zstd-compressed-tar=likeos-archiver.desktop
+application/x-bzip2-compressed-tar=likeos-archiver.desktop
+application/x-bzip-compressed-tar=likeos-archiver.desktop
+application/x-lzma-compressed-tar=likeos-archiver.desktop
+application/x-lzip-compressed-tar=likeos-archiver.desktop
+application/x-tarz=likeos-archiver.desktop
+application/gzip=likeos-archiver.desktop
+application/x-gzip=likeos-archiver.desktop
+application/x-xz=likeos-archiver.desktop
+application/zstd=likeos-archiver.desktop
+application/x-zstd=likeos-archiver.desktop
+application/x-bzip2=likeos-archiver.desktop
+application/x-bzip=likeos-archiver.desktop
+application/x-lzma=likeos-archiver.desktop
+application/x-lzip=likeos-archiver.desktop
+application/x-compress=likeos-archiver.desktop
+application/x-cpio=likeos-archiver.desktop
+application/x-cpio-compressed=likeos-archiver.desktop
+application/vnd.efi.iso=likeos-archiver.desktop
+application/x-cd-image=likeos-archiver.desktop
+application/x-iso9660-image=likeos-archiver.desktop
+application/vnd.ms-cab-compressed=likeos-archiver.desktop
+application/x-lha=likeos-archiver.desktop
+application/x-lzh-compressed=likeos-archiver.desktop
+application/x-arj=likeos-archiver.desktop

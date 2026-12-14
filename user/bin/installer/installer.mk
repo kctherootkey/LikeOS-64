@@ -236,17 +236,41 @@ installer-cli-check:
 #   tar 1.35     GNU tar with --acls, --xattrs, --zstd, pax format: it
 #                makes likeos-rootfs.tar.zst and unpacks archives on the
 #                installed system
+#   xz 5.8.5     liblzma.a + headers in ports/xz-5.8.5/build/{lib,include};
+#                xz (unxz, xzcat, lzma, unlzma, lzcat)
+#   bzip2 1.0.8  libbz2.a + bzlib.h in ports/bzip2-1.0.8/build/{lib,include};
+#                bzip2 (bunzip2, bzcat), bzip2recover
+#   gzip 1.15    gzip (gunzip, zcat) and its zgrep/zless/... scripts
+#   libarchive 3.8.11  libarchive.a + headers in
+#                ports/libarchive-3.8.11/build/{lib,include} (the archive
+#                programs link it; nothing of it is installed)
+#   zip 3.0      zip, zipcloak, zipnote, zipsplit (Info-ZIP)
+#   unzip 6.0    unzip (zipinfo), funzip (Info-ZIP, Debian's fixes)
+#   7-Zip 26.06  7zz (7z): the standalone console 7-Zip, every format and
+#                codec built in (7z with AES-256, rar extraction)
+# gzip, xz and bzip2 are in /bin beside tar, which runs them for -z, -J and
+# -j: found through PATH, and also through the C library's default search
+# path (/bin:/usr/local/bin) when a program runs tar without PATH.
 # installer-manpages re-renders the manual pages of these and of the disk,
 # file system and installer tools (res/man, res/man5, and res/man-live for
 # the installers, which the live medium alone has); like bash-manpage it
 # is a maintenance target, the rendered pages are checked in.
-.PHONY: ports-zstd ports-attr ports-acl ports-tar installer-ports \
+.PHONY: ports-zstd ports-attr ports-acl ports-tar ports-xz ports-bzip2 \
+	ports-gzip ports-libarchive ports-zip ports-unzip ports-7zip \
+	installer-ports \
 	installer-manpages
 
 ZSTD_PORT_DIR = ports/zstd-1.5.7
 ATTR_PORT_DIR = ports/attr-2.6.0
 ACL_PORT_DIR = ports/acl-2.4.0
 TAR_PORT_DIR = ports/tar-1.35
+XZ_PORT_DIR = ports/xz-5.8.5
+BZIP2_PORT_DIR = ports/bzip2-1.0.8
+GZIP_PORT_DIR = ports/gzip-1.15
+LIBARCHIVE_PORT_DIR = ports/libarchive-3.8.11
+ZIP_PORT_DIR = ports/zip-3.0
+UNZIP_PORT_DIR = ports/unzip-6.0
+SEVENZIP_PORT_DIR = ports/7zip-26.06
 
 ports-zstd: userland-libc userland-rtld
 	$(MAKE) -C $(ZSTD_PORT_DIR) -f Makefile.likeos
@@ -262,6 +286,38 @@ ports-acl: ports-attr
 ports-tar: ports-acl
 	$(MAKE) -C $(TAR_PORT_DIR) -f Makefile.likeos
 
+ports-xz: userland-libc userland-rtld
+	$(MAKE) -C $(XZ_PORT_DIR) -f Makefile.likeos
+
+ports-bzip2: userland-libc userland-rtld
+	$(MAKE) -C $(BZIP2_PORT_DIR) -f Makefile.likeos
+
+ports-gzip: userland-libc userland-rtld
+	$(MAKE) -C $(GZIP_PORT_DIR) -f Makefile.likeos
+
+# libarchive is compiled against the headers of the compression libraries
+# its users link (liblzma, libbz2, libzstd; zlib and libcrypto are shared).
+ports-libarchive: ports-xz ports-bzip2 ports-zstd ports-zlib ports-openssl
+	$(MAKE) -C $(LIBARCHIVE_PORT_DIR) -f Makefile.likeos
+
+# zip and unzip link libbz2.a.
+ports-zip: ports-bzip2
+	$(MAKE) -C $(ZIP_PORT_DIR) -f Makefile.likeos
+
+ports-unzip: ports-bzip2
+	$(MAKE) -C $(UNZIP_PORT_DIR) -f Makefile.likeos
+
+# 7-Zip is C++: built with likeos-c++ against the libstdc++ the GTK3 port
+# installs into the sysroot, checked as for ports-smartmontools.
+ports-7zip: userland-libc userland-rtld $(GTK3_SENTINEL)
+	@test -f $(XORG_SYSROOT)/usr/lib/libstdc++.so || { \
+		echo "ERROR: no libstdc++ in $(XORG_SYSROOT)."; \
+		echo "  The C++ runtime is built by the GTK3 port:"; \
+		echo "      make ports-gtk3"; \
+		exit 1; \
+	}
+	$(MAKE) -C $(SEVENZIP_PORT_DIR) -f Makefile.likeos
+
 $(BUILD_DIR)/zstd: ports-zstd | $(BUILD_DIR)
 	$(call INSTALLER_COPY_STRIPPED,$(ZSTD_PORT_DIR)/build/zstd)
 
@@ -276,8 +332,37 @@ $(addprefix $(BUILD_DIR)/,$(ACL_PROGS)): ports-acl | $(BUILD_DIR)
 $(BUILD_DIR)/tar: ports-tar | $(BUILD_DIR)
 	$(call INSTALLER_COPY_STRIPPED,$(TAR_PORT_DIR)/build/tar)
 
+$(BUILD_DIR)/xz: ports-xz | $(BUILD_DIR)
+	$(call INSTALLER_COPY_STRIPPED,$(XZ_PORT_DIR)/build/xz)
+
+BZIP2_PROGS = bzip2 bzip2recover
+$(addprefix $(BUILD_DIR)/,$(BZIP2_PROGS)): ports-bzip2 | $(BUILD_DIR)
+	$(call INSTALLER_COPY_STRIPPED,$(BZIP2_PORT_DIR)/build/$(notdir $@))
+
+$(BUILD_DIR)/gzip: ports-gzip | $(BUILD_DIR)
+	$(call INSTALLER_COPY_STRIPPED,$(GZIP_PORT_DIR)/build/gzip)
+
+# gzip's scripts: shell scripts, copied as they are (upstream makes them
+# read-only, hence -f).
+GZIP_SCRIPTS = zgrep zegrep zfgrep zless zmore zforce znew gzexe
+$(addprefix $(BUILD_DIR)/,$(GZIP_SCRIPTS)): ports-gzip | $(BUILD_DIR)
+	cmp -s $(GZIP_PORT_DIR)/build/$(notdir $@) $@ || \
+		cp -f $(GZIP_PORT_DIR)/build/$(notdir $@) $@
+
+ZIP_PROGS = zip zipcloak zipnote zipsplit
+$(addprefix $(BUILD_DIR)/,$(ZIP_PROGS)): ports-zip | $(BUILD_DIR)
+	$(call INSTALLER_COPY_STRIPPED,$(ZIP_PORT_DIR)/build/$(notdir $@))
+
+UNZIP_PROGS = unzip funzip
+$(addprefix $(BUILD_DIR)/,$(UNZIP_PROGS)): ports-unzip | $(BUILD_DIR)
+	$(call INSTALLER_COPY_STRIPPED,$(UNZIP_PORT_DIR)/build/$(notdir $@))
+
+$(BUILD_DIR)/7zz: ports-7zip | $(BUILD_DIR)
+	$(call INSTALLER_COPY_STRIPPED,$(SEVENZIP_PORT_DIR)/build/7zz)
+
 # What the image gets.  The staging recipe (release section) installs
 #   INSTALLER_PORT_BIN        -> /bin/<name>
+#   INSTALLER_PORT_BIN_LINKS  <link>:<target> symbolic links in /bin
 #   INSTALLER_PORT_USR_BIN    -> /usr/bin/<name>
 #   INSTALLER_PORT_USR_BIN_LINKS  <link>:<target> symbolic links in /usr/bin
 #                             (the program acts on the name it is started
@@ -286,9 +371,12 @@ $(BUILD_DIR)/tar: ports-tar | $(BUILD_DIR)
 #   INSTALLER_PORT_ETC        <file>:<path> configuration files
 #   INSTALLER_MAN5            -> /usr/share/man/man5/<name>.5 (the section 1
 #                             pages are res/man/*.1, staged with the others)
-INSTALLER_PORT_BIN = tar
-INSTALLER_PORT_USR_BIN = zstd $(ATTR_PROGS) $(ACL_PROGS)
-INSTALLER_PORT_USR_BIN_LINKS = unzstd:zstd zstdcat:zstd
+INSTALLER_PORT_BIN = tar gzip xz bzip2
+INSTALLER_PORT_BIN_LINKS = gunzip:gzip zcat:gzip unxz:xz xzcat:xz lzma:xz \
+	unlzma:xz lzcat:xz bunzip2:bzip2 bzcat:bzip2
+INSTALLER_PORT_USR_BIN = zstd $(ATTR_PROGS) $(ACL_PROGS) bzip2recover \
+	$(GZIP_SCRIPTS) $(ZIP_PROGS) $(UNZIP_PROGS) 7zz
+INSTALLER_PORT_USR_BIN_LINKS = unzstd:zstd zstdcat:zstd zipinfo:unzip 7z:7zz
 INSTALLER_PORT_ETC = $(ATTR_PORT_DIR)/build/etc/xattr.conf:/etc/xattr.conf
 INSTALLER_MAN5 = $(wildcard res/man5/*.5)
 INSTALLER_PORT_PROGS = $(addprefix $(BUILD_DIR)/,$(INSTALLER_PORT_BIN) \
@@ -302,6 +390,7 @@ $(EXT4_STAGING_STAMP): $(INSTALLER_PORT_PROGS) $(INSTALLER_MAN5)
 
 # The upstream pages are rendered from the unpacked port trees.
 INSTALLER_MAN_PORTS = tar-1.35 zstd-1.5.7 attr-2.6.0 acl-2.4.0 \
+	xz-5.8.5 bzip2-1.0.8 gzip-1.15 zip-3.0 unzip-6.0 7zip-26.06 \
 	e2fsprogs-1.47.4 dosfstools-4.2 util-linux-2.42.4 hdparm-9.65 \
 	nvme-cli-2.16 smartmontools-7.5
 
@@ -404,6 +493,7 @@ mkdir -p $(EXT4_STAGING)/mnt $(EXT4_STAGING)/usr/share/man/man5 $(EXT4_STAGING)/
 chmod 0755 $(EXT4_STAGING)/mnt $(EXT4_STAGING)/usr/share/man/man5 $(EXT4_STAGING)/usr/lib/likeos $(EXT4_STAGING)/usr/lib/likeos/efi
 for p in $(INSTALLER_PORT_BIN); do install -m 0755 $(BUILD_DIR)/$$p $(EXT4_STAGING)/bin/$$p; done
 for p in $(INSTALLER_PORT_USR_BIN); do install -m 0755 $(BUILD_DIR)/$$p $(EXT4_STAGING)/usr/bin/$$p; done
+for l in $(INSTALLER_PORT_BIN_LINKS); do ln -sfn $${l#*:} $(EXT4_STAGING)/bin/$${l%%:*}; done
 for l in $(INSTALLER_PORT_USR_BIN_LINKS); do ln -sfn $${l#*:} $(EXT4_STAGING)/usr/bin/$${l%%:*}; done
 for e in $(INSTALLER_PORT_ETC); do install -m 0644 $${e%%:*} $(EXT4_STAGING)$${e#*:}; done
 install -m 0644 $(INSTALLER_MAN5) $(EXT4_STAGING)/usr/share/man/man5/

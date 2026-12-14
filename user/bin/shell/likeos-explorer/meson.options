@@ -4,3 +4,7 @@ option('gstreamer', type : 'feature', value : 'auto',
   description : 'Video thumbnails and media details through GStreamer')
 option('tests', type : 'boolean', value : false,
   description : 'Build the backend test program (explorer-backend-test)')
+option('libarchive_include', type : 'string', value : '',
+  description : 'Cross builds: the folder holding archive.h (else pkg-config)')
+option('libarchive_static', type : 'array', value : [],
+  description : 'Cross builds: libarchive.a and the static compression libraries it needs, in link order')

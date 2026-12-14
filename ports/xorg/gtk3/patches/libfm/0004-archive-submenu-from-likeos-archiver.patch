@@ -1,0 +1,153 @@
+Put LikeOS Archiver's Archive submenu on the file menu.
+
+The desktop's right-click menu on files and folders gets the same
+Archive submenu LikeOS Explorer shows: Unpack file..., Unpack here and
+Unpack into "<name>/" for archives, Add to archive... and Add to
+<name>.tar.gz / .xz / .zip for anything on a local disk.  The items,
+their labels and the rules for which appear come from the archiver
+itself (likeos-archiver --menu FILE...), so the desktop and Explorer
+cannot drift apart; an item runs likeos-archiver with the arguments
+the listing gave and the files.
+
+With LikeOS Archiver installed, libfm's own Compress / Extract Here /
+Extract To entries for a configured archiver program are not shown;
+without it they are, as before.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/src/gtk/fm-file-menu.c
++++ b/src/gtk/fm-file-menu.c
+@@ -120,6 +120,8 @@
+ static void on_extract_here(GtkAction* action, gpointer user_data);
+ static void on_extract_to(GtkAction* action, gpointer user_data);
+ static void on_prop(GtkAction* action, gpointer user_data);
++static gboolean likeos_archive_menu(FmFileMenu* data, GtkActionGroup* act_grp,
++                                    GString* xml);
+ 
+ const char base_menu_xml[]=
+ "<popup>"
+@@ -465,8 +467,11 @@
+         }
+     }
+ 
+-    /* archiver integration */
+-    if (all_native)
++    /* archiver integration: LikeOS Archiver's Archive submenu when it is
++     * installed, the configured archiver's commands otherwise */
++    if (all_native && likeos_archive_menu(data, act_grp, xml))
++        ;
++    else if (all_native)
+     {
+         FmArchiver* archiver = fm_archiver_get_default();
+         if(archiver)
+@@ -809,6 +814,110 @@
+         fm_rename_file(window, fm_file_info_get_path(fi));
+ }
+ 
++/* LikeOS Archiver.  `likeos-archiver --menu FILE...' prints the Archive
++ * submenu LikeOS Explorer shows for the same files -- the same items under
++ * the same rules (Unpack only for archives whose name and content agree,
++ * the names "Add to" gives) -- a line per item: the arguments to run it
++ * with, an icon name and the label, apart by tabs; "-" between groups. */
++static void on_likeos_archive(GtkAction* action, FmFileMenu* data)
++{
++    const char* args = g_object_get_data(G_OBJECT(action), "likeos-archive-args");
++    GPtrArray* argv = g_ptr_array_new_with_free_func(g_free);
++    gchar** words = g_strsplit(args, " ", -1);
++    GList* l;
++    guint i;
++
++    g_ptr_array_add(argv, g_strdup("likeos-archiver"));
++    for (i = 0; words[i]; i++)
++        if (words[i][0])
++            g_ptr_array_add(argv, g_strdup(words[i]));
++    g_strfreev(words);
++    g_ptr_array_add(argv, g_strdup("--"));
++    for (l = fm_file_info_list_peek_head_link(data->file_infos); l; l = l->next)
++        g_ptr_array_add(argv, fm_path_to_str(fm_file_info_get_path(l->data)));
++    g_ptr_array_add(argv, NULL);
++    g_spawn_async(NULL, (char**)argv->pdata, NULL, G_SPAWN_SEARCH_PATH,
++                  NULL, NULL, NULL, NULL);
++    g_ptr_array_unref(argv);
++}
++
++static gboolean likeos_archive_menu(FmFileMenu* data, GtkActionGroup* act_grp,
++                                    GString* xml)
++{
++    gchar* program = g_find_program_in_path("likeos-archiver");
++    GPtrArray* argv;
++    gchar* out = NULL;
++    gchar** lines;
++    gint status = 0;
++    GList* l;
++    GtkAction* act;
++    GString* menu;
++    guint i, n = 0;
++    gboolean ok;
++
++    if (!program)
++        return FALSE;
++    argv = g_ptr_array_new_with_free_func(g_free);
++    g_ptr_array_add(argv, program);
++    g_ptr_array_add(argv, g_strdup("--menu"));
++    g_ptr_array_add(argv, g_strdup("--"));
++    for (l = fm_file_info_list_peek_head_link(data->file_infos); l; l = l->next)
++        g_ptr_array_add(argv, fm_path_to_str(fm_file_info_get_path(l->data)));
++    g_ptr_array_add(argv, NULL);
++    ok = g_spawn_sync(NULL, (char**)argv->pdata, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
++                      NULL, NULL, &out, NULL, &status, NULL) &&
++         g_spawn_check_wait_status(status, NULL) && out && *out;
++    g_ptr_array_unref(argv);
++    if (!ok)
++    {
++        g_free(out);
++        return FALSE;
++    }
++
++    menu = g_string_new("<popup><placeholder name='SendToCategory'>"
++                        "<menu action='LikeOSArchive'>");
++    lines = g_strsplit(out, "\n", -1);
++    for (i = 0; lines[i]; i++)
++    {
++        gchar** f;
++        gchar name[32];
++
++        if (!g_strcmp0(lines[i], "-"))
++        {
++            g_string_append(menu, "<separator/>");
++            continue;
++        }
++        f = g_strsplit(lines[i], "\t", 3);
++        if (g_strv_length(f) == 3)
++        {
++            g_snprintf(name, sizeof(name), "LikeOSArchive%u", n++);
++            act = gtk_action_new(name, f[2], NULL, NULL);
++            if (f[1][0])
++                gtk_action_set_icon_name(act, f[1]);
++            g_object_set_data_full(G_OBJECT(act), "likeos-archive-args",
++                                   g_strdup(f[0]), g_free);
++            g_signal_connect(act, "activate", G_CALLBACK(on_likeos_archive), data);
++            gtk_action_group_add_action(act_grp, act);
++            g_object_unref(act);
++            g_string_append_printf(menu, "<menuitem action='%s'/>", name);
++        }
++        g_strfreev(f);
++    }
++    g_strfreev(lines);
++    g_free(out);
++    if (n > 0)
++    {
++        act = gtk_action_new("LikeOSArchive", _("_Archive"), NULL, NULL);
++        gtk_action_set_icon_name(act, "likeos-compress");
++        gtk_action_group_add_action(act_grp, act);
++        g_object_unref(act);
++        g_string_append(menu, "</menu></placeholder></popup>");
++        g_string_append(xml, menu->str);
++    }
++    g_string_free(menu, TRUE);
++    return n > 0;
++}
++
+ static void on_compress(GtkAction* action, gpointer user_data)
+ {
+     FmFileMenu* data = (FmFileMenu*)user_data;

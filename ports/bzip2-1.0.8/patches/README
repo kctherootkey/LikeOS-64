@@ -1,0 +1,9 @@
+Patches applied to the pristine bzip2-1.0.8 tarball by ../unpack.sh.
+
+They apply with `patch -p1` from inside src/, in filename order.  Each one
+starts with a few lines of prose saying what it does and why, then the diff.
+
+There are none: bzip2 builds for LikeOS as released (1.0.8 already holds
+the fix for CVE-2019-12900).
+
+Copyright (C) 2026 The LikeOS Project

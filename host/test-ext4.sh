@@ -20,7 +20,9 @@
 #   host/test-ext4.sh locks      unit test of shared-hold attribution and
 #                                release_locks_for_task (test-ext4-rwsem.c);
 #                                no user memory touched with a filesystem
-#                                lock held (test-ext4-uaccess.c)
+#                                lock held (test-ext4-uaccess.c); the reaper
+#                                leaves a task still in its exit path its
+#                                locks (test-ext4-reaper.c)
 #   host/test-ext4.sh handles    several handles of one file: O_APPEND
 #                                writes at the current end, reads and
 #                                SEEK_END see the size another handle made
@@ -383,6 +385,49 @@ t_locks() {
 		rm -f "$c"
 	else
 		bad locks-uaccess
+	fi
+	# 3. the reaper leaves the locks of a task still in its exit path
+	#    alone (test-ext4-reaper.c): given back mid-operation (as the
+	#    reaper once did, --unguarded) another task gets in beside it, the
+	#    write unlocks find nothing held and a block bitmap no longer
+	#    matches its checksum (journal aborted, read-only) -- checked to
+	#    still happen, so the case keeps testing something; with the
+	#    kernel's reaper the run is clean and e2fsck finds nothing
+	local v r
+	if gcc $KF -Werror -DTEST_FSTYPE=ext4_fstype -c host/test-ext4-reaper.c \
+		-o "$W/reaper.o" > "$W/locks-reaper.out" 2>&1 &&
+	   gcc $SAN -o "$W/test-ext4-reaper" "$W/reaper.o" \
+		$(ls "$B"/*.o | grep -v '/test-fs-main\.o$') >> "$W/locks-reaper.out" 2>&1; then
+		for v in 1024-64csum 2048-64csum; do
+			img=$(mkimg $v)
+			c=$(copy "$img" locks-reaper-$v)
+			capped 300 "$W/test-ext4-reaper" --unguarded "$c" \
+				> "$W/locks-reaper-$v-unguarded.out" 2>&1
+			r=$(grep '^RESULT' "$W/locks-reaper-$v-unguarded.out")
+			if grep -q 'lock.c:274 ext4_rwsem_write_unlock' "$W/locks-reaper-$v-unguarded.out" &&
+			   grep -q 'block bitmap checksum mismatch' "$W/locks-reaper-$v-unguarded.out" &&
+			   case $r in *" aborted=1 ro=1 "*) true ;; *) false ;; esac; then
+				ok locks-reaper-$v-unguarded
+			else
+				echo "    the unguarded reaper no longer corrupts: $r"
+				bad locks-reaper-$v-unguarded
+			fi
+			c=$(copy "$img" locks-reaper-$v)
+			capped 300 "$W/test-ext4-reaper" "$c" > "$W/locks-reaper-$v.out" 2>&1
+			r=$(grep '^RESULT' "$W/locks-reaper-$v.out")
+			if [ "$r" = "RESULT fired=1 warnings=0 aborted=0 ro=0 inside=0" ] &&
+			   ! grep -qE 'ERROR|FAIL|runtime error' "$W/locks-reaper-$v.out" &&
+			   fsck_clean locks-reaper-$v "$c" &&
+			   ! grep -q 'Fix?' "$W/locks-reaper-$v.fsck"; then
+				ok locks-reaper-$v
+			else
+				echo "    $r"
+				bad locks-reaper-$v
+			fi
+			rm -f "$c"
+		done
+	else
+		bad locks-reaper
 	fi
 }
 

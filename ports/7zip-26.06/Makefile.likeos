@@ -1,0 +1,67 @@
+# Makefile.likeos - build 7zz, the standalone console 7-Zip 26.06, for LikeOS
+#
+# The tarball is unpacked and patched by unpack.sh into src/, and 7zz is
+# built by upstream's own makefile for it, CPP/7zip/Bundles/Alone2/
+# makefile.gcc (7zip_gcc.mak), with every format and codec built in: 7z
+# (with AES-256), xz, bzip2, gzip, tar, zip (with ZipCrypto and WinZip AES),
+# wim, and the reading of rar (all versions, encrypted ones included, through
+# the unRAR code 7-Zip ships, see patches/README for its license), cab, iso,
+# cpio, dmg, and the rest.  There is no configure; what the makefile is told:
+#
+#   O=build/o          the object directory, outside the pristine src/
+#   IS_X64=1           the x86-64 code paths of the C sources
+#   (no USE_ASM)       the optional assembly needs the asmc/uasm assembler,
+#                      so the C versions of the same routines are used
+#   CC, CXX            the cross drivers of the X.Org toolchain, likeos-cc
+#                      and likeos-c++: the LikeOS libc, libstdc++ from
+#                      build/xorg-sysroot (which must have been built, see
+#                      the top-level ports-gtk3), the start files and the link
+#                      arrangement of a LikeOS executable.  C++ exceptions are
+#                      on, as upstream builds them.
+#   LIB2=              libpthread and libdl are part of the LikeOS libc
+#   LFLAGS_STRIP=      the installer strips its copy itself
+#
+# Upstream's warning flags stay as they are (-Werror -Wall -Wextra).
+#
+# Output: build/7zz
+#
+# Copyright (C) 2026 The LikeOS Project
+
+TOOLCHAIN := $(abspath ../xorg/toolchain)
+CC = $(TOOLCHAIN)/likeos-cc
+CXX = $(TOOLCHAIN)/likeos-c++
+JOBS ?= 4
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*.patch)
+S := src
+B := build
+
+all: $(B)/7zz
+
+# Re-unpack whenever the tarball or a patch changes.
+$(SRC_STAMP): 7z2606-src.tar.xz $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	rm -rf $(B)/o
+	@touch $@
+
+# Upstream's makefile knows the dependencies of its objects; it is always
+# asked, and does nothing when 7zz is up to date.
+$(B)/7zz: $(SRC_STAMP) FORCE
+	@mkdir -p $(B)/o
+	$(MAKE) -C $(S)/CPP/7zip/Bundles/Alone2 -f makefile.gcc -j$(JOBS) \
+		O=$(abspath $(B))/o IS_X64=1 CC=$(CC) CXX=$(CXX) \
+		LIB2= LFLAGS_STRIP=
+	cmp -s $(B)/o/7zz $@ || cp -f $(B)/o/7zz $@
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B)
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+FORCE:
+
+.PHONY: all unpack clean distclean FORCE

@@ -1,0 +1,147 @@
+# Makefile.likeos - build XZ Utils 5.8.5 (liblzma and the xz program) for
+# LikeOS
+#
+# The tarball is unpacked and patched by unpack.sh into src/.  configure is
+# not run: what it decides for the LikeOS libc is recorded in config.h (see
+# likeos-survey.sh).  Upstream's Makefiles are automake + libtool ones; the
+# source lists below are theirs (src/liblzma/Makefile.am and the
+# Makefile.inc files it includes, src/xz/Makefile.am) for the recorded
+# configuration: every filter, encoder and decoder, threads, the fast
+# (table) CRCs, the internal SHA-256.
+#
+# Results, in build/:
+#   lib/liblzma.a          the library, static, position independent (it is
+#                          linked into PIE programs: xz, libarchive's users)
+#   include/lzma.h, include/lzma/*.h
+#                          its public headers
+#   xz                     the program, installed to /usr/bin with the links
+#                          unxz, xzcat, lzma, unlzma and lzcat (xz acts on
+#                          the name it is started under)
+#
+# The codecs are built with the compiler's built-in memcpy/memcmp, as
+# upstream builds them: liblzma's match finders and range coder use small
+# fixed-size copies and compares that are only single loads and stores when
+# the compiler may expand them.  -O2 and -fvisibility=hidden as configure
+# chooses them.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+CC = gcc
+LD = ld
+AR = ar
+
+LIBC_DIR = ../../user/lib/libc
+RTLD_DIR = ../../user/lib/rtld
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*.patch)
+S := src
+B := build
+O := $(B)/obj
+
+GCC_INC := $(shell $(CC) -print-file-name=include)
+
+# -nostdinc: only the LikeOS libc headers and gcc's own (stddef.h, stdarg.h
+# ...) are visible, so a header the libc lacks fails here instead of being
+# taken silently from the build host.  The host gcc's __linux__ & co. are
+# undefined, as config.h was surveyed.
+CFLAGS = -O2 -nostdlib -nostdinc -fstack-protector-strong \
+	-mno-red-zone -fPIC -fno-common -pthread -fvisibility=hidden \
+	-D__LIKEOS__ -DHAVE_CONFIG_H \
+	-U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
+	-isystem $(LIBC_DIR)/include -isystem $(GCC_INC) -I. \
+	-Werror=implicit-function-declaration -Werror=implicit-int \
+	-Wall -Wextra -Wvla -Wformat=2 -Winit-self -Wmissing-include-dirs \
+	-Wshift-overflow=2 -Wstrict-overflow=3 -Walloc-zero -Wduplicated-cond \
+	-Wfloat-equal -Wundef -Wshadow -Wpointer-arith -Wbad-function-cast \
+	-Wwrite-strings -Wdate-time -Wsign-conversion -Wfloat-conversion \
+	-Wlogical-op -Waggregate-return -Wstrict-prototypes -Wold-style-definition \
+	-Wmissing-prototypes -Wmissing-declarations -Wredundant-decls
+LZMA_CPPFLAGS = -I$(S)/src/liblzma/api -I$(S)/src/liblzma/common \
+	-I$(S)/src/liblzma/check -I$(S)/src/liblzma/lz \
+	-I$(S)/src/liblzma/rangecoder -I$(S)/src/liblzma/lzma \
+	-I$(S)/src/liblzma/delta -I$(S)/src/liblzma/simple \
+	-I$(S)/src/common -DTUKLIB_SYMBOL_PREFIX=lzma_
+XZ_CPPFLAGS = -DLOCALEDIR=\"/usr/share/locale\" -I$(S)/src/common \
+	-I$(S)/src/liblzma/api
+
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+	-z now -z relro -z noexecstack -rpath /lib \
+	-dynamic-linker /lib/ld-likeos.so -L$(LIBC_DIR) -L$(RTLD_DIR)
+CRT1 = $(LIBC_DIR)/crt1.o
+LIBGCC := $(shell $(CC) -print-libgcc-file-name)
+LIBS = -lc -l:ld-likeos.so $(LIBGCC)
+
+# liblzma: every C file of its directories in this configuration -- not
+# the small CRCs (--enable-small), not the table generators.
+LZMA_DIRS = common check lz lzma rangecoder delta simple
+LZMA_C = $(filter-out %_small.c %_tablegen.c %/crc_clmul_consts_gen.c, \
+	$(sort $(foreach d,$(LZMA_DIRS),$(wildcard $(S)/src/liblzma/$(d)/*.c)))) \
+	$(S)/src/common/tuklib_physmem.c $(S)/src/common/tuklib_cgroup.c \
+	$(S)/src/common/tuklib_cpucores.c
+XZ_C = $(addprefix $(S)/src/xz/,args.c coder.c file_io.c hardware.c \
+	list.c main.c message.c mytime.c options.c sandbox.c signals.c \
+	suffix.c util.c) \
+	$(addprefix $(S)/src/common/,tuklib_open_stdxxx.c tuklib_progname.c \
+	tuklib_exit.c tuklib_mbstr_fw.c tuklib_mbstr_nonprint.c \
+	tuklib_mbstr_width.c tuklib_mbstr_wrap.c)
+
+LZMA_OBJ = $(patsubst $(S)/%.c,$(O)/lzma/%.o,$(LZMA_C))
+XZ_OBJ = $(patsubst $(S)/%.c,$(O)/xz/%.o,$(XZ_C))
+
+API_H = $(notdir $(wildcard $(S)/src/liblzma/api/lzma/*.h))
+TARGETS = $(B)/lib/liblzma.a $(B)/include/lzma.h \
+	$(addprefix $(B)/include/lzma/,$(API_H)) $(B)/xz
+
+.SUFFIXES:
+
+all: $(SRC_STAMP)
+	$(MAKE) -f Makefile.likeos programs
+
+programs: $(TARGETS)
+
+# Re-unpack whenever the tarball or a patch changes; the old build goes
+# with the old sources.
+$(SRC_STAMP): xz-5.8.5.tar.xz $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	rm -rf $(B)
+	@touch $@
+
+# Every object depends on every header: the library is one unit.
+HDRS = config.h Makefile.likeos $(wildcard $(S)/src/liblzma/*/*.h \
+	$(S)/src/liblzma/api/lzma/*.h $(S)/src/common/*.h $(S)/src/xz/*.h)
+
+$(O)/lzma/%.o: $(S)/%.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LZMA_CPPFLAGS) -c $< -o $@
+
+$(O)/xz/%.o: $(S)/%.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(XZ_CPPFLAGS) -c $< -o $@
+
+$(B)/lib/liblzma.a: $(LZMA_OBJ)
+	@mkdir -p $(dir $@)
+	rm -f $@
+	$(AR) rcs $@ $^
+
+$(B)/include/lzma.h: $(S)/src/liblzma/api/lzma.h $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(B)/include/lzma/%.h: $(S)/src/liblzma/api/lzma/%.h $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(B)/xz: $(XZ_OBJ) $(B)/lib/liblzma.a $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(XZ_OBJ) $(B)/lib/liblzma.a $(LIBS) -o $@
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B)
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+.PHONY: all programs unpack clean distclean
+.SECONDARY:

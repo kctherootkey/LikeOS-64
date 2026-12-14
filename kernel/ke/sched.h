@@ -1540,6 +1540,18 @@ static inline void task_sleep_lock_dropped(void)
 		c->sleep_locks_held--;
 }
 
+/* Is `t', exited, still running its own exit path (in_exit_path, or its
+ * address-space teardown)?  Then it may hold filesystem and device locks
+ * that it takes and gives back itself -- writing back a shared file
+ * mapping, closing a file -- and nothing may take them from it: the reaper
+ * gives a dead task's locks back only once it can no longer do so itself.
+ * A waitpid() makes an exited task reapable before it gets there. */
+static inline bool task_still_exiting(const task_t *t)
+{
+	return __atomic_load_n(&t->in_exit_path, __ATOMIC_ACQUIRE) ||
+	       __atomic_load_n(&t->in_exit_teardown, __ATOMIC_ACQUIRE);
+}
+
 #define TASK_LOGIN_UNSET 0xffffffffu
 /* A login session id never handed out before (never TASK_LOGIN_UNSET). */
 uint32_t sched_new_login_session(void);

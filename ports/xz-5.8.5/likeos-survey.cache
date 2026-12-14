@@ -1,0 +1,4 @@
+# likeos-survey.cache - answers for the configure tests of XZ Utils that
+# have to run a program, read by likeos-survey.sh (configure -C).
+#
+# Copyright (C) 2026 The LikeOS Project

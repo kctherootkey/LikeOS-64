@@ -1,0 +1,9 @@
+Patches applied to the pristine xz-5.8.5 tarball by ../unpack.sh.
+
+They apply with `patch -p1` from inside src/, in filename order.  Each one
+starts with a few lines of prose saying what it does and why, then the diff.
+
+There are none: XZ Utils builds for LikeOS as released.  What its configure
+would decide is in ../config.h (recorded by ../likeos-survey.sh).
+
+Copyright (C) 2026 The LikeOS Project

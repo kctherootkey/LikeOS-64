@@ -1,0 +1,123 @@
+# Makefile.likeos - build libarchive 3.8.11 (the static library and its
+# headers) for LikeOS
+#
+# The tarball is unpacked and patched by unpack.sh into src/.  configure is
+# not run: what it decides for the LikeOS libc and the compression ports is
+# recorded in config.h (see likeos-survey.sh).  Upstream's Makefile is an
+# automake + libtool one; the source list below is its
+# libarchive_la_SOURCES for the recorded configuration: every C file of
+# libarchive/ except the Windows ones and the platform ACL back ends
+# (--disable-acl), with the bundled BLAKE2s (no libb2).  The compiler flags
+# are configure's (-Wall -Wformat -Wformat-security, hidden visibility with
+# the public API exported, one section per function and object so a program
+# linking with --gc-sections keeps only the formats it uses).
+#
+# Results, in build/:
+#   lib/libarchive.a       the library, static, position independent (it is
+#                          linked into PIE programs)
+#   include/archive.h, include/archive_entry.h
+#                          its public headers
+# Nothing is installed on the system: the archive programs that use it link
+# it in.  A program links, after its own objects:
+#   build/lib/libarchive.a
+#   ../xz-5.8.5/build/lib/liblzma.a  ../bzip2-1.0.8/build/lib/libbz2.a
+#   ../zstd-1.5.7/build/lib/libzstd.a
+#   -lz (libz.so.1, ../../build)  -lcrypto (libcrypto.so.3, ../openssl-3.5.6)
+#   -lc -l:ld-likeos.so (and -pthread: liblzma and libzstd use threads)
+# (LIBARCHIVE_LIBS below, for a Makefile that includes this one's values).
+#
+# Copyright (C) 2026 The LikeOS Project
+
+CC = gcc
+AR = ar
+
+ROOT := $(abspath ../..)
+LIBC_DIR = $(ROOT)/user/lib/libc
+ZLIB_DIR = $(ROOT)/ports/lib/zlib-1.3.1
+SSL_DIR = $(ROOT)/ports/openssl-3.5.6
+XZ_DIR = $(ROOT)/ports/xz-5.8.5/build
+BZ2_DIR = $(ROOT)/ports/bzip2-1.0.8/build
+ZSTD_DIR = $(ROOT)/ports/zstd-1.5.7/build
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*.patch)
+S := src
+B := build
+O := $(B)/obj
+
+GCC_INC := $(shell $(CC) -print-file-name=include)
+
+# -nostdinc: only the LikeOS libc headers, gcc's own (stddef.h, stdarg.h
+# ...) and those of the libraries are visible, so a header the libc lacks
+# fails here instead of being taken silently from the build host.  The host
+# gcc's __linux__ & co. are undefined, as config.h was surveyed.
+CFLAGS = -O2 -nostdlib -nostdinc -fstack-protector-strong \
+	-mno-red-zone -fPIC -fno-common -pthread \
+	-ffunction-sections -fdata-sections \
+	-fvisibility=hidden -D__LIBARCHIVE_ENABLE_VISIBILITY \
+	-D__LIKEOS__ -DHAVE_CONFIG_H \
+	-U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
+	-isystem $(LIBC_DIR)/include -isystem $(GCC_INC) -I. \
+	-I$(ZLIB_DIR) -I$(SSL_DIR)/include -I$(XZ_DIR)/include \
+	-I$(BZ2_DIR)/include -I$(ZSTD_DIR)/include -I$(S)/libarchive \
+	-Werror=implicit-function-declaration -Werror=implicit-int \
+	-Wall -Wformat -Wformat-security
+
+# What a program that links libarchive.a adds (see the head of this file).
+LIBARCHIVE_LIBS = $(abspath $(B)/lib/libarchive.a) $(XZ_DIR)/lib/liblzma.a \
+	$(BZ2_DIR)/lib/libbz2.a $(ZSTD_DIR)/lib/libzstd.a \
+	-L$(ROOT)/build -lz -L$(SSL_DIR) -lcrypto
+
+LA_C = $(filter-out %_windows.c %/archive_entry_copy_bhfi.c \
+	%/archive_disk_acl_linux.c %/archive_disk_acl_sunos.c \
+	%/archive_disk_acl_darwin.c %/archive_disk_acl_freebsd.c, \
+	$(sort $(wildcard $(S)/libarchive/*.c)))
+LA_OBJ = $(patsubst $(S)/%.c,$(O)/%.o,$(LA_C))
+
+# The libraries' headers: libarchive is compiled against them.
+DEP_HDRS = $(XZ_DIR)/include/lzma.h $(BZ2_DIR)/include/bzlib.h \
+	$(ZSTD_DIR)/include/zstd.h
+
+TARGETS = $(B)/lib/libarchive.a $(B)/include/archive.h \
+	$(B)/include/archive_entry.h
+
+.SUFFIXES:
+
+all: $(SRC_STAMP)
+	$(MAKE) -f Makefile.likeos programs
+
+programs: $(TARGETS)
+
+# Re-unpack whenever the tarball or a patch changes; the old build goes
+# with the old sources.
+$(SRC_STAMP): libarchive-3.8.11.tar.xz $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	rm -rf $(B)
+	@touch $@
+
+# Every object depends on every header: the library is one unit.
+HDRS = config.h Makefile.likeos $(wildcard $(S)/libarchive/*.h) $(DEP_HDRS)
+
+$(O)/%.o: $(S)/%.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/lib/libarchive.a: $(LA_OBJ)
+	@mkdir -p $(dir $@)
+	rm -f $@
+	$(AR) rcs $@ $^
+
+$(B)/include/%.h: $(S)/libarchive/%.h $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B)
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+.PHONY: all programs unpack clean distclean
+.SECONDARY:

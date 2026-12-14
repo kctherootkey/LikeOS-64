@@ -6,6 +6,7 @@
 #include "ui/ex-icons.h"
 #include "ui/ex-style.h"
 #include "backend/ex-apps.h"
+#include "backend/ex-archive.h"
 #include "backend/ex-bookmarks.h"
 #include "backend/ex-volumes.h"
 #include "backend/ex-util.h"
@@ -228,6 +229,53 @@ static GMenuModel *open_with(ExTab *t)
 	return G_MENU_MODEL(m);
 }
 
+/* ---- the Archive submenu ------------------------------------------------------ */
+
+/* Archive: what ex_archive_menu() offers for the selection (the desktop's
+ * menu shows the same, from the same rules); nothing unless every item is
+ * a local file. */
+static void archive_menu(ExTab *t, GMenu *m)
+{
+	GPtrArray *items = ex_selection_get(ex_tab_selection(t));
+	GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
+	GPtrArray *menu;
+	GMenu *sub, *s = NULL;
+
+	for (guint i = 0; i < items->len; i++) {
+		char *p = g_file_get_path(ex_file_get_file(g_ptr_array_index(items, i)));
+
+		if (!p) {
+			g_ptr_array_unref(paths);
+			return;
+		}
+		g_ptr_array_add(paths, p);
+	}
+	menu = ex_archive_menu((const char *const *)paths->pdata, paths->len);
+	g_ptr_array_unref(paths);
+	if (!menu)
+		return;
+	sub = g_menu_new();
+	for (guint i = 0; i < menu->len; i++) {
+		ExArchiveMenuItem *mi = g_ptr_array_index(menu, i);
+		GMenuItem *it = g_menu_item_new(mi->label, NULL);
+
+		if (!s || mi->section)
+			s = section(sub);
+		g_menu_item_set_action_and_target(it, "win.archive", "s", mi->args);
+		if (mi->icon) {
+			GIcon *gi = g_themed_icon_new(mi->icon);
+
+			g_menu_item_set_icon(it, gi);
+			g_object_unref(gi);
+		}
+		g_menu_append_item(s, it);
+		g_object_unref(it);
+	}
+	submenu(m, "_Archive", G_MENU_MODEL(sub), "likeos-compress", "package-x-generic");
+	g_object_unref(sub);
+	g_ptr_array_unref(menu);
+}
+
 GMenuModel *ex_context_menu_items(ExTab *t)
 {
 	GMenu *m = g_menu_new();
@@ -274,6 +322,7 @@ GMenuModel *ex_context_menu_items(ExTab *t)
 	item(s, "_Delete", "win.trash", "likeos-delete", "user-trash");
 	item(s, "Create _shortcut", "win.create-shortcut",
 	     "likeos-create-shortcut", NULL);
+	archive_menu(t, section(m));
 	if (ex_tab_selection_is_images(t)) {
 		s = section(m);
 		if (one)

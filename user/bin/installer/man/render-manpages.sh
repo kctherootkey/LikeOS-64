@@ -118,6 +118,47 @@ for p in getfacl setfacl chacl; do
 	need "$ports/acl-2.4.0/src/man/man1/$p.1"
 	render "$ports/acl-2.4.0/src/man/man1/$p.1" "$man1/$p.1"
 done
+
+# ---- xz, bzip2, gzip, zip, unzip, 7-Zip ---------------------------------
+
+need "$ports/xz-5.8.5/src/src/xz/xz.1"
+render "$ports/xz-5.8.5/src/src/xz/xz.1" "$man1/xz.1"
+copies "$man1/xz.1" unxz xzcat lzma unlzma lzcat
+
+need "$ports/bzip2-1.0.8/src/bzip2.1"
+render "$ports/bzip2-1.0.8/src/bzip2.1" "$man1/bzip2.1"
+copies "$man1/bzip2.1" bunzip2 bzcat bzip2recover
+
+# gunzip.1 and zcat.1 are ".so" links to gzip.1, zegrep and zfgrep have
+# no page of their own (zgrep.1 describes them); zcmp and zdiff are not
+# installed.
+for p in gzip zgrep zless zmore zforce znew gzexe; do
+	need "$ports/gzip-1.15/src/$p.1"
+	render "$ports/gzip-1.15/src/$p.1" "$man1/$p.1"
+done
+copies "$man1/gzip.1" gunzip zcat
+copies "$man1/zgrep.1" zegrep zfgrep
+
+# The Info-ZIP pages set examples in a constant-width font, \fC, which the
+# ASCII device does not have (and zip.1 once ends a font change with \fN):
+# both become the roman font, as the device would show them anyway.
+infozip() {
+	sed -e 's/\\fC/\\fR/g' -e 's/\\fN/\\fR/g' "$1"
+}
+for p in zip zipcloak zipnote zipsplit; do
+	need "$ports/zip-3.0/src/man/$p.1"
+	infozip "$ports/zip-3.0/src/man/$p.1" | render - "$man1/$p.1"
+done
+for p in unzip funzip zipinfo; do
+	need "$ports/unzip-6.0/src/man/$p.1"
+	infozip "$ports/unzip-6.0/src/man/$p.1" | render - "$man1/$p.1"
+done
+
+# 7-Zip ships no manual page; 7zz.1 in the port directory is Debian's
+# page made from 7zz's usage text, reduced to the one program LikeOS has.
+need "$ports/7zip-26.06/7zz.1"
+render "$ports/7zip-26.06/7zz.1" "$man1/7zz.1"
+copies "$man1/7zz.1" 7z
 need "$ports/acl-2.4.0/src/man/man5/acl.5"
 render "$ports/acl-2.4.0/src/man/man5/acl.5" "$man5/acl.5"
 

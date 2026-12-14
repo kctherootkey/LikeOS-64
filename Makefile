@@ -3928,7 +3928,9 @@ $(BUILD_DIR)/likeos-keyboard-settings: user/bin/shell/keyboard-settings.c $(KBDC
 # headers and libaudio.pc come from ports/xorg/import-libaudio.sh, which the
 # ports-gtk3 target runs.
 SHELL_MESON_DIR = user/bin/shell
-SHELL_MESON_OPTS_likeos-explorer = -Dtests=true -Dgstreamer=enabled
+SHELL_MESON_OPTS_likeos-explorer = -Dtests=true -Dgstreamer=enabled \
+	-Dlibarchive_include=$(CURDIR)/ports/libarchive-3.8.11/build/include \
+	-Dlibarchive_static=$(CURDIR)/ports/libarchive-3.8.11/build/lib/libarchive.a,$(CURDIR)/ports/xz-5.8.5/build/lib/liblzma.a,$(CURDIR)/ports/bzip2-1.0.8/build/lib/libbz2.a,$(CURDIR)/ports/zstd-1.5.7/build/lib/libzstd.a
 SHELL_MESON_PATH = $(CURDIR)/ports/xorg/toolchain:$(CURDIR)/ports/xorg/.hosttools/bin:$$PATH
 shell_meson_srcs = $(shell find $(SHELL_MESON_DIR)/$(1) -name .likeos-build -prune \
 	-o -type f -print 2>/dev/null)
@@ -3939,8 +3941,10 @@ $(BUILD_DIR)/shell-meson/likeos-mediaplayer.installed: \
 	$(call shell_meson_srcs,likeos-mediaplayer)
 $(BUILD_DIR)/shell-meson/likeos-imageviewer.installed: \
 	$(call shell_meson_srcs,likeos-imageviewer)
+# Explorer's project also builds LikeOS Archiver, which links the static
+# libarchive port (and the compression libraries it was built against).
 $(BUILD_DIR)/shell-meson/likeos-explorer.installed: \
-	$(call shell_meson_srcs,likeos-explorer)
+	$(call shell_meson_srcs,likeos-explorer) | ports-libarchive
 $(BUILD_DIR)/shell-meson/likeos-taskviewer.installed: \
 	$(call shell_meson_srcs,likeos-taskviewer)
 $(BUILD_DIR)/shell-meson/likeos-deviceviewer.installed: \

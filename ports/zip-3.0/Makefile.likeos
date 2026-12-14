@@ -1,0 +1,122 @@
+# Makefile.likeos - build Info-ZIP Zip 3.0 for LikeOS
+#
+# The tarball is unpacked and patched by unpack.sh into src/ (Debian's
+# patch series, see patches/README).  Zip has no autoconf configure; what
+# unix/configure would pass as -D options is config.h in this directory,
+# force-included into every source.  The object lists are unix/Makefile's
+# (OBJZ, OBJI, OBJU, OBJN, OBJC, OBJS of its "generic" build): the utilities
+# compile some sources a second time with -DUTIL (the _.o objects).
+#
+# Results, in build/, installed to /usr/bin:
+#   zip        make and update zip archives (-r recursion, -e ZipCrypto
+#              encryption with a password prompt, -Z bzip2, Zip64 for
+#              large files, UTF-8 names)
+#   zipcloak   encrypt or decrypt the members of an archive
+#   zipnote    edit the comments of an archive
+#   zipsplit   split an archive into smaller ones
+#
+# -O2 and -Wall as Debian builds it.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+CC = gcc
+LD = ld
+
+LIBC_DIR = ../../user/lib/libc
+RTLD_DIR = ../../user/lib/rtld
+BZ2_DIR = ../bzip2-1.0.8/build
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*.patch)
+S := src
+B := build
+O := $(B)/obj
+
+GCC_INC := $(shell $(CC) -print-file-name=include)
+
+# -nostdinc: only the LikeOS libc headers and gcc's own (stddef.h, stdarg.h
+# ...) are visible, so a header the libc lacks fails here instead of being
+# taken silently from the build host.  The host gcc's __linux__ & co. are
+# undefined: Zip must not take the code paths of another system.
+CFLAGS = -O2 -nostdlib -nostdinc -fstack-protector-strong \
+	-mno-red-zone -fPIE -fno-common \
+	-D__LIKEOS__ -U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
+	-isystem $(LIBC_DIR)/include -isystem $(GCC_INC) \
+	-include config.h -I$(S) -I$(BZ2_DIR)/include \
+	-Werror=implicit-function-declaration -Werror=implicit-int -Wall
+
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+	-z now -z relro -z noexecstack -rpath /lib \
+	-dynamic-linker /lib/ld-likeos.so -L$(LIBC_DIR) -L$(RTLD_DIR)
+CRT1 = $(LIBC_DIR)/crt1.o
+LIBGCC := $(shell $(CC) -print-libgcc-file-name)
+LIBS = -lc -l:ld-likeos.so $(LIBGCC)
+
+# unix/Makefile's lists (unix.c is unix/unix.c).
+OBJZ = zip zipfile zipup fileio util globals crypt ttyio unix crc32 zbz2err
+OBJI = deflate trees
+OBJU = zipfile_ fileio_ util_ globals unix_ crc32_
+OBJN = zipnote $(OBJU)
+OBJC = zipcloak $(OBJU) crypt_ ttyio
+OBJS = zipsplit $(OBJU)
+
+obj = $(addprefix $(O)/,$(addsuffix .o,$(1)))
+
+PROGS = zip zipcloak zipnote zipsplit
+TARGETS = $(addprefix $(B)/,$(PROGS))
+
+.SUFFIXES:
+
+all: $(SRC_STAMP)
+	$(MAKE) -f Makefile.likeos programs
+
+programs: $(TARGETS)
+
+# Re-unpack whenever the tarball or a patch changes; the old build goes
+# with the old sources.
+$(SRC_STAMP): zip30.tar.gz $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	rm -rf $(B)
+	@touch $@
+
+HDRS = config.h Makefile.likeos $(wildcard $(S)/*.h $(S)/unix/*.h)
+
+$(O)/unix.o: $(S)/unix/unix.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(O)/unix_.o: $(S)/unix/unix.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DUTIL -c $< -o $@
+
+$(O)/%_.o: $(S)/%.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DUTIL -c $< -o $@
+
+$(O)/%.o: $(S)/%.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/zip: $(call obj,$(OBJZ) $(OBJI)) $(BZ2_DIR)/lib/libbz2.a $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(call obj,$(OBJZ) $(OBJI)) \
+		$(BZ2_DIR)/lib/libbz2.a $(LIBS) -o $@
+
+$(B)/zipnote: $(call obj,$(OBJN)) $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(call obj,$(OBJN)) $(LIBS) -o $@
+
+$(B)/zipcloak: $(call obj,$(OBJC)) $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(call obj,$(OBJC)) $(LIBS) -o $@
+
+$(B)/zipsplit: $(call obj,$(OBJS)) $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(call obj,$(OBJS)) $(LIBS) -o $@
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B)
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+.PHONY: all programs unpack clean distclean
+.SECONDARY:

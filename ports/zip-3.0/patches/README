@@ -1,0 +1,65 @@
+Patches applied to the pristine Info-ZIP zip 3.0 tarball by ../unpack.sh.
+
+They apply with `patch -p1` from inside src/, in filename order.  Each one
+starts with a few lines of prose saying what it does and why, then the diff.
+All of them are Debian's series for zip 3.0-16 (debian/patches), in
+Debian's order and with their headers kept; Info-ZIP has made no release
+since 3.0 (2008), so the distributions' fixes are the maintained zip.
+
+  0001-typo-it-is-transferring-not-transfering.patch
+  0002-typo-it-is-privileges-not-priviliges.patch
+  0005-typo-it-is-preceding-not-preceeding.patch
+  0011-typo-it-is-ambiguities-not-amgibuities.patch
+  0013-typo-it-is-os-2-not-risc-os-2.patch
+        Spelling fixes in the manual page (man/zip.1, zip.txt).
+
+  0003-manpages-in-section-1-not-in-section-1l.patch
+        The manual page is in section 1, not 1L.
+
+  0004-do-not-set-unwanted-cflags.patch
+  0009-hardening-build-fix-2.patch
+  0012-fix-build-with-gcc-14.patch
+        unix/configure: do not force -O3, take the link flags from the
+        environment, and skip the function probes that fail with current
+        compilers (they wrongly added -DNO_<function>, -DZMEM ...).
+        LikeOS does not run unix/configure (config.h and Makefile.likeos
+        take its place); kept so the series stays Debian's.
+
+  0006-stack-markings-to-avoid-executable-stack.patch
+        The i386 assembly marks its stack non-executable.  Not built for
+        LikeOS (x86-64, the C versions are used); kept with the series.
+
+  0007-fclose-in-file-not-fclose-x.patch
+        zipnote closed an undefined FILE pointer on one error path
+        instead of the input file.
+
+  0008-hardening-build-fix-1.patch
+        The help and encryption notice texts are printed through "%s"
+        instead of as the format string (-Werror=format-security).
+
+  0010-remove-build-date.patch
+        zip -v no longer prints the build date (reproducible builds).
+
+  0014-buffer-overflow-unicode-filename.patch
+        A buffer overflow converting a file name with multi-byte (Unicode)
+        characters to wide characters: mbstowcs() was given the byte
+        length, not the size of the buffer (Ubuntu bug 2062535).
+
+  0015-buffer-overflow-cve-2018-13410.patch
+        CVE-2018-13410: the command buffer of -T -TT (test the archive with
+        a given unzip command) was one byte short.
+
+  0016-fix-symlink-update-detection.patch
+        zip -u / -f took the size of a symbolic link as unknown, so a
+        changed link was not recognised as changed; its size now counts
+        as a regular file's does.
+
+  0017-fix-command-injection.patch
+        -T -TT ran the user's unzip command with the archive name pasted
+        into a shell command line; the name is now quoted so a crafted
+        archive name cannot run commands.
+
+No LikeOS patch is needed: config.h (force-included) selects the UNIX port
+and its features, as unix/configure's -D options would.
+
+Copyright (C) 2026 The LikeOS Project

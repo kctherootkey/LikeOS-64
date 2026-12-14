@@ -1,0 +1,21 @@
+[Desktop Entry]
+# LikeOS Archiver: the archive viewer a double click on an archive opens
+# (browse, open, unpack, test, add), and the program behind the Archive
+# menu of Explorer and the desktop.  The MIME types are every archive and
+# compressed file it reads -- libarchive's formats, and rar and 7z through
+# 7-Zip; mimeapps.list makes it their default.
+#
+# Copyright (C) 2026 The LikeOS Project
+Type=Application
+Version=1.0
+Name=LikeOS Archiver
+GenericName=Archive Manager
+Comment=Open, unpack and make archives
+Exec=likeos-archiver --open %f
+TryExec=likeos-archiver
+Icon=likeos-archiver
+Terminal=false
+StartupNotify=false
+Categories=Utility;Archiving;Compression;GTK;
+Keywords=archive;zip;unzip;tar;7z;rar;gz;xz;zst;bz2;compress;extract;unpack;pack;
+MimeType=application/zip;application/x-zip-compressed;application/x-7z-compressed;application/vnd.rar;application/x-rar;application/x-rar-compressed;application/x-tar;application/x-ustar;application/x-compressed-tar;application/x-xz-compressed-tar;application/x-zstd-compressed-tar;application/x-bzip2-compressed-tar;application/x-bzip-compressed-tar;application/x-lzma-compressed-tar;application/x-lzip-compressed-tar;application/x-tarz;application/gzip;application/x-gzip;application/x-xz;application/zstd;application/x-zstd;application/x-bzip2;application/x-bzip;application/x-lzma;application/x-lzip;application/x-compress;application/x-cpio;application/x-cpio-compressed;application/vnd.efi.iso;application/x-cd-image;application/x-iso9660-image;application/vnd.ms-cab-compressed;application/x-lha;application/x-lzh-compressed;application/x-arj;

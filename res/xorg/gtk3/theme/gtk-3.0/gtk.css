@@ -9728,6 +9728,122 @@ dialog.ex-properties .dialog-action-area button {
   min-width: 84px;
 }
 
+dialog.ar-dialog label.ar-note {
+  font-size: 8pt;
+}
+
+dialog.ar-dialog label.ar-warning-note {
+  color: #d63a3a;
+  font-size: 8pt;
+}
+
+dialog.ar-dialog combobox {
+  min-width: 240px;
+}
+
+dialog.ar-dialog entry.ar-password image.right {
+  color: #586174;
+  -gtk-icon-style: symbolic;
+}
+
+dialog.ar-dialog expander.ar-details-expander {
+  margin-bottom: 12px;
+}
+
+dialog.ar-dialog expander.ar-details-expander title {
+  color: #2251c4;
+}
+
+dialog.ar-dialog label.ar-details {
+  color: #586174;
+  font-size: 8pt;
+}
+
+dialog.ar-dialog .ex-ask-footer.ar-compact button {
+  min-width: 0;
+  padding-left: 12px;
+  padding-right: 12px;
+}
+
+dialog.ar-progress label.ar-figure-key {
+  color: #586174;
+}
+
+dialog.ar-progress label.ar-figure {
+  font-feature-settings: "tnum";
+}
+
+dialog.ar-progress label.ar-error-count {
+  color: #d63a3a;
+  font-weight: 600;
+}
+
+dialog.ar-progress separator.ar-figures-gap {
+  min-width: 1px;
+  margin: 0 12px;
+  background-color: #e6eaf1;
+}
+
+dialog.ar-progress label.ar-current {
+  margin: 12px 2px 4px 2px;
+  color: #586174;
+}
+
+dialog.ar-progress progressbar.ar-bar {
+  margin: 0 2px;
+}
+
+dialog.ar-progress progressbar.ar-bar.horizontal trough, dialog.ar-progress progressbar.ar-bar trough {
+  min-height: 6px;
+  border: none;
+  border-radius: 3px;
+  background-color: #e1e6ef;
+  background-image: none;
+}
+
+dialog.ar-progress progressbar.ar-bar progress {
+  min-height: 6px;
+  border: none;
+  border-radius: 3px;
+  background-color: #3b74f0;
+  background-image: none;
+}
+
+dialog.ar-progress progressbar.ar-bar.paused progress {
+  background-color: #d98a00;
+}
+
+dialog.ar-progress .ar-report-card {
+  padding: 0;
+}
+
+dialog.ar-progress textview.ar-report, dialog.ar-progress textview.ar-report text {
+  background-color: #ffffff;
+  color: #141a24;
+  font-size: 8pt;
+}
+
+window.ar-viewer .ar-viewer-message {
+  padding: 24px;
+}
+
+window.ar-viewer .ar-viewer-message label.ar-error-title {
+  font-size: 12pt;
+  font-weight: 600;
+}
+
+window.ar-viewer .ar-viewer-message .ex-dim {
+  color: #586174;
+}
+
+window.ar-viewer .ar-viewer-message spinner {
+  color: #3b74f0;
+}
+
+window.ar-viewer .ex-statusbar label {
+  color: #586174;
+}
+
 window.mp-window {
   background-color: #f5f7fb;
 }

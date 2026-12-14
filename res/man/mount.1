@@ -156,20 +156,20 @@ MOUNT OPTIONS
 
        Anything  else  is  the  file  system's own option and passed on to it.
        ext4 takes norecovery (or noload: mount read-only without replaying the
-       journal) and recovery=ask (a journal that needs replaying fails the
-       mount with "Structure needs cleaning" instead of being replayed; a
-       mount without the option replays it).  ntfs takes recover (replay an
-       unclean journal, which is otherwise left alone and the volume mounted
-       read-only) and recovery=ask (an unclean journal that recover would
-       replay fails the mount the same way).  vfat takes uid=n and gid=n (the owner every file shows;
-       FAT stores none), umask=octal, fmask=octal and dmask=octal (the permis-
-       sion bits taken away from every file, from files, from directories; the
-       defaults  give  files  0644   and   directories   0755),   and   short-
-       name=lower|win95|winnt|mixed (how names that fit 8.3 are shown and cre-
-       ated).   tmpfs  takes size=n (bytes, with a k, m or g suffix, or a per-
-       centage of the memory with %; default: a quarter of the memory), nr_in-
-       odes=n (the most files), mode=octal (of  the  root  directory;  default
-       1777), uid=n and gid=n (the owner of the root directory).
+       journal) and recovery=ask (a journal that  needs  replaying  fails  the
+       mount  with  "Structure  needs  cleaning"  instead of being replayed; a
+       mount without the option replays it).  ntfs takes  recover  (replay  an
+       unclean  journal,  which is otherwise left alone and the volume mounted
+       read-only) and recovery=ask (an unclean journal that recover would  re-
+       play  fails  the  mount the same way).  vfat takes uid=n and gid=n (the
+       owner every file shows; FAT stores none), umask=octal, fmask=octal  and
+       dmask=octal  (the  permission  bits  taken  away  from every file, from
+       files, from directories; the defaults give files 0644  and  directories
+       0755),  and  shortname=lower|win95|winnt|mixed  (how names that fit 8.3
+       are shown and created).  tmpfs takes size=n (bytes, with a k,  m  or  g
+       suffix, or a percentage of the memory with %; default: a quarter of the
+       memory),  nr_inodes=n  (the most files), mode=octal (of the root direc-
+       tory; default 1777), uid=n and gid=n (the owner of the root directory).
 
 EXIT STATUS
        0      Success.

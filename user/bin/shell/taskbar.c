@@ -64,7 +64,6 @@
 #include "keyboard-conf.h"
 
 #include <audio/audio.h>
-#include <cairo-xlib.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <gdk/gdkx.h>
@@ -3140,19 +3139,75 @@ static void tint_update(void)
 	Screen *scr = DefaultScreenOfDisplay(g_dpy);
 
 	/* The pixmap is the desktop's, not ours, and can be freed under us
-	 * when the wallpaper changes: every request on it is trapped, and it
-	 * is copied at once rather than kept. */
+	 * when the wallpaper changes: it is read with one request, inside a
+	 * trap, and nothing of ours is ever made against it.  Not through a
+	 * cairo surface on it: cairo creates its graphics contexts against the
+	 * drawable it is drawing from and keeps them, shared, for every later
+	 * drawing at that depth.  A context created against a pixmap freed a
+	 * moment earlier is refused by the server -- the error was trapped --
+	 * but Xlib has handed out its id all the same, cairo kept it, and the
+	 * next drawing of the bar's own windows used it: an X error (BadGC on
+	 * ChangeGC) outside any trap, which GDK makes fatal.  That was the
+	 * bar's crash at start-up, when the desktop replaces the wallpaper. */
 	gdk_x11_display_error_trap_push(disp);
 	Status ok = XGetGeometry(g_dpy, pm, &root_ret, &px, &py, &pw, &ph, &bw,
 				 &depth);
+	XImage *img = NULL;
 
-	if (!ok || pw == 0 || ph == 0 || (int)depth != DefaultDepthOfScreen(scr)) {
-		gdk_x11_display_error_trap_pop_ignored(disp);
+	if (ok && pw > 0 && ph > 0 && pw <= 16384 && ph <= 16384 &&
+	    (int)depth == DefaultDepthOfScreen(scr))
+		img = XGetImage(g_dpy, pm, 0, 0, pw, ph, AllPlanes, ZPixmap);
+	if (gdk_x11_display_error_trap_pop(disp) != 0 || !img) {
+		if (img)
+			XDestroyImage(img);
 		return;
 	}
 
-	cairo_surface_t *src = cairo_xlib_surface_create(
-		g_dpy, pm, DefaultVisualOfScreen(scr), (int)pw, (int)ph);
+	/* The picture in cairo's own pixel layout.  The server's usual one
+	 * (32 bits a pixel, 8 bits each of red, green and blue in the
+	 * visual's masks, in this machine's byte order) is the same and is
+	 * used as it is; anything else is converted pixel by pixel. */
+	Visual *vis = DefaultVisualOfScreen(scr);
+	cairo_surface_t *src;
+
+	if (img->bits_per_pixel == 32 && img->byte_order == LSBFirst &&
+	    vis->red_mask == 0xff0000 && vis->green_mask == 0x00ff00 &&
+	    vis->blue_mask == 0x0000ff &&
+	    img->bytes_per_line ==
+		    cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, (int)pw)) {
+		src = cairo_image_surface_create_for_data(
+			(unsigned char *)img->data, CAIRO_FORMAT_RGB24, (int)pw,
+			(int)ph, img->bytes_per_line);
+	} else {
+		src = cairo_image_surface_create(CAIRO_FORMAT_RGB24, (int)pw,
+						 (int)ph);
+		if (cairo_surface_status(src) == CAIRO_STATUS_SUCCESS) {
+			unsigned char *data = cairo_image_surface_get_data(src);
+			int stride = cairo_image_surface_get_stride(src);
+			int rs = __builtin_ctzl(vis->red_mask ? vis->red_mask : 1);
+			int gs = __builtin_ctzl(vis->green_mask ? vis->green_mask : 1);
+			int bs = __builtin_ctzl(vis->blue_mask ? vis->blue_mask : 1);
+			unsigned long rm = vis->red_mask >> rs;
+			unsigned long gm = vis->green_mask >> gs;
+			unsigned long bm = vis->blue_mask >> bs;
+
+			cairo_surface_flush(src);
+			for (unsigned int y = 0; y < ph; y++) {
+				uint32_t *row = (uint32_t *)(data + (size_t)y * stride);
+
+				for (unsigned int x = 0; x < pw; x++) {
+					unsigned long v = XGetPixel(img, (int)x, (int)y);
+					uint32_t r = rm ? (uint32_t)(((v >> rs) & rm) * 255 / rm) : 0;
+					uint32_t g = gm ? (uint32_t)(((v >> gs) & gm) * 255 / gm) : 0;
+					uint32_t b = bm ? (uint32_t)(((v >> bs) & bm) * 255 / bm) : 0;
+
+					row[x] = (r << 16) | (g << 8) | b;
+				}
+			}
+			cairo_surface_mark_dirty(src);
+		}
+	}
+
 	int sw = ((int)pw + WALL_SHRINK - 1) / WALL_SHRINK;
 	int sh = ((int)ph + WALL_SHRINK - 1) / WALL_SHRINK;
 	cairo_surface_t *small =
@@ -3165,15 +3220,15 @@ static void tint_update(void)
 	cairo_paint(cr);
 	cairo_destroy(cr);
 	cairo_surface_flush(small);
+	/* Done with the pixels before the image that holds them goes. */
+	cairo_surface_finish(src);
 	cairo_surface_destroy(src);
-	XSync(g_dpy, False);
+	XDestroyImage(img);
 
-	if (gdk_x11_display_error_trap_pop(disp) == 0 &&
-	    cairo_surface_status(small) == CAIRO_STATUS_SUCCESS) {
+	if (cairo_surface_status(small) == CAIRO_STATUS_SUCCESS)
 		g_wall_small = small;
-	} else {
+	else
 		cairo_surface_destroy(small);
-	}
 }
 
 /* Paint the surface at root position (rx, ry), w x h: the blurred wallpaper
@@ -4237,6 +4292,7 @@ static struct {
 	struct nm_ssid hidden_ssid; /* the name a hidden network was given */
 	/* The connection this page asked for, until it is made or fails. */
 	gboolean attempt;
+	gboolean att_typed;	/* ... with a password typed here */
 	struct nm_ssid att_ssid;
 	guint att_op;
 	guint scan_op;		/* a scan the page asked for by itself */
@@ -4465,10 +4521,17 @@ static void w_rebuild(void)
 	if (!W.open && W.n > 0 && W.items[0].current && !W.closed_by_user)
 		w_open_item(0);
 	else if (W.open && w_open_index() >= 0 &&
-		 W.items[w_open_index()].current &&
+		 W.items[w_open_index()].current && wi &&
+		 wi->state >= NM_STATE_CONFIGURING &&
 		 (W.stage == WS_OPTIONS || W.stage == WS_CONNECTING) &&
 		 !W.attempt)
 		W.stage = WS_CURRENT;
+	/* A network no longer connected (disconnected, or an attempt that
+	 * failed while the list still showed it) offers Connect again,
+	 * never Disconnect. */
+	else if (W.open && w_open_index() >= 0 &&
+		 !W.items[w_open_index()].current && W.stage == WS_CURRENT)
+		W.stage = WS_OPTIONS;
 }
 
 /* --- the Control Center's layout ------------------------------------------------------- */
@@ -6542,6 +6605,7 @@ static void w_send_connect(const struct nm_ssid *ssid, const char *sec,
 	op->autoconnect = W.autoconnect ? 1 : 0;
 	W.att_op = net_submit(op);
 	W.attempt = W.att_op != 0;
+	W.att_typed = pw && pwlen > 0;
 	W.att_ssid = *ssid;
 	W.err[0] = '\0';
 	W.stage = WS_CONNECTING;
@@ -6753,6 +6817,15 @@ static void net_failed(const struct nm_event *e)
 {
 	gboolean ours = W.attempt && nm_ssid_eq(&e->ssid, &W.att_ssid);
 	int idx = -1, open = w_open_index();
+	/* A password typed here that the network turned down -- told as a
+	 * wrong password, or as a refusal: the password is asked again. */
+	gboolean ask_again = e->reason == NM_FAIL_WRONG_PASSWORD ||
+			     (ours && W.att_typed &&
+			      e->reason == NM_FAIL_REJECTED);
+	const char *why = e->reason == NM_FAIL_REJECTED && ask_again ?
+				  "Couldn't connect. Check the password and "
+				  "try again." :
+				  nm_fail_text(e->reason);
 
 	if (e->reason == NM_FAIL_NO_ADDRESS) {
 		/* Not over: DHCP keeps trying.  Said under the network. */
@@ -6773,7 +6846,7 @@ static void net_failed(const struct nm_event *e)
 		if (nm_ssid_eq(&e->ssid, &W.items[i].net.ssid))
 			idx = i;
 	if (ours && W.open_hidden) {
-		if (e->reason == NM_FAIL_WRONG_PASSWORD) {
+		if (ask_again) {
 			w_field_clear();
 			W.stage = WS_PASSWORD;
 			W.show_open = TRUE;
@@ -6782,7 +6855,7 @@ static void net_failed(const struct nm_event *e)
 		} else {
 			w_hidden_again();
 		}
-		g_strlcpy(W.err, nm_fail_text(e->reason), sizeof(W.err));
+		g_strlcpy(W.err, why, sizeof(W.err));
 		return;
 	}
 	if (idx < 0) {
@@ -6799,8 +6872,7 @@ static void net_failed(const struct nm_event *e)
 		return;
 	if (open != idx)
 		w_open_item(idx);
-	if (e->reason == NM_FAIL_WRONG_PASSWORD &&
-	    !nm_sec_open(W.items[idx].net.security)) {
+	if (ask_again && !nm_sec_open(W.items[idx].net.security)) {
 		W.stage = WS_PASSWORD;
 		w_field_clear();
 		if (F.up && F.page == 2)
@@ -6808,7 +6880,7 @@ static void net_failed(const struct nm_event *e)
 	} else {
 		W.stage = WS_OPTIONS;
 	}
-	g_strlcpy(W.err, nm_fail_text(e->reason), sizeof(W.err));
+	g_strlcpy(W.err, why, sizeof(W.err));
 	W.show_open = TRUE;
 }
 

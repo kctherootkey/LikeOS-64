@@ -1,0 +1,109 @@
+# Makefile.likeos - build bzip2 1.0.8 (libbz2 and the bzip2 programs) for
+# LikeOS
+#
+# The tarball is unpacked and patched by unpack.sh into src/.  bzip2 has no
+# configure and needs no configuration header: its Makefile compiles the
+# sources with -D_FILE_OFFSET_BITS=64 (which changes nothing here, off_t is
+# 64 bits) and the program finds the POSIX interfaces it uses (fchmod,
+# fchown, utime, isatty, signal) under its BZ_UNIX branch.  The source lists
+# and flags below are upstream's Makefile (-Wall -Winline -O2); the library
+# is position independent here, as it is linked into PIE programs.
+#
+# Results, in build/:
+#   lib/libbz2.a           the library, static (libarchive's users and
+#                          the bzip2 program link it)
+#   include/bzlib.h        its public header
+#   bzip2                  the program, installed to /usr/bin with the
+#                          links bunzip2 and bzcat (bzip2 acts on the name
+#                          it is started under)
+#   bzip2recover           recovers the intact blocks of a damaged .bz2
+#
+# The codec is built with the compiler's built-in memcpy/memset, as
+# upstream builds it.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+CC = gcc
+LD = ld
+AR = ar
+
+LIBC_DIR = ../../user/lib/libc
+RTLD_DIR = ../../user/lib/rtld
+
+SRC_STAMP := .likeos-unpacked
+PATCHES := $(wildcard patches/*.patch)
+S := src
+B := build
+O := $(B)/obj
+
+GCC_INC := $(shell $(CC) -print-file-name=include)
+
+# -nostdinc: only the LikeOS libc headers and gcc's own (stddef.h, stdarg.h
+# ...) are visible, so a header the libc lacks fails here instead of being
+# taken silently from the build host.
+CFLAGS = -O2 -nostdlib -nostdinc -fstack-protector-strong \
+	-mno-red-zone -fPIC -fno-common -D_FILE_OFFSET_BITS=64 \
+	-D__LIKEOS__ -U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
+	-isystem $(LIBC_DIR)/include -isystem $(GCC_INC) \
+	-Werror=implicit-function-declaration -Werror=implicit-int \
+	-Wall -Winline
+
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+	-z now -z relro -z noexecstack -rpath /lib \
+	-dynamic-linker /lib/ld-likeos.so -L$(LIBC_DIR) -L$(RTLD_DIR)
+CRT1 = $(LIBC_DIR)/crt1.o
+LIBGCC := $(shell $(CC) -print-libgcc-file-name)
+LIBS = -lc -l:ld-likeos.so $(LIBGCC)
+
+# Upstream's OBJS.
+LIB_C = $(addprefix $(S)/,blocksort.c huffman.c crctable.c randtable.c \
+	compress.c decompress.c bzlib.c)
+LIB_OBJ = $(patsubst $(S)/%.c,$(O)/%.o,$(LIB_C))
+
+TARGETS = $(B)/lib/libbz2.a $(B)/include/bzlib.h $(B)/bzip2 $(B)/bzip2recover
+
+.SUFFIXES:
+
+all: $(SRC_STAMP)
+	$(MAKE) -f Makefile.likeos programs
+
+programs: $(TARGETS)
+
+# Re-unpack whenever the tarball or a patch changes; the old build goes
+# with the old sources.
+$(SRC_STAMP): bzip2-1.0.8.tar.gz $(PATCHES) unpack.sh
+	$(SHELL) ./unpack.sh --force
+	rm -rf $(B)
+	@touch $@
+
+HDRS = Makefile.likeos $(S)/bzlib.h $(S)/bzlib_private.h
+
+$(O)/%.o: $(S)/%.c $(SRC_STAMP) $(HDRS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/lib/libbz2.a: $(LIB_OBJ)
+	@mkdir -p $(dir $@)
+	rm -f $@
+	$(AR) rcs $@ $^
+
+$(B)/include/bzlib.h: $(S)/bzlib.h $(SRC_STAMP)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(B)/bzip2: $(O)/bzip2.o $(B)/lib/libbz2.a $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(O)/bzip2.o $(B)/lib/libbz2.a $(LIBS) -o $@
+
+$(B)/bzip2recover: $(O)/bzip2recover.o $(CRT1)
+	$(LD) $(LDFLAGS) $(CRT1) $(O)/bzip2recover.o $(LIBS) -o $@
+
+unpack: $(SRC_STAMP)
+
+clean:
+	rm -rf $(B)
+
+distclean: clean
+	rm -rf src $(SRC_STAMP)
+
+.PHONY: all programs unpack clean distclean
+.SECONDARY:

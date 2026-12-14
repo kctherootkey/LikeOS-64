@@ -397,20 +397,26 @@ int64_t sys_clock_gettime(uint64_t clk_id, uint64_t tp_ptr)
 		return -EINVAL;
 	case 2: // CLOCK_PROCESS_CPUTIME_ID
 	case 3: // CLOCK_THREAD_CPUTIME_ID
-		// CPU time consumed, not time elapsed.  These used to return
-		// uptime, which is the same number only for a process that
-		// never sleeps -- so anything measuring its own cost (clock(),
-		// a profiler, a benchmark) was reading wall time and calling it
-		// CPU time.  The tick handler already charges user and system
-		// ticks per task, so report those.
+		// CPU time consumed, not time elapsed.  The tick handler
+		// charges user and system time per task (a thread IS a task).
 		//
-		// PROCESS and THREAD are the same figure here because the
-		// accounting is per task and a thread IS a task; for a
-		// single-threaded process the two agree exactly.
+		// THREAD is the calling thread's own.  PROCESS is the whole
+		// process's: every thread, live or gone -- the figure
+		// getrusage(RUSAGE_SELF) and the processor-time interval
+		// timers run on, not the caller's share of it (a main thread
+		// asleep while its threads work has used next to nothing).
 		{
 			task_t *cur = sched_current();
-			uint64_t us = cur ? cur->utime_us + cur->stime_us : 0;
+			uint64_t us = 0;
 
+			if (cur && clk_id == CLOCK_PROCESS_CPUTIME_ID) {
+				uint64_t u, st;
+
+				task_proc_cputime(cur, &u, &st);
+				us = u + st;
+			} else if (cur) {
+				us = cur->utime_us + cur->stime_us;
+			}
 			tp.tv_sec = (int64_t)(us / 1000000ULL);
 			tp.tv_nsec = (int64_t)((us % 1000000ULL) * 1000ULL);
 		}

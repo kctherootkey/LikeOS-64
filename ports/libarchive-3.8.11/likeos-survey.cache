@@ -1,0 +1,14 @@
+# likeos-survey.cache - answers for the configure tests of libarchive that
+# have to run a program, read by likeos-survey.sh (configure -C).
+#
+# A cross configure cannot run its test programs and guesses; the answers
+# below replace guesses that would be wrong for LikeOS, checked against the
+# kernel and libc sources:
+#
+# Copyright (C) 2026 The LikeOS Project
+
+# stat("") and lstat("") fail with ENOENT (kernel/fs/stat.c: an empty path
+# is ENOENT unless AT_EMPTY_PATH is given), so neither has the "accepts an
+# empty string" bug.
+ac_cv_func_lstat_empty_string_bug=no
+ac_cv_func_stat_empty_string_bug=no

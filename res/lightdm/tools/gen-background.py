@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-# Generate the LikeOS login-screen background ("LikeOS Tide").
+# Generate the LikeOS login-screen background ("LikeOS Satin").
 #
-# A deep night-blue field crossed by two sheets of light: each sheet is a
-# ribbon of fine parallel threads that twists along its length, so the
-# threads bunch into bright folds where the sheet turns edge-on and open out
-# where it faces the viewer.  Everything is computed analytically in linear
-# light (no source images, no photographs, no third-party artwork), tone
-# mapped, then finished with a fine film grain that also dithers the
-# gradients so they do not band on 8-bit panels.
+# A calm night-blue field with layered sheets of satin rising across its
+# lower half from the left: each sheet catches the light along its upper
+# edge -- a fine bright rim, then a sheen falling off into the body -- and
+# casts a soft contact shadow on the one behind, so the stack has depth.
+# Everything is computed analytically in linear light (no source images,
+# no photographs, no third-party artwork), tone mapped, then finished with
+# a fine film grain that also dithers the gradients so they do not band on
+# 8-bit panels.
 #
 # Outputs (in --out, default ../theme/likeos/img next to this script):
 #   background-3840.jpg       3840x2160, the lock view on large screens
@@ -108,93 +109,70 @@ def box_down(arr, f):
 
 # --- the scene ------------------------------------------------------------------
 
-class Ribbon:
-    """A twisting sheet of threads, seen slightly from the side.
+class Sheet:
+    """A wide band of smooth satin crossing the screen, seen from the front.
 
-    Lengths are in screen heights (y in 0..1, x in 0..aspect).  Along its
-    length u the sheet has a middle line centre(u), a half-width width(u)
-    and a turn angle phase(u).  Thread s (-1..1 across the sheet) is at
-        x = u + skew * s * width(u) * sin(phase(u))
-        y = centre(u) + s * width(u) * cos(phase(u))
-    so where the sheet turns edge-on its threads cross in a soft S-shaped
-    fold, not at one point.
+    Lengths are in screen heights (y in 0..1 downwards, x in 0..aspect).  The
+    band's upper edge is top(x) and its thickness thick(x); across it,
+    t = 0 at the upper edge to 1 at the lower one.  Light grazes the upper
+    edge, so the sheet is brightest just below it -- a fine bright rim, then
+    the sheen falling off into the body -- and the lower edge dissolves.
+    Along its length the light runs in a broad pool around `light'.
     """
 
-    def __init__(self, centre, width, phase, threads, col_a, col_b, col_edge,
-                 gain, skew=0.35, light=None, back=0.45, seed=0):
-        self.centre, self.width, self.phase = centre, width, phase
-        self.threads = threads
-        self.col_a, self.col_b, self.col_edge = col_a, col_b, col_edge
-        self.gain = gain
-        self.skew = skew
-        self.light = light      # (x, length): where light runs along it
-        self.back = back        # brightness of the sheet's reverse face
-        self.seed = seed
+    def __init__(self, top, thick, col_hi, col_lo, opacity, rim, sheen,
+                 light, aa=0.0012, occlusion=0.30):
+        self.top, self.thick = top, thick
+        self.col_hi, self.col_lo = col_hi, col_lo
+        self.opacity, self.rim, self.sheen = opacity, rim, sheen
+        self.light = light          # (x, width) of the pool of light
+        self.aa = aa
+        self.occlusion = occlusion  # darkening of what lies just above it
 
 
-def render_ribbon(rb, W, H, aspect, out):
-    """Add ribbon `rb' (linear light) into `out' (H, W, 3)."""
-    rng = np.random.default_rng(rb.seed)
-    cols = np.arange(W, dtype=np.float64)
-    xc = (cols + 0.5) / H                         # column centres, in heights
-    u = np.arange(-0.4, aspect + 0.4, 0.5 / H)    # half-pixel steps
-    cen = rb.centre(u)
-    wid = rb.width(u)
-    ph = rb.phase(u)
-    cphi, sphi = np.cos(ph), np.sin(ph)
-    sigma = 0.55 * H / 2160.0 + 0.25              # thread half-thickness, px
-    R = 5
+def render_sheet(sh, X, Y, img, glow):
+    """Composite sheet `sh' over `img' (linear light); add its rim to `glow'."""
+    top = sh.top(X)
+    th = np.maximum(sh.thick(X), 1e-3)
+    d = Y - top                                   # below the upper edge
+    t = d / th
 
-    # Light along the sheet; the reverse face in its own shadow.
-    lit = np.ones_like(u)
-    if rb.light is not None:
-        lx, ll = rb.light
-        lit = 0.22 + 0.78 * np.exp(-0.5 * ((u - lx) / ll) ** 2)
-    face = rb.back + (1 - rb.back) * smoothstep(-0.35, 0.35, cphi)
+    # Contact shadow on what is behind, in a narrow strip above the edge:
+    # this is what separates the layers and gives the stack its depth.
+    above = np.clip(-d, 0.0, None)
+    occl = sh.occlusion * np.exp(-above / 0.020) * (d < 0)
+    img *= (1.0 - occl)[..., None]
 
-    n = rb.threads
-    for j in range(n):
-        s = -1.0 + 2.0 * j / (n - 1)
-        xs = u + rb.skew * s * wid * sphi
-        ys = cen + s * wid * cphi
-        if np.any(np.diff(xs) <= 0):
-            # Keep x increasing so the thread is a function of x.
-            xs = np.maximum.accumulate(xs + 1e-9 * np.arange(len(xs)))
-        yc = np.interp(xc, xs, ys) * H            # thread centre, px
-        uc = np.interp(xc, xs, u)
-        k_lit = np.interp(uc, u, lit * face)
-        slope = np.gradient(yc)
-        cosf = 1.0 / np.sqrt(1.0 + slope * slope)
-        # Rims catch more light than the open middle; every thread
-        # varies a little, as real threads do.
-        rim = 0.20 + 0.80 * abs(s) ** 3
-        jitter = 0.80 + 0.40 * rng.random()
-        t = np.clip(uc / aspect, 0, 1)[:, None]
-        col = rb.col_a * (1 - t) + rb.col_b * t
-        e = abs(s) ** 4 * 0.55
-        col = col * (1 - e) + rb.col_edge * e
-        amp = (rb.gain * rim * jitter * k_lit)[:, None] * col
-        base = np.floor(yc - 0.5).astype(np.int64)
-        for o in range(-R, R + 1):
-            r = base + o
-            ok = (r >= 0) & (r < H)
-            if not ok.any():
-                continue
-            d = (r + 0.5 - yc) * cosf
-            w = np.exp(-0.5 * (d / sigma) ** 2)
-            ok &= w > 1e-4
-            out[r[ok], cols[ok].astype(np.int64)] += \
-                (w[ok, None] * amp[ok]).astype(np.float32)
+    inside = smoothstep(-sh.aa, sh.aa, d) * \
+        (1.0 - smoothstep(0.55, 1.0, t))          # soft lower edge
+    lx, lw = sh.light
+    pool = 0.35 + 0.65 * np.exp(-0.5 * ((X - lx) / lw) ** 2)
+
+    tt = np.clip(t, 0.0, 1.0)[..., None]
+    body = sh.col_hi * (1 - tt) + sh.col_lo * tt
+    shade = (0.10 + 0.90 * np.exp(-np.clip(t, 0, None) * 4.0)) * pool
+    rim = sh.rim * np.exp(-0.5 * (np.clip(d, 0, None) / 0.0016) ** 2) \
+        * pool * (d >= -sh.aa)
+    sheen = sh.sheen * np.exp(-0.5 * ((t - 0.10) / 0.07) ** 2) * pool
+
+    colour = body * (shade + sheen)[..., None]
+    a = (sh.opacity * inside)[..., None]
+    img *= (1.0 - a)
+    img += a * colour
+    hi = (rim * inside)[..., None] * sh.col_hi
+    img += hi
+    glow += hi
 
 
 def scene(W, H, seed):
     aspect = W / H
-    Hpx = H
+    A = aspect
     ys = (np.arange(H, dtype=np.float32) + 0.5) / H
     xs = (np.arange(W, dtype=np.float32) + 0.5) / H
     X, Y = np.meshgrid(xs, ys)
 
-    # Base: the night gradient, two broad glows, a soft vignette.
+    # Base: a calm night-blue field, lighter towards the lower right where
+    # the sheets catch the light, and a broad cool glow behind them.
     top, bot = hex_lin(PAL["night_top"]), hex_lin(PAL["night_bottom"])
     v = smoothstep(0.0, 1.0, Y)[..., None]
     img = top * (1 - v) + bot * v
@@ -203,82 +181,65 @@ def scene(W, H, seed):
         d2 = ((X - cx) / rx) ** 2 + ((Y - cy) / ry) ** 2
         return np.exp(-d2)[..., None] * hex_lin(colour) * k
 
-    img += glow(aspect * 0.80, 0.78, 0.90, 0.45, PAL["deep_glow"], 0.60)
-    img += glow(aspect * 0.05, 1.00, 0.80, 0.45, PAL["violet_glow"], 0.65)
-    img += glow(aspect * 0.50, 0.30, 0.80, 0.28, PAL["accent"], 0.030)
+    img += glow(A * 0.78, 0.95, 1.10, 0.55, PAL["deep_glow"], 0.55)
+    img += glow(A * 0.10, 1.05, 0.85, 0.45, PAL["violet_glow"], 0.45)
+    img += glow(A * 0.55, 0.62, 0.70, 0.22, PAL["accent"], 0.05)
 
-    A = aspect
     light = np.zeros_like(img)
+    X = X.astype(np.float64)
+    Y = Y.astype(np.float64)
 
-    # High sheet: a faint, slender veil above the others.
-    render_ribbon(Ribbon(
-        centre=lambda x: 0.71 - 0.17 * (x / A) + 0.030 * np.sin(2.4 * x + 1.1),
-        width=lambda x: 0.042 + 0.0 * x,
-        phase=lambda x: 1.9 * x + 0.2 + np.pi / 2,
-        threads=30, skew=0.8,
-        col_a=hex_lin(PAL["indigo"]), col_b=hex_lin(PAL["cyan"]),
-        col_edge=hex_lin(PAL["ice"]),
-        gain=0.14, light=(A * 0.62, 0.45), back=0.5, seed=seed + 11),
-        W, H, A, light)
+    def wave(x, base, slope, parts):
+        y = base + slope * (x / A)
+        for amp, k, ph in parts:
+            y = y + amp * np.sin(k * x + ph)
+        return y
 
-    # Back sheet: wide, indigo to blue, quiet.
-    render_ribbon(Ribbon(
-        centre=lambda x: 0.90 - 0.20 * (x / A) + 0.045 * np.sin(1.6 * x + 2.3),
-        width=lambda x: 0.170 * (0.75 + 0.25 * np.sin(0.9 * x + 0.4)),
-        phase=lambda x: 1.05 * x + 2.6 + 0.30 * np.sin(1.4 * x),
-        threads=64, skew=0.9,
-        col_a=hex_lin(PAL["violet"]), col_b=hex_lin(PAL["blue"]),
-        col_edge=hex_lin(PAL["cyan"]),
-        gain=0.24, light=(A * 0.22, 0.50), back=0.45, seed=seed + 12),
-        W, H, A, light)
+    # Back to front.  Every edge rises gently from the lower left towards
+    # the right, so the upper half -- the clock -- stays quiet.
+    sheets = [
+        Sheet(top=lambda x: wave(x, 0.62, -0.10, [(0.090, 0.80, 0.2),
+                                                  (0.018, 2.6, 1.9)]),
+              thick=lambda x: 0.36 + 0.06 * np.sin(0.8 * x + 1.0),
+              col_hi=hex_lin(PAL["indigo"]) * 0.7 + hex_lin(PAL["blue"]) * 0.3,
+              col_lo=hex_lin(PAL["night_bottom"]),
+              opacity=0.50, rim=0.10, sheen=0.22,
+              light=(A * 0.34, 0.50), aa=0.003, occlusion=0.22),
+        Sheet(top=lambda x: wave(x, 0.74, -0.12, [(0.100, 0.85, 1.2),
+                                                  (0.015, 2.4, 0.3)]),
+              thick=lambda x: 0.32 + 0.06 * np.sin(1.0 * x + 2.2),
+              col_hi=hex_lin(PAL["blue"]), col_lo=hex_lin(PAL["night_bottom"]),
+              opacity=0.80, rim=0.30, sheen=0.32,
+              light=(A * 0.56, 0.48), aa=0.002, occlusion=0.32),
+        Sheet(top=lambda x: wave(x, 0.92, -0.34, [(0.130, 0.70, 3.2),
+                                                  (0.016, 2.1, 1.2)]),
+              thick=lambda x: 0.30 + 0.05 * np.sin(1.2 * x + 0.4),
+              col_hi=hex_lin(PAL["cyan"]), col_lo=hex_lin(PAL["accent"]),
+              opacity=0.88, rim=0.60, sheen=0.38,
+              light=(A * 0.74, 0.40), aa=0.0012, occlusion=0.38),
+        Sheet(top=lambda x: wave(x, 1.06, -0.30, [(0.090, 0.90, 4.6),
+                                                  (0.012, 3.0, 2.6)]),
+              thick=lambda x: 0.24 + 0.04 * np.sin(1.6 * x + 3.0),
+              col_hi=hex_lin(PAL["blue"]), col_lo=hex_lin(PAL["night_bottom"]),
+              opacity=0.92, rim=0.45, sheen=0.30,
+              light=(A * 0.90, 0.34), aa=0.0012, occlusion=0.36),
+    ]
+    for sh in sheets:
+        render_sheet(sh, X, Y, img, light)
 
-    # Main sheet: rises from the lower left towards the right edge and
-    # turns over once, right of centre; light runs along it to that fold.
-    render_ribbon(Ribbon(
-        centre=lambda x: 1.02 - 0.62 * (x / A) + 0.22 * (x / A) ** 2
-        + 0.030 * np.sin(2.0 * x + 0.5),
-        width=lambda x: 0.120 * (0.8 + 0.2 * np.sin(1.3 * x + 1.0)),
-        phase=lambda x: 1.45 * x - 0.40 + 0.30 * np.sin(1.1 * x + 0.3),
-        threads=84, skew=1.1,
-        col_a=hex_lin(PAL["blue"]), col_b=hex_lin(PAL["cyan"]),
-        col_edge=hex_lin(PAL["ice"]),
-        gain=0.48, light=(A * 0.64, 0.40), back=0.40, seed=seed + 13),
-        W, H, A, light)
-
-    # Bloom: the light of the sheets, widely blurred, under them.
-    satin = blur2d(box_down(light, 4), sigma=H / 4 * 0.004)
-    light = light + resize_f(satin, W, H) * 0.6
+    # Bloom: the rims' light, widely blurred.
     f = 8
     small = box_down(light, f)
-    bloom = blur2d(small, sigma=H / f * 0.022)
-    bloom2 = blur2d(small, sigma=H / f * 0.075)
-    img += light + resize_f(bloom, W, H) * 0.9 + resize_f(bloom2, W, H) * 0.8
-
-    # A few faint stars in the open sky, as in the LikeOS desktop
-    # wallpapers: fewer towards the sheets, none in the lower third.
-    rng = np.random.default_rng(seed + 7)
-    star = hex_lin(PAL["ice"])
-    for _ in range(260):
-        sx, sy = rng.random() * aspect, rng.random() ** 1.35 * 0.66
-        if rng.random() < sy * 1.2:          # thin out towards the sheets
-            continue
-        b = 0.05 + 0.55 * rng.random() ** 5
-        rad = (0.55 + 0.6 * rng.random()) * H / 2160.0 + 0.25
-        cx, cy = sx * H, sy * H
-        x0, y0 = int(cx) - 4, int(cy) - 4
-        if x0 < 0 or y0 < 0 or x0 + 9 > W or y0 + 9 > H:
-            continue
-        gx = np.arange(x0, x0 + 9) + 0.5 - cx
-        gy = np.arange(y0, y0 + 9) + 0.5 - cy
-        g = np.exp(-0.5 * ((gx[None, :] ** 2 + gy[:, None] ** 2) / rad ** 2))
-        img[y0:y0 + 9, x0:x0 + 9] += g[..., None] * star * b
+    bloom = blur2d(small, sigma=H / f * 0.012)
+    bloom2 = blur2d(small, sigma=H / f * 0.060)
+    img += resize_f(bloom, W, H) * 1.4 + resize_f(bloom2, W, H) * 1.6
 
     # Vignette.
     vx = (X / aspect - 0.5) * 2
     vy = (Y - 0.5) * 2
-    vig = 1.0 - 0.38 * smoothstep(0.35, 1.45, np.sqrt(vx * vx * 0.8 + vy * vy))
-    img *= vig[..., None]
-    return img
+    vig = 1.0 - 0.40 * smoothstep(0.35, 1.45, np.sqrt(vx * vx * 0.8 + vy * vy))
+    img *= vig[..., None].astype(np.float32)
+    return img.astype(np.float32)
 
 
 def tonemap(img):
