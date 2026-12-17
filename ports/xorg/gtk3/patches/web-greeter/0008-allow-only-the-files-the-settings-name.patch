@@ -1,0 +1,68 @@
+Allow the page only the files its settings name.
+
+Every file the page asks for is checked against a list: the theme
+directory, the [branding] background_images directory and the logo and
+user_image pictures, plus each user's picture as the page reads it.  The
+check was a plain prefix comparison, and an option left empty is put on
+the list as "" -- which is a prefix of every path, so with logo or
+user_image unset the page could load any file the greeter's user can read.
+
+Now an empty entry allows nothing, and an entry allows itself or a path
+inside it, never a longer name that merely starts the same way
+(".../backdrops" no longer allows ".../backdrops-other").  Because
+requests are checked by their resolved path, a user's picture that is a
+link is allowed by where it leads as well, as the empty entry used to
+allow it by accident.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/src/webkit2-extension.c
++++ b/src/webkit2-extension.c
+@@ -299,9 +299,20 @@
+ 	result = g_access(image_path, R_OK);
+ 
+ 	if (0 == result) {
++		char *real_path;
++
+ 		// Path is accessible. Add it to our paths list.
+ 		paths = g_slist_prepend(paths, image_path);
+ 
++		/* Requests are checked by their resolved path, so a picture that
++		 * is a link (~/.face pointing elsewhere) is allowed by where it
++		 * leads as well. */
++		real_path = realpath(image, NULL);
++		if (NULL != real_path && 0 != g_strcmp0(real_path, image)) {
++			paths = g_slist_prepend(paths, g_strdup(real_path));
++		}
++		free(real_path);
++
+ 		return string_or_null(context, image);
+ 	}
+ 
+@@ -1853,7 +1864,25 @@
+ 
+ 	if (NULL != canonical_path) {
+ 		for (iter = paths; iter; iter = iter->next) {
+-			if (0 == g_strcmp0(canonical_path, iter->data) || g_str_has_prefix(canonical_path, iter->data)) {
++			const char *allowed = iter->data;
++			size_t len;
++
++			/* An option left unset or empty allows nothing: as a prefix
++			 * the empty string would match every path. */
++			if (NULL == allowed || '\0' == allowed[0]) {
++				continue;
++			}
++
++			/* The entry itself, or a path inside it: a prefix that ends
++			 * part-way through a name (".../backdrops" against
++			 * ".../backdrops-other") is a different file. */
++			len = strlen(allowed);
++			while (len > 0 && '/' == allowed[len - 1]) {
++				len--;
++			}
++
++			if (0 == strncmp(canonical_path, allowed, len) &&
++				('\0' == canonical_path[len] || '/' == canonical_path[len])) {
+ 				result = FALSE; /* Allowed */
+ 				break;
+ 			}

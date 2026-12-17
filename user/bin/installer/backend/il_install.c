@@ -167,10 +167,10 @@ static void il_log_config(il_ctx *ctx, const struct il_config *cfg)
 		}
 	}
 	il_log(ctx, IL_LOG_INFO, "language %s, formats %s, time zone %s, "
-	       "keyboard %s%s%s, host name %s, account %s%s%s",
+	       "keyboard %s%s%s, theme %s, host name %s, account %s%s%s",
 	       cfg->locale, cfg->time_format, cfg->timezone, layouts,
 	       cfg->xkb_options[0] ? " options " : "", cfg->xkb_options,
-	       cfg->hostname, cfg->user.username[0] ? cfg->user.username :
+	       cfg->theme[0] ? cfg->theme : "classic", cfg->hostname, cfg->user.username[0] ? cfg->user.username :
 	       "(none)", cfg->user.fullname[0] ? " / " : "",
 	       cfg->user.fullname);
 }

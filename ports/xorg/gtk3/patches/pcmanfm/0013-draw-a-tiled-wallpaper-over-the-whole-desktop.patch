@@ -1,0 +1,47 @@
+Draw a tiled wallpaper over the whole desktop, and keep it drawable.
+
+The desktop's "tile" wallpaper mode (wallpaper_mode=tile, the LikeOS CDE
+backdrops other than the sky) was broken twice over with GTK 3:
+
+  - The wallpaper is handed to the window as a cairo pattern made from the
+    image's own size, and a pattern repeats only when it is told to.  A
+    tile was therefore painted once, in the top-left corner, and the rest
+    of the desktop was desktop_bg.  The pattern now repeats in tile mode.
+
+  - When the desktop window is given its size after it has been realized
+    (as it is the moment it is mapped), the size handler threw the cached
+    wallpaper away -- freeing its pixmap -- and drew it again for every
+    mode but tile and plain colour, which do not depend on the size.  In
+    tile mode the window kept a background that named the freed pixmap,
+    and the next paint failed with BadDrawable, which GDK treats as fatal:
+    the desktop exited as soon as it came up with a tiled wallpaper.  The
+    cache is now kept for those two modes, as their drawing is.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/src/desktop.c
++++ b/src/desktop.c
+@@ -2664,6 +2664,10 @@
+     }
+ #if GTK_CHECK_VERSION(3, 0, 0)
+     pattern = cairo_pattern_create_for_surface(cache->bg);
++    /* A tile covers the window only repeated: a pattern drawn as it is
++     * paints it once, in the top-left corner. */
++    if(desktop->conf.wallpaper_mode == FM_WP_TILE)
++        cairo_pattern_set_extend(pattern, CAIRO_EXTEND_REPEAT);
+     gdk_window_set_background_pattern(window, pattern);
+     cairo_pattern_destroy(pattern);
+ #else
+@@ -3662,9 +3666,11 @@
+ #endif
+         /* bug #3614866: after monitor geometry was changed we need to redraw
+            the background invalidating all the cache */
+-        _clear_bg_cache(self);
+         if(self->conf.wallpaper_mode != FM_WP_COLOR && self->conf.wallpaper_mode != FM_WP_TILE)
++        {
++            _clear_bg_cache(self);
+             update_background(self, -1);
++        }
+     }
+ 
+     GTK_WIDGET_CLASS(fm_desktop_parent_class)->size_allocate(w, alloc);

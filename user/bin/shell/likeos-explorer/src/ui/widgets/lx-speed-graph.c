@@ -3,6 +3,7 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include "ui/widgets/lx-speed-graph.h"
+#include "ui/ex-style.h"
 
 #include <math.h>
 
@@ -57,6 +58,11 @@ static void color(GtkWidget *w, const char *name, const char *fallback,
 static void rounded(cairo_t *cr, double x, double y, double w, double h,
 		    double r)
 {
+	if (ex_style_cde()) {
+		/* Square in the CDE look. */
+		cairo_rectangle(cr, x, y, w, h);
+		return;
+	}
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, x + w - r, y + r, r, -0.5 * G_PI, 0);
 	cairo_arc(cr, x + w - r, y + h - r, r, 0, 0.5 * G_PI);
@@ -123,13 +129,20 @@ static gboolean lx_speed_graph_draw(GtkWidget *w, cairo_t *cr)
 	gtk_style_context_get_color(gtk_widget_get_style_context(w),
 				    gtk_widget_get_state_flags(w), &text);
 
-	/* The card. */
-	rounded(cr, 0.5, 0.5, W - 1, H - 1, RADIUS);
-	gdk_cairo_set_source_rgba(cr, &bg);
-	cairo_fill_preserve(cr);
-	gdk_cairo_set_source_rgba(cr, &border);
-	cairo_set_line_width(cr, 1);
-	cairo_stroke(cr);
+	/* The card: under CDE a well with a sunken Motif edge. */
+	if (ex_style_cde()) {
+		cairo_rectangle(cr, 0, 0, W, H);
+		gdk_cairo_set_source_rgba(cr, &bg);
+		cairo_fill(cr);
+		ex_style_bevel(w, cr, 0, 0, W, H, "text", TRUE);
+	} else {
+		rounded(cr, 0.5, 0.5, W - 1, H - 1, RADIUS);
+		gdk_cairo_set_source_rgba(cr, &bg);
+		cairo_fill_preserve(cr);
+		gdk_cairo_set_source_rgba(cr, &border);
+		cairo_set_line_width(cr, 1);
+		cairo_stroke(cr);
+	}
 
 	/* The rules, dashed, on whole pixels. */
 	cairo_save(cr);
@@ -150,31 +163,52 @@ static gboolean lx_speed_graph_draw(GtkWidget *w, cairo_t *cr)
 		cairo_pattern_t *wash;
 
 		cairo_save(cr);
-		rounded(cr, 0.5, 0.5, W - 1, H - 1, RADIUS);
+		if (ex_style_cde())
+			cairo_rectangle(cr, 2, 2, W - 4, H - 4);
+		else
+			rounded(cr, 0.5, 0.5, W - 1, H - 1, RADIUS);
 		cairo_clip(cr);
 		/* The wash under the line: the accent, fading downwards. */
 		trace(cr, g, x0, iw, bottom, ih, top, xd, &ye);
 		cairo_line_to(cr, xd, H);
 		cairo_line_to(cr, x0, H);
 		cairo_close_path(cr);
-		wash = cairo_pattern_create_linear(0, y0, 0, H);
-		cairo_pattern_add_color_stop_rgba(wash, 0, fill.red, fill.green,
-						  fill.blue, 0.30);
-		cairo_pattern_add_color_stop_rgba(wash, 1, fill.red, fill.green,
-						  fill.blue, 0.02);
-		cairo_set_source(cr, wash);
-		cairo_fill(cr);
-		cairo_pattern_destroy(wash);
+		if (ex_style_cde()) {
+			/* CDE: a flat fill, no fade. */
+			gdk_cairo_set_source_rgba(cr, &fill);
+			cairo_fill(cr);
+		} else {
+			wash = cairo_pattern_create_linear(0, y0, 0, H);
+			cairo_pattern_add_color_stop_rgba(wash, 0, fill.red,
+							  fill.green, fill.blue,
+							  0.30);
+			cairo_pattern_add_color_stop_rgba(wash, 1, fill.red,
+							  fill.green, fill.blue,
+							  0.02);
+			cairo_set_source(cr, wash);
+			cairo_fill(cr);
+			cairo_pattern_destroy(wash);
+		}
 		/* The line itself. */
 		trace(cr, g, x0, iw, bottom, ih, top, xd, &ye);
 		gdk_cairo_set_source_rgba(cr, &line);
 		cairo_set_line_width(cr, LINE_WIDTH);
-		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-		cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+		cairo_set_line_cap(cr, ex_style_cde() ? CAIRO_LINE_CAP_SQUARE :
+							CAIRO_LINE_CAP_ROUND);
+		cairo_set_line_join(cr, ex_style_cde() ? CAIRO_LINE_JOIN_MITER :
+							 CAIRO_LINE_JOIN_ROUND);
 		cairo_stroke(cr);
 		cairo_restore(cr);
-		/* Where the transfer is now: a dot on a white ring. */
-		if (g->current > 0) {
+		/* Where the transfer is now: a dot on a white ring -- under
+		 * CDE a square marker on a ring of the well's colour. */
+		if (g->current > 0 && ex_style_cde()) {
+			cairo_rectangle(cr, floor(xd) - 3, floor(ye) - 3, 7, 7);
+			gdk_cairo_set_source_rgba(cr, &bg);
+			cairo_fill(cr);
+			cairo_rectangle(cr, floor(xd) - 2, floor(ye) - 2, 5, 5);
+			gdk_cairo_set_source_rgba(cr, &line);
+			cairo_fill(cr);
+		} else if (g->current > 0) {
 			cairo_arc(cr, xd, ye, 4, 0, 2 * G_PI);
 			gdk_cairo_set_source_rgba(cr, &bg);
 			cairo_fill(cr);

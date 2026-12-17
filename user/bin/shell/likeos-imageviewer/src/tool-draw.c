@@ -1373,11 +1373,27 @@ static gboolean preview_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 	cairo_save(cr);
 	iv_rounded_rect(cr, 0.5, 0.5, W - 1, H - 1, 8);
 	cairo_clip_preserve(cr);
-	cairo_set_source_rgb(cr, 0x16 / 255.0, 0x1c / 255.0, 0x2a / 255.0);
-	cairo_fill(cr);
-	cairo_rectangle(cr, 0, 0, W / 2, H);
-	cairo_set_source_rgb(cr, 0xf5 / 255.0, 0xf7 / 255.0, 0xfb / 255.0);
-	cairo_fill(cr);
+	if (iv_style_cde()) {
+		/* CDE: the dark half in the palette's shadow colour, the light
+		 * one in its text background. */
+		GdkRGBA dark, light;
+
+		iv_style_cde_color(w, "window_bs", &dark);
+		iv_style_cde_color(w, "text_bg", &light);
+		gdk_cairo_set_source_rgba(cr, &dark);
+		cairo_fill(cr);
+		cairo_rectangle(cr, 0, 0, W / 2, H);
+		gdk_cairo_set_source_rgba(cr, &light);
+		cairo_fill(cr);
+	} else {
+		cairo_set_source_rgb(cr, 0x16 / 255.0, 0x1c / 255.0,
+				     0x2a / 255.0);
+		cairo_fill(cr);
+		cairo_rectangle(cr, 0, 0, W / 2, H);
+		cairo_set_source_rgb(cr, 0xf5 / 255.0, 0xf7 / 255.0,
+				     0xfb / 255.0);
+		cairo_fill(cr);
+	}
 
 	if (editor && iv_brush_source_matrix(editor, &m))
 		scale = iv_brush_matrix_scale(&m);
@@ -1401,7 +1417,11 @@ static gboolean preview_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 		iv_stroke_unref(s);
 	}
 	cairo_restore(cr);
-	/* A hairline round it. */
+	/* A hairline round it -- under CDE a sunken Motif edge. */
+	if (iv_style_cde()) {
+		iv_style_bevel(w, cr, 0, 0, W, H, "panel", TRUE);
+		return TRUE;
+	}
 	iv_rounded_rect(cr, 0.5, 0.5, W - 1, H - 1, 8);
 	cairo_set_source_rgba(cr, 1, 1, 1, 0.08);
 	cairo_set_line_width(cr, 1);

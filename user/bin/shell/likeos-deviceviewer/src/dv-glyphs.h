@@ -76,6 +76,11 @@ GtkCellRenderer *dv_cell_glyph_new(int size);
 /* The theme's warning colour (the badge), with a fallback. */
 void dv_warning_color(GtkStyleContext *sc, GdkRGBA *out);
 
+/* TRUE under a LikeOS CDE theme (LikeOS-CDE-<palette>): the glyphs, the
+ * badges and the tree's arrows are drawn square, Motif-style; under any
+ * other theme as before.  A theme change redraws every window. */
+gboolean dv_style_cde(void);
+
 G_END_DECLS
 
 #endif

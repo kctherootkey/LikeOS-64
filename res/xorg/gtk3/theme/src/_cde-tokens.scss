@@ -1,0 +1,40 @@
+// LikeOS CDE theme: the design tokens that differ from the Classic look.
+//
+// Imported after _tokens.scss, so every rule below it reads these values:
+// square corners everywhere, the serif type ramp of the CDE look (DejaVu
+// Serif, set as the font by the session's XSETTINGS and by _cde.scss), bold
+// for emphasis, and the slightly denser control sizes of a Motif desktop.
+//
+// Copyright (C) 2026 The LikeOS Project
+
+$radius-control: 0;
+$radius-row: 0;
+$radius-tile: 0;
+$radius-card: 0;
+$radius-overlay: 0;
+$radius-window: 0;
+$radius-flyout: 0;
+
+$type-caption: 8.5pt;
+$type-body: 10pt;
+$type-body-large: 11pt;
+$type-subtitle: 12pt;
+$type-title: 14pt;
+$weight-strong: bold;
+
+$height-control: 30px;
+$height-row: 28px;
+$height-row-compact: 22px;
+$height-tab: 30px;
+$height-command: 34px;
+$height-title: 30px;
+$height-menu-item: 26px;
+
+$focus-ring-width: 1px;
+$focus-ring-offset: 1px;
+$focus-ring-color: $cde-window-fg;
+
+// The role names of _tokens.scss that are not plain aliases of a colour
+// variable (the rest follow _cde-colors.scss by themselves).
+$color-hover: transparent;
+$color-item-hover: transparent;

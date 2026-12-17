@@ -183,6 +183,25 @@ void iv_rounded_rect(cairo_t *cr, double x, double y, double w, double h,
 /* ---- style (style.c) --------------------------------------------------- */
 
 void iv_style_install(void);
+/* TRUE under a LikeOS CDE theme (LikeOS-CDE-<palette>): what the viewer
+ * draws itself has square corners, Motif bevels and the palette's colours;
+ * under any other theme it is drawn as before.  A theme change redraws
+ * every window. */
+gboolean iv_style_cde(void);
+/* A colour of the CDE palette, "<slot>_<bg|fg|ts|bs>" or "<slot>_arm" with
+ * slot window, text, select, panel or active (the theme's @cde_* colours);
+ * neutral greys under another theme.  `w' may be NULL: the screen's. */
+void iv_style_cde_color(GtkWidget *w, const char *name, GdkRGBA *out);
+/* Grows at every theme change: pictures made once in a theme's colours
+ * note it and are made again. */
+guint iv_style_theme_generation(void);
+/* A 2-pixel Motif shadow inside the rectangle in `slot''s colours: raised,
+ * or `sunken'. */
+void iv_style_bevel(GtkWidget *w, cairo_t *cr, double x, double y, double wd,
+		    double h, const char *slot, gboolean sunken);
+/* The same over a fill in the slot's background colour. */
+void iv_style_cde_panel(GtkWidget *w, cairo_t *cr, double x, double y,
+			double wd, double h, const char *slot, gboolean sunken);
 void iv_add_class(GtkWidget *w, const char *cls);
 void iv_remove_class(GtkWidget *w, const char *cls);
 void iv_set_class(GtkWidget *w, const char *cls, gboolean on);
@@ -399,6 +418,7 @@ struct IvWindow {
 	GtkWidget *btn_edit, *btn_rotate, *btn_delete, *btn_open_with;
 	GtkWidget *btn_more;
 	GtkWidget *max_btn[2], *max_glyph[2];
+	GtkWidget *captions[2][3];
 	GtkWidget *title_rows[2];
 	gboolean press_pending;
 	double press_x, press_y;

@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "keyboard-conf.h"
+#include "theme-conf.h"
 
 #define TITLE "Settings"
 
@@ -54,6 +55,19 @@ static char *keyboard_state(void)
 	kbd_conf_clear(&c);
 	g_ptr_array_unref(cat);
 	return s;
+}
+
+/* The desktop theme, and for CDE its palette's name. */
+static char *theme_state(void)
+{
+	struct theme_conf tc;
+	struct theme_palette p;
+
+	if (theme_conf_load(&tc) != THEME_CDE)
+		return g_strdup("LikeOS Classic");
+	if (theme_palette_load(tc.palette, &p) == 0 && p.name[0])
+		return g_strdup_printf("LikeOS CDE, %s", p.name);
+	return g_strdup("LikeOS CDE");
 }
 
 /* The network's state comes from netmgrd, which may be slow to answer or
@@ -192,6 +206,11 @@ static const struct area {
 	  "network wifi wi-fi wireless wlan ethernet internet connection "
 	  "airplane saved networks password dns address",
 	  "/usr/bin/likeos-network-settings", NULL, network_state },
+	{ "Personalization", "preferences-desktop-wallpaper", "Themes",
+	  "The look of the desktop: LikeOS Classic or LikeOS CDE",
+	  "theme themes appearance look colour color colours colors palette "
+	  "backdrop wallpaper background cde classic motif fonts",
+	  "/usr/bin/likeos-theme-settings", theme_state, NULL },
 };
 
 #define NAREAS G_N_ELEMENTS(areas)

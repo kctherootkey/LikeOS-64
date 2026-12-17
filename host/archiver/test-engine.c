@@ -1529,6 +1529,107 @@ static void test_update(const char *format)
 	g_free(d);
 }
 
+/* Items added into a folder of the archive (the viewer's Add, and files
+ * dropped on its list): stored under that folder, replacing what has the
+ * same name there and nothing else; encrypted like the rest when the
+ * archive has a password; a link among them kept a link. */
+static void test_into(const char *format, const char *pw)
+{
+	char *d = new_case("into");
+	char *name = g_strdup_printf("i.%s", format);
+	char *arch = path_join(d, name);
+	char *docs = g_build_filename(d, "src", "docs", NULL);
+	char *top = g_build_filename(d, "src", "top.txt", NULL);
+	char *x = g_build_filename(d, "more", "x.txt", NULL);
+	char *dir = g_build_filename(d, "more", "newdir", NULL);
+	char *link = g_build_filename(dir, "link", NULL);
+	char *first[] = { docs, top, NULL };
+	char *second[] = { x, dir, NULL };
+	char *dest = path_join(d, "dest");
+	char *bare = path_join(d, "bare");
+	ArCreateOptions o = {
+		.inputs = second,
+		.output = arch,
+		.format = (char *)format,
+		.level = AR_LEVEL_FAST,
+		.password = (char *)pw,
+		.update = AR_UPDATE_ADD_REPLACE,
+		.into = (char *)"docs",
+	};
+	Script none = { 0 };
+	ArJob *j;
+	ArResult r;
+	char *got;
+	struct stat st;
+
+	put(d, "src/docs/x.txt", "x1", -1);
+	put(d, "src/docs/keep.txt", "keep", -1);
+	put(d, "src/top.txt", "top", -1);
+	put(d, "more/x.txt", "x2", -1);
+	put(d, "more/newdir/inner.txt", "inner", -1);
+	CHECK(symlink("inner.txt", link) == 0, "into %s: link made", format);
+	r = pack(first, arch, format, AR_LEVEL_FAST, pw, 0, FALSE,
+		 AR_UPDATE_OVERWRITE, AR_BACKEND_AUTO, NULL, NULL);
+	CHECK(r == AR_RESULT_OK, "into %s: first pack %d", format, r);
+
+	j = ar_job_new_create(&o, &handler, NULL);
+	r = run(j, NULL, "into");
+	if (r != AR_RESULT_OK && g_getenv("AR_TEST_VERBOSE"))
+		fprintf(stderr, "  (into %s: %s)\n", format, ar_job_error(j));
+	ar_job_unref(j);
+	CHECK(r == AR_RESULT_OK, "into %s%s: add %d", format, pw ? " (password)" : "", r);
+
+	g_mkdir(dest, 0755);
+	r = unpack(arch, dest, FALSE, AR_PATHS_FULL, AR_OVERWRITE_ALWAYS, pw,
+		   AR_BACKEND_AUTO, NULL, NULL);
+	CHECK(r == AR_RESULT_OK, "into %s: unpack %d", format, r);
+	got = get(dest, "docs/x.txt");
+	CHECK(got && !strcmp(got, "x2"), "into %s: docs/x.txt replaced (%s)", format, got);
+	g_free(got);
+	got = get(dest, "docs/newdir/inner.txt");
+	CHECK(got && !strcmp(got, "inner"), "into %s: docs/newdir/inner.txt (%s)",
+	      format, got);
+	g_free(got);
+	CHECK(exists(dest, "docs/keep.txt"), "into %s: docs/keep.txt kept", format);
+	CHECK(exists(dest, "top.txt"), "into %s: top.txt kept", format);
+	CHECK(!exists(dest, "x.txt") && !exists(dest, "newdir"),
+	      "into %s: nothing added at the top", format);
+	{
+		char *l = g_build_filename(dest, "docs", "newdir", "link", NULL);
+
+		CHECK(lstat(l, &st) == 0 && S_ISLNK(st.st_mode),
+		      "into %s: the link stays a link", format);
+		g_free(l);
+	}
+	if (pw) {
+		/* Without the password the new items do not come out. */
+		g_mkdir(bare, 0755);
+		r = unpack(arch, bare, FALSE, AR_PATHS_FULL, AR_OVERWRITE_ALWAYS,
+			   NULL, AR_BACKEND_AUTO, &none, NULL);
+		CHECK(!exists(bare, "docs/newdir/inner.txt") ||
+			      !(got = get(bare, "docs/newdir/inner.txt")) ||
+			      strcmp(got, "inner") != 0,
+		      "into %s: added items are encrypted (%d)", format, r);
+	}
+	CHECK(no_temps(d), "into %s: temps", format);
+	{
+		/* The stage of 7-Zip is gone again; the items themselves stay. */
+		CHECK(g_file_test(x, G_FILE_TEST_EXISTS) &&
+			      g_file_test(dir, G_FILE_TEST_IS_DIR),
+		      "into %s: the inputs stay", format);
+	}
+	g_free(bare);
+	g_free(dest);
+	g_free(link);
+	g_free(dir);
+	g_free(x);
+	g_free(top);
+	g_free(docs);
+	g_free(arch);
+	g_free(name);
+	g_free(d);
+}
+
 /* ---- stopping ------------------------------------------------------------------------------------- */
 
 static void test_cancel(void)
@@ -1887,6 +1988,13 @@ int main(int argc, char **argv)
 	test_update("tar.gz");
 	if (seven())
 		test_update("7z");
+	test_into("zip", NULL);
+	test_into("tar.gz", NULL);
+	test_into("zip", "secret");
+	if (seven()) {
+		test_into("7z", NULL);
+		test_into("7z", "secret");
+	}
 	test_cancel();
 	test_delete_after();
 	test_viewer_jobs();

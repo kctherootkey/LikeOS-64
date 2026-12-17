@@ -249,6 +249,8 @@ static void seed_answers(App *app, int page)
 		g_strlcpy(app->cfg.variants[1], "", sizeof(app->cfg.variants[1]));
 		app_finish_keyboard(app);
 	}
+	if (page > PAGE_THEME)
+		g_strlcpy(app->cfg.theme, "cde", sizeof(app->cfg.theme));
 	if (page > PAGE_ROOT)
 		g_strlcpy(app->cfg.root_password, "Root-Example-2026",
 			  sizeof(app->cfg.root_password));

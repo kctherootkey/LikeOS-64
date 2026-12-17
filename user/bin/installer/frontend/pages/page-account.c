@@ -1,4 +1,4 @@
-/* LikeOS installer -- page 9: your own account.
+/* LikeOS installer -- page 10: your own account.
  *
  * Two steps: who (full name and user name -- the user name follows the
  * full name until it is edited by hand), then the account's password.  The

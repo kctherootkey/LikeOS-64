@@ -121,6 +121,16 @@ When given, there must be as many as there are layouts.
 XKB options, separated by commas
 .RB ( grp:alt_shift_toggle ,
 .BR caps:escape ...).
+.SS Desktop theme
+.TP
+.BR theme= classic | cde
+The look of the desktop:
+.B classic
+(LikeOS Classic, the default) or
+.B cde
+(LikeOS CDE, in its default colour palette and backdrop; Settings > Themes
+picks others).  Written to
+.IR /etc/likeos/theme.conf .
 .SS This computer
 .TP
 .BI hostname= name
@@ -207,6 +217,9 @@ timezone=Europe/Berlin
 keyboard=de,us
 keyboard_variant=nodeadkeys,
 keyboard_options=grp:alt_shift_toggle
+
+# Desktop theme
+theme=classic
 
 # This computer
 hostname=office\-pc

@@ -20,6 +20,7 @@ struct _ExWindow {
 	GtkWidget *nb;
 	/* The title row: the tabs, New tab, and the caption buttons. */
 	GtkWidget *titlebar, *tabs, *plus, *max_btn, *max_glyph;
+	GtkWidget *captions[3];
 	/* A press on the title row or a tab, until it turns into a drag. */
 	GtkWidget *press_tab;
 	double press_x, press_y;
@@ -800,6 +801,15 @@ static GtkWidget *caption_button(ExGlyph glyph, const char *tip,
 	return b;
 }
 
+/* Under the LikeOS CDE theme the window manager's title bar has the window
+ * menu, Minimize and Maximize, and the title row keeps only the tabs and
+ * New tab: the caption buttons follow the theme as it changes. */
+static void sync_captions(GtkWidget *row, ExWindow *w)
+{
+	for (int i = 0; i < 3; i++)
+		gtk_widget_set_visible(w->captions[i], !ex_style_cde());
+}
+
 static GtkWidget *build_titlebar(ExWindow *w)
 {
 	GtkWidget *eb = gtk_event_box_new();
@@ -831,18 +841,22 @@ static GtkWidget *build_titlebar(ExWindow *w)
 	gtk_widget_set_size_request(grip, 48, -1);
 	gtk_box_pack_start(GTK_BOX(row), grip, TRUE, TRUE, 0);
 
-	gtk_box_pack_end(GTK_BOX(row),
-			 caption_button(EX_GLYPH_CLOSE, "Close", "close",
-					G_CALLBACK(close_clicked), w, NULL),
-			 FALSE, FALSE, 0);
+	w->captions[0] = caption_button(EX_GLYPH_CLOSE, "Close", "close",
+					G_CALLBACK(close_clicked), w, NULL);
 	w->max_btn = caption_button(EX_GLYPH_MAXIMIZE, "Maximize", "maximize",
 				    G_CALLBACK(maximize_clicked), w,
 				    &w->max_glyph);
-	gtk_box_pack_end(GTK_BOX(row), w->max_btn, FALSE, FALSE, 0);
-	gtk_box_pack_end(GTK_BOX(row),
-			 caption_button(EX_GLYPH_MINIMIZE, "Minimize", "minimize",
-					G_CALLBACK(minimize_clicked), w, NULL),
-			 FALSE, FALSE, 0);
+	w->captions[1] = w->max_btn;
+	w->captions[2] = caption_button(EX_GLYPH_MINIMIZE, "Minimize",
+					"minimize", G_CALLBACK(minimize_clicked),
+					w, NULL);
+	for (int i = 0; i < 3; i++) {
+		gtk_widget_show_all(w->captions[i]);
+		gtk_widget_set_no_show_all(w->captions[i], TRUE);
+		gtk_box_pack_end(GTK_BOX(row), w->captions[i], FALSE, FALSE, 0);
+	}
+	g_signal_connect(row, "style-updated", G_CALLBACK(sync_captions), w);
+	sync_captions(row, w);
 
 	gtk_container_add(GTK_CONTAINER(eb), row);
 	gtk_event_box_set_visible_window(GTK_EVENT_BOX(eb), FALSE);
@@ -875,7 +889,9 @@ static gboolean window_state(GtkWidget *wid, GdkEventWindowState *ev)
 
 /* The window draws its own title row, so the window manager is asked for
  * the border alone: it keeps the frame, its corners and its resize edges,
- * and draws no title bar of its own (the Motif decoration hint). */
+ * and draws no title bar of its own (the Motif decoration hint).  The
+ * LikeOS CDE theme's window manager configuration gives Explorer its title
+ * bar all the same. */
 static void ex_window_realize(GtkWidget *wid)
 {
 	GTK_WIDGET_CLASS(ex_window_parent_class)->realize(wid);

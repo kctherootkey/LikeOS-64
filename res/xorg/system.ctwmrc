@@ -252,25 +252,33 @@ NoIconManagers
 # title bar hidden, leaving nothing to grab to move the window.  With normal
 # stacking new windows come up ABOVE the bar.
 #
+# Every name in these window lists -- here and further down -- is a regular
+# expression (ctwm is built with the libc regex), matched against WM_NAME,
+# res_name and res_class, and a regular expression matches anywhere in the
+# string unless it is anchored.  A bare "load" took the frame, the title bar
+# and the workspace of every window whose title merely CONTAINED it --
+# Explorer showing Downloads among them.  So each name is anchored, ^name$,
+# and matches that whole name only.
+#
 NoTitle
 {
-    "taskbar"
-    "datetime"
-    "load"
+    "^taskbar$"
+    "^datetime$"
+    "^load$"
 }
 
 NoBorder
 {
-    "taskbar"
-    "datetime"
-    "load"
+    "^taskbar$"
+    "^datetime$"
+    "^load$"
 }
 
 OccupyAll
 {
-    "taskbar"
-    "datetime"
-    "load"
+    "^taskbar$"
+    "^datetime$"
+    "^load$"
 }
 
 #
@@ -403,17 +411,17 @@ NoMenuShadows
 #
 OnTopPriority -8
 {
-    "pcmanfm-desktop"
+    "^pcmanfm-desktop$"
 }
 
 NoTitle
 {
-    "pcmanfm-desktop"
+    "^pcmanfm-desktop$"
 }
 
 NoBorder
 {
-    "pcmanfm-desktop"
+    "^pcmanfm-desktop$"
 }
 
 
@@ -498,6 +506,11 @@ Function "exit-session"
 # on from a menu after the fact.
 #
 
+#
+# The window menu (Alt+F2).  Animate and Don't animate, which upstream had
+# here, are gone: they start and stop animated icons and title buttons, and
+# there are none, so picking them did nothing at all.
+#
 menu "windowops" ("#141a24":"#eef3fd") {
     "Window"		f.title
     "Occupy"		f.occupy
@@ -511,8 +524,6 @@ menu "windowops" ("#141a24":"#eef3fd") {
     "Move"		f.move
     "Raise"		f.raise
     "Lower"		f.lower
-    "Animate"		f.startanimation
-    "Don't animate"	f.stopanimation
     ""			f.separator
     "Send Delete"	f.delete
     "Kill Window"	f.destroy

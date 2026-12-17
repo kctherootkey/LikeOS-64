@@ -1,4 +1,4 @@
-/* LikeOS installer -- page 11: installing.
+/* LikeOS installer -- page 12: installing.
  *
  * The whole screen in the accent colour, a big title, how far it is, the
  * list of steps with their marks, what is being done right now and how

@@ -487,6 +487,48 @@ static const char css[] =
 	".tv-properties-title { font-size: 120%; font-weight: 600; }\n"
 	".tv-content { border-top-left-radius: 8px; }\n";
 
+/* The LikeOS CDE themes (LikeOS-CDE-<palette>) are square throughout: while
+ * one of them is the theme, the rounded corners above are taken back. */
+static const char square_css[] = ".tv-rail-row, .tv-content { border-radius: 0; }\n";
+
+static void square_follow(GtkSettings *s, GParamSpec *ps, gpointer data)
+{
+	static GtkCssProvider *square;
+	const char *env = g_getenv("GTK_THEME");
+	char *name = NULL;
+	gboolean cde;
+
+	(void)ps;
+	(void)data;
+	g_object_get(s, "gtk-theme-name", &name, NULL);
+	/* GTK_THEME wins over the setting, as it does for GTK itself. */
+	cde = env && *env ? g_str_has_prefix(env, "LikeOS-CDE") :
+			    name && g_str_has_prefix(name, "LikeOS-CDE");
+	g_free(name);
+	if (cde && !square) {
+		square = gtk_css_provider_new();
+		gtk_css_provider_load_from_data(square, square_css, -1, NULL);
+		gtk_style_context_add_provider_for_screen(
+			gdk_screen_get_default(), GTK_STYLE_PROVIDER(square),
+			GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+	} else if (!cde && square) {
+		gtk_style_context_remove_provider_for_screen(
+			gdk_screen_get_default(), GTK_STYLE_PROVIDER(square));
+		g_clear_object(&square);
+	}
+}
+
+static void square_install(void)
+{
+	GtkSettings *s = gtk_settings_get_default();
+
+	if (!s)
+		return;
+	g_signal_connect(s, "notify::gtk-theme-name", G_CALLBACK(square_follow),
+			 NULL);
+	square_follow(s, NULL, NULL);
+}
+
 static void install_css(void)
 {
 	GtkCssProvider *p = gtk_css_provider_new();
@@ -496,6 +538,7 @@ static void install_css(void)
 		gdk_screen_get_default(), GTK_STYLE_PROVIDER(p),
 		GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 	g_object_unref(p);
+	square_install();
 }
 
 /* ---- the window --------------------------------------------------------------- */

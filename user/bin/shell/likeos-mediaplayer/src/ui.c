@@ -410,6 +410,11 @@ void mp_rounded_rect(cairo_t *cr, double x, double y, double w, double h,
 		r = w / 2;
 	if (r > h / 2)
 		r = h / 2;
+	/* Square in the CDE look. */
+	if (mp_style_cde()) {
+		cairo_rectangle(cr, x, y, w, h);
+		return;
+	}
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, x + w - r, y + r, r, -G_PI / 2, 0);
 	cairo_arc(cr, x + w - r, y + h - r, r, 0, G_PI / 2);
@@ -489,12 +494,20 @@ static void draw_badge(GtkWidget *w, cairo_t *cr, MpTile *t)
 	pango_layout_get_pixel_size(pl, &lw, &lh);
 	double bw = lw + 10, bh = lh + 4;
 	double bx = t->width - bw - 8, by = t->height - bh - 8;
-	/* Over a picture of any colour: a dark plate with white text, in
-	 * every theme. */
-	mp_rounded_rect(cr, bx, by, bw, bh, bh / 2);
-	cairo_set_source_rgba(cr, 0.086, 0.110, 0.165, 0.82);
-	cairo_fill(cr);
-	cairo_set_source_rgb(cr, 1, 1, 1);
+	/* Over a picture of any colour: a dark plate with white text --
+	 * under CDE a raised plate in the panel colours. */
+	if (mp_style_cde()) {
+		GdkRGBA fg;
+		mp_style_cde_panel(w, cr, floor(bx), floor(by), ceil(bw),
+				   ceil(bh), "panel", FALSE);
+		mp_style_cde_color(w, "panel_fg", &fg);
+		gdk_cairo_set_source_rgba(cr, &fg);
+	} else {
+		mp_rounded_rect(cr, bx, by, bw, bh, bh / 2);
+		cairo_set_source_rgba(cr, 0.086, 0.110, 0.165, 0.82);
+		cairo_fill(cr);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+	}
 	cairo_move_to(cr, bx + 5, by + 2);
 	pango_cairo_show_layout(cr, pl);
 	g_object_unref(pl);
@@ -546,8 +559,20 @@ static gboolean tile_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 		/* A light veil over the picture under the pointer, so the
 		 * button reads on any cover. */
 		mp_rounded_rect(cr, 0, 0, t->width, t->height, radius);
-		cairo_set_source_rgba(cr, 0.08, 0.10, 0.14, 0.22);
-		cairo_fill(cr);
+		if (mp_style_cde()) {
+			/* CDE: the palette's shadow colour, and a raised
+			 * edge round the tile. */
+			GdkRGBA veil;
+			mp_style_cde_color(w, "window_bs", &veil);
+			cairo_set_source_rgba(cr, veil.red, veil.green,
+					      veil.blue, 0.22);
+			cairo_fill(cr);
+			mp_style_bevel(w, cr, 0, 0, t->width, t->height,
+				       "window", FALSE);
+		} else {
+			cairo_set_source_rgba(cr, 0.08, 0.10, 0.14, 0.22);
+			cairo_fill(cr);
+		}
 	}
 	if (t->badge != NULL && *t->badge)
 		draw_badge(w, cr, t);

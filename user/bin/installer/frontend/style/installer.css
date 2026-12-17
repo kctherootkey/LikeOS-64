@@ -726,6 +726,27 @@ window.il-window {
 	background-color: rgba(20, 26, 36, 0.06);
 }
 
+/* the two looks of the theme page: a picture over a name */
+.il-root button.il-theme-option {
+	background-image: none;
+	background-color: transparent;
+	border: none;
+	box-shadow: none;
+	border-radius: 10px;
+	padding: 8px;
+	color: #1f2633;
+	outline-offset: -2px;
+}
+
+.il-root button.il-theme-option:hover {
+	background-color: rgba(42, 91, 215, 0.07);
+}
+
+.il-root button.il-theme-option.il-theme-chosen .il-choice-label {
+	color: #2a5bd7;
+	font-weight: 600;
+}
+
 /* the big list rows */
 .il-root list.il-choice {
 	background-color: transparent;

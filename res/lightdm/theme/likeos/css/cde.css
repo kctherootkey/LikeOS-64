@@ -1,0 +1,436 @@
+/*
+ * LikeOS lock and sign-in screen: the LikeOS CDE look.
+ *
+ * Loaded by js/greeter.js only when the desktop theme is LikeOS CDE, which
+ * then marks the page <html class="cde cde-tile|cde-stretch"> and sets the
+ * palette's colours as --cde-<slot>-<bg|fg|ts|bs> (slots active, inactive,
+ * panel, window, text, select) and the backdrop as --cde-backdrop.  Every
+ * rule here is under html.cde, so nothing of it reaches LikeOS Classic.
+ *
+ * The look: Motif bevels drawn as two-colour borders -- the light shadow
+ * (ts) at the top and left and the dark one (bs) at the bottom and right of
+ * anything raised, the other way round for anything sunken -- with square
+ * corners, no gradients, no shadows under things and no fades.  The card is
+ * a dialog window: a frame and a title bar in the active window colours
+ * around a client area in the window colours, with sunken entries in the
+ * text colours and a bevelled push button.  The backdrop is tiled, or
+ * stretched over the screen when it is a picture (the sky).  Text is DejaVu
+ * Serif, taken from the system by name.
+ *
+ * Copyright (C) 2026 The LikeOS Project
+ */
+
+html.cde {
+	--cde-bevel: max(2px, .125rem);
+}
+
+html.cde body {
+	background: var(--cde-panel-bg);
+	color: var(--cde-window-fg);
+	font-family: "DejaVu Serif", "Noto Serif", serif;
+	-webkit-font-smoothing: auto;
+}
+
+/* No fades, slides or glows: Motif shows things at once. */
+html.cde .view,
+html.cde .view-signin #lock,
+html.cde .view-lock #signin,
+html.cde .tray,
+html.cde .view-lock .tray,
+html.cde .input,
+html.cde .primary,
+html.cde .link,
+html.cde .tray-button,
+html.cde .menu-item {
+	transition: none;
+}
+html.cde .view-signin #lock,
+html.cde .view-lock #signin { transform: none; }
+html.cde .menu,
+html.cde .hint { animation: none; }
+
+/* --- the backdrop --------------------------------------------------------- */
+
+html.cde .bg,
+html.cde #bg-lock {
+	background-color: var(--cde-window-bg);
+	background-image: var(--cde-backdrop);
+}
+html.cde.cde-tile .bg,
+html.cde.cde-tile #bg-lock {
+	background-position: 0 0;
+	background-size: auto;
+	background-repeat: repeat;
+}
+html.cde.cde-stretch .bg,
+html.cde.cde-stretch #bg-lock {
+	background-position: 0 0;
+	background-size: 100% 100%;
+	background-repeat: no-repeat;
+}
+/* One backdrop for both views: no blurred copy behind the dialog. */
+html.cde #bg-signin { display: none; }
+
+/* --- lock view: the clock in a raised box --------------------------------- */
+
+html.cde .clock {
+	padding: 1rem 2.25rem 1.1rem;
+	background: var(--cde-panel-bg);
+	color: var(--cde-panel-fg);
+	border: var(--cde-bevel) solid;
+	border-color: var(--cde-panel-ts) var(--cde-panel-bs)
+		var(--cde-panel-bs) var(--cde-panel-ts);
+	text-shadow: none;
+}
+html.cde .time {
+	font-weight: normal;
+	font-size: clamp(40px, min(9vh, 8vw), 150px);
+	color: var(--cde-panel-fg);
+	letter-spacing: 0;
+}
+/* An etched line: a dark one over a light one. */
+html.cde .rule {
+	width: 100%;
+	height: 0;
+	margin: clamp(8px, 1.6vh, 28px) 0 clamp(6px, 1.2vh, 22px);
+	border-radius: 0;
+	background: none;
+	box-shadow: none;
+	border-top: 1px solid var(--cde-panel-bs);
+	border-bottom: 1px solid var(--cde-panel-ts);
+}
+html.cde .date { color: var(--cde-panel-fg); }
+
+html.cde .hint {
+	border-radius: 0;
+	background: var(--cde-panel-bg);
+	color: var(--cde-panel-fg);
+	text-shadow: none;
+	border: var(--cde-bevel) solid;
+	border-color: var(--cde-panel-ts) var(--cde-panel-bs)
+		var(--cde-panel-bs) var(--cde-panel-ts);
+}
+
+/* --- sign-in view: the dialog --------------------------------------------- */
+
+html.cde .stack { width: min(26rem, 100%); }
+
+/* The window frame, in the active window colours. */
+html.cde .card {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	padding: max(4px, .3125rem);
+	border-radius: 0;
+	background: var(--cde-active-bg);
+	color: var(--cde-active-fg);
+	border: var(--cde-bevel) solid;
+	border-color: var(--cde-active-ts) var(--cde-active-bs)
+		var(--cde-active-bs) var(--cde-active-ts);
+	box-shadow: none;
+}
+
+/* The title bar: the window menu button at the left, the title in the
+ * middle, the minimize and maximize buttons at the right -- what a window
+ * of the desktop has, here only drawn. */
+html.cde .cde-titlebar {
+	display: flex;
+	align-items: stretch;
+	height: max(22px, 1.625rem);
+	margin-bottom: max(3px, .1875rem);
+	color: var(--cde-active-fg);
+}
+html.cde .cde-titlebar > span {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	border: 1px solid;
+	border-color: var(--cde-active-ts) var(--cde-active-bs)
+		var(--cde-active-bs) var(--cde-active-ts);
+}
+html.cde .cde-menu,
+html.cde .cde-min,
+html.cde .cde-max {
+	flex: none;
+	width: max(22px, 1.625rem);
+}
+html.cde .cde-title {
+	flex: 1;
+	min-width: 0;
+	margin: 0 1px;
+	padding: 0 .5rem;
+	font-size: max(12px, .875rem);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	justify-content: center;
+}
+html.cde .cde-max { margin-left: 1px; }
+html.cde .cde-menu::after,
+html.cde .cde-min::after,
+html.cde .cde-max::after {
+	content: "";
+	display: block;
+	box-sizing: border-box;
+	border: 1px solid;
+	border-color: var(--cde-active-ts) var(--cde-active-bs)
+		var(--cde-active-bs) var(--cde-active-ts);
+}
+/* The window menu button: a short raised bar. */
+html.cde .cde-menu::after { width: 55%; height: max(4px, .25rem); }
+/* Minimize: a small raised square; maximize: a large one. */
+html.cde .cde-min::after { width: 28%; height: 28%; }
+html.cde .cde-max::after { width: 62%; height: 62%; }
+
+/* The client area, in the window colours. */
+html.cde .cde-client {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	padding: 1.5rem 1.75rem 1.25rem;
+	background: var(--cde-window-bg);
+	color: var(--cde-window-fg);
+	border: var(--cde-bevel) solid;
+	border-color: var(--cde-window-ts) var(--cde-window-bs)
+		var(--cde-window-bs) var(--cde-window-ts);
+}
+
+/* The user's picture (or letter, or mark) in a sunken square. */
+html.cde .avatar {
+	width: 4.5rem;
+	height: 4.5rem;
+	margin-bottom: .9rem;
+	border-radius: 0;
+	background: var(--cde-select-bg) !important;
+	color: var(--cde-select-fg);
+	border: var(--cde-bevel) solid;
+	border-color: var(--cde-window-bs) var(--cde-window-ts)
+		var(--cde-window-ts) var(--cde-window-bs);
+	box-shadow: none;
+}
+html.cde .avatar .letter {
+	font-size: 2.25rem;
+	font-weight: bold;
+	color: var(--cde-select-fg);
+	text-shadow: none;
+}
+html.cde .avatar .mark { color: var(--cde-select-fg); }
+
+html.cde .name {
+	font-size: 1.25rem;
+	font-weight: bold;
+}
+html.cde .subtitle { color: var(--cde-window-fg); }
+
+/* Entries: sunken, in the text colours, with the Motif focus frame. */
+html.cde .fields { margin-top: 1.25rem; gap: .75rem; }
+html.cde .input,
+html.cde .input:hover,
+html.cde .input:focus {
+	height: 2.25rem;
+	padding: 0 .625rem;
+	border-radius: 0;
+	background: var(--cde-text-bg);
+	color: var(--cde-text-fg);
+	caret-color: var(--cde-text-fg);
+	border: var(--cde-bevel) solid;
+	border-color: var(--cde-window-bs) var(--cde-window-ts)
+		var(--cde-window-ts) var(--cde-window-bs);
+	box-shadow: none;
+}
+html.cde .input::placeholder { color: var(--cde-text-fg); opacity: .55; }
+html.cde .input:focus { outline: 2px solid var(--cde-window-fg); outline-offset: 1px; }
+html.cde .input.bad,
+html.cde .input.bad:focus { outline: 2px solid #b3261e; outline-offset: 1px; }
+
+/* Messages, each after a diamond: a red one for a refusal, a raised one in
+ * the window colours otherwise. */
+html.cde .note { color: var(--cde-window-fg); align-items: center; }
+html.cde .note .glyph { display: none; }
+html.cde .note::before {
+	content: "";
+	flex: none;
+	width: .6rem;
+	height: .6rem;
+	margin: 0 .2rem 0 .15rem;
+	transform: rotate(45deg);
+	border: 1px solid;
+	border-color: var(--cde-window-ts) var(--cde-window-bs)
+		var(--cde-window-bs) var(--cde-window-ts);
+	background: var(--cde-window-bg);
+}
+html.cde .status::before { background: #c0392b; border-color: #e8a39b #6b1f17 #6b1f17 #e8a39b; }
+html.cde .status.info::before {
+	background: var(--cde-window-bg);
+	border-color: var(--cde-window-ts) var(--cde-window-bs)
+		var(--cde-window-bs) var(--cde-window-ts);
+}
+html.cde .caps::before { background: var(--cde-select-bg); }
+
+/* The etched line above the button. */
+html.cde .cde-sep {
+	align-self: stretch;
+	height: 0;
+	margin: 1.125rem -1.75rem 0;
+	border-top: 1px solid var(--cde-window-bs);
+	border-bottom: 1px solid var(--cde-window-ts);
+}
+
+/* The push button: raised; pressed, sunken in the select colour.  The
+ * default button has the ring Motif gives it. */
+html.cde .primary,
+html.cde .primary:hover {
+	align-self: center;
+	width: auto;
+	min-width: 8.5rem;
+	height: 2.25rem;
+	margin-top: 1.125rem;
+	padding: 0 1.25rem;
+	border-radius: 0;
+	background: var(--cde-window-bg);
+	color: var(--cde-window-fg);
+	font-weight: normal;
+	border: var(--cde-bevel) solid;
+	border-color: var(--cde-window-ts) var(--cde-window-bs)
+		var(--cde-window-bs) var(--cde-window-ts);
+	box-shadow: 0 0 0 3px var(--cde-window-bg), 0 0 0 4px var(--cde-window-bs);
+}
+html.cde .primary:active {
+	background: var(--cde-select-bg);
+	color: var(--cde-select-fg);
+	border-color: var(--cde-window-bs) var(--cde-window-ts)
+		var(--cde-window-ts) var(--cde-window-bs);
+}
+html.cde .primary:disabled { opacity: 1; color: var(--cde-window-fg); }
+html.cde .primary .glyph { display: none; }
+html.cde .primary .spinner {
+	border-radius: 0;
+	width: 1rem;
+	height: 1rem;
+	border: 2px solid var(--cde-window-bs);
+	border-top-color: var(--cde-window-fg);
+}
+
+/* "Other user" / "Back to ...": a push button in the panel colours. */
+html.cde .link,
+html.cde .link:hover {
+	height: 2.125rem;
+	border-radius: 0;
+	background: var(--cde-panel-bg);
+	color: var(--cde-panel-fg);
+	text-shadow: none;
+	border: var(--cde-bevel) solid;
+	border-color: var(--cde-panel-ts) var(--cde-panel-bs)
+		var(--cde-panel-bs) var(--cde-panel-ts);
+}
+html.cde .link:active {
+	background: var(--cde-select-bg);
+	color: var(--cde-select-fg);
+	border-color: var(--cde-panel-bs) var(--cde-panel-ts)
+		var(--cde-panel-ts) var(--cde-panel-bs);
+}
+
+/* --- footer: raised boxes in the panel colours ---------------------------- */
+
+html.cde .brand,
+html.cde .tray {
+	padding: max(2px, .1875rem) .625rem;
+	border-radius: 0;
+	background: var(--cde-panel-bg);
+	color: var(--cde-panel-fg);
+	text-shadow: none;
+	border: var(--cde-bevel) solid;
+	border-color: var(--cde-panel-ts) var(--cde-panel-bs)
+		var(--cde-panel-bs) var(--cde-panel-ts);
+}
+html.cde .tray { padding: max(2px, .125rem); }
+/* With nothing in it -- a locked session offers no power menu, and no
+ * keyboard layout may be known -- the bevelled box would be an empty
+ * button-like square that does nothing: not shown at all. */
+html.cde .tray:not(:has(> .layout:not([hidden]))):not(:has(.tray-button:not([hidden]))) {
+	display: none;
+}
+html.cde .brand { height: 2.5rem; font-weight: bold; }
+html.cde .brand .orb {
+	border-radius: 0;
+	background: var(--cde-window-bg);
+	box-shadow: none;
+	border: 1px solid;
+	border-color: var(--cde-panel-bs) var(--cde-panel-ts)
+		var(--cde-panel-ts) var(--cde-panel-bs);
+}
+html.cde .brand .orb svg { color: var(--cde-window-fg); }
+html.cde .layout { color: var(--cde-panel-fg); text-shadow: none; }
+
+html.cde .tray-button {
+	border-radius: 0;
+	color: var(--cde-panel-fg);
+	border: var(--cde-bevel) solid transparent;
+}
+html.cde .tray-button:hover {
+	background: var(--cde-panel-bg);
+	border-color: var(--cde-panel-ts) var(--cde-panel-bs)
+		var(--cde-panel-bs) var(--cde-panel-ts);
+}
+html.cde .tray-button[aria-expanded="true"] {
+	background: var(--cde-panel-bg);
+	border-color: var(--cde-panel-bs) var(--cde-panel-ts)
+		var(--cde-panel-ts) var(--cde-panel-bs);
+}
+
+/* The power menu: a raised Motif menu; the item under the pointer or with
+ * the focus raised in turn. */
+html.cde .menu {
+	padding: max(2px, .125rem);
+	gap: 0;
+	border-radius: 0;
+	background: var(--cde-panel-bg);
+	border: var(--cde-bevel) solid;
+	border-color: var(--cde-panel-ts) var(--cde-panel-bs)
+		var(--cde-panel-bs) var(--cde-panel-ts);
+	box-shadow: none;
+}
+html.cde .menu-item {
+	border-radius: 0;
+	color: var(--cde-panel-fg);
+	border: var(--cde-bevel) solid transparent;
+}
+html.cde .menu-item:hover,
+html.cde .menu-item:focus,
+html.cde .menu-item:active {
+	background: var(--cde-panel-bg);
+	border-color: var(--cde-panel-ts) var(--cde-panel-bs)
+		var(--cde-panel-bs) var(--cde-panel-ts);
+}
+html.cde .menu-item .glyph { color: var(--cde-panel-fg); }
+
+/* Keyboard focus: the Motif focus frame, a plain line around the control. */
+html.cde .kbd .primary:focus {
+	box-shadow: 0 0 0 3px var(--cde-window-bg), 0 0 0 4px var(--cde-window-bs);
+	outline: 2px solid var(--cde-window-fg);
+	outline-offset: 4px;
+}
+html.cde .kbd .link:focus,
+html.cde .kbd .tray-button:focus,
+html.cde .kbd .menu-item:focus {
+	box-shadow: none;
+	outline: 2px solid var(--cde-panel-fg);
+	outline-offset: 1px;
+}
+
+/* --- small and short screens ---------------------------------------------- */
+
+@media (max-height: 640px) {
+	html.cde .cde-client { padding: 1rem 1.25rem .9rem; }
+	html.cde .cde-sep { margin-left: -1.25rem; margin-right: -1.25rem; }
+	html.cde .avatar { width: 3.5rem; height: 3.5rem; margin-bottom: .6rem; }
+	html.cde .avatar .letter { font-size: 1.75rem; }
+	html.cde .fields { margin-top: .875rem; gap: .5rem; }
+	html.cde .input, html.cde .primary { height: 2.125rem; }
+}
+@media (max-height: 500px) {
+	html.cde .avatar { display: none; }
+	html.cde .cde-client { padding: .75rem 1rem .75rem; }
+	html.cde .cde-sep { margin-left: -1rem; margin-right: -1rem; margin-top: .75rem; }
+	html.cde .primary { margin-top: .75rem; }
+}

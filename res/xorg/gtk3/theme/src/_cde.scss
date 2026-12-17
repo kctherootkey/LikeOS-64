@@ -1,0 +1,1008 @@
+// LikeOS CDE theme: the Motif widget layer.
+//
+// Last in gtk-cde.scss, so these rules win over the Classic ones above them
+// wherever the selectors weigh the same.  The drawing mixins
+// (_cde-drawing.scss) already bevel every push button, field and check box;
+// this file sets what they do not reach:
+//
+//   - the serif font and the one-pixel focus ring of the CDE look;
+//   - the Motif widths of the bevels (two pixels on push buttons, fields,
+//     menus and lists);
+//   - the default button's extra frame;
+//   - X check marks, diamond radio buttons, triangle arrows (images build.py
+//     draws in the palette's colours into assets/);
+//   - Motif scroll bars: a sunken trough with an arrow button at each end
+//     and a raised slider;
+//   - scales (a sunken trough and a raised, notched slider), progress bars,
+//     menus and menu bars, notebook tabs, column titles, lists, frames,
+//     separators, switches, tool tips, dialogs.
+//
+// Square corners need no rule: build.py sets every radius of the compiled
+// CDE style sheet to zero.
+//
+// Copyright (C) 2026 The LikeOS Project
+
+$cde-bevel: 2px;
+
+// The palette by name, for the LikeOS programs that draw parts of their
+// windows themselves (cairo): @cde_<slot>_<bg|fg|ts|bs>, looked up with
+// gtk_style_context_lookup_color().  Only the CDE themes define these.
+@define-color cde_window_bg #{$cde-window-bg};
+@define-color cde_window_fg #{$cde-window-fg};
+@define-color cde_window_ts #{$cde-window-ts};
+@define-color cde_window_bs #{$cde-window-bs};
+@define-color cde_text_bg #{$cde-text-bg};
+@define-color cde_text_fg #{$cde-text-fg};
+@define-color cde_text_ts #{$cde-text-ts};
+@define-color cde_text_bs #{$cde-text-bs};
+@define-color cde_select_bg #{$cde-select-bg};
+@define-color cde_select_fg #{$cde-select-fg};
+@define-color cde_select_ts #{$cde-select-ts};
+@define-color cde_select_bs #{$cde-select-bs};
+@define-color cde_panel_bg #{$cde-panel-bg};
+@define-color cde_panel_fg #{$cde-panel-fg};
+@define-color cde_panel_ts #{$cde-panel-ts};
+@define-color cde_panel_bs #{$cde-panel-bs};
+@define-color cde_active_bg #{$cde-active-bg};
+@define-color cde_active_fg #{$cde-active-fg};
+@define-color cde_active_ts #{$cde-active-ts};
+@define-color cde_active_bs #{$cde-active-bs};
+@define-color cde_window_arm #{cde-arm($cde-window-bg)};
+@define-color cde_text_arm #{cde-arm($cde-text-bg)};
+$cde-arm-color: cde-arm($bg_color);
+$cde-trough-color: cde-arm($bg_color);
+
+// An image of the theme's own, in the palette's colours.
+@function cde-asset($name) {
+  @return unquote('-gtk-scaled(url("assets/#{$name}.png"), url("assets/#{$name}@2.png"))');
+}
+
+/*********
+ * Type  *
+ *********/
+window, menu, .menu, tooltip, popover {
+  font-family: "DejaVu Serif", serif;
+}
+.monospace, textview.monospace, textview.monospace text { font-family: "DejaVu Sans Mono", monospace; }
+
+/********************
+ * Keyboard focus   *
+ ********************/
+// Motif's highlight: a thin solid ring in the text colour.
+* {
+  outline-color: $fg_color;
+  outline-width: 1px;
+  outline-offset: 1px;
+}
+
+/************
+ * Buttons  *
+ ************/
+button {
+  border-width: $cde-bevel;
+  padding: 3px 10px;
+  min-height: 18px;
+
+  &.text-button { padding-left: 12px; padding-right: 12px; }
+  &.image-button { padding: 3px; }
+  &.text-button.image-button { padding-left: 6px; padding-right: 8px; }
+
+  // Flat (tool) buttons show nothing at rest, a raised bevel under the
+  // pointer and sink while pressed or on.
+  &.flat {
+    border-width: $cde-bevel;
+    border-color: transparent;
+    background-image: none;
+    &:hover { @include button(normal); background-image: none; }
+    &:active, &:checked { @include button(active); color: $fg_color; }
+    &:checked:hover { @include button(active); }
+    &:disabled { border-color: transparent; background-image: none; }
+  }
+
+  // A toggle button that is on stays pressed in.
+  &:checked:not(.flat):not(.image-button),
+  &.image-button:checked:not(.flat) {
+    @include button(active);
+    &:hover, &:active { @include button(active); }
+    &:disabled { @include button(insensitive-active); }
+  }
+}
+
+// The default button of a dialog and a "suggested" action: an ordinary
+// button set in a second, sunken frame (Motif's default-button shadow).
+button.suggested-action,
+button.default:not(.flat),
+dialog .dialog-action-area button.default,
+messagedialog .dialog-action-area button.default,
+button.destructive-action {
+  @include button(normal);
+  &:hover { @include button(normal); }
+  &:active, &:checked { @include button(active); }
+  &:disabled { @include button(insensitive); }
+  outline-color: $fg_color;
+}
+button.suggested-action,
+button.default:not(.flat),
+dialog .dialog-action-area button.default,
+messagedialog .dialog-action-area button.default {
+  box-shadow: 0 0 0 1px $cde-window-bs;
+  &:hover, &:active, &:checked, &:disabled { box-shadow: 0 0 0 1px $cde-window-bs; }
+}
+
+.linked:not(.vertical) > button:not(:first-child) { border-left-color: $cde-window-ts; }
+.linked:not(.vertical) > button:active:not(:first-child),
+.linked:not(.vertical) > button:checked:not(:first-child) { border-left-color: $cde-window-bs; }
+
+/***********
+ * Fields  *
+ ***********/
+entry {
+  border-width: $cde-bevel;
+  min-height: 22px;
+  padding-left: 6px;
+  padding-right: 6px;
+  &:hover:not(:focus):not(:disabled) { @include cde-sunken($bg_color); }
+  selection, selection:focus { background-color: $cde-select-bg; color: $cde-select-fg; }
+  progress { border-bottom: 2px solid $cde-select-bg; }
+  image { color: mix($text_color, $base_color, 75%); }
+}
+label selection, textview text selection, .view text selection {
+  background-color: $cde-select-bg;
+  color: $cde-select-fg;
+}
+textview text { background-color: $base_color; color: $text_color; }
+textview border { background-color: $bg_color; }
+
+/****************
+ * Spin buttons *
+ ****************/
+// A field with two arrow buttons: bevelled triangles, as on a Motif spin box.
+spinbutton:not(.vertical) {
+  border-width: $cde-bevel;
+  padding: 0;
+
+  > button.up,
+  > button.down {
+    min-width: 15px;
+    min-height: 15px;
+    margin: 0 1px;
+    padding: 0;
+    border: none;
+    background-color: transparent;
+    box-shadow: none;
+    -gtk-icon-shadow: none;
+    &:hover, &:active { background-color: transparent; }
+    &:disabled { background-color: transparent; opacity: 0.5; }
+    &:dir(ltr):last-child { margin-right: 2px; }
+  }
+  // GTK draws the buttons' plus and minus from the icon theme, whatever
+  // the style says; they are made invisible and the triangles drawn as the
+  // buttons' background instead.
+  > button.up, > button.down {
+    color: transparent;
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: 15px 15px;
+    &:hover, &:active, &:disabled { color: transparent; }
+  }
+  > button.up { &, &:hover, &:disabled { background-image: cde-asset('cde-arrow-up'); } }
+  > button.up:active { background-image: cde-asset('cde-arrow-up-pressed'); }
+  > button.down { &, &:hover, &:disabled { background-image: cde-asset('cde-arrow-down'); } }
+  > button.down:active { background-image: cde-asset('cde-arrow-down-pressed'); }
+}
+spinbutton.vertical {
+  > button.up, > button.down { @include button(normal); border-width: $cde-bevel; }
+  > button.up:active, > button.down:active { @include button(active); }
+  > entry { border-width: $cde-bevel; }
+}
+
+/**************
+ * Combo boxes *
+ **************/
+// An option menu: a raised button with a small triangle at its end.
+combobox {
+  arrow {
+    -gtk-icon-source: none;
+    background-image: cde-asset('cde-arrow-down');
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: 13px 13px;
+    min-width: 15px;
+    min-height: 15px;
+  }
+  button.combo { padding-left: 8px; padding-right: 4px; }
+  menu menuitem { min-height: 18px; }
+}
+
+/************************
+ * Check boxes, radios  *
+ ************************/
+// A check box: a sunken square, an X when it is on.  A radio button: a
+// diamond, raised when off and sunken in the selection colour when on.
+check {
+  min-width: 12px;
+  min-height: 12px;
+  padding: 0;
+  border-width: $cde-bevel;
+  border-style: solid;
+  -gtk-icon-transform: none;
+
+  &, &:hover, &:active, &:disabled, &:backdrop {
+    -gtk-icon-source: none;
+  }
+  &:checked, &:checked:hover, &:checked:active, &:checked:disabled, &:checked:backdrop {
+    -gtk-icon-source: -gtk-recolor(url("assets/cde-check.symbolic.png"));
+    color: $fg_color;
+  }
+  &:checked:disabled { color: $insensitive_fg_color; }
+  &:indeterminate, &:indeterminate:hover, &:indeterminate:active, &:indeterminate:disabled {
+    -gtk-icon-source: -gtk-recolor(url("assets/cde-dash.symbolic.png"));
+    color: $fg_color;
+  }
+}
+
+radio {
+  min-width: 16px;
+  min-height: 16px;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  -gtk-icon-transform: none;
+
+  &, &:hover, &:active, &:disabled, &:backdrop, &:backdrop:disabled {
+    border: none;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    -gtk-icon-source: cde-asset('cde-radio');
+  }
+  &:checked, &:checked:hover, &:checked:active, &:checked:disabled, &:checked:backdrop,
+  &:indeterminate, &:indeterminate:hover, &:indeterminate:active {
+    border: none;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    -gtk-icon-source: cde-asset('cde-radio-checked');
+  }
+  &:disabled, &:checked:disabled { opacity: 0.55; }
+}
+
+check:not(:indeterminate):not(:checked):active:not(:backdrop),
+radio:not(:indeterminate):not(:checked):active:not(:backdrop),
+radio:active, check:active { -gtk-icon-transform: none; }
+
+row:selected check, row:selected radio { border-color: cde-dark($bg_color) cde-light($bg_color) cde-light($bg_color) cde-dark($bg_color); }
+
+checkbutton.text-button, radiobutton.text-button { padding: 2px 0; }
+checkbutton label, radiobutton label { color: $fg_color; }
+checkbutton:disabled label, radiobutton:disabled label { color: $insensitive_fg_color; }
+
+// In menus the marks are the same, drawn without the box.
+menu menuitem, popover modelbutton {
+  check:checked {
+    &, &:hover, &:disabled, &:backdrop { -gtk-icon-source: -gtk-recolor(url("assets/cde-check.symbolic.png")); }
+  }
+  check:indeterminate {
+    &, &:hover, &:disabled, &:backdrop { -gtk-icon-source: -gtk-recolor(url("assets/cde-dash.symbolic.png")); }
+  }
+  check, check:checked, check:indeterminate {
+    &, &:hover, &:disabled, &:backdrop {
+      min-width: 12px;
+      min-height: 12px;
+      border-width: $cde-bevel;
+      border-style: solid;
+      border-color: cde-dark($bg_color) cde-light($bg_color) cde-light($bg_color) cde-dark($bg_color);
+    }
+  }
+  radio {
+    &, &:hover, &:disabled, &:backdrop { -gtk-icon-source: cde-asset('cde-radio'); border: none; }
+  }
+  radio:checked {
+    &, &:hover, &:disabled, &:backdrop { -gtk-icon-source: cde-asset('cde-radio-checked'); }
+  }
+}
+
+/****************
+ * Scroll bars  *
+ ****************/
+// A sunken trough, darker than the window, with a triangle arrow button at
+// each end and a raised slider between them.
+scrollbar {
+  -GtkScrollbar-has-backward-stepper: true;
+  -GtkScrollbar-has-forward-stepper: true;
+  background-color: $cde-trough-color;
+  background-image: none;
+  border: $cde-bevel solid;
+  border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+  padding: 0;
+
+  &.top, &.bottom, &.left, &.right {
+    border: $cde-bevel solid;
+    border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+  }
+  &:not(.overlay-indicator) {
+    background-color: $cde-trough-color;
+    &.vertical, &.horizontal {
+      border: $cde-bevel solid;
+      border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+    }
+  }
+
+  trough { margin: 0; border: none; background: none; min-width: 11px; min-height: 11px; }
+
+  slider {
+    min-width: 11px;
+    min-height: 11px;
+    margin: 0;
+    border: $cde-bevel solid;
+    border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+    background-clip: border-box;
+    background-color: $bg_color;
+    background-image: none;
+
+    &:hover, &:active, &:hover:active, &:backdrop {
+      background-color: $bg_color;
+      border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+    }
+    &:disabled { background-color: transparent; border-color: transparent; }
+  }
+  &.vertical slider { min-height: 24px; min-width: 11px; }
+  &.horizontal slider { min-width: 24px; min-height: 11px; }
+  &.fine-tune slider { min-width: 11px; min-height: 11px; }
+  &.fine-tune.horizontal slider, &.fine-tune.vertical slider { border-width: $cde-bevel; }
+
+  button {
+    min-width: 15px;
+    min-height: 15px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background: none;
+    box-shadow: none;
+    &:hover, &:active, &:disabled, &:backdrop { border: none; background: none; box-shadow: none; }
+    &:disabled { opacity: 0.5; }
+  }
+  &.vertical button.up { -gtk-icon-source: cde-asset('cde-arrow-up'); }
+  &.vertical button.up:active { -gtk-icon-source: cde-asset('cde-arrow-up-pressed'); }
+  &.vertical button.down { -gtk-icon-source: cde-asset('cde-arrow-down'); }
+  &.vertical button.down:active { -gtk-icon-source: cde-asset('cde-arrow-down-pressed'); }
+  &.horizontal button.up { -gtk-icon-source: cde-asset('cde-arrow-left'); }
+  &.horizontal button.up:active { -gtk-icon-source: cde-asset('cde-arrow-left-pressed'); }
+  &.horizontal button.down { -gtk-icon-source: cde-asset('cde-arrow-right'); }
+  &.horizontal button.down:active { -gtk-icon-source: cde-asset('cde-arrow-right-pressed'); }
+
+  // Where GTK lays a scroll bar over the content, it is still the whole
+  // Motif bar (the session turns overlay scrolling off; this is for a
+  // program that asks for it itself).
+  &.overlay-indicator {
+    &:not(.dragging):not(.hovering), &.dragging, &.hovering {
+      background-color: $cde-trough-color;
+      opacity: 1;
+      border: $cde-bevel solid;
+      border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+
+      slider {
+        min-width: 11px;
+        min-height: 11px;
+        margin: 0;
+        border: $cde-bevel solid;
+        border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+        background-color: $bg_color;
+      }
+      &.vertical slider { min-height: 24px; }
+      &.horizontal slider { min-width: 24px; }
+      button { min-width: 15px; min-height: 15px; }
+    }
+  }
+}
+treeview ~ scrollbar.vertical { border-top: $cde-bevel solid $cde-window-bs; }
+scrolledwindow junction { background-color: $bg_color; border: none; }
+
+/***********
+ * Scales  *
+ ***********/
+// A sunken trough and a raised slider with a notch across its middle; the
+// value is shown above it (GTK's default place).
+scale {
+  padding: 6px;
+
+  trough {
+    min-height: 11px;
+    min-width: 11px;
+    border: $cde-bevel solid;
+    border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+    background-color: $cde-trough-color;
+  }
+  highlight, fill { background: none; border: none; }
+  &:disabled highlight { background: none; }
+  &:disabled trough { background-color: $cde-trough-color; }
+
+  slider {
+    margin: -2px;
+    border: $cde-bevel solid;
+    border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+    background-color: $bg_color;
+    box-shadow: none;
+    &:hover, &:active, &:backdrop {
+      border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+      background-color: $bg_color;
+      box-shadow: none;
+    }
+    &:disabled { box-shadow: none; border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts; background-color: $bg_color; }
+  }
+  &.horizontal slider {
+    min-width: 28px;
+    min-height: 11px;
+    background-image: linear-gradient(to right, transparent 46%, $cde-window-bs 46%, $cde-window-bs 50%, $cde-window-ts 50%, $cde-window-ts 54%, transparent 54%);
+  }
+  &.vertical slider {
+    min-width: 11px;
+    min-height: 28px;
+    background-image: linear-gradient(to bottom, transparent 46%, $cde-window-bs 46%, $cde-window-bs 50%, $cde-window-ts 50%, $cde-window-ts 54%, transparent 54%);
+  }
+  value { color: $fg_color; }
+  marks { color: $fg_color; }
+  indicator { background-color: $fg_color; }
+
+  @each $dir_class in horizontal, vertical {
+    @each $marks_class in 'marks-before:not(.marks-after)', 'marks-after:not(.marks-before)' {
+      @each $state in '', ':hover', ':active', ':disabled', ':backdrop', ':backdrop:disabled' {
+        &.#{$dir_class}.#{$marks_class} slider#{$state} {
+          min-width: if($dir_class == horizontal, 28px, 11px);
+          min-height: if($dir_class == horizontal, 11px, 28px);
+          margin: -2px;
+          border: $cde-bevel solid;
+          border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+          background-color: $bg_color;
+          box-shadow: none;
+        }
+      }
+    }
+  }
+}
+
+/*****************
+ * Progress bars *
+ *****************/
+progressbar {
+  color: $fg_color;
+  font-size: smaller;
+
+  trough, &.horizontal trough, &.vertical trough {
+    min-height: 14px;
+    min-width: 14px;
+    border: $cde-bevel solid;
+    border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+    background-color: $base_color;
+    background-image: none;
+  }
+  progress, &.horizontal progress, &.vertical progress {
+    min-height: 14px;
+    min-width: 14px;
+    margin: 0;
+    border: none;
+    background-color: $cde-select-bg;
+    background-image: none;
+    box-shadow: none;
+  }
+}
+
+levelbar {
+  trough {
+    border: $cde-bevel solid;
+    border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+    background-color: $base_color;
+    padding: 0;
+  }
+  block {
+    min-height: 10px;
+    min-width: 10px;
+    border: none;
+    box-shadow: none;
+    &.filled, &.high { background-color: $cde-select-bg; }
+    &.low { background-color: $warning_color; }
+    &.full { background-color: $error_color; }
+    &.empty { background-color: transparent; }
+  }
+  &.horizontal block { min-height: 10px; }
+  &.vertical block { min-width: 10px; }
+}
+
+/***********
+ * Menus   *
+ ***********/
+// A menu bar: raised, its titles plain until one is opened, which then
+// shows a raised bevel.
+menubar, .menubar {
+  padding: 2px;
+  background-color: $bg_color;
+  border: $cde-bevel solid;
+  border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+  box-shadow: none;
+
+  > menuitem {
+    min-height: 16px;
+    padding: 2px 8px;
+    margin: 0;
+    border: $cde-bevel solid transparent;
+    color: $fg_color;
+
+    &:hover {
+      background-color: $bg_color;
+      border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+      box-shadow: none;
+      color: $fg_color;
+    }
+    &:active { background-color: $bg_color; }
+    &:disabled { color: $insensitive_fg_color; }
+  }
+}
+
+// A menu: raised; the item under the pointer raised in its turn.
+menu, .menu, .context-menu {
+  padding: 2px;
+  background-color: $bg_color;
+  border: $cde-bevel solid;
+  border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+
+  &:backdrop { background-color: $bg_color; }
+
+  menuitem {
+    min-height: 16px;
+    min-width: 120px;
+    padding: 2px 6px;
+    margin: 0;
+    border: $cde-bevel solid transparent;
+    color: $fg_color;
+
+    &:hover, &:backdrop:hover {
+      color: $fg_color;
+      background-color: $bg_color;
+      border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+    }
+    &:active { background-color: $bg_color; }
+    &:disabled, &:disabled:backdrop { color: $insensitive_fg_color; }
+    &:backdrop { color: $fg_color; }
+
+    accelerator { color: $fg_color; margin-left: 24px; }
+    &:disabled accelerator { color: $insensitive_fg_color; }
+
+    image { margin-right: 8px; }
+    > box > image { margin-right: 8px; }
+
+    arrow {
+      min-width: 13px;
+      min-height: 13px;
+      color: $fg_color;
+      background-repeat: no-repeat;
+      background-position: center;
+      &:dir(ltr) { -gtk-icon-source: none; background-image: cde-asset('cde-arrow-right'); background-size: 11px 11px; margin-left: 10px; margin-right: 0; }
+      &:dir(rtl) { -gtk-icon-source: none; background-image: cde-asset('cde-arrow-left'); background-size: 11px 11px; margin-right: 10px; margin-left: 0; }
+    }
+    &:hover arrow { color: $fg_color; }
+  }
+
+  separator {
+    margin: 3px 0;
+    min-height: 0;
+    background: none;
+    border-top: 1px solid $cde-window-bs;
+    border-bottom: 1px solid $cde-window-ts;
+  }
+  > menuitem.separator, menuitem.separator { margin: 0; padding: 0; min-height: 8px; }
+
+  > arrow {
+    background-color: $bg_color;
+    color: $fg_color;
+    border: none;
+    background-repeat: no-repeat;
+    background-position: center;
+    &.top { -gtk-icon-source: none; background-image: cde-asset('cde-arrow-up'); background-size: 11px 11px; border-bottom: 1px solid $cde-window-bs; }
+    &.bottom { -gtk-icon-source: none; background-image: cde-asset('cde-arrow-down'); background-size: 11px 11px; border-top: 1px solid $cde-window-ts; }
+    &:hover { background-color: $bg_color; }
+  }
+}
+menu menuitem check, menu menuitem radio { margin-right: 8px; }
+
+/************
+ * Popovers *
+ ************/
+popover.background {
+  padding: 2px;
+  background-color: $bg_color;
+  border: $cde-bevel solid;
+  border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+  box-shadow: none;
+  &:backdrop { background-color: $bg_color; }
+
+  separator {
+    margin: 3px 0;
+    min-height: 0;
+    background: none;
+    border-top: 1px solid $cde-window-bs;
+    border-bottom: 1px solid $cde-window-ts;
+  }
+
+  modelbutton.flat, .menuitem.button.flat {
+    padding: 2px 6px;
+    border: $cde-bevel solid transparent;
+    color: $fg_color;
+    &:hover {
+      background-color: $bg_color;
+      border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+      color: $fg_color;
+    }
+    &:active { background-color: $cde-arm-color; border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs; }
+    &:disabled { color: $insensitive_fg_color; }
+  }
+}
+
+/************
+ * Tooltips *
+ ************/
+tooltip, tooltip.background {
+  padding: 3px 6px;
+  background-color: $tooltip_bg_color;
+  color: $tooltip_fg_color;
+  border: 1px solid $cde-text-fg;
+}
+tooltip * { color: $tooltip_fg_color; background-color: transparent; }
+
+/***************
+ * Header bars *
+ ***************/
+headerbar {
+  background: $bg_color;
+  border-width: 0 0 $cde-bevel;
+  border-style: solid;
+  border-color: $cde-window-bs;
+  &:backdrop { background: $bg_color; }
+  .subtitle { color: $fg_color; }
+  button:not(.suggested-action):not(.destructive-action):not(.titlebutton) {
+    &:hover { @include button(normal); }
+    &:active, &:checked { @include button(active); }
+  }
+}
+headerbar, .titlebar {
+  button.titlebutton:not(.appmenu) {
+    @include button(normal);
+    min-width: 18px;
+    min-height: 18px;
+    &:hover { @include button(normal); }
+    &:active { @include button(active); }
+    &.close:hover { @include button(normal); }
+    &.close:active { @include button(active); }
+  }
+}
+.solid-csd decoration, decoration.solid-csd, window.solid-csd > decoration {
+  border: 4px solid;
+  border-color: $cde-active-ts $cde-active-bs $cde-active-bs $cde-active-ts;
+  background-color: $cde-active-bg;
+  &:backdrop { border-color: $cde-inactive-ts $cde-inactive-bs $cde-inactive-bs $cde-inactive-ts; background-color: $cde-inactive-bg; }
+}
+
+/************
+ * Toolbars *
+ ************/
+toolbar {
+  padding: 2px;
+  background-color: $bg_color;
+  separator {
+    margin: 4px 4px;
+    min-width: 0;
+    background: none;
+    border-left: 1px solid $cde-window-bs;
+    border-right: 1px solid $cde-window-ts;
+  }
+}
+
+/*************
+ * Notebooks *
+ *************/
+// Tabs are raised boxes on the window colour, the ones behind a shade
+// darker; the current tab and its page are the window colour.
+notebook {
+  > header {
+    background-color: $bg_color;
+    border: none;
+    padding: 0;
+    &.top, &.bottom, &.left, &.right { box-shadow: none; }
+
+    tab {
+      min-height: 16px;
+      padding: 3px 10px;
+      margin: 0 1px;
+      color: $fg_color;
+      background-color: $cde-arm-color;
+      background-image: none;
+      border: $cde-bevel solid;
+      border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+
+      &:hover { color: $fg_color; background-color: $cde-arm-color; }
+      &:checked, &:checked:hover { color: $fg_color; background-color: $bg_color; background-image: none; }
+
+      button.flat {
+        min-height: 14px;
+        min-width: 14px;
+        padding: 1px;
+        margin: 0 -4px 0 4px;
+        color: $fg_color;
+        &:hover { color: $fg_color; }
+      }
+    }
+    &.top tab { border-bottom-width: 0; padding-bottom: 3px; > * { margin-bottom: 0; } }
+    &.bottom tab { border-top-width: 0; padding-top: 3px; > * { margin-top: 0; } }
+    &.left tab { border-right-width: 0; }
+    &.right tab { border-left-width: 0; }
+    &.top tab:checked, &.bottom tab:checked, &.left tab:checked, &.right tab:checked {
+      background-image: none;
+    }
+  }
+  > stack:not(:only-child) {
+    background-color: $bg_color;
+    border: $cde-bevel solid;
+    border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+  }
+}
+@each $side in top, bottom, left, right {
+  notebook > header.#{$side} > tabs {
+    margin: 0;
+    > tab, > tab:hover, > tab:backdrop, > tab:checked, > tab:checked:hover { box-shadow: none; }
+  }
+}
+notebook > header > tabs > arrow { color: $fg_color; &:hover { color: $fg_color; } }
+
+/*****************
+ * Lists, views  *
+ *****************/
+treeview.view {
+  border-left-color: $cde-text-bs;
+  border-top-color: $cde-text-bs;
+
+  &:hover { background-color: transparent; }
+  &:selected, &:selected:focus, &:selected:hover, &:backdrop:selected {
+    background-color: $cde-select-bg;
+    color: $cde-select-fg;
+  }
+  &.separator { color: $cde-text-bs; }
+  &.expander, &.expander:hover, &.expander:selected { color: $text_color; }
+  &.expander {
+    -gtk-icon-source: cde-asset('cde-tree-expander-right');
+    &:dir(rtl) { -gtk-icon-source: cde-asset('cde-tree-expander-left'); }
+    &:checked { -gtk-icon-source: cde-asset('cde-tree-expander-down'); }
+  }
+  &:drop(active) { box-shadow: inset 0 0 0 1px $text_color; }
+
+  // Column titles: raised buttons, pressed in while clicked.
+  header button {
+    padding: 2px 6px;
+    border: $cde-bevel solid;
+    border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+    background-color: $bg_color;
+    background-image: none;
+    color: $fg_color;
+    &:hover { background-color: $bg_color; color: $fg_color; }
+    &:active { background-color: $cde-arm-color; border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs; }
+    &:last-child { border-right: $cde-bevel solid $cde-window-bs; }
+    > overlay > box { margin-top: 5px; }
+    image.sort-indicator { color: $fg_color; }
+    image:not(.sort-indicator) { color: $fg_color; }
+  }
+
+  &.rubberband, rubberband {
+    border: 1px solid $text_color;
+    background-color: transparent;
+  }
+}
+widget > button {
+  border: $cde-bevel solid;
+  border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+  background-color: $bg_color;
+  color: $fg_color;
+  &:hover { background-color: $bg_color; color: $fg_color; }
+  &:active { background-color: $cde-arm-color; color: $fg_color; border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs; }
+  image { color: $fg_color; }
+}
+
+iconview {
+  &:selected, &:selected:focus, &:backdrop:selected {
+    background-color: $cde-select-bg;
+    color: $cde-select-fg;
+  }
+}
+.view:selected, .view text:selected, .view:selected:focus,
+flowbox flowboxchild:selected {
+  background-color: $cde-select-bg;
+  color: $cde-select-fg;
+}
+rubberband, .rubberband { border: 1px solid $text_color; background-color: transparent; }
+
+list {
+  background-color: $base_color;
+  border-color: $cde-text-bs;
+  row {
+    &:hover { background-color: transparent; }
+    &:active { background-color: transparent; }
+    &:selected, &:selected:focus, &:selected:backdrop, &:selected:hover {
+      background-color: $cde-select-bg;
+      color: $cde-select-fg;
+      label { color: $cde-select-fg; }
+      image { color: $cde-select-fg; }
+    }
+  }
+}
+row.activatable:hover { background-color: transparent; }
+row.activatable:active { background-color: $cde-arm-color; }
+
+// Navigation panes: rows on the window colour, the chosen one in the
+// selection colour.
+.sidebar, placessidebar, stacksidebar {
+  background-color: $bg_color;
+  row {
+    label { color: $fg_color; }
+    image { color: $fg_color; }
+    &:hover { background-color: transparent; }
+    &:selected, &:selected:hover, &:selected:backdrop, &:selected:focus {
+      background-color: $cde-select-bg;
+      color: $cde-select-fg;
+      label, image { color: $cde-select-fg; }
+    }
+  }
+}
+placessidebar row.sidebar-row .sidebar-icon { color: $fg_color; }
+placessidebar row.sidebar-row:selected .sidebar-icon { color: $cde-select-fg; }
+placessidebar row.sidebar-new-bookmark-row { color: $fg_color; }
+placessidebar row button.sidebar-button { &:hover { @include button(normal); } }
+
+/**********
+ * Frames *
+ **********/
+// A group's frame is etched; a scrolled area that asks for a frame sinks.
+frame > border {
+  border: $cde-bevel groove $cde-window-bs;
+}
+.frame {
+  border: $cde-bevel solid;
+  border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+}
+scrolledwindow.frame { border-width: $cde-bevel; }
+frame > label { color: $fg_color; }
+
+separator {
+  min-width: 0;
+  min-height: 0;
+  background: none;
+  &.horizontal { border-top: 1px solid $cde-window-bs; border-bottom: 1px solid $cde-window-ts; }
+  &.vertical { border-left: 1px solid $cde-window-bs; border-right: 1px solid $cde-window-ts; }
+}
+// A pane divider: an etched line in a handle wide enough to grab.
+paned > separator {
+  min-width: 2px;
+  min-height: 2px;
+  border: none;
+  background-color: transparent;
+  &, &:backdrop {
+    background-image: linear-gradient(to right, $cde-window-bs 50%, $cde-window-ts 50%);
+    background-size: 2px 100%;
+    background-repeat: no-repeat;
+    background-position: center;
+  }
+}
+paned.vertical > separator {
+  &, &:backdrop {
+    background-image: linear-gradient(to bottom, $cde-window-bs 50%, $cde-window-ts 50%);
+    background-size: 100% 2px;
+  }
+}
+paned > separator.sidebar, separator.sidebar { background-color: transparent; }
+
+/**********
+ * Switch *
+ **********/
+// A switch: a sunken slot with a raised block that slides across; the slot
+// takes the selection colour when the switch is on.
+switch {
+  min-width: 40px;
+  min-height: 16px;
+  border: $cde-bevel solid;
+  border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+  background-color: $cde-trough-color;
+  &:hover, &:active { border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs; background-color: $cde-trough-color; }
+  &:checked, &:checked:hover, &:checked:active {
+    border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+    background-color: $cde-select-bg;
+  }
+  &:disabled, &:disabled:checked { border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs; background-color: $cde-trough-color; opacity: 0.6; }
+
+  &, &:hover, &:active, &:checked, &:disabled, &:backdrop, &:backdrop:checked, &:backdrop:disabled {
+    > slider {
+      min-width: 16px;
+      min-height: 12px;
+      margin: 0;
+      border: $cde-bevel solid;
+      border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+      background-color: $bg_color;
+      background-image: none;
+      box-shadow: none;
+    }
+  }
+}
+
+/*************
+ * Expanders *
+ *************/
+expander title > arrow {
+  min-width: 13px;
+  min-height: 13px;
+  color: $fg_color;
+  background-repeat: no-repeat;
+  background-position: center;
+  &, &:hover, &:disabled { -gtk-icon-source: none; background-image: cde-asset('cde-expander-right'); background-size: 11px 11px; }
+  &:dir(rtl) { background-image: cde-asset('cde-expander-left'); }
+  &:checked, &:checked:hover, &:checked:disabled { background-image: cde-asset('cde-expander-down'); }
+}
+
+/*************
+ * Info bars *
+ *************/
+infobar {
+  @each $type in info, question, warning, error, other {
+    &.#{$type} > revealer > box {
+      background-color: $bg_color;
+      color: $fg_color;
+      border: $cde-bevel solid;
+      border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+    }
+  }
+  label, label:backdrop { color: $fg_color; }
+  button.close { &:hover { @include button(normal); } &:active { @include button(active); } }
+}
+
+/***********
+ * Dialogs *
+ ***********/
+// The buttons sit under an etched line, as in a Motif dialog.
+dialog, messagedialog {
+  .dialog-action-box {
+    padding: 10px 14px 12px;
+    border-top: $cde-bevel groove $cde-window-bs;
+  }
+  .dialog-action-area button {
+    border-width: $cde-bevel;
+    padding: 3px 12px;
+    &:first-child, &:last-child, &:only-child { border-left-style: solid; border-right-style: solid; }
+  }
+}
+messagedialog.background, messagedialog > .dialog-vbox { background-color: $bg_color; }
+messagedialog {
+  .titlebar { background-color: $bg_color; }
+  .dialog-vbox > box > box > label:not(:first-child) { color: $fg_color; }
+}
+
+/************
+ * Calendar *
+ ************/
+calendar {
+  border: $cde-bevel solid;
+  border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+  color: $text_color;
+  background-color: $base_color;
+  &:selected { background-color: $cde-select-bg; color: $cde-select-fg; }
+  &.header { border: none; border-bottom: 1px solid $cde-text-bs; }
+  &.button { color: $text_color; &:hover { color: $text_color; background-color: transparent; } }
+  &.highlight { color: $text_color; }
+  &:indeterminate { color: mix($text_color, $base_color, 45%); }
+}
+
+/*********************
+ * Links, secondary  *
+ *********************/
+*:link, button:link, button:visited { color: $fg_color; &:hover { color: $fg_color; } &:active { color: $fg_color; } }
+*:visited { color: $fg_color; }
+.dim-label, label.separator { color: $secondary_text_color; }
+
+/*********************
+ * Window background *
+ *********************/
+window.background, .background { background-color: $bg_color; color: $fg_color; }
+window.background:backdrop, .background:backdrop { background-color: $bg_color; color: $fg_color; }

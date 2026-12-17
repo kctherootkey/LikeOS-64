@@ -541,10 +541,15 @@ void tv_show_affinity(int pid)
 /* ---- cells and headers ------------------------------------------------------ */
 
 /* The load tint: Task Viewer's own teal (the processor graph's colour),
- * the same under every theme. */
+ * the same under every theme but the LikeOS CDE ones, which take their
+ * palette's select colour. */
 static void accent_of(GtkWidget *w, GdkRGBA *c)
 {
-	(void)w;
+	if (tv_style_cde()) {
+		tv_style_cde_color(w, "select_bg", c);
+		c->alpha = 1.0;
+		return;
+	}
 	c->red = 0.00;
 	c->green = 0.58;
 	c->blue = 0.56;

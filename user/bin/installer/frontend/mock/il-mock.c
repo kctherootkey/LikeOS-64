@@ -1344,6 +1344,7 @@ void il_config_defaults(struct il_config *cfg)
 	copy_str(cfg->layouts[0], sizeof(cfg->layouts[0]), "us");
 	il_suggest_hostname(cfg->hostname, sizeof(cfg->hostname));
 	cfg->user_extra_groups = 1;
+	copy_str(cfg->theme, sizeof(cfg->theme), "classic");
 }
 
 /* Names the system already uses for its own accounts and groups. */
@@ -2251,6 +2252,8 @@ int il_answers_load(il_ctx *ctx, const char *path, struct il_answers *out)
 		else if (!strcmp(k, "keyboard_options"))
 			copy_str(out->cfg.xkb_options,
 				 sizeof(out->cfg.xkb_options), v);
+		else if (!strcmp(k, "theme"))
+			copy_str(out->cfg.theme, sizeof(out->cfg.theme), v);
 		else if (!strcmp(k, "hostname"))
 			copy_str(out->cfg.hostname, sizeof(out->cfg.hostname), v);
 		else if (!strcmp(k, "root_password"))
@@ -2350,6 +2353,7 @@ int il_answers_save(il_ctx *ctx, const char *path, const struct il_answers *a,
 	put_kv(f, "keyboard", layouts);
 	put_kv(f, "keyboard_variant", variants);
 	put_kv(f, "keyboard_options", a->cfg.xkb_options);
+	put_kv(f, "theme", a->cfg.theme[0] ? a->cfg.theme : "classic");
 	put_kv(f, "hostname", a->cfg.hostname);
 	if (include_passwords)
 		put_kv(f, "root_password", a->cfg.root_password);
@@ -2458,6 +2462,11 @@ int il_config_validate(const struct il_config *cfg, char *why, size_t len)
 	if (cfg->nlayouts < 1 || cfg->nlayouts > IL_MAX_LAYOUTS) {
 		snprintf(why, len, "Choose one to %d keyboard layouts.",
 			 IL_MAX_LAYOUTS);
+		return -EINVAL;
+	}
+	if (cfg->theme[0] && strcmp(cfg->theme, "classic") != 0 &&
+	    strcmp(cfg->theme, "cde") != 0) {
+		snprintf(why, len, "The theme %s is not offered.", cfg->theme);
 		return -EINVAL;
 	}
 	if (il_validate_hostname(cfg->hostname, sub, sizeof(sub)) != 0) {

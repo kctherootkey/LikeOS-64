@@ -71,6 +71,18 @@ GdkDragAction ex_file_view_drag_hint(GdkDragContext *ctx, GFile *dest,
 				     const char *place, GdkDragAction forced);
 /* Whether `ctx' is a drag from one of the views. */
 gboolean ex_file_view_dragging(GdkDragContext *ctx);
+/* Items saved where they are dropped (X's direct save: an archive's items
+ * dragged out of the archiver, made only at the drop).  The target the
+ * places take them by; whether `ctx' offers them; at the drop, `folder'
+ * named to the source and the items asked for (FALSE: not taken, the
+ * drop is finished); the source's answer, TRUE when it was one (the drop
+ * is finished then). */
+#define EX_XDS_TARGET "XdndDirectSave0"
+gboolean ex_file_view_xds_offered(GdkDragContext *ctx);
+gboolean ex_file_view_xds_drop(GtkWidget *w, GdkDragContext *ctx, GFile *folder,
+			       guint time);
+gboolean ex_file_view_xds_received(GdkDragContext *ctx, GtkSelectionData *sd,
+				   guint time);
 /* The selected items are about to be deleted from here: when they have
  * gone, the item that took their place is selected. */
 void ex_file_view_note_removal(ExFileView *v);

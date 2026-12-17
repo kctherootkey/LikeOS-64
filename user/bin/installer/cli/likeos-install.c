@@ -15,7 +15,8 @@
  *
  * The steps: language and formats, keyboard, the disk, its partitions
  * (the whole disk, or a partition chosen or made by hand), time zone,
- * computer name, root password, an account for everyday use, a summary
+ * the desktop's look (LikeOS Classic or LikeOS CDE), computer name, root
+ * password, an account for everyday use, a summary
  * that has to be confirmed by typing YES, and the installation with a
  * progress bar.  Nothing is written before that confirmation; Ctrl-C until
  * the partition table is written stops cleanly, and is refused after it.
@@ -70,6 +71,7 @@ enum {
 	ST_DISK,
 	ST_PARTITION,
 	ST_TIMEZONE,
+	ST_THEME,
 	ST_HOSTNAME,
 	ST_ROOTPW,
 	ST_USER,
@@ -1072,6 +1074,28 @@ static int st_timezone(struct app *a)
 	}
 }
 
+static int st_theme(struct app *a)
+{
+	static const char *const items[] = {
+		"LikeOS Classic  (the dark panel, rounded windows)",
+		"LikeOS CDE      (bevelled frames, colour palettes, backdrops)",
+	};
+	struct il_config *c = &a->ans.cfg;
+	int choice, rc;
+
+	step_header("The look of the desktop", ST_THEME);
+	ui_para("How the desktop, its windows and its panel look. Settings > "
+		"Themes changes it at any time, and picks the colour palette "
+		"and backdrop of LikeOS CDE.");
+	ui_blank();
+	rc = ui_menu("Look", items, 2, strcmp(c->theme, "cde") == 0 ? 1 : 0,
+		     &choice);
+	if (rc)
+		return rc;
+	copy_str(c->theme, sizeof(c->theme), choice == 1 ? "cde" : "classic");
+	return UI_OK;
+}
+
 static int st_hostname(struct app *a)
 {
 	struct il_config *c = &a->ans.cfg;
@@ -1268,6 +1292,8 @@ static void print_summary(struct app *a)
 	printf("    Keyboard:       %s\n", kb);
 	printf("    Time zone:      %s\n", tz >= 0 ? il_timezone_label(tz) :
 						      c->timezone);
+	printf("    Look:           %s\n", strcmp(c->theme, "cde") == 0 ?
+	       "LikeOS CDE" : "LikeOS Classic");
 	printf("    Computer name:  %s\n", c->hostname);
 	printf("    Accounts:       root");
 	if (c->user.username[0])
@@ -1618,7 +1644,8 @@ static int mode_wizard(struct app *a)
 {
 	static int (*const steps[ST_COUNT])(struct app *) = {
 		st_welcome, st_language, st_keyboard, st_disk, st_partition,
-		st_timezone, st_hostname, st_rootpw, st_user, st_summary,
+		st_timezone, st_theme, st_hostname, st_rootpw, st_user,
+		st_summary,
 	};
 	int step = 0, rc;
 

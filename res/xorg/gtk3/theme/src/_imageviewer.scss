@@ -56,6 +56,7 @@ $iv-close-pressed: #c7352f;
   &:backdrop { color: $iv-text; }
   &:backdrop:disabled { color: $iv-disabled; }
   label { color: inherit; }
+  @include cde-flat-states($iv-bg);
 }
 
 // The slider of the dark surfaces: a hairline track, the accent part, a

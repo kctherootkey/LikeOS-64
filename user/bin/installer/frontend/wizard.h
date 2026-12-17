@@ -113,6 +113,7 @@ void page_preparing_init(Page *p);
 void page_disk_init(Page *p);
 void page_region_init(Page *p);
 void page_layout_init(Page *p);
+void page_theme_init(Page *p);
 void page_hostname_init(Page *p);
 void page_root_init(Page *p);
 void page_account_init(Page *p);

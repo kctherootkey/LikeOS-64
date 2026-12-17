@@ -398,18 +398,31 @@ static gboolean cell_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 		cairo_restore(cr);
 	} else {
 		/* Not rendered yet: a quiet tile with the picture glyph. */
-		cairo_set_source_rgba(cr, 1, 1, 1, 0.05);
+		if (iv_style_cde()) {
+			GdkRGBA well;
+
+			iv_style_cde_color(w, "panel_bs", &well);
+			cairo_set_source_rgba(cr, well.red, well.green,
+					      well.blue, 0.3);
+		} else {
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.05);
+		}
 		cairo_paint(cr);
 		cairo_set_source_rgba(cr, dim.red, dim.green, dim.blue, 0.5);
 		iv_glyph_paint(cr, IV_GLYPH_IMAGE, x + side / 2, y + side / 2, 20);
 	}
 	cairo_restore(cr);
 
-	/* A hairline, so dark previews keep their edge on the dark panel. */
-	iv_rounded_rect(cr, x + 0.5, y + 0.5, side - 1, side - 1, 8);
-	cairo_set_source_rgba(cr, 1, 1, 1, 0.08);
-	cairo_set_line_width(cr, 1);
-	cairo_stroke(cr);
+	/* A hairline, so dark previews keep their edge on the dark panel --
+	 * under CDE a sunken Motif edge. */
+	if (iv_style_cde()) {
+		iv_style_bevel(w, cr, x, y, side, side, "panel", TRUE);
+	} else {
+		iv_rounded_rect(cr, x + 0.5, y + 0.5, side - 1, side - 1, 8);
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.08);
+		cairo_set_line_width(cr, 1);
+		cairo_stroke(cr);
+	}
 
 	if (chosen) {
 		double bx = x + side - 12, by = y + 12;
@@ -418,6 +431,18 @@ static gboolean cell_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 		gdk_cairo_set_source_rgba(cr, &accent);
 		cairo_set_line_width(cr, 2.5);
 		cairo_stroke(cr);
+		if (iv_style_cde()) {
+			/* CDE: the mark on a raised square in the select
+			 * colours. */
+			GdkRGBA fg;
+
+			iv_style_cde_panel(w, cr, bx - 9, by - 9, 18, 18,
+					   "select", FALSE);
+			iv_style_cde_color(w, "select_fg", &fg);
+			gdk_cairo_set_source_rgba(cr, &fg);
+			iv_glyph_paint(cr, IV_GLYPH_CHECK, bx, by, 12);
+			return TRUE;
+		}
 		/* The check mark in a disc at the top right corner. */
 		cairo_arc(cr, bx, by, 9, 0, 2 * G_PI);
 		gdk_cairo_set_source_rgba(cr, &accent);

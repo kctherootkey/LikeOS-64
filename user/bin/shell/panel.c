@@ -9,9 +9,144 @@
 #include "panel.h"
 
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
+#include <stdlib.h>
 #include <time.h>
+
+/* ------------------------------------------------------------------------ */
+/* The style                                                                 */
+/* ------------------------------------------------------------------------ */
+
+const struct panel_style panel_style_classic = {
+	.motif = 0,
+	.bg = PANEL_BG,
+	.raised = PANEL_RAISED,
+	.border = PANEL_BORDER,
+	.text = PANEL_TEXT,
+	.text_dim = PANEL_TEXT_DIM,
+	.text_disabled = PANEL_TEXT_DISABLED,
+	.accent = PANEL_ACCENT,
+	.accent_fill = PANEL_ACCENT_FILL,
+	.on_accent = 0xffffff,
+	.error = 0xf2857a,
+	.light = PANEL_BORDER,
+	.dark = PANEL_BORDER,
+	.well = PANEL_RAISED,
+	.well_text = PANEL_TEXT,
+	.ws_bg = { PANEL_RAISED, PANEL_RAISED, PANEL_RAISED, PANEL_RAISED },
+	.ws_fg = { PANEL_TEXT, PANEL_TEXT, PANEL_TEXT, PANEL_TEXT },
+	.ws_light = { PANEL_BORDER, PANEL_BORDER, PANEL_BORDER, PANEL_BORDER },
+	.ws_dark = { PANEL_BORDER, PANEL_BORDER, PANEL_BORDER, PANEL_BORDER },
+	.family = "Selawik",
+	.bold = "Semibold",
+	.font_grow = 0,
+};
+
+const struct panel_style *panel_st = &panel_style_classic;
+
+/* Font names mapped to the style in use, kept for as long as the style:
+ * callers hold on to the strings only while they draw. */
+#define FONT_CACHE 48
+static struct {
+	char from[48], to[64];
+} font_cache[FONT_CACHE];
+static int font_cached;
+
+void panel_style_set(const struct panel_style *s)
+{
+	panel_st = s ? s : &panel_style_classic;
+	font_cached = 0;
+}
+
+const char *panel_font(const char *classic)
+{
+	const struct panel_style *st = panel_st;
+	const char *rest, *size;
+	char weight[32] = "";
+	double pt;
+	int i;
+
+	if (st == &panel_style_classic || !st->motif || !classic ||
+	    strncmp(classic, "Selawik ", 8) != 0 ||
+	    strlen(classic) >= sizeof(font_cache[0].from))
+		return classic;
+	for (i = 0; i < font_cached; i++)
+		if (strcmp(font_cache[i].from, classic) == 0)
+			return font_cache[i].to;
+
+	/* "Selawik [Weight] Size" */
+	rest = classic + 8;
+	size = strrchr(rest, ' ');
+	if (size) {
+		size_t n = (size_t)(size - rest);
+
+		if (n >= sizeof(weight))
+			n = sizeof(weight) - 1;
+		memcpy(weight, rest, n);
+		weight[n] = '\0';
+		size++;
+	} else {
+		size = rest;
+	}
+	pt = atof(size);
+	if (pt <= 0)
+		pt = 9;
+	pt += st->font_grow;
+
+	i = font_cached < FONT_CACHE ? font_cached++ : FONT_CACHE - 1;
+	snprintf(font_cache[i].from, sizeof(font_cache[i].from), "%s",
+		 classic);
+	snprintf(font_cache[i].to, sizeof(font_cache[i].to), "%s%s%s %g",
+		 st->family, weight[0] ? " " : "",
+		 weight[0] ? st->bold : "", pt);
+	return font_cache[i].to;
+}
+
+void panel_bevel(cairo_t *cr, double x, double y, double w, double h, int t,
+		 unsigned int light, unsigned int dark, gboolean sunken)
+{
+	unsigned int tl = sunken ? dark : light, br = sunken ? light : dark;
+
+	if (t <= 0 || w <= 0 || h <= 0)
+		return;
+	cairo_save(cr);
+	/* Top and left: a band of t pixels, mitred at the corners. */
+	cairo_move_to(cr, x, y);
+	cairo_line_to(cr, x + w, y);
+	cairo_line_to(cr, x + w - t, y + t);
+	cairo_line_to(cr, x + t, y + t);
+	cairo_line_to(cr, x + t, y + h - t);
+	cairo_line_to(cr, x, y + h);
+	cairo_close_path(cr);
+	panel_color(cr, tl);
+	cairo_fill(cr);
+	/* Bottom and right. */
+	cairo_move_to(cr, x + w, y + h);
+	cairo_line_to(cr, x, y + h);
+	cairo_line_to(cr, x + t, y + h - t);
+	cairo_line_to(cr, x + w - t, y + h - t);
+	cairo_line_to(cr, x + w - t, y + t);
+	cairo_line_to(cr, x + w, y);
+	cairo_close_path(cr);
+	panel_color(cr, br);
+	cairo_fill(cr);
+	cairo_restore(cr);
+}
+
+void panel_motif_box(cairo_t *cr, double x, double y, double w, double h,
+		     unsigned int fill, int t, gboolean sunken)
+{
+	cairo_save(cr);
+	panel_color(cr, fill);
+	cairo_rectangle(cr, x, y, w, h);
+	cairo_fill(cr);
+	cairo_restore(cr);
+	panel_bevel(cr, x, y, w, h, t, panel_st->light, panel_st->dark,
+		    sunken);
+}
 
 void panel_color(cairo_t *cr, unsigned int rgb)
 {
@@ -28,7 +163,7 @@ void panel_color_a(cairo_t *cr, unsigned int rgb, double a)
 
 void panel_fill_face(cairo_t *cr, double x, double y, double w, double h)
 {
-	panel_color(cr, PANEL_BG);
+	panel_color(cr, PS->bg);
 	cairo_rectangle(cr, x, y, w, h);
 	cairo_fill(cr);
 }
@@ -36,6 +171,8 @@ void panel_fill_face(cairo_t *cr, double x, double y, double w, double h)
 void panel_round_rect(cairo_t *cr, double x, double y, double w, double h,
 		      double r)
 {
+	if (r < 0)
+		r = 0; /* a square style's radius less an inset */
 	if (r > w / 2)
 		r = w / 2;
 	if (r > h / 2)
@@ -56,6 +193,24 @@ void panel_tile(cairo_t *cr, double x, double y, double w, double h,
 {
 	double a;
 
+	/* Motif: a button at rest is flat on the panel; under the pointer
+	 * it stands out raised, lit (an open flyout's, the focused window's)
+	 * or held down it is pressed in. */
+	if (PS->motif) {
+		switch (state) {
+		case PANEL_TILE_HOVER:
+			panel_motif_box(cr, x, y, w, h, PS->bg, 1, FALSE);
+			return;
+		case PANEL_TILE_LIT:
+			panel_motif_box(cr, x, y, w, h, PS->raised, 2, TRUE);
+			return;
+		case PANEL_TILE_DOWN:
+			panel_motif_box(cr, x, y, w, h, PS->raised, 2, TRUE);
+			return;
+		default:
+			return;
+		}
+	}
 	switch (state) {
 	case PANEL_TILE_HOVER:
 		a = 0.07;
@@ -89,10 +244,16 @@ void panel_dots(cairo_t *cr, double cx, double cy, int count,
 	double x0 = cx - (count * d + (count - 1) * gap) / 2 + d / 2;
 
 	cairo_save(cr);
-	panel_color(cr, active ? PANEL_ACCENT : PANEL_TEXT_DIM);
+	panel_color(cr, active ? PS->accent : PS->text_dim);
 	for (int i = 0; i < count; i++) {
 		cairo_new_sub_path(cr);
-		cairo_arc(cr, x0 + i * (d + gap), cy, d / 2, 0, 2 * M_PI);
+		/* Motif: small squares rather than dots. */
+		if (PS->motif)
+			cairo_rectangle(cr, x0 + i * (d + gap) - d / 2,
+					cy - d / 2, d, d);
+		else
+			cairo_arc(cr, x0 + i * (d + gap), cy, d / 2, 0,
+				  2 * M_PI);
 	}
 	cairo_fill(cr);
 	cairo_restore(cr);
@@ -191,7 +352,8 @@ int panel_text_full(cairo_t *cr, double x, double cy, double w,
 		    int align)
 {
 	PangoLayout *l = pango_cairo_create_layout(cr);
-	PangoFontDescription *d = pango_font_description_from_string(font);
+	PangoFontDescription *d =
+		pango_font_description_from_string(panel_font(font));
 	int tw, th;
 
 	pango_layout_set_font_description(l, d);
@@ -225,7 +387,8 @@ int panel_text_full(cairo_t *cr, double x, double cy, double w,
 int panel_text_width(cairo_t *cr, const char *text, const char *font)
 {
 	PangoLayout *l = pango_cairo_create_layout(cr);
-	PangoFontDescription *d = pango_font_description_from_string(font);
+	PangoFontDescription *d =
+		pango_font_description_from_string(panel_font(font));
 	int w, h;
 
 	pango_layout_set_font_description(l, d);
@@ -251,7 +414,7 @@ int panel_text(cairo_t *cr, double x, double cy, double w, const char *text,
 	       gboolean bold, int align)
 {
 	return draw_text(cr, x, cy, w, text, bold ? PANEL_FONT_BOLD : PANEL_FONT,
-			 align, PANEL_TEXT);
+			 align, PS->text);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -322,9 +485,15 @@ void panel_load_draw(cairo_t *cr, struct panel_load *m, double x, double y,
 	double base = gy + gh - 4, top = gy + 4;
 
 	cairo_save(cr);
-	panel_round_rect(cr, gx, gy, gw, gh, 6);
-	panel_color(cr, PANEL_RAISED);
-	cairo_fill_preserve(cr);
+	if (PS->motif) {
+		/* A sunken trough in the well's colour. */
+		panel_motif_box(cr, gx, gy, gw, gh, PS->well, 1, TRUE);
+		cairo_rectangle(cr, gx + 1, gy + 1, gw - 2, gh - 2);
+	} else {
+		panel_round_rect(cr, gx, gy, gw, gh, 6);
+		panel_color(cr, PANEL_RAISED);
+		cairo_fill_preserve(cr);
+	}
 	cairo_clip(cr);
 
 	if (m->nload > 0) {
@@ -351,19 +520,19 @@ void panel_load_draw(cairo_t *cr, struct panel_load *m, double x, double y,
 		cairo_line_to(cr, x0 + (m->nload - 1) * step, gy + gh);
 		cairo_line_to(cr, x0, gy + gh);
 		cairo_close_path(cr);
-		cairo_pattern_add_color_stop_rgba(g, 0, 0x5b / 255.0,
-						  0x8f / 255.0, 0xf9 / 255.0,
-						  0.45);
-		cairo_pattern_add_color_stop_rgba(g, 1, 0x5b / 255.0,
-						  0x8f / 255.0, 0xf9 / 255.0,
-						  0.05);
+		double ar = ((PS->accent >> 16) & 0xff) / 255.0;
+		double ag = ((PS->accent >> 8) & 0xff) / 255.0;
+		double ab = (PS->accent & 0xff) / 255.0;
+
+		cairo_pattern_add_color_stop_rgba(g, 0, ar, ag, ab, 0.45);
+		cairo_pattern_add_color_stop_rgba(g, 1, ar, ag, ab, 0.05);
 		cairo_set_source(cr, g);
 		cairo_fill(cr);
 		cairo_pattern_destroy(g);
 
 		cairo_append_path(cr, line);
 		cairo_path_destroy(line);
-		panel_color(cr, PANEL_ACCENT);
+		panel_color(cr, PS->accent);
 		cairo_set_line_width(cr, 1.5);
 		cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
 		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
@@ -381,9 +550,8 @@ void panel_load_draw(cairo_t *cr, struct panel_load *m, double x, double y,
 	double tx = gx + gw + 9;
 	double tw = x + w - tx;
 
-	draw_text(cr, tx, y + h / 2 - 8, tw, l1, PANEL_FONT, 0, PANEL_TEXT);
-	draw_text(cr, tx, y + h / 2 + 8, tw, l2, PANEL_FONT, 0,
-		  PANEL_TEXT_DIM);
+	draw_text(cr, tx, y + h / 2 - 8, tw, l1, PANEL_FONT, 0, PS->text);
+	draw_text(cr, tx, y + h / 2 + 8, tw, l2, PANEL_FONT, 0, PS->text_dim);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -416,10 +584,12 @@ static void clock_strings(char *timebuf, size_t tsz, char *datebuf, size_t dsz)
 void panel_clock_draw(cairo_t *cr, double x, double y, double w, double h,
 		      gboolean stacked)
 {
-	static const double dim[4] = { 0xa4 / 255.0, 0xad / 255.0,
-				       0xbf / 255.0, 1 };
-	static const double text[4] = { 0xee / 255.0, 0xf2 / 255.0,
-					 0xfa / 255.0, 1 };
+	const double dim[4] = { ((PS->text_dim >> 16) & 0xff) / 255.0,
+				((PS->text_dim >> 8) & 0xff) / 255.0,
+				(PS->text_dim & 0xff) / 255.0, 1 };
+	const double text[4] = { ((PS->text >> 16) & 0xff) / 255.0,
+				 ((PS->text >> 8) & 0xff) / 255.0,
+				 (PS->text & 0xff) / 255.0, 1 };
 	char timebuf[32], datebuf[64];
 
 	clock_strings(timebuf, sizeof(timebuf), datebuf, sizeof(datebuf));

@@ -366,6 +366,45 @@ static void test_keyboard_conf(void)
 	      != NULL, "defaults + switch added:\n%s", text);
 }
 
+/* The desktop theme: classic by default; cde with the first palette and
+ * backdrop of the system's lists (comments and malformed lines skipped),
+ * or without them when the lists are missing; validated. */
+static void test_theme_conf(void)
+{
+	struct il_config c;
+	char root[1024], text[512], why[256];
+
+	wpath(root, sizeof(root), "themeroot");
+	il_config_defaults(&c);
+	strcpy(c.root_password, "Theme-root-pw-9");
+	CHECK(!strcmp(c.theme, "classic"), "theme default: %s", c.theme);
+	CHECK(il_theme_conf_text(&c, root, text, sizeof(text)) == 0 &&
+	      strstr(text, "\ntheme=classic\n") && !strstr(text, "palette="),
+	      "classic text:\n%s", text);
+	strcpy(c.theme, "cde");
+	CHECK(il_theme_conf_text(&c, root, text, sizeof(text)) == 0 &&
+	      strstr(text, "\ntheme=cde\n") && !strstr(text, "palette="),
+	      "cde without the lists:\n%s", text);
+	CHECK(sh("mkdir -p '%s/usr/share/likeos/themes/cde' && "
+		 "printf '# palettes\\n\\nbad id!\\nharbor\\nfjord\\n' > "
+		 "'%s/usr/share/likeos/themes/cde/palettes.list' && "
+		 "printf 'sky\\nbrocade\\n' > "
+		 "'%s/usr/share/likeos/themes/cde/backdrops.list'",
+		 root, root, root) == 0, "theme lists made");
+	CHECK(il_theme_conf_text(&c, root, text, sizeof(text)) == 0 &&
+	      strstr(text, "\ntheme=cde\npalette=harbor\nbackdrop=sky\n"),
+	      "cde with the lists' defaults:\n%s", text);
+	CHECK(il_config_validate(&c, why, sizeof(why)) == 0, "cde valid: %s",
+	      why);
+	strcpy(c.theme, "neon");
+	CHECK(il_config_validate(&c, why, sizeof(why)) == -EINVAL &&
+	      strstr(why, "theme"), "unknown theme refused: %s", why);
+	c.theme[0] = '\0';
+	CHECK(il_config_validate(&c, why, sizeof(why)) == 0 &&
+	      il_theme_conf_text(&c, root, text, sizeof(text)) == 0 &&
+	      strstr(text, "\ntheme=classic\n"), "empty theme is classic");
+}
+
 static void test_answers(void)
 {
 	char path[1024], path2[1024], why[256];
@@ -394,6 +433,7 @@ static void test_answers(void)
 	strcpy(a.cfg.user.fullname, "Ada Lovelace");
 	strcpy(a.cfg.user.username, "ada");
 	strcpy(a.cfg.user.password, "secret\\backslash");
+	strcpy(a.cfg.theme, "cde");
 	CHECK(il_answers_save(ctx, path, &a, 1) == 0, "save: %s",
 	      il_last_error(ctx));
 	CHECK(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600,
@@ -415,6 +455,8 @@ static void test_answers(void)
 	      !strcmp(b.cfg.hostname, "box-1") &&
 	      !strcmp(b.cfg.user.fullname, "Ada Lovelace") &&
 	      b.cfg.user_extra_groups == 1, "other fields");
+	CHECK(!strcmp(b.cfg.theme, "cde"), "theme round trip: %s",
+	      b.cfg.theme);
 	CHECK(il_config_validate(&b.cfg, why, sizeof(why)) == 0,
 	      "loaded config valid: %s", why);
 
@@ -459,6 +501,12 @@ static void test_answers(void)
 	fclose(f);
 	CHECK(il_answers_load(ctx, path, &b) == -EINVAL, "open quote refused");
 	f = fopen(path, "w");
+	fputs("theme=neon\n", f);
+	fclose(f);
+	CHECK(il_answers_load(ctx, path, &b) == -EINVAL &&
+	      strstr(il_last_error(ctx), "theme"),
+	      "unknown theme refused: %s", il_last_error(ctx));
+	f = fopen(path, "w");
 	fputs("whole_disk=no\n", f);
 	fclose(f);
 	CHECK(il_answers_load(ctx, path, &b) == -EINVAL,
@@ -470,7 +518,8 @@ static void test_answers(void)
 	CHECK(il_answers_load(ctx, path, &b) == 0 &&
 	      !strcmp(b.cfg.hostname, "spaced") && b.reboot == 0 &&
 	      b.cfg.user_extra_groups == 0 && !strcmp(b.cfg.layouts[0], "fr") &&
-	      !strcmp(b.disk, "auto") && b.whole_disk == 1,
+	      !strcmp(b.disk, "auto") && b.whole_disk == 1 &&
+	      !strcmp(b.cfg.theme, "classic"),
 	      "blanks around '=' and defaults: [%s]", b.cfg.hostname);
 	il_ctx_free(ctx);
 }
@@ -1100,6 +1149,8 @@ static void test_config_accounts(const char *resetc)
 	snprintf(p, sizeof(p), "%s/etc/likeos/keyboard.conf", root);
 	CHECK(file_has(p, "\nLAYOUT=de,us\nVARIANT=\nOPTIONS=grp:alt_shift_toggle\n"),
 	      "keyboard.conf");
+	snprintf(p, sizeof(p), "%s/etc/likeos/theme.conf", root);
+	CHECK(file_has(p, "\ntheme=classic\n"), "theme.conf");
 	snprintf(p, sizeof(p), "%s/etc/timezone", root);
 	CHECK(file_has(p, "Europe/Berlin\n"), "timezone");
 	{
@@ -2019,6 +2070,7 @@ int main(int argc, char **argv)
 	test_timezones();
 	test_sha256();
 	test_keyboard_conf();
+	test_theme_conf();
 	test_answers();
 	test_answers_nomem();
 	test_probe();

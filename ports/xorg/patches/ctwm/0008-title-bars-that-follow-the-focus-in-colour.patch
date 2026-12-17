@@ -1,0 +1,409 @@
+Title bars that follow the focus in colour, for the bevelled frames.
+
+The LikeOS CDE theme draws ctwm's own bevelled frames (UseThreeDTitles,
+UseThreeDBorders) instead of ModernTitles, in a palette where the window
+with the focus has a frame of its own colour.  The border already follows
+the focus (BorderColor against BorderTileBackground); the title bar did
+not -- it was TitleBackground whatever the focus -- so the active window
+showed a coloured border around a title bar like every other.
+
+1. New Color keywords TitleFocusBackground and TitleFocusForeground: the
+   title bar of the window with the focus, its 3D shading and its title
+   text take these.  Its title buttons are drawn in them too: each button
+   gets a second image in the focused colours (TBWindow.image_focus).  When
+   the focus moves, the title bar and its buttons take the new background
+   and are drawn again (PaintTitleFocus()).  Unset, or with ModernTitles,
+   nothing changes.
+
+2. With the keyword set, the window with the focus says so in
+   _NET_WM_STATE_FOCUSED, as with ModernTitles, so GTK draws the other
+   windows in their backdrop state.
+
+3. A built-in scalable title button image, :xpm:largebox: a raised square
+   that fills most of the button, the maximise button beside the small
+   square of :xpm:dot.
+
+Copyright (C) 2026 The LikeOS Project
+
+diff -Nur a/add_window.c b/add_window.c
+--- a/add_window.c
++++ b/add_window.c
+@@ -1378,6 +1378,18 @@
+ 		GetShadeColors(&tmp_win->border_tile);
+ 	}
+ 
++	/* The title bar's colours while the window has the focus. */
++	tmp_win->title_focus = tmp_win->title;
++	if(Scr->TitleFocusBackgroundSet && !Scr->ModernTitles) {
++		tmp_win->title_focus.back = Scr->TitleFocusBackground;
++		if(Scr->TitleFocusForegroundSet) {
++			tmp_win->title_focus.fore = Scr->TitleFocusForeground;
++		}
++		if(Scr->use3Dtitles && !Scr->BeNiceToColormap) {
++			GetShadeColors(&tmp_win->title_focus);
++		}
++	}
++
+ 
+ 	/*
+ 	 * Following bits are more active, and we want to make sure nothing
+diff -Nur a/ctwm.h b/ctwm.h
+--- a/ctwm.h
++++ b/ctwm.h
+@@ -169,6 +169,8 @@
+ struct TBWindow {
+ 	Window window;                      /* which window in this frame */
+ 	Image *image;                       /* image to display in button */
++	Image *image_focus;                 /* ... while the window has the
++	                                       focus (TitleFocusBackground) */
+ 	TitleButton *info;                  /* description of this window */
+ 	bool hover;                         /* pointer is over it (ModernTitles) */
+ 	bool pressed;                       /* held down, not yet let go (ditto) */
+diff -Nur a/doc/manual/ctwm.1.adoc b/doc/manual/ctwm.1.adoc
+--- a/doc/manual/ctwm.1.adoc
++++ b/doc/manual/ctwm.1.adoc
+@@ -1839,6 +1839,20 @@
+   This variable specifies the depth of the shadow ctwm uses for
+   3D title buttons, when UseThreeDTitles is selected.
+ 
++TitleFocusBackground `string`::
++  This variable specifies the background color of the title bar of the
++  window that has the focus; every other title bar keeps its
++  `TitleBackground`.  The title buttons are drawn in it as well, and with
++  `UseThreeDTitles` so is the shading.  It is ignored with `ModernTitles`,
++  and it can only be specified inside of a `Color` or `Monochrome` list.
++  By default the title bar does not change with the focus.
++
++TitleFocusForeground `string`::
++  This variable specifies the color of the title text in the title bar of
++  the window that has the focus, with `TitleFocusBackground`.  It can only
++  be specified inside of a `Color` or `Monochrome` list.  The default is
++  the window's `TitleForeground`.
++
+ TitleFont `string`::
+   This variable specifies the font used for displaying window names in
+   titlebars.  The default is ``variable''.
+@@ -1929,8 +1943,9 @@
+   +:xpm:vbar+,
+   +:xpm:iconify+,
+   +:xpm:resize+,
+-  +:xmp:sunkresize+, and
+-  +:xpm:box+.
++  +:xmp:sunkresize+,
++  +:xpm:box+, and
++  +:xpm:largebox+ (a square that fills most of the button).
+   There are several built-in scalable
+   animations for buttons:
+   +%xpm:resize+,
+diff -Nur a/ewmh.c b/ewmh.c
+--- a/ewmh.c
++++ b/ewmh.c
+@@ -452,8 +452,9 @@
+ 	supported[i++] = XA__NET_WM_STATE_ABOVE;
+ 	supported[i++] = XA__NET_WM_STATE_BELOW;
+ 	supported[i++] = XA__NET_CLOSE_WINDOW;
+-	/* ModernTitles: the window with the focus says so (EwmhSetFocused()). */
+-	if(scr->ModernTitles) {
++	/* ModernTitles and focused title colours: the window with the focus
++	 * says so (EwmhSetFocused()). */
++	if(scr->ModernTitles || scr->TitleFocusBackgroundSet) {
+ 		supported[i++] = net_wm_state_focused();
+ 	}
+ 
+@@ -2384,7 +2385,7 @@
+ void
+ EwmhSetFocused(TwmWindow *twm_win, bool focus)
+ {
+-	if(!twm_win || !Scr->ModernTitles ||
++	if(!twm_win || !(Scr->ModernTitles || Scr->TitleFocusBackgroundSet) ||
+ 	                !!(twm_win->ewmhFlags & EWMH_STATE_FOCUSED) == focus) {
+ 		return;
+ 	}
+diff -Nur a/image_bitmap_builtin.c b/image_bitmap_builtin.c
+--- a/image_bitmap_builtin.c
++++ b/image_bitmap_builtin.c
+@@ -265,6 +265,7 @@
+ static DEF_BI_SPM(Create3DIconifyImage);
+ static DEF_BI_SPM(Create3DSunkenResizeImage);
+ static DEF_BI_SPM(Create3DBoxImage);
++static DEF_BI_SPM(Create3DLargeBoxImage);
+ 
+ 
+ /*
+@@ -293,6 +294,7 @@
+ 		{ TBPM_3DCROSS,     Create3DCrossImage },
+ 		{ TBPM_3DICONIFY,   Create3DIconifyImage },
+ 		{ TBPM_3DBOX,       Create3DBoxImage },
++		{ TBPM_3DLARGEBOX,  Create3DLargeBoxImage },
+ 		{ TBPM_3DSUNKEN_RESIZE, Create3DSunkenResizeImage },
+ 	};
+ 
+@@ -518,6 +520,48 @@
+ 	             off, true, false);
+ 
+ 	image->width  = h;
++	image->height = h;
++
++	return (image);
++}
++
++/*
++ * A raised button with a raised square in it that fills most of it, a
++ * pixel or two inside its bevel: the maximise button of a bevelled title
++ * bar, beside the small square of :xpm:dot.
++ */
++static DEF_BI_SPM(Create3DLargeBoxImage)
++{
++	int     h, inset, side;
++	Image   *image;
++
++	h = Scr->TBInfo.width - Scr->TBInfo.border * 2;
++	if(!(h & 1)) {
++		h--;
++	}
++
++	image = AllocImage();
++	if(! image) {
++		return (None);
++	}
++	image->pixmap = XCreatePixmap(dpy, Scr->Root, h, h, Scr->d_depth);
++	if(image->pixmap == None) {
++		free(image);
++		return (None);
++	}
++
++	Draw3DBorder(image->pixmap, 0, 0, h, h, Scr->TitleButtonShadowDepth, cp,
++	             off, true, false);
++	inset = Scr->TitleButtonShadowDepth + 2;
++	side = h - 2 * inset;
++	if(side < 5) {
++		side = 5;
++		inset = (h - side) / 2;
++	}
++	Draw3DBorder(image->pixmap, inset, inset, side, side, 1, cp,
++	             off, true, false);
++
++	image->width  = h;
+ 	image->height = h;
+ 
+ 	return (image);
+diff -Nur a/image.h b/image.h
+--- a/image.h
++++ b/image.h
+@@ -46,6 +46,7 @@
+ #define TBPM_3DICONIFY ":xpm:iconify"
+ #define TBPM_3DSUNKEN_RESIZE ":xpm:sunkresize"
+ #define TBPM_3DBOX ":xpm:box"
++#define TBPM_3DLARGEBOX ":xpm:largebox"
+ 
+ #define TBPM_3DDOT ":xpm:dot"           /* name of titlebar pixmap for dot */
+ #define TBPM_3DRESIZE ":xpm:resize"     /* name of titlebar pixmap for resize button */
+diff -Nur a/parse_be.c b/parse_be.c
+--- a/parse_be.c
++++ b/parse_be.c
+@@ -219,6 +219,8 @@
+ #define kwc_MenuTitleBackground         6
+ #define kwc_MenuShadowColor             7
+ #define kwc_FrameBackground             8
++#define kwc_TitleFocusBackground        9
++#define kwc_TitleFocusForeground        10
+ 
+ 
+ /*
+@@ -446,6 +448,8 @@
+ 	{ "titlebuttonborderwidth", NKEYWORD, kwn_TitleButtonBorderWidth },
+ 	{ "titlebuttonshadowdepth", NKEYWORD, kwn_TitleButtonShadowDepth },
+ 	{ "titlebuttonwidth",       NKEYWORD, kwn_TitleButtonWidth },
++	{ "titlefocusbackground",   CKEYWORD, kwc_TitleFocusBackground },
++	{ "titlefocusforeground",   CKEYWORD, kwc_TitleFocusForeground },
+ 	{ "titlefont",              SKEYWORD, kws_TitleFont },
+ 	{ "titleforeground",        CLKEYWORD, kwcl_TitleForeground },
+ 	{ "titlehighlight",         TITLE_HILITE, 0 },
+@@ -1574,6 +1578,16 @@
+ 			Scr->FrameBackgroundSet = true;
+ 			return true;
+ 
++		case kwc_TitleFocusBackground:
++			GetColor(colormode, &Scr->TitleFocusBackground, s);
++			Scr->TitleFocusBackgroundSet = true;
++			return true;
++
++		case kwc_TitleFocusForeground:
++			GetColor(colormode, &Scr->TitleFocusForeground, s);
++			Scr->TitleFocusForegroundSet = true;
++			return true;
++
+ 	}
+ 
+ 	return false;
+diff -Nur a/screen.h b/screen.h
+--- a/screen.h
++++ b/screen.h
+@@ -444,6 +444,15 @@
+ 	Pixel FrameBackground;
+ 	bool FrameBackgroundSet;
+ 
++	/// The title bar of the window that has the focus, when
++	/// TitleFocusBackgroundSet: its background and its text (the text
++	/// defaults to TitleForeground).  Without ModernTitles only; the
++	/// title buttons, the 3D shading and the text all follow the focus.
++	Pixel TitleFocusBackground;
++	Pixel TitleFocusForeground;
++	bool TitleFocusBackgroundSet;
++	bool TitleFocusForegroundSet;
++
+ 	/// %Icon border color.  \sa ScreenInfo.IconBorderColorL
+ 	Pixel IconBorderColor;
+ 
+diff -Nur a/twm_window_struct.h b/twm_window_struct.h
+--- a/twm_window_struct.h
++++ b/twm_window_struct.h
+@@ -163,6 +163,9 @@
+ 	ColorPair borderC;     ///< ColorPair for focused window borders
+ 	ColorPair border_tile; ///< ColorPair for non-focused window borders
+ 	ColorPair title;       ///< ColorPair for various other titlebar bits
++	/// The title bar's colours while the window has the focus
++	/// (TitleFocusBackground); the same as title without it.
++	ColorPair title_focus;
+ 
+ 	/// Has the window ever been iconified?
+ 	/// \todo This is almost write-only, and the one reader seems bogus
+diff -Nur a/win_decorations.c b/win_decorations.c
+--- a/win_decorations.c
++++ b/win_decorations.c
+@@ -791,6 +791,11 @@
+ 						        ProgramName, tb->name);
+ 					}
+ 				}
++				/* In the focused title bar's colours as well. */
++				tbw->image_focus = NULL;
++				if(Scr->TitleFocusBackgroundSet && !Scr->ModernTitles) {
++					tbw->image_focus = GetImage(tb->name, tmp_win->title_focus);
++				}
+ 				tbw->info = tb;
+ 			}
+ 		}
+@@ -1214,9 +1219,25 @@
+ /*
+  * Write in the window title
+  */
++/*
++ * The title bar's colours as they are now: the focused ones while the
++ * window shows the focus and TitleFocusBackground is set.
++ */
++static ColorPair
++TitleColors(TwmWindow *tmp_win)
++{
++	if(Scr->TitleFocusBackgroundSet && !Scr->ModernTitles
++	                && tmp_win->hasfocusvisible) {
++		return tmp_win->title_focus;
++	}
++	return tmp_win->title;
++}
++
+ void
+ PaintTitle(TwmWindow *tmp_win)
+ {
++	ColorPair cp = TitleColors(tmp_win);
++
+ 	if(Scr->ModernTitles && Scr->d_visual->class == TrueColor) {
+ 		ModernPaintTitle(tmp_win);
+ 		return;
+@@ -1244,11 +1265,11 @@
+ 
+ 		Draw3DBorder(tmp_win->title_w, Scr->TBInfo.titlex, 0, wid,
+ 		             Scr->TitleHeight, Scr->TitleShadowDepth,
+-		             tmp_win->title, state, true, false);
++		             cp, state, true, false);
+ 	}
+ 
+ 	/* Setup the X graphics context for the drawing */
+-	FB(tmp_win->title.fore, tmp_win->title.back);
++	FB(cp.fore, cp.back);
+ 
+ 	/* And write in the name */
+ 	if(Scr->use3Dtitles) {
+@@ -1332,16 +1353,52 @@
+ {
+ 	TitleButton *tb = tbw->info;
+ 
++	Image *image = tbw->image;
++
+ 	if(ModernPaintTitleButton(tmp_win, tbw)) {
+ 		return;
+ 	}
+-	XCopyArea(dpy, tbw->image->pixmap, tbw->window, Scr->NormalGC,
++	if(tbw->image_focus && Scr->TitleFocusBackgroundSet
++	                && tmp_win->hasfocusvisible) {
++		image = tbw->image_focus;
++	}
++	XCopyArea(dpy, image->pixmap, tbw->window, Scr->NormalGC,
+ 	          tb->srcx, tb->srcy, tb->width, tb->height,
+ 	          tb->dstx, tb->dsty);
+ 	return;
+ }
+ 
+ 
++/*
++ * The window has taken or lost the focus and its title bar has colours of
++ * its own for that (TitleFocusBackground): the title bar and its buttons
++ * take the colours of the new state and are drawn again.
++ */
++void
++PaintTitleFocus(TwmWindow *tmp_win)
++{
++	ColorPair cp = TitleColors(tmp_win);
++	int i, nb = Scr->TBInfo.nleft + Scr->TBInfo.nright;
++	TBWindow *tbw;
++
++	if(!tmp_win->title_w || !Scr->TitleFocusBackgroundSet
++	                || Scr->ModernTitles) {
++		return;
++	}
++	XSetWindowBackground(dpy, tmp_win->title_w, cp.back);
++	XClearWindow(dpy, tmp_win->title_w);
++	PaintTitle(tmp_win);
++	/* AddWindow() sets the first colours before the buttons exist. */
++	if(tmp_win->titlebuttons) {
++		for(i = 0, tbw = tmp_win->titlebuttons; i < nb; i++, tbw++) {
++			XSetWindowBackground(dpy, tbw->window, cp.back);
++			XClearWindow(dpy, tbw->window);
++		}
++		PaintTitleButtons(tmp_win);
++	}
++}
++
++
+ 
+ 
+ /*
+diff -Nur a/win_decorations.h b/win_decorations.h
+--- a/win_decorations.h
++++ b/win_decorations.h
+@@ -18,6 +18,7 @@
+ 
+ void PaintTitle(TwmWindow *tmp_win);
+ void PaintTitleButtons(TwmWindow *tmp_win);
++void PaintTitleFocus(TwmWindow *tmp_win);
+ void PaintTitleButton(TwmWindow *tmp_win, TBWindow  *tbw);
+ 
+ void PaintBorders(TwmWindow *tmp_win, bool focus);
+diff -Nur a/win_ops.c b/win_ops.c
+--- a/win_ops.c
++++ b/win_ops.c
+@@ -117,6 +117,15 @@
+ 	}
+ 	tmp_win->hasfocusvisible = focus;
+ 
++	/* TitleFocusBackground: the title bar takes the focused colours, and
++	 * clients learn of the focus the way ModernTitles tells them. */
++	if(!Scr->ModernTitles && Scr->TitleFocusBackgroundSet) {
++		PaintTitleFocus(tmp_win);
++#ifdef EWMH
++		EwmhSetFocused(tmp_win, focus);
++#endif
++	}
++
+ 	/* ModernTitles: the title bar's colours follow the focus, and so does
+ 	 * the border along the rounded corners, title bar or not. */
+ 	if(Scr->ModernTitles) {

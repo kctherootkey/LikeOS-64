@@ -1541,7 +1541,7 @@ USR_SBIN_NETMGR_PROGS = netmgrd
 USR_BIN_NETMGR_PROGS = wifi
 # Helpers -> /usr/libexec/<name>
 USR_LIBEXEC_PROGS = likeos-display-save likeos-keyboard-save likeos-session-switch \
-	likeos-lock
+	likeos-lock likeos-theme-save
 ROOT_USRLOCAL_BINS = user_test.elf test_libc hello progerr testmem memstat teststress \
 	netstress openssltest usbtest ext4test permbench fbtest pmap ttydump \
 	cxxprobe forkstress oncetest shmtest dirtest tlstest souptest snifftest \
@@ -1564,6 +1564,7 @@ RES_PREREQS = res/Uni2-Terminus16.psf res/left_ptr res/nanorc \
 	$(wildcard res/xorg/applications/*) \
 	$(wildcard res/xorg/gtk3/*) \
 	$(wildcard res/xorg/gtk3/fonts/*) \
+	res/xorg/themes/cde/ctwmrc.in \
 	$(wildcard res/xorg/gtk3/skel-claws-mail/*) \
 	$(wildcard res/xorg/gtk3/adblock/*.txt) \
 	$(shell find res/xorg/icons -type f -o -type l 2>/dev/null) \
@@ -1636,7 +1637,8 @@ GTK3_TESTCXX = $(BUILD_DIR)/testcxx
 GTK3_BAR_PROGS = $(BUILD_DIR)/datetime $(BUILD_DIR)/load $(BUILD_DIR)/taskbar \
 	$(BUILD_DIR)/likeos-display-settings $(BUILD_DIR)/likeos-settings \
 	$(BUILD_DIR)/likeos-keyboard-settings $(BUILD_DIR)/likeos-volume-agent \
-	$(BUILD_DIR)/likeos-journal-prompt $(BUILD_DIR)/likeos-network-settings
+	$(BUILD_DIR)/likeos-journal-prompt $(BUILD_DIR)/likeos-network-settings \
+	$(BUILD_DIR)/likeos-themed $(BUILD_DIR)/likeos-theme-settings
 # The shell's meson programs (user/bin/shell/<name>/), built like the bar
 # widgets against the GTK3 sysroot and installed into it; see their rule.
 SHELL_MESON_PROGS = gst-likeos-audio likeos-mediaplayer likeos-imageviewer \
@@ -2816,6 +2818,13 @@ $(BUILD_DIR)/likeos-display-save: userland-libc userland-rtld | $(BUILD_DIR)
 	cp $(USER_DIR)/likeos-display-save $@
 	$(USER_STRIP) --strip-unneeded $@
 
+# likeos-theme-save: writes the desktop theme Settings > Themes saves
+# (/etc/likeos/theme.conf); setuid root in /usr/libexec.
+$(BUILD_DIR)/likeos-theme-save: userland-libc userland-rtld | $(BUILD_DIR)
+	$(MAKE) -C $(USER_DIR) likeos-theme-save
+	cp $(USER_DIR)/likeos-theme-save $@
+	$(USER_STRIP) --strip-unneeded $@
+
 # likeos-keyboard-save: writes the keyboard layout Settings and loadkeys save
 # (/etc/likeos/keyboard.conf); setuid root in /usr/libexec.
 $(BUILD_DIR)/likeos-keyboard-save: userland-libc userland-rtld | $(BUILD_DIR)
@@ -3805,6 +3814,10 @@ PANEL_SRC = user/bin/shell/panel.c user/bin/shell/panel.h
 # The keyboard setting and the layout catalogue, read by the taskbar, the
 # Settings window and the Keyboard settings window.
 KBDCONF_SRC = user/bin/shell/keyboard-conf.c user/bin/shell/keyboard-conf.h
+# The desktop theme setting (/etc/likeos/theme.conf) and the CDE theme's
+# palettes and backdrops, read by likeos-themed, the taskbar and Settings >
+# Themes.
+THEMECONF_SRC = user/bin/shell/theme-conf.c user/bin/shell/theme-conf.h
 
 $(BUILD_DIR)/datetime: user/bin/shell/datetime.c $(PANEL_SRC) $(GTK3_SENTINEL) | $(BUILD_DIR)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
@@ -3836,8 +3849,8 @@ NETMGR_GTK_LIBS = $$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 	ports/xorg/toolchain/likeos-pkg-config --libs libnetmgr)
 # ---- end of the Wi-Fi desktop block ------------------------------------------
 
-$(BUILD_DIR)/taskbar: user/bin/shell/taskbar.c $(PANEL_SRC) $(KBDCONF_SRC) $(GTK3_SENTINEL) \
-	$(NETMGR_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so
+$(BUILD_DIR)/taskbar: user/bin/shell/taskbar.c $(PANEL_SRC) $(KBDCONF_SRC) $(THEMECONF_SRC) \
+	$(GTK3_SENTINEL) $(NETMGR_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so
 	$(NETMGR_IMPORT)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
@@ -3845,7 +3858,7 @@ $(BUILD_DIR)/taskbar: user/bin/shell/taskbar.c $(PANEL_SRC) $(KBDCONF_SRC) $(GTK
 		   ports/xorg/toolchain/likeos-pkg-config --cflags libaudio) \
 		$(NETMGR_GTK_CFLAGS) \
 		-o $@ $< user/bin/shell/panel.c user/bin/shell/keyboard-conf.c \
-		$(GTK3_BAR_LIBS) \
+		user/bin/shell/theme-conf.c $(GTK3_BAR_LIBS) \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --libs libaudio) \
 		$(NETMGR_GTK_LIBS)
@@ -3863,6 +3876,24 @@ $(BUILD_DIR)/likeos-volume-agent: user/bin/shell/volume-agent.c \
 		-o $@ $< user/sbin/devd/devproto.c \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --libs libaudio)
+
+# The session's theme daemon (xinitrc starts it): the XSETTINGS manager and
+# what makes the session follow /etc/likeos/theme.conf.  Xlib only.
+$(BUILD_DIR)/likeos-themed: user/bin/shell/themed.c $(THEMECONF_SRC) $(GTK3_SENTINEL) | $(BUILD_DIR)
+	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/toolchain/likeos-cc -Wall -Wextra \
+		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+		   ports/xorg/toolchain/likeos-pkg-config --cflags x11) \
+		-o $@ $< user/bin/shell/theme-conf.c \
+		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+		   ports/xorg/toolchain/likeos-pkg-config --libs x11) -lm
+
+# Settings > Themes: GTK3; it saves through likeos-theme-save.
+$(BUILD_DIR)/likeos-theme-settings: user/bin/shell/theme-settings.c $(THEMECONF_SRC) \
+	$(GTK3_SENTINEL) | $(BUILD_DIR)
+	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+		-o $@ $< user/bin/shell/theme-conf.c $(GTK3_BAR_LIBS)
 
 # The Display settings dialog: GTK3 for the window, RandR for the switch.
 $(BUILD_DIR)/likeos-display-settings: user/bin/shell/display-settings.c $(GTK3_SENTINEL) | $(BUILD_DIR)
@@ -3883,14 +3914,14 @@ $(BUILD_DIR)/likeos-journal-prompt: user/bin/shell/journal-prompt.c $(GTK3_SENTI
 
 # The Settings window: the cards that open each area's settings.
 # (libnetmgr for the Network card's state.)
-$(BUILD_DIR)/likeos-settings: user/bin/shell/settings.c $(KBDCONF_SRC) $(GTK3_SENTINEL) \
+$(BUILD_DIR)/likeos-settings: user/bin/shell/settings.c $(KBDCONF_SRC) $(THEMECONF_SRC) $(GTK3_SENTINEL) \
 	$(NETMGR_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so
 	$(NETMGR_IMPORT)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		$(NETMGR_GTK_CFLAGS) \
-		-o $@ $< user/bin/shell/keyboard-conf.c $(GTK3_BAR_LIBS) \
-		$(NETMGR_GTK_LIBS)
+		-o $@ $< user/bin/shell/keyboard-conf.c \
+		user/bin/shell/theme-conf.c $(GTK3_BAR_LIBS) $(NETMGR_GTK_LIBS)
 
 # The Network settings window: GTK3, and libnetmgr for netmgrd.
 $(BUILD_DIR)/likeos-network-settings: user/bin/shell/network-settings.c $(GTK3_SENTINEL) \
@@ -4298,8 +4329,18 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# Network settings (Settings' Network card, the Control Center's
 	# Wi-Fi page); its desktop entry comes with res/xorg/applications.
 	cp $(BUILD_DIR)/likeos-network-settings $(EXT4_STAGING)/usr/bin/likeos-network-settings
+	# The desktop theme: the session's theme daemon (xinitrc starts it),
+	# Settings > Themes, and the CDE theme's window manager template (its
+	# palettes, backdrops and previews come with ports/xorg/gtk3/stage.sh).
+	cp $(BUILD_DIR)/likeos-themed $(EXT4_STAGING)/usr/bin/likeos-themed
+	cp $(BUILD_DIR)/likeos-theme-settings $(EXT4_STAGING)/usr/bin/likeos-theme-settings
+	mkdir -p $(EXT4_STAGING)/usr/share/likeos/themes/cde
+	cp res/xorg/themes/cde/ctwmrc.in $(EXT4_STAGING)/usr/share/likeos/themes/cde/ctwmrc.in
 	for b in $(USR_LIBEXEC_PROGS); do cp $(BUILD_DIR)/$$b $(EXT4_STAGING)/usr/libexec/$$b; done
 	chmod 4755 $(EXT4_STAGING)/usr/libexec/likeos-display-save
+	# likeos-theme-save: setuid root, writes /etc/likeos/theme.conf for
+	# Settings > Themes (the session's likeos-themed follows the file).
+	chmod 4755 $(EXT4_STAGING)/usr/libexec/likeos-theme-save
 	# likeos-session-switch: setuid root, asks likeos-dm (above, in
 	# /usr/sbin) to switch the console between the graphical login and a
 	# console login, for the user logged in at the console only.
@@ -4611,6 +4652,13 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	mkdir -p $(EXT4_STAGING)/usr/share/icons/LikeOS/cursors
 	$(BUILD_DIR)/hosttools/gen-cursors \
 		$(EXT4_STAGING)/usr/share/icons/LikeOS
+	# The LikeOS CDE cursor theme, LikeOS-CDE-Cursors: the same busy
+	# cursors in the CDE colours, inheriting LikeOS for every other cursor.
+	# The session names it while the CDE look is chosen (xinitrc's
+	# XCURSOR_THEME, likeos-themed's Gtk/CursorThemeName and Xcursor.theme).
+	mkdir -p $(EXT4_STAGING)/usr/share/icons/LikeOS-CDE-Cursors/cursors
+	$(BUILD_DIR)/hosttools/gen-cursors --cde \
+		$(EXT4_STAGING)/usr/share/icons/LikeOS-CDE-Cursors
 	# "man sh" shows the bash page: sh IS bash now (see /bin/sh symlink)
 	ln -sfn bash.1 $(EXT4_STAGING)/usr/share/man/man1/sh.1
 	cp ports/nano-8.3/syntax/*.nanorc $(EXT4_STAGING)/usr/share/nano/

@@ -62,6 +62,7 @@
 
 #include "panel.h"
 #include "keyboard-conf.h"
+#include "theme-conf.h"
 
 #include <audio/audio.h>
 #include <errno.h>
@@ -111,6 +112,13 @@
 #define PIN_TASKBAR "taskbar-pinned"
 #define PIN_FAVORITES "start-pinned"
 
+/* A 0xRRGGBB colour of the style as the rgba array panel_text_full()
+ * takes. */
+#define STYLE_RGBA(name, rgb)                                              \
+	const double name[4] = { (((rgb) >> 16) & 0xff) / 255.0,           \
+				 (((rgb) >> 8) & 0xff) / 255.0,            \
+				 ((rgb) & 0xff) / 255.0, 1 }
+
 /* The atoms this program uses.  Interned once at start-up; X round-trips are
  * the expensive part of talking to the server and these are used on every
  * window on every update. */
@@ -124,7 +132,7 @@ static struct {
 	Atom supporting_wm_check, startup_sound, display_switch;
 	Atom showing_desktop, rootpmap, desktop_names;
 	Atom max_vert, max_horz, frame_extents, workarea, moveresize_window;
-	Atom net_supported;
+	Atom net_supported, likeos_theme;
 } A;
 
 /* One window on the panel. */
@@ -1234,7 +1242,7 @@ static const char *button_title(const struct button *b)
 #define FLY_FOOT_MONITOR_W 144
 #define FLY_FOOT_NETSET_W 168 /* the Wi-Fi page's footer: Network settings */
 #define FLY_FOOT_RESCAN_W 104 /* ... and Refresh */
-#define FLY_RADIUS 14
+#define FLY_RADIUS PANEL_R(14)
 #define FLY_GAP 8	  /* to the panel and to the screen's right edge */
 #define FLY_SHADOW 24	  /* margin for the shadow, when there is a compositor */
 #define TIP_SHADOW 10
@@ -3400,6 +3408,8 @@ static void draw_pixbuf(cairo_t *cr, GdkPixbuf *pb, double x, double y,
 static struct {
 	GdkPixbuf *img[3];	/* at rest, lit, pressed; NULL without the theme's */
 	gboolean loaded;
+	GdkPixbuf *logo;	/* CDE: the icon theme's likeos-logo, or NULL */
+	gboolean logo_loaded;
 	double from, to;	/* the fade: from this glow to that, 0..1 */
 	gint64 t0, dur;		/* starting then, for so long (microseconds) */
 	guint tick;
@@ -3430,6 +3440,8 @@ static void orb_forget(void)
 	for (int i = 0; i < 3; i++)
 		g_clear_object(&O.img[i]);
 	O.loaded = FALSE;
+	g_clear_object(&O.logo);
+	O.logo_loaded = FALSE;
 }
 
 static gint64 orb_now(void)
@@ -3496,6 +3508,56 @@ static void orb_paint(cairo_t *cr, GdkPixbuf *pb, double x, double y,
 	cairo_restore(cr);
 }
 
+/* The LikeOS mark on the CDE start button, START_LOGO pixels square: the
+ * icon theme's likeos-logo (under CDE a navy tile with the L and the O);
+ * without it, the same drawn here. */
+#define START_LOGO 32
+
+static void start_logo(cairo_t *cr, double x, double y)
+{
+	const double s = START_LOGO, u = s / 32;
+
+	if (!O.logo_loaded) {
+		O.logo_loaded = TRUE;
+		O.logo = gtk_icon_theme_load_icon_for_scale(
+			gtk_icon_theme_get_default(), "likeos-logo", START_LOGO,
+			gtk_widget_get_scale_factor(g_area),
+			GTK_ICON_LOOKUP_FORCE_SIZE, NULL);
+	}
+	cairo_save(cr);
+	if (O.logo) {
+		double k = s / gdk_pixbuf_get_width(O.logo);
+
+		cairo_translate(cr, x, y);
+		cairo_scale(cr, k, k);
+		gdk_cairo_set_source_pixbuf(cr, O.logo, 0, 0);
+		cairo_pattern_set_filter(cairo_get_source(cr),
+					 CAIRO_FILTER_GOOD);
+		cairo_paint(cr);
+		cairo_restore(cr);
+		return;
+	}
+	panel_color(cr, PS->dark);
+	cairo_rectangle(cr, x + 3 * u, y + 3 * u, 26 * u, 26 * u);
+	cairo_fill(cr);
+	panel_color(cr, 0x2c3f78);
+	cairo_rectangle(cr, x + 4 * u, y + 4 * u, 24 * u, 24 * u);
+	cairo_fill(cr);
+	panel_color(cr, 0xf4f1e6);
+	cairo_move_to(cr, x + 8 * u, y + 8 * u);
+	cairo_line_to(cr, x + 12.5 * u, y + 8 * u);
+	cairo_line_to(cr, x + 12.5 * u, y + 20 * u);
+	cairo_line_to(cr, x + 18 * u, y + 20 * u);
+	cairo_line_to(cr, x + 18 * u, y + 24.5 * u);
+	cairo_line_to(cr, x + 8 * u, y + 24.5 * u);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	panel_color(cr, 0xd98a3a);
+	cairo_arc(cr, x + 21 * u, y + 12.5 * u, 4.8 * u, 0, 2 * G_PI);
+	cairo_fill(cr);
+	cairo_restore(cr);
+}
+
 static void draw_orb(cairo_t *cr, struct layout *L)
 {
 	gint64 now = orb_now();
@@ -3503,6 +3565,22 @@ static void draw_orb(cairo_t *cr, struct layout *L)
 	double x = L->orb_x, y = (PANEL_HEIGHT - ORB_SLOT) / 2;
 	double glow;
 
+	/* CDE: no orb.  The start button is a Motif push button like the
+	 * front panel's controls: a raised square-cornered tile in the panel
+	 * colour with the LikeOS mark on it, pressed in -- the face in the
+	 * raised colour, the mark a pixel down and to the right -- while it
+	 * is held down or the launcher it opened is up. */
+	if (PS->motif) {
+		gboolean in = down || popup_owner_up(HIT_LAUNCHER);
+		double bx = x + 1, bw = ORB_SLOT - 2;
+
+		panel_motif_box(cr, bx, L->tile_y, bw, TILE_H,
+				in ? PS->raised : PS->bg, 2, in);
+		start_logo(cr, bx + floor((bw - START_LOGO) / 2) + (in ? 1 : 0),
+			   L->tile_y + floor((TILE_H - START_LOGO) / 2) +
+				   (in ? 1 : 0));
+		return;
+	}
 	orb_retarget(now);
 	glow = orb_glow_at(now);
 	orb_load();
@@ -3531,7 +3609,15 @@ static void draw_buttons(cairo_t *cr, struct layout *L)
 		gboolean active = button_active(b);
 		enum panel_tile st = tile_state(i, active);
 
-		panel_tile(cr, b->x, ty, APP_W, TILE_H, st);
+		/* Motif: a window's button stands raised at rest. */
+		if (PS->motif && st == PANEL_TILE_NONE)
+			panel_motif_box(cr, b->x, ty, APP_W, TILE_H, PS->bg, 1,
+					FALSE);
+		else if (PS->motif && st == PANEL_TILE_HOVER)
+			panel_motif_box(cr, b->x, ty, APP_W, TILE_H, PS->bg, 2,
+					FALSE);
+		else
+			panel_tile(cr, b->x, ty, APP_W, TILE_H, st);
 
 		/* The icon sits a little above the tile's centre, leaving the
 		 * foot of the tile for the window dots.  Held down, it draws
@@ -3557,16 +3643,69 @@ static void draw_tray(cairo_t *cr, struct layout *L)
 
 	panel_tile(cr, L->tray_x, L->tile_y, TRAY_W, TILE_H,
 		   tile_state(HIT_TRAY, FALSE));
-	panel_color(cr, PANEL_TEXT);
+	panel_color(cr, PS->text);
 	tray_net_glyph(cr, gx, gy);
 
 	gx += 16 + TRAY_GLYPH_GAP;
 	if (V.online) {
-		panel_color(cr, PANEL_TEXT);
+		panel_color(cr, PS->text);
 		glyph_speaker(cr, gx, gy, vol_waves(), TRUE);
 	} else {
-		panel_color(cr, PANEL_TEXT_DISABLED);
+		panel_color(cr, PS->text_disabled);
 		glyph_speaker(cr, gx, gy, -1, FALSE);
+	}
+}
+
+/* Motif: the Workspaces control is one small button a workspace, two by
+ * two in its tile, each in its workspace's colour and the current one
+ * pressed in.  g_ws_sub is the one under the pointer as hit_test() last
+ * saw it, or -1. */
+static int g_ws_sub = -1;
+
+#define WS_SUB 18	/* a workspace button, square */
+
+static int ws_sub_count(void)
+{
+	return g_ndesktops < 1 ? 1 : g_ndesktops > 4 ? 4 : (int)g_ndesktops;
+}
+
+static void ws_sub_rect(const struct layout *L, int i, double *x, double *y)
+{
+	*x = L->ws_x + 1 + (i & 1) * (WS_SUB + 2);
+	*y = L->tile_y + 1 + (i >> 1) * (WS_SUB + 2);
+}
+
+static int ws_sub_at(const struct layout *L, double x, double y)
+{
+	for (int i = 0; i < ws_sub_count(); i++) {
+		double bx, by;
+
+		ws_sub_rect(L, i, &bx, &by);
+		if (x >= bx && x < bx + WS_SUB && y >= by && y < by + WS_SUB)
+			return i;
+	}
+	return -1;
+}
+
+static void draw_ws_buttons(cairo_t *cr, const struct layout *L)
+{
+	for (int i = 0; i < ws_sub_count(); i++) {
+		double x, y;
+		char num[4];
+		gboolean in = i == g_desktop ||
+			      (g_pressed == HIT_WORKSPACES &&
+			       g_hover == HIT_WORKSPACES && g_ws_sub == i);
+		STYLE_RGBA(fg, PS->ws_fg[i]);
+
+		ws_sub_rect(L, i, &x, &y);
+		panel_color(cr, PS->ws_bg[i]);
+		cairo_rectangle(cr, x, y, WS_SUB, WS_SUB);
+		cairo_fill(cr);
+		panel_bevel(cr, x, y, WS_SUB, WS_SUB, i == g_desktop ? 2 : 1,
+			    PS->ws_light[i], PS->ws_dark[i], in);
+		g_snprintf(num, sizeof(num), "%d", i + 1);
+		panel_text_full(cr, x + (in ? 1 : 0), y + WS_SUB / 2.0 +
+				(in ? 1 : 0), WS_SUB, num, "Selawik 7", fg, 1);
 	}
 }
 
@@ -3576,10 +3715,15 @@ static void draw_face(cairo_t *cr, int width, int height)
 {
 	int ox = 0, oy = 0;
 
+	/* Motif: a solid raised panel, no wallpaper through it. */
+	if (PS->motif) {
+		panel_motif_box(cr, 0, 0, width, height, PS->bg, 2, FALSE);
+		return;
+	}
 	if (g_gdkwin)
 		gdk_window_get_origin(g_gdkwin, &ox, &oy);
-	tint_paint(cr, ox, oy, width, height, PANEL_BG, TINT_AMOUNT);
-	panel_color(cr, PANEL_BORDER);
+	tint_paint(cr, ox, oy, width, height, PS->bg, TINT_AMOUNT);
+	panel_color(cr, PS->border);
 	cairo_rectangle(cr, 0, 0, width, 1);
 	cairo_fill(cr);
 }
@@ -3597,28 +3741,51 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
 
 	draw_orb(cr, &L);
 
-	enum panel_tile ws = tile_state(HIT_WORKSPACES, FALSE);
+	if (PS->motif) {
+		draw_ws_buttons(cr, &L);
+	} else {
+		enum panel_tile ws = tile_state(HIT_WORKSPACES, FALSE);
 
-	panel_tile(cr, L.ws_x, L.tile_y, WS_W, TILE_H, ws);
-	panel_color(cr, popup_owner_up(HIT_WORKSPACES) ? PANEL_ACCENT :
-							 PANEL_TEXT);
-	glyph_draw(cr, GL_WORKSPACES, L.ws_x + (WS_W - 20) / 2,
-		   L.tile_y + (TILE_H - 20) / 2, 20);
+		panel_tile(cr, L.ws_x, L.tile_y, WS_W, TILE_H, ws);
+		panel_color(cr, popup_owner_up(HIT_WORKSPACES) ? PS->accent :
+								 PS->text);
+		glyph_draw(cr, GL_WORKSPACES, L.ws_x + (WS_W - 20) / 2,
+			   L.tile_y + (TILE_H - 20) / 2, 20);
+	}
 
-	panel_color_a(cr, PANEL_TEXT, 0.14);
-	cairo_rectangle(cr, L.sep_x, (PANEL_HEIGHT - 24) / 2, 1, 24);
-	cairo_fill(cr);
+	if (PS->motif) {
+		/* An etched groove between the controls and the windows. */
+		panel_color(cr, PS->dark);
+		cairo_rectangle(cr, L.sep_x, (PANEL_HEIGHT - 32) / 2, 1, 32);
+		cairo_fill(cr);
+		panel_color(cr, PS->light);
+		cairo_rectangle(cr, L.sep_x + 1, (PANEL_HEIGHT - 32) / 2, 1,
+				32);
+		cairo_fill(cr);
+	} else {
+		panel_color_a(cr, PS->text, 0.14);
+		cairo_rectangle(cr, L.sep_x, (PANEL_HEIGHT - 24) / 2, 1, 24);
+		cairo_fill(cr);
+	}
 
 	draw_buttons(cr, &L);
 
 	if (L.chev_x >= 0) {
 		panel_tile(cr, L.chev_x, L.tile_y, CHEVRON_W, TILE_H,
 			   tile_state(HIT_CHEVRON, FALSE));
-		panel_color(cr, PANEL_TEXT);
+		panel_color(cr, PS->text);
 		glyph_draw(cr, popup_owner_up(HIT_CHEVRON) ? GL_CHEVRON_DOWN :
 							     GL_CHEVRON_UP,
 			   L.chev_x + (CHEVRON_W - 16) / 2,
 			   L.tile_y + (TILE_H - 16) / 2, 16);
+	}
+	if (PS->motif) {
+		/* The status controls share one sunken section. */
+		double sx = L.load_w > 0 ? L.load_x : L.tray_x;
+
+		panel_bevel(cr, sx - 3, L.tile_y - 2,
+			    L.clock_x + L.clock_w + 3 - (sx - 3), TILE_H + 4,
+			    1, PS->light, PS->dark, TRUE);
 	}
 	if (L.load_w > 0) {
 		panel_tile(cr, L.load_x, L.tile_y, L.load_w, TILE_H,
@@ -4032,7 +4199,7 @@ static void show_jump_list(int idx)
 
 		gboolean pinned = pin_index(g_pin_bar, b->app->id) >= 0;
 
-		item = menu_row(glyph_image(GL_PIN, 16, PANEL_TEXT),
+		item = menu_row(glyph_image(GL_PIN, 16, PS->text),
 				pinned ? "Unpin from panel" : "Pin to panel");
 		g_object_set_data_full(G_OBJECT(item), "app",
 				       g_strdup(b->app->id), g_free);
@@ -4045,7 +4212,7 @@ static void show_jump_list(int idx)
 
 		for (guint k = 0; k < b->wins->len; k++)
 			g_array_append_val(wins, button_task(b, k)->win);
-		item = menu_row(glyph_image(GL_CLOSE, 16, PANEL_TEXT),
+		item = menu_row(glyph_image(GL_CLOSE, 16, PS->text),
 				b->wins->len > 1 ? "Close all windows" :
 						   "Close window");
 		g_object_set_data_full(G_OBJECT(item), "wins", wins,
@@ -4138,27 +4305,27 @@ static void show_panel_menu(double x)
 	GtkWidget *item;
 
 	g_showing_desktop = prop_card(g_root, A.showing_desktop, 0) != 0;
-	item = menu_row_key(glyph_image(GL_DISPLAY, 16, PANEL_TEXT),
+	item = menu_row_key(glyph_image(GL_DISPLAY, 16, PS->text),
 			    g_showing_desktop ? "Show windows" : "Show desktop",
 			    "Super+D");
 	g_signal_connect(item, "activate", G_CALLBACK(on_row_show_desktop),
 			 NULL);
 	gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
 
-	item = menu_row_key(glyph_image(GL_WORKSPACES, 16, PANEL_TEXT),
+	item = menu_row_key(glyph_image(GL_WORKSPACES, 16, PS->text),
 			    "Workspaces", "Super+Tab");
 	g_signal_connect(item, "activate", G_CALLBACK(on_row_workspaces), NULL);
 	gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
 	gtk_menu_shell_append(GTK_MENU_SHELL(menu),
 			      gtk_separator_menu_item_new());
 
-	item = menu_row_key(glyph_image(GL_ACTIVITY, 16, PANEL_TEXT),
+	item = menu_row_key(glyph_image(GL_ACTIVITY, 16, PS->text),
 			    "Task Viewer", "Ctrl+Shift+Esc");
 	g_object_set_data(G_OBJECT(item), "cmd", (gpointer)TASKVIEWER);
 	g_signal_connect(item, "activate", G_CALLBACK(on_row_command), NULL);
 	gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
 
-	item = menu_row(glyph_image(GL_SETTINGS, 16, PANEL_TEXT),
+	item = menu_row(glyph_image(GL_SETTINGS, 16, PS->text),
 			"Display settings");
 	g_object_set_data(G_OBJECT(item), "cmd",
 			  (gpointer) "/usr/bin/likeos-display-settings");
@@ -4205,6 +4372,8 @@ static int fly_text(cairo_t *cr, double x, double cy, double w,
 static void fly_shadow(cairo_t *cr, double x, double y, double w, double h,
 		       double r, int spread, double dy, double alpha)
 {
+	if (PS->motif)
+		return; /* Motif surfaces cast none */
 	for (int i = spread; i >= 1; i--) {
 		double c0 = 1.0 - (double)(i - 1) / spread;
 		double c1 = 1.0 - (double)i / spread;
@@ -4222,11 +4391,16 @@ static void fly_shadow(cairo_t *cr, double x, double y, double w, double h,
 static void shell_surface(cairo_t *cr, double x, double y, double w, double h,
 			  double r)
 {
+	/* Motif: a raised panel, two pixels of bevel, square. */
+	if (PS->motif) {
+		panel_motif_box(cr, x, y, w, h, PS->bg, 2, FALSE);
+		return;
+	}
 	panel_round_rect(cr, x, y, w, h, r);
-	panel_color(cr, PANEL_BG);
+	panel_color(cr, PS->bg);
 	cairo_fill(cr);
 	panel_round_rect(cr, x + 0.5, y + 0.5, w - 1, h - 1, r - 0.5);
-	panel_color(cr, PANEL_BORDER);
+	panel_color(cr, PS->border);
 	cairo_set_line_width(cr, 1);
 	cairo_stroke(cr);
 }
@@ -4257,7 +4431,7 @@ static void shell_surface(cairo_t *cr, double x, double y, double w, double h,
 #define W_FIELD_MAX 128	  /* bytes: the longest password netmgrd takes */
 #define W_SCROLL_STEP 52
 #define W_AUTOSCAN_US (10 * G_USEC_PER_SEC)
-#define FLY_ERROR 0xf2857a /* an error under a network, on the shell surface */
+#define FLY_ERROR (PS->error) /* an error under a network, on the shell surface */
 
 enum w_stage {
 	WS_CLOSED,	/* only the network's own line */
@@ -4934,6 +5108,12 @@ static void fly_button_tile(cairo_t *cr, const struct fly_layout *L, int hit)
 	else
 		return;
 	fly_button_rect(L, hit, &r);
+	/* Motif: raised under the pointer, pressed in while held. */
+	if (PS->motif) {
+		panel_motif_box(cr, r.x, r.y, r.width, r.height, PS->bg, 1,
+				a > 0.1);
+		return;
+	}
 	panel_round_rect(cr, r.x, r.y, r.width, r.height, 10);
 	cairo_set_source_rgba(cr, 1, 1, 1, a);
 	cairo_fill(cr);
@@ -4943,9 +5123,18 @@ static void fly_button_tile(cairo_t *cr, const struct fly_layout *L, int hit)
  * tile, as the launcher's GTK theme draws it. */
 static void fly_ring(cairo_t *cr, const GdkRectangle *r, double radius)
 {
+	/* Motif: the keyboard focus is a plain highlight rectangle. */
+	if (PS->motif) {
+		cairo_rectangle(cr, r->x + 1, r->y + 1, r->width - 2,
+				r->height - 2);
+		panel_color(cr, PS->text);
+		cairo_set_line_width(cr, 2);
+		cairo_stroke(cr);
+		return;
+	}
 	panel_round_rect(cr, r->x + 1, r->y + 1, r->width - 2, r->height - 2,
 			 radius - 1);
-	panel_color(cr, PANEL_ACCENT);
+	panel_color(cr, PS->accent);
 	cairo_set_line_width(cr, 2);
 	cairo_stroke(cr);
 }
@@ -4959,23 +5148,40 @@ static void slider_paint(cairo_t *cr, double x, double w, double cy, int value,
 {
 	double tx = x + 8 + (w - 16) * value / 100.0;
 
+	/* Motif: a sunken trough, the level in the selection colour, and a
+	 * raised oblong slider. */
+	if (PS->motif) {
+		(void)knob;
+		panel_motif_box(cr, x, cy - 5, w, 10, PS->well, 1, TRUE);
+		if (enabled) {
+			panel_color(cr, PS->accent_fill);
+			cairo_rectangle(cr, x + 1, cy - 4, tx - x - 1, 8);
+			cairo_fill(cr);
+		}
+		panel_motif_box(cr, tx - 7, cy - 9, 14, 18,
+				enabled ? PS->bg : PS->raised, 2, FALSE);
+		panel_color(cr, PS->dark);
+		cairo_rectangle(cr, floor(tx), cy - 6, 1, 12);
+		cairo_fill(cr);
+		return;
+	}
 	panel_round_rect(cr, x, cy - 3, w, 6, 3);
 	cairo_set_source_rgba(cr, 1, 1, 1, enabled ? 0.14 : 0.07);
 	cairo_fill(cr);
 	if (enabled) {
 		panel_round_rect(cr, x, cy - 3, tx - x, 6, 3);
-		panel_color(cr, PANEL_ACCENT_FILL);
+		panel_color(cr, PS->accent_fill);
 		cairo_fill(cr);
 		if (knob > 8.5) {
 			cairo_new_sub_path(cr);
 			cairo_arc(cr, tx, cy, knob, 0, 2 * M_PI);
-			panel_color_a(cr, PANEL_ACCENT, 0.28);
+			panel_color_a(cr, PS->accent, 0.28);
 			cairo_fill(cr);
 		}
 	}
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, tx, cy, 8, 0, 2 * M_PI);
-	panel_color(cr, enabled ? PANEL_TEXT : PANEL_TEXT_DISABLED);
+	panel_color(cr, enabled ? PS->text : PS->text_disabled);
 	cairo_fill(cr);
 }
 
@@ -4987,37 +5193,62 @@ static void switch_paint(cairo_t *cr, double x, double cy, gboolean on,
 {
 	double a = enabled ? 1 : 0.4;
 
+	/* Motif: an oblong toggle, pressed in and lit when on, its state
+	 * written on it. */
+	if (PS->motif) {
+		panel_motif_box(cr, x, cy - 9, 36, 18,
+				on ? PS->accent_fill : PS->bg, 2, on);
+		fly_text(cr, x + 2, cy, 32, on ? "On" : "Off",
+			 FLY_FONT, on ? PS->on_accent :
+			 enabled ? PS->text : PS->text_disabled, 1);
+		(void)a;
+		return;
+	}
 	panel_round_rect(cr, x + 0.75, cy - 8.25, 34.5, 16.5, 8.25);
 	if (on) {
-		panel_color_a(cr, PANEL_ACCENT_FILL, a);
+		panel_color_a(cr, PS->accent_fill, a);
 		cairo_fill_preserve(cr);
-		panel_color_a(cr, PANEL_ACCENT_FILL, a);
+		panel_color_a(cr, PS->accent_fill, a);
 	} else {
-		panel_color_a(cr, PANEL_TEXT_DIM, a);
+		panel_color_a(cr, PS->text_dim, a);
 	}
 	cairo_set_line_width(cr, 1.5);
 	cairo_stroke(cr);
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, on ? x + 27 : x + 9, cy, on ? 5 : 4.25, 0, 2 * M_PI);
 	if (on)
-		panel_color_a(cr, 0xffffff, a);
+		panel_color_a(cr, PS->on_accent, a);
 	else
-		panel_color_a(cr, PANEL_TEXT_DIM, a);
+		panel_color_a(cr, PS->text_dim, a);
 	cairo_fill(cr);
 }
 
 /* A check box, 18 pixels square, its left edge at x and centred on cy. */
 static void check_paint(cairo_t *cr, double x, double cy, gboolean on)
 {
+	/* Motif: a sunken square in the well's colour, an X when on. */
+	if (PS->motif) {
+		panel_motif_box(cr, x, cy - 8, 16, 16, PS->well, 2, TRUE);
+		if (on) {
+			panel_color(cr, PS->well_text);
+			cairo_set_line_width(cr, 2);
+			cairo_move_to(cr, x + 4, cy - 4);
+			cairo_line_to(cr, x + 12, cy + 4);
+			cairo_move_to(cr, x + 12, cy - 4);
+			cairo_line_to(cr, x + 4, cy + 4);
+			cairo_stroke(cr);
+		}
+		return;
+	}
 	if (on) {
 		panel_round_rect(cr, x, cy - 9, 18, 18, 4);
-		panel_color(cr, PANEL_ACCENT_FILL);
+		panel_color(cr, PS->accent_fill);
 		cairo_fill(cr);
-		panel_color(cr, 0xffffff);
+		panel_color(cr, PS->on_accent);
 		glyph_draw(cr, GL_CHECK, x + 2, cy - 7, 14);
 	} else {
 		panel_round_rect(cr, x + 0.75, cy - 8.25, 16.5, 16.5, 3.5);
-		panel_color(cr, PANEL_TEXT_DIM);
+		panel_color(cr, PS->text_dim);
 		cairo_set_line_width(cr, 1.5);
 		cairo_stroke(cr);
 	}
@@ -5033,13 +5264,29 @@ static void push_paint(cairo_t *cr, const struct fly_layout *L, int hit,
 		   F.hover == hit && F.pressed == FH_NONE ? 0.08 : 0;
 
 	(void)L;
+	/* Motif: a bevelled button, pressed in while held; the default one
+	 * sits in a sunken frame of its own. */
+	if (PS->motif) {
+		gboolean down = F.pressed == hit && F.hover == hit;
+
+		if (primary)
+			panel_bevel(cr, r->x - 3, r->y - 3, r->width + 6,
+				    r->height + 6, 1, PS->light, PS->dark,
+				    TRUE);
+		panel_motif_box(cr, r->x, r->y, r->width, r->height, PS->bg, 2,
+				down);
+		fly_text(cr, r->x + 6, r->y + r->height / 2.0 + (down ? 1 : 0),
+			 r->width - 12, text, primary ? FLY_FONT_BOLD : FLY_FONT,
+			 PS->text, 1);
+		return;
+	}
 	panel_round_rect(cr, r->x, r->y, r->width, r->height, 8);
-	panel_color(cr, primary ? PANEL_ACCENT_FILL : PANEL_RAISED);
+	panel_color(cr, primary ? PS->accent_fill : PS->raised);
 	cairo_fill(cr);
 	if (!primary) {
 		panel_round_rect(cr, r->x + 0.5, r->y + 0.5, r->width - 1,
 				 r->height - 1, 7.5);
-		panel_color(cr, PANEL_BORDER);
+		panel_color(cr, PS->border);
 		cairo_set_line_width(cr, 1);
 		cairo_stroke(cr);
 	}
@@ -5050,7 +5297,22 @@ static void push_paint(cairo_t *cr, const struct fly_layout *L, int hit,
 	}
 	fly_text(cr, r->x + 6, r->y + r->height / 2.0, r->width - 12, text,
 		 primary ? FLY_FONT_BOLD : FLY_FONT,
-		 primary ? 0xffffff : PANEL_TEXT, 1);
+		 primary ? PS->on_accent : PS->text, 1);
+}
+
+/* The tile a row's glyph sits on: in the accent when what it stands for
+ * is on, raised when not.  Motif: a bevelled button, pressed in when on. */
+static void glyph_tile(cairo_t *cr, double x, double y, double w, double h,
+		       gboolean on)
+{
+	if (PS->motif) {
+		panel_motif_box(cr, x, y, w, h,
+				on ? PS->accent_fill : PS->bg, 2, on);
+		return;
+	}
+	panel_round_rect(cr, x, y, w, h, 10);
+	panel_color(cr, on ? PS->accent_fill : PS->raised);
+	cairo_fill(cr);
 }
 
 /* The volume row: the speaker (mute), the slider, the level, and the
@@ -5065,12 +5327,10 @@ static void fly_draw_volume(cairo_t *cr, const struct fly_layout *L)
 	gboolean on = V.online && !V.muted;
 
 	fly_button_rect(L, FH_MUTE, &r);
-	panel_round_rect(cr, r.x, r.y, r.width, r.height, 10);
-	panel_color(cr, on ? PANEL_ACCENT_FILL : PANEL_RAISED);
-	cairo_fill(cr);
+	glyph_tile(cr, r.x, r.y, r.width, r.height, on);
 	fly_button_tile(cr, L, FH_MUTE);
-	panel_color(cr, on ? 0xffffff :
-		    V.online ? PANEL_TEXT : PANEL_TEXT_DISABLED);
+	panel_color(cr, on ? PS->on_accent :
+		    V.online ? PS->text : PS->text_disabled);
 	glyph_speaker(cr, r.x + (r.width - 16) / 2, r.y + (r.height - 16) / 2,
 		      V.online ? vol_waves() : -1, FALSE);
 
@@ -5082,12 +5342,12 @@ static void fly_draw_volume(cairo_t *cr, const struct fly_layout *L)
 		g_strlcpy(pct, "Muted", sizeof(pct));
 	else
 		g_snprintf(pct, sizeof(pct), "%d%%", V.vol);
-	fly_text(cr, L->pct_x, L->cy, 40, pct, FLY_FONT, PANEL_TEXT_DIM, 0);
+	fly_text(cr, L->pct_x, L->cy, 40, pct, FLY_FONT, PS->text_dim, 0);
 
 	if (fly_can_choose_output()) {
 		fly_button_tile(cr, L, FH_OUTPUTS);
 		fly_button_rect(L, FH_OUTPUTS, &r);
-		panel_color(cr, PANEL_TEXT);
+		panel_color(cr, PS->text);
 		glyph_draw(cr, GL_CHEVRON_RIGHT, r.x + 8, r.y + 8, 16);
 	}
 }
@@ -5122,15 +5382,13 @@ static void fly_draw_row(cairo_t *cr, const struct fly_layout *L, int i,
 	double cy = L->row_y[i] + FLY_ROW_H / 2.0;
 	double gx = L->px + FLY_PAD + 8;
 	double right = L->px + L->pw - FLY_PAD;
-	unsigned int ink = s->enabled ? PANEL_TEXT : PANEL_TEXT_DISABLED;
+	unsigned int ink = s->enabled ? PS->text : PS->text_disabled;
 
 	fly_button_tile(cr, L, FH_ROW + i);
 	fly_button_rect(L, FH_ROW + i, &r);
 
-	panel_round_rect(cr, gx, cy - 18, 36, 36, 10);
-	panel_color(cr, s->on ? PANEL_ACCENT_FILL : PANEL_RAISED);
-	cairo_fill(cr);
-	panel_color(cr, s->on ? 0xffffff : ink);
+	glyph_tile(cr, gx, cy - 18, 36, 36, s->on);
+	panel_color(cr, s->on ? PS->on_accent : ink);
 	if (s->wifi >= 0)
 		glyph_wifi(cr, gx + 10, cy - 8, 16, s->wifi > 4 ? 0 : s->wifi,
 			   TRUE, s->wifi > 4, FALSE);
@@ -5141,11 +5399,11 @@ static void fly_draw_row(cairo_t *cr, const struct fly_layout *L, int i,
 
 	fly_text(cr, gx + 48, cy - 8, tw, s->title, FLY_FONT_BOLD, ink, 0);
 	fly_text(cr, gx + 48, cy + 9, tw, s->state, FLY_FONT,
-		 s->enabled ? s->state_rgb : PANEL_TEXT_DISABLED, 0);
+		 s->enabled ? s->state_rgb : PS->text_disabled, 0);
 
 	switch (s->end) {
 	case END_CHEVRON:
-		panel_color(cr, PANEL_TEXT_DIM);
+		panel_color(cr, PS->text_dim);
 		glyph_draw(cr, s->chev, r.x + r.width - 30, cy - 8, 16);
 		break;
 	case END_SWITCH:
@@ -5155,10 +5413,10 @@ static void fly_draw_row(cairo_t *cr, const struct fly_layout *L, int i,
 		fly_button_tile(cr, L, FH_WIFI_MORE);
 		fly_button_rect(L, FH_WIFI_MORE, &r);
 		/* The hairline that makes it two controls. */
-		panel_color(cr, PANEL_BORDER);
+		panel_color(cr, PS->border);
 		cairo_rectangle(cr, r.x - 1, cy - 14, 1, 28);
 		cairo_fill(cr);
-		panel_color(cr, PANEL_TEXT_DIM);
+		panel_color(cr, PS->text_dim);
 		glyph_draw(cr, GL_CHEVRON_RIGHT, r.x + (r.width - 16) / 2,
 			   cy - 8, 16);
 		break;
@@ -5182,7 +5440,7 @@ static void fly_draw_wifi_row(cairo_t *cr, const struct fly_layout *L)
 	const struct nm_iface *wi = nm_wifi_iface();
 	char ssid[NM_SSID_MAX * 4 + 1], state[200];
 	struct row_spec s = { .wifi = 5, .title = "Wi-Fi",
-			      .state_rgb = PANEL_TEXT_DIM, .end = END_SPLIT,
+			      .state_rgb = PS->text_dim, .end = END_SPLIT,
 			      .enabled = TRUE, .state = state };
 
 	if (!NM.online) {
@@ -5229,7 +5487,7 @@ static void fly_draw_rows(cairo_t *cr, const struct fly_layout *L)
 	gboolean up;
 
 	/* The hairline between the volume row and the list. */
-	panel_color(cr, PANEL_BORDER);
+	panel_color(cr, PS->border);
 	cairo_rectangle(cr, L->px + 16, L->row_y[0] - FLY_PAD / 2 - 1,
 			L->pw - 32, 1);
 	cairo_fill(cr);
@@ -5238,7 +5496,7 @@ static void fly_draw_rows(cairo_t *cr, const struct fly_layout *L)
 
 	struct row_spec air = { .g = GL_AIRPLANE, .wifi = -1,
 				.title = "Airplane mode",
-				.state_rgb = PANEL_TEXT_DIM, .end = END_SWITCH,
+				.state_rgb = PS->text_dim, .end = END_SWITCH,
 				.enabled = fly_enabled(FH_ROW + ROW_AIRPLANE) };
 
 	air.on = air.sw_on = air.enabled && NM.st.airplane;
@@ -5248,7 +5506,7 @@ static void fly_draw_rows(cairo_t *cr, const struct fly_layout *L)
 	/* The connection in use: what netmgrd says, or without it what the
 	 * interfaces say. */
 	struct row_spec net = { .wifi = -1, .title = "Network",
-				.state_rgb = PANEL_TEXT_DIM, .enabled = TRUE,
+				.state_rgb = PS->text_dim, .enabled = TRUE,
 				.end = END_CHEVRON, .state = state,
 				.chev = F.net_info ? GL_CHEVRON_UP :
 						     GL_CHEVRON_DOWN };
@@ -5293,13 +5551,13 @@ static void fly_draw_rows(cairo_t *cr, const struct fly_layout *L)
 
 		for (int k = 0; k < 3; k++) {
 			fly_text(cr, x, y + 10 + 18 * k, 100, lab[k], FLY_FONT,
-				 PANEL_TEXT_DIM, 0);
+				 PS->text_dim, 0);
 			fly_text(cr, x + 100, y + 10 + 18 * k, 180, val[k],
-				 FLY_FONT, PANEL_TEXT, 0);
+				 FLY_FONT, PS->text, 0);
 		}
 	}
 
-	struct row_spec r = { .wifi = -1, .state_rgb = PANEL_TEXT_DIM,
+	struct row_spec r = { .wifi = -1, .state_rgb = PS->text_dim,
 			      .enabled = TRUE, .end = END_CHEVRON,
 			      .chev = GL_CHEVRON_RIGHT };
 
@@ -5349,9 +5607,9 @@ static void fly_draw_head(cairo_t *cr, const struct fly_layout *L,
 
 	fly_button_tile(cr, L, FH_BACK);
 	fly_button_rect(L, FH_BACK, &r);
-	panel_color(cr, PANEL_TEXT);
+	panel_color(cr, PS->text);
 	glyph_draw(cr, GL_CHEVRON_LEFT, r.x + 8, r.y + 8, 16);
-	fly_text(cr, r.x + 42, r.y + 16, 200, title, FLY_FONT_HEAD, PANEL_TEXT,
+	fly_text(cr, r.x + 42, r.y + 16, 200, title, FLY_FONT_HEAD, PS->text,
 		 0);
 }
 
@@ -5374,7 +5632,7 @@ static void fly_draw_outputs(cairo_t *cr, const struct fly_layout *L)
 		fly_button_tile(cr, L, FH_OUT + i);
 		fly_button_rect(L, FH_OUT + i, &r);
 		cy = r.y + r.height / 2.0;
-		panel_color(cr, absent ? PANEL_TEXT_DISABLED : PANEL_TEXT);
+		panel_color(cr, absent ? PS->text_disabled : PS->text);
 		if (o)
 			glyph_speaker(cr, r.x + 14, cy - 8, 2, FALSE);
 		else
@@ -5382,13 +5640,13 @@ static void fly_draw_outputs(cairo_t *cr, const struct fly_layout *L)
 		fly_text(cr, r.x + 44, absent ? cy - 8 : cy, r.width - 90,
 			 o ? fly_out_name(o) : "Automatic",
 			 cur ? FLY_FONT_BOLD : FLY_FONT,
-			 absent ? PANEL_TEXT_DISABLED : PANEL_TEXT, 0);
+			 absent ? PS->text_disabled : PS->text, 0);
 		if (absent)
 			fly_text(cr, r.x + 44, cy + 9, r.width - 90,
-				 "Not connected", FLY_FONT, PANEL_TEXT_DISABLED,
+				 "Not connected", FLY_FONT, PS->text_disabled,
 				 0);
 		if (cur) {
-			panel_color(cr, PANEL_ACCENT);
+			panel_color(cr, PS->accent);
 			glyph_draw(cr, GL_CHECK, r.x + r.width - 30, cy - 8, 16);
 		}
 	}
@@ -5419,14 +5677,28 @@ static void w_draw_field(cairo_t *cr, const struct w_rects *R)
 	GString *shown = g_string_new(NULL);
 	int caret_bytes = 0;
 
-	panel_round_rect(cr, f->x, f->y, f->width, f->height, 8);
-	cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
-	cairo_fill(cr);
-	panel_round_rect(cr, f->x + 0.75, f->y + 0.75, f->width - 1.5,
-			 f->height - 1.5, 7.25);
-	panel_color(cr, focus ? PANEL_ACCENT : PANEL_BORDER);
-	cairo_set_line_width(cr, focus ? 1.5 : 1);
-	cairo_stroke(cr);
+	if (PS->motif) {
+		/* A sunken entry in the well's colour, a highlight frame
+		 * round it while it has the keyboard. */
+		panel_motif_box(cr, f->x, f->y, f->width, f->height, PS->well,
+				2, TRUE);
+		if (focus) {
+			panel_color(cr, PS->text);
+			cairo_set_line_width(cr, 1);
+			cairo_rectangle(cr, f->x - 1.5, f->y - 1.5,
+					f->width + 3, f->height + 3);
+			cairo_stroke(cr);
+		}
+	} else {
+		panel_round_rect(cr, f->x, f->y, f->width, f->height, 8);
+		cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
+		cairo_fill(cr);
+		panel_round_rect(cr, f->x + 0.75, f->y + 0.75, f->width - 1.5,
+				 f->height - 1.5, 7.25);
+		panel_color(cr, focus ? PS->accent : PS->border);
+		cairo_set_line_width(cr, focus ? 1.5 : 1);
+		cairo_stroke(cr);
+	}
 
 	/* The text as shown, and where the caret falls in it. */
 	if (masked) {
@@ -5453,7 +5725,7 @@ static void w_draw_field(cairo_t *cr, const struct w_rects *R)
 			fly_text(cr, tx, cy, tw,
 				 R->stage == WS_HIDDEN ? "Network name" :
 							 "Password",
-				 FLY_FONT, PANEL_TEXT_DISABLED, 0);
+				 FLY_FONT, PS->text_disabled, 0);
 	} else {
 		char *pre = g_strndup(shown->str, caret_bytes);
 		int cw = panel_text_width(cr, pre, FLY_FONT);
@@ -5465,15 +5737,15 @@ static void w_draw_field(cairo_t *cr, const struct w_rects *R)
 			off = cw - (tw - 2);
 		g_free(pre);
 		fly_text(cr, tx - off, cy, all + 8, shown->str, FLY_FONT,
-			 PANEL_TEXT, 0);
+			 PS->motif ? PS->well_text : PS->text, 0);
 		if (focus) {
-			panel_color(cr, PANEL_TEXT);
+			panel_color(cr, PS->motif ? PS->well_text : PS->text);
 			cairo_rectangle(cr, floor(tx - off + cw), cy - 8, 1, 16);
 			cairo_fill(cr);
 		}
 	}
 	if (W.len == 0 && focus) {
-		panel_color(cr, PANEL_TEXT);
+		panel_color(cr, PS->motif ? PS->well_text : PS->text);
 		cairo_rectangle(cr, floor(tx), cy - 8, 1, 16);
 		cairo_fill(cr);
 	}
@@ -5485,12 +5757,12 @@ static void w_draw_field(cairo_t *cr, const struct w_rects *R)
 		const GdkRectangle *e = &R->eye;
 		double a = F.hover == FH_WEYE ? 0.08 : 0;
 
-		if (a > 0) {
+		if (a > 0 && !PS->motif) {
 			panel_round_rect(cr, e->x, e->y, e->width, e->height, 6);
 			cairo_set_source_rgba(cr, 1, 1, 1, a);
 			cairo_fill(cr);
 		}
-		panel_color(cr, PANEL_TEXT_DIM);
+		panel_color(cr, PS->motif ? PS->well_text : PS->text_dim);
 		glyph_draw(cr, W.reveal ? GL_EYE_OFF : GL_EYE,
 			   e->x + (e->width - 16) / 2,
 			   e->y + (e->height - 16) / 2, 16);
@@ -5515,26 +5787,32 @@ static void w_draw_item(cairo_t *cr, const struct fly_layout *L, int i)
 	/* The open item stands out as a card; a closed one shows the hover
 	 * tile on its line. */
 	if (R.stage != WS_CLOSED) {
-		panel_round_rect(cr, R.item.x, R.item.y, R.item.width,
-				 R.item.height, 10);
-		cairo_set_source_rgba(cr, 1, 1, 1, 0.05);
-		cairo_fill(cr);
+		if (PS->motif) {
+			panel_bevel(cr, R.item.x, R.item.y, R.item.width,
+				    R.item.height, 1, PS->light, PS->dark,
+				    TRUE);
+		} else {
+			panel_round_rect(cr, R.item.x, R.item.y, R.item.width,
+					 R.item.height, 10);
+			cairo_set_source_rgba(cr, 1, 1, 1, 0.05);
+			cairo_fill(cr);
+		}
 	}
 	fly_button_tile(cr, L, FH_WROW + i);
 
-	panel_color(cr, PANEL_TEXT);
+	panel_color(cr, PS->text);
 	if (it->hidden) {
 		glyph_draw(cr, GL_HIDDEN_NET, R.head.x + 14, cy - 8, 16);
 		two = R.stage == WS_CONNECTING && W.hidden_ssid.len;
 		fly_text(cr, R.head.x + 44, two ? cy - 8 : cy,
 			 R.head.width - 60, "Hidden network", FLY_FONT,
-			 PANEL_TEXT, 0);
+			 PS->text, 0);
 		if (two) {
 			nm_ssid_text(&W.hidden_ssid, ssid, sizeof(ssid));
 			g_snprintf(sub, sizeof(sub),
 				   "Connecting to %s\xe2\x80\xa6", ssid);
 			fly_text(cr, R.head.x + 44, cy + 9, R.head.width - 60,
-				 sub, FLY_FONT, PANEL_TEXT_DIM, 0);
+				 sub, FLY_FONT, PS->text_dim, 0);
 		}
 	} else {
 		gboolean locked = !nm_sec_open(it->net.security);
@@ -5564,10 +5842,10 @@ static void w_draw_item(cairo_t *cr, const struct fly_layout *L, int i)
 		two = sub[0] != '\0';
 		fly_text(cr, R.head.x + 44, two ? cy - 8 : cy,
 			 R.head.width - 60, ssid,
-			 it->current ? FLY_FONT_BOLD : FLY_FONT, PANEL_TEXT, 0);
+			 it->current ? FLY_FONT_BOLD : FLY_FONT, PS->text, 0);
 		if (two)
 			fly_text(cr, R.head.x + 44, cy + 9, R.head.width - 60,
-				 sub, FLY_FONT, PANEL_TEXT_DIM, 0);
+				 sub, FLY_FONT, PS->text_dim, 0);
 	}
 
 	if (R.stage == WS_CLOSED)
@@ -5576,7 +5854,7 @@ static void w_draw_item(cairo_t *cr, const struct fly_layout *L, int i)
 	if (R.check.width) {
 		double ccy = R.check.y + R.check.height / 2.0;
 
-		if (F.hover == FH_WCHECK) {
+		if (F.hover == FH_WCHECK && !PS->motif) {
 			panel_round_rect(cr, R.check.x, R.check.y,
 					 R.check.width, R.check.height, 8);
 			cairo_set_source_rgba(cr, 1, 1, 1, 0.07);
@@ -5584,11 +5862,11 @@ static void w_draw_item(cairo_t *cr, const struct fly_layout *L, int i)
 		}
 		check_paint(cr, R.check.x + 6, ccy, W.autoconnect);
 		fly_text(cr, R.check.x + 32, ccy, R.check.width - 36,
-			 "Connect automatically", FLY_FONT, PANEL_TEXT, 0);
+			 "Connect automatically", FLY_FONT, PS->text, 0);
 	}
 	if (R.label)
 		fly_text(cr, R.field.x, R.label_cy, R.field.width, R.label,
-			 FLY_FONT, PANEL_TEXT_DIM, 0);
+			 FLY_FONT, PS->text_dim, 0);
 	if (R.field.width)
 		w_draw_field(cr, &R);
 	if (R.err_cy >= 0)
@@ -5613,7 +5891,7 @@ static void fly_draw_wifi(cairo_t *cr, const struct fly_layout *L)
 	switch_paint(cr, r.x + (r.width - 36) / 2, r.y + r.height / 2.0,
 		     nm_radio_on(), fly_enabled(FH_WSWITCH));
 
-	panel_color(cr, PANEL_BORDER);
+	panel_color(cr, PS->border);
 	cairo_rectangle(cr, L->px + 16, L->list_y - 1, L->pw - 32, 1);
 	cairo_fill(cr);
 
@@ -5631,7 +5909,7 @@ static void fly_draw_wifi(cairo_t *cr, const struct fly_layout *L)
 	}
 	if (w_message())
 		fly_text(cr, L->px + 24, y + W_MSG_H / 2.0, L->pw - 48,
-			 w_message(), FLY_FONT, PANEL_TEXT_DIM, 1);
+			 w_message(), FLY_FONT, PS->text_dim, 1);
 	for (int i = 0; i < W.n; i++)
 		w_draw_item(cr, L, i);
 	cairo_restore(cr);
@@ -5642,9 +5920,15 @@ static void fly_draw_wifi(cairo_t *cr, const struct fly_layout *L)
 		double t = L->list_y + (L->list_h - h) * W.scroll /
 					       (L->content_h - L->list_h);
 
-		panel_round_rect(cr, L->px + L->pw - 6, t + 2, 3, h - 4, 1.5);
-		panel_color_a(cr, PANEL_TEXT, 0.28);
-		cairo_fill(cr);
+		if (PS->motif) {
+			panel_motif_box(cr, L->px + L->pw - 10, t + 2, 7,
+					h - 4, PS->bg, 1, FALSE);
+		} else {
+			panel_round_rect(cr, L->px + L->pw - 6, t + 2, 3,
+					 h - 4, 1.5);
+			panel_color_a(cr, PS->text, 0.28);
+			cairo_fill(cr);
+		}
 	}
 }
 
@@ -5672,12 +5956,22 @@ static void fly_draw_footer(cairo_t *cr, const struct fly_layout *L)
 	panel_round_rect(cr, L->px + 1, L->py + 1, L->pw - 2, L->ph - 2,
 			 FLY_RADIUS - 1);
 	cairo_clip(cr);
-	cairo_rectangle(cr, L->px, L->foot_y, L->pw, FLY_FOOT_H);
-	cairo_set_source_rgba(cr, 1, 1, 1, 0.03);
-	cairo_fill(cr);
-	panel_color(cr, PANEL_BORDER);
-	cairo_rectangle(cr, L->px, L->foot_y, L->pw, 1);
-	cairo_fill(cr);
+	if (PS->motif) {
+		/* An etched line over the footer. */
+		panel_color(cr, PS->dark);
+		cairo_rectangle(cr, L->px + 2, L->foot_y, L->pw - 4, 1);
+		cairo_fill(cr);
+		panel_color(cr, PS->light);
+		cairo_rectangle(cr, L->px + 2, L->foot_y + 1, L->pw - 4, 1);
+		cairo_fill(cr);
+	} else {
+		cairo_rectangle(cr, L->px, L->foot_y, L->pw, FLY_FOOT_H);
+		cairo_set_source_rgba(cr, 1, 1, 1, 0.03);
+		cairo_fill(cr);
+		panel_color(cr, PS->border);
+		cairo_rectangle(cr, L->px, L->foot_y, L->pw, 1);
+		cairo_fill(cr);
+	}
 	cairo_restore(cr);
 
 	for (guint i = 0; i < 2; i++) {
@@ -5685,7 +5979,7 @@ static void fly_draw_footer(cairo_t *cr, const struct fly_layout *L)
 
 		fly_button_tile(cr, L, btn[i].hit);
 		fly_button_rect(L, btn[i].hit, &r);
-		panel_color(cr, en ? PANEL_TEXT : PANEL_TEXT_DISABLED);
+		panel_color(cr, en ? PS->text : PS->text_disabled);
 		if (btn[i].hit == FH_RESCAN && NM.scanning) {
 			cairo_save(cr);
 			cairo_translate(cr, r.x + 18, r.y + 18);
@@ -5697,7 +5991,7 @@ static void fly_draw_footer(cairo_t *cr, const struct fly_layout *L)
 		}
 		fly_text(cr, r.x + 36, r.y + r.height / 2.0, r.width - 44,
 			 btn[i].name, FLY_FONT,
-			 en ? PANEL_TEXT : PANEL_TEXT_DISABLED, 0);
+			 en ? PS->text : PS->text_disabled, 0);
 	}
 }
 
@@ -5772,18 +6066,26 @@ static void tip_paint(cairo_t *cr, int w, int h)
 	cairo_paint(cr);
 	cairo_restore(cr);
 
+	if (PS->motif) {
+		panel_motif_box(cr, m, m, w - 2 * m, h - 2 * m, PS->bg, 1,
+				FALSE);
+		g_snprintf(num, sizeof(num), "%d", V.vol);
+		fly_text(cr, m, h / 2.0, w - 2 * m, num, FLY_FONT_BOLD,
+			 PS->text, 1);
+		return;
+	}
 	if (m > 0)
 		fly_shadow(cr, m, m, w - 2 * m, h - 2 * m, 10, m - 2, 2, 0.4);
 	panel_round_rect(cr, m, m, w - 2 * m, h - 2 * m, 10);
-	panel_color(cr, PANEL_RAISED);
+	panel_color(cr, PS->raised);
 	cairo_fill(cr);
 	panel_round_rect(cr, m + 0.5, m + 0.5, w - 2 * m - 1, h - 2 * m - 1,
 			 9.5);
-	panel_color(cr, PANEL_BORDER);
+	panel_color(cr, PS->border);
 	cairo_set_line_width(cr, 1);
 	cairo_stroke(cr);
 	g_snprintf(num, sizeof(num), "%d", V.vol);
-	fly_text(cr, m, h / 2.0, w - 2 * m, num, FLY_FONT_BOLD, PANEL_TEXT, 1);
+	fly_text(cr, m, h / 2.0, w - 2 * m, num, FLY_FONT_BOLD, PS->text, 1);
 }
 
 /* --- the flyouts' windows ----------------------------------------------------------- */
@@ -5836,9 +6138,18 @@ static void window_set_x_background(GtkWidget *w, unsigned int rgb)
 	G_GNUC_END_IGNORE_DEPRECATIONS
 }
 
+/* `data' says which of the style's colours: SHELL_BG or SHELL_RAISED. */
+#define SHELL_BG 0u
+#define SHELL_RAISED 1u
+
+static unsigned int shell_color(unsigned int role)
+{
+	return role == SHELL_RAISED ? PS->raised : PS->bg;
+}
+
 static void on_shell_realize(GtkWidget *w, gpointer data)
 {
-	window_set_x_background(w, GPOINTER_TO_UINT(data));
+	window_set_x_background(w, shell_color(GPOINTER_TO_UINT(data)));
 }
 
 /* The panel's own X background: its colour as it will be drawn -- the shell
@@ -5848,9 +6159,9 @@ static void on_shell_realize(GtkWidget *w, gpointer data)
  * (rx, ry, w, h) is where the panel is on the root window. */
 static void panel_x_background(GtkWidget *win, int rx, int ry, int w, int h)
 {
-	unsigned int rgb = PANEL_BG;
+	unsigned int rgb = PS->bg;
 
-	if (g_wall_small) {
+	if (g_wall_small && !PS->motif) {
 		int sw = cairo_image_surface_get_width(g_wall_small);
 		int sh = cairo_image_surface_get_height(g_wall_small);
 		int stride = cairo_image_surface_get_stride(g_wall_small);
@@ -5877,7 +6188,7 @@ static void panel_x_background(GtkWidget *win, int rx, int ry, int w, int h)
 		if (n) {
 			rgb = 0;
 			for (int i = 0; i < 3; i++) {
-				double own = (PANEL_BG >> (16 - 8 * i)) & 0xff;
+				double own = (PS->bg >> (16 - 8 * i)) & 0xff;
 				double c = own * TINT_AMOUNT +
 					   sum[i] / n * (1 - TINT_AMOUNT);
 
@@ -5889,8 +6200,8 @@ static void panel_x_background(GtkWidget *win, int rx, int ry, int w, int h)
 	window_set_x_background(win, rgb);
 }
 
-/* A hand-drawn popup whose surface is `bg'. */
-static GtkWidget *popup_new(GCallback draw, unsigned int bg)
+/* A hand-drawn popup whose surface is the style's colour `role'. */
+static GtkWidget *popup_new(GCallback draw, unsigned int role)
 {
 	GtkWidget *w = gtk_window_new(GTK_WINDOW_POPUP);
 	GdkScreen *scr = gtk_widget_get_screen(w);
@@ -5904,7 +6215,7 @@ static GtkWidget *popup_new(GCallback draw, unsigned int bg)
 			gtk_widget_set_visual(w, v);
 	}
 	g_signal_connect_after(w, "realize", G_CALLBACK(on_shell_realize),
-			       GUINT_TO_POINTER(bg));
+			       GUINT_TO_POINTER(role));
 	g_signal_connect(w, "draw", draw, NULL);
 	return w;
 }
@@ -6036,13 +6347,14 @@ static void tip_update(void)
 		return;
 	}
 	if (!F.tip) {
-		F.tip = popup_new(G_CALLBACK(on_tip_draw), PANEL_RAISED);
+		F.tip = popup_new(G_CALLBACK(on_tip_draw), SHELL_RAISED);
 		F.tip_margin = F.composited ? TIP_SHADOW : 0;
 	}
 
 	/* Sized for "100", so it does not change width as the value does. */
 	PangoLayout *l = gtk_widget_create_pango_layout(F.tip, "100");
-	PangoFontDescription *d = pango_font_description_from_string(TIP_FONT);
+	PangoFontDescription *d =
+		pango_font_description_from_string(panel_font(TIP_FONT));
 	int tw, th;
 
 	pango_layout_set_font_description(l, d);
@@ -6066,7 +6378,7 @@ static void tip_update(void)
 		F.tip_h = h;
 		gtk_widget_set_size_request(F.tip, w, h);
 		gtk_window_resize(GTK_WINDOW(F.tip), w, h);
-		popup_shape(F.tip, w, h, 10);
+		popup_shape(F.tip, w, h, PANEL_R(10));
 	}
 	gtk_window_move(GTK_WINDOW(F.tip), x, y);
 	gtk_widget_show(F.tip);
@@ -7507,7 +7819,7 @@ static void fly_open(void)
 	if (!F.win) {
 		F.composited = gdk_screen_is_composited(gdk_screen_get_default());
 		F.margin = F.composited ? FLY_SHADOW : 0;
-		F.win = popup_new(G_CALLBACK(on_fly_draw), PANEL_BG);
+		F.win = popup_new(G_CALLBACK(on_fly_draw), SHELL_BG);
 		gtk_window_set_title(GTK_WINDOW(F.win), "Control Center");
 		gtk_widget_add_events(F.win, GDK_BUTTON_PRESS_MASK |
 						     GDK_BUTTON_RELEASE_MASK |
@@ -7586,7 +7898,7 @@ static void vol_state_changed(void)
  * Control Center above works.  They share one window, since only one is ever
  * open, and differ in the handful of functions below. */
 #define POP_GAP 8    /* to the panel, and to the screen's edge */
-#define POP_RADIUS 14
+#define POP_RADIUS PANEL_R(14)
 
 struct pop_ops {
 	void (*size)(int *w, int *h);
@@ -7767,6 +8079,7 @@ static gboolean on_pop_scroll(GtkWidget *w, GdkEventScroll *ev, gpointer d)
 
 static void launcher_toggle(gboolean search);
 static void sw_begin(gboolean back, Time t); /* the window switcher, below */
+static void theme_follow(void); /* the desktop theme, below */
 
 static gboolean on_pop_key(GtkWidget *w, GdkEventKey *ev, gpointer d)
 {
@@ -7848,7 +8161,7 @@ static void pop_open(const struct pop_ops *ops, int owner, enum pop_place place)
 {
 	popups_close();
 	if (!P.win) {
-		P.win = popup_new(G_CALLBACK(on_pop_draw), PANEL_BG);
+		P.win = popup_new(G_CALLBACK(on_pop_draw), SHELL_BG);
 		gtk_widget_add_events(P.win, GDK_BUTTON_PRESS_MASK |
 						     GDK_BUTTON_RELEASE_MASK |
 						     GDK_POINTER_MOTION_MASK |
@@ -7893,6 +8206,11 @@ static void pop_tile(cairo_t *cr, int hit, double x, double y, double w,
 		a = 0.07;
 	else
 		return;
+	if (PS->motif) {
+		(void)r;
+		panel_motif_box(cr, x, y, w, h, PS->bg, 1, a > 0.1);
+		return;
+	}
 	cairo_set_source_rgba(cr, 1, 1, 1, a);
 	panel_round_rect(cr, x, y, w, h, r);
 	cairo_fill(cr);
@@ -7957,13 +8275,10 @@ static void cal_cell_date(int i, int *y, int *m, int *d)
 
 static void cal_paint(cairo_t *cr, int w, int h)
 {
-	static const double text[4] = { 0xee / 255.0, 0xf2 / 255.0,
-					0xfa / 255.0, 1 };
-	static const double dim[4] = { 0xa4 / 255.0, 0xad / 255.0,
-				       0xbf / 255.0, 1 };
-	static const double off[4] = { 0x6b / 255.0, 0x74 / 255.0,
-				       0x86 / 255.0, 1 };
-	static const double white[4] = { 1, 1, 1, 1 };
+	STYLE_RGBA(text, PS->text);
+	STYLE_RGBA(dim, PS->text_dim);
+	STYLE_RGBA(off, PS->text_disabled);
+	STYLE_RGBA(white, PS->on_accent);
 	int ty, tm, td;
 	char buf[128];
 
@@ -7984,7 +8299,7 @@ static void cal_paint(cairo_t *cr, int w, int h)
 	g_free(time);
 	g_free(date);
 
-	panel_color(cr, PANEL_BORDER);
+	panel_color(cr, PS->border);
 	cairo_rectangle(cr, 0, CAL_HEAD_H, w, 1);
 	cairo_fill(cr);
 
@@ -8002,7 +8317,7 @@ static void cal_paint(cairo_t *cr, int w, int h)
 
 	pop_tile(cr, CH_PREV, ax, my - 16, 32, 32, 8);
 	pop_tile(cr, CH_NEXT, ax + 36, my - 16, 32, 32, 8);
-	panel_color(cr, PANEL_TEXT);
+	panel_color(cr, PS->text);
 	glyph_draw(cr, GL_CHEVRON_LEFT, ax + 8, my - 8, 16);
 	glyph_draw(cr, GL_CHEVRON_RIGHT, ax + 36 + 8, my - 8, 16);
 
@@ -8043,19 +8358,37 @@ static void cal_paint(cairo_t *cr, int w, int h)
 					"Selawik 8", off, 1);
 		}
 
+		if (PS->motif) {
+			/* Today pressed in and lit, the day under the
+			 * pointer raised, the one clicked framed. */
+			if (today)
+				panel_motif_box(cr, cx + 3, cy + 2,
+						CAL_CELL - 6, CAL_ROW - 4,
+						PS->accent_fill, 2, TRUE);
+			else if (P.hover == i)
+				panel_motif_box(cr, cx + 3, cy + 2,
+						CAL_CELL - 6, CAL_ROW - 4,
+						PS->bg, 1, P.pressed == i);
+			if (sel && !today)
+				panel_bevel(cr, cx + 3, cy + 2, CAL_CELL - 6,
+					    CAL_ROW - 4, 1, PS->dark,
+					    PS->dark, FALSE);
+		}
 		panel_round_rect(cr, cx + 3, cy + 2, CAL_CELL - 6, CAL_ROW - 4, 8);
-		if (today) {
-			panel_color(cr, PANEL_ACCENT_FILL);
+		if (PS->motif)
+			cairo_new_path(cr);
+		if (today && !PS->motif) {
+			panel_color(cr, PS->accent_fill);
 			cairo_fill_preserve(cr);
 		}
-		if (P.hover == i) {
+		if (P.hover == i && !PS->motif) {
 			cairo_set_source_rgba(cr, 1, 1, 1,
 					      P.pressed == i ? 0.12 : 0.08);
 			cairo_fill_preserve(cr);
 		}
 		cairo_new_path(cr);
-		if (sel && !today) {
-			panel_color(cr, PANEL_ACCENT);
+		if (sel && !today && !PS->motif) {
+			panel_color(cr, PS->accent);
 			cairo_set_line_width(cr, 1.5);
 			panel_round_rect(cr, cx + 3.75, cy + 2.75, CAL_CELL - 7.5,
 					 CAL_ROW - 5.5, 7.25);
@@ -8353,7 +8686,7 @@ static void tv_thumb(cairo_t *cr, int i, double x, double y)
 		cairo_paint(cr);
 		cairo_restore(cr);
 	} else {
-		panel_color(cr, PANEL_RAISED);
+		panel_color(cr, PS->raised);
 		cairo_paint(cr);
 	}
 
@@ -8391,11 +8724,9 @@ static void tv_thumb(cairo_t *cr, int i, double x, double y)
 
 static void tv_paint(cairo_t *cr, int w, int h)
 {
-	static const double text[4] = { 0xee / 255.0, 0xf2 / 255.0,
-					0xfa / 255.0, 1 };
-	static const double dim[4] = { 0xa4 / 255.0, 0xad / 255.0,
-				       0xbf / 255.0, 1 };
-	static const double white[4] = { 1, 1, 1, 1 };
+	STYLE_RGBA(text, PS->text);
+	STYLE_RGBA(dim, PS->text_dim);
+	STYLE_RGBA(white, PS->on_accent);
 
 	(void)w;
 	(void)h;
@@ -8412,28 +8743,57 @@ static void tv_paint(cairo_t *cr, int w, int h)
 
 		/* The current workspace is outlined in the accent colour,
 		 * the others by a faint frame. */
-		if (cur) {
-			panel_color(cr, PANEL_ACCENT);
-			cairo_set_line_width(cr, 2);
-			panel_round_rect(cr, x - 1, y - 1, TV_THUMB_W + 2,
-					 T.thumb_h + 2, 9);
+		if (PS->motif) {
+			/* Sunken pictures; the current one framed in its
+			 * workspace's colour. */
+			panel_bevel(cr, x - 2, y - 2, TV_THUMB_W + 4,
+				    T.thumb_h + 4, 2, PS->light, PS->dark,
+				    TRUE);
+			if (cur)
+				panel_bevel(cr, x - 5, y - 5, TV_THUMB_W + 10,
+					    T.thumb_h + 10, 3,
+					    PS->ws_bg[i & 3], PS->ws_bg[i & 3],
+					    FALSE);
 		} else {
-			cairo_set_source_rgba(cr, 1, 1, 1, 0.12);
-			cairo_set_line_width(cr, 1);
-			panel_round_rect(cr, x + 0.5, y + 0.5, TV_THUMB_W - 1,
-					 T.thumb_h - 1, 7.5);
+			if (cur) {
+				panel_color(cr, PS->accent);
+				cairo_set_line_width(cr, 2);
+				panel_round_rect(cr, x - 1, y - 1,
+						 TV_THUMB_W + 2, T.thumb_h + 2,
+						 9);
+			} else {
+				cairo_set_source_rgba(cr, 1, 1, 1, 0.12);
+				cairo_set_line_width(cr, 1);
+				panel_round_rect(cr, x + 0.5, y + 0.5,
+						 TV_THUMB_W - 1, T.thumb_h - 1,
+						 7.5);
+			}
+			cairo_stroke(cr);
 		}
-		cairo_stroke(cr);
 
-		/* Its number on a small disc, and its name. */
+		/* Its number on a small disc (Motif: a small button in the
+		 * workspace's colour), and its name. */
 		g_snprintf(num, sizeof(num), "%d", i + 1);
+		if (PS->motif) {
+			STYLE_RGBA(wsfg, PS->ws_fg[i & 3]);
+
+			panel_color(cr, PS->ws_bg[i & 3]);
+			cairo_rectangle(cr, x, ly - 10, 20, 20);
+			cairo_fill(cr);
+			panel_bevel(cr, x, ly - 10, 20, 20, 1,
+				    PS->ws_light[i & 3], PS->ws_dark[i & 3],
+				    cur);
+			panel_text_full(cr, x, ly, 20, num,
+					"Selawik Semibold 8", wsfg, 1);
+			goto named;
+		}
 		cairo_new_sub_path(cr);
 		cairo_arc(cr, x + 10, ly, 10, 0, 2 * M_PI);
-		panel_color(cr, cur ? PANEL_ACCENT_FILL : PANEL_RAISED);
+		panel_color(cr, cur ? PS->accent_fill : PS->raised);
 		cairo_fill(cr);
 		panel_text_full(cr, x, ly, 20, num, "Selawik Semibold 8",
 				cur ? white : dim, 1);
-
+named:;
 		char *name = tv_name(i);
 
 		panel_text_full(cr, x + 28, ly, TV_THUMB_W - 28, name,
@@ -8543,8 +8903,8 @@ static void tv_open(void)
 #define SW_PAD 16
 #define SW_MARGIN 48	/* the closest the screen's sides may come */
 #define SW_MARGIN_V (PANEL_HEIGHT + 16) /* top and bottom: clear of the bar */
-#define SW_RADIUS 8
-#define SW_TILE_RADIUS 6
+#define SW_RADIUS PANEL_R(8)
+#define SW_TILE_RADIUS PANEL_R(6)
 #define SW_CLOSE 24	/* the close button, square */
 #define SW_CLOSE_INSET 6
 #define SW_CLOSE_BG 0xe0443e /* the window frame's close colour */
@@ -8781,22 +9141,30 @@ static void sw_close_rect(double tx, double ty, double *x, double *y)
 
 static void sw_paint_tile(cairo_t *cr, int i, double x, double y)
 {
-	static const double text[4] = { 0xee / 255.0, 0xf2 / 255.0,
-					0xfa / 255.0, 1 };
+	STYLE_RGBA(text, PS->text);
 	struct sw_item *it = sw_item(i);
 	gboolean sel = i == SW.sel, hov = i == SW.hover;
 
 	/* The selected tile is filled and ringed in white; the one under the
 	 * pointer only filled. */
-	if (sel || hov) {
+	if (PS->motif) {
+		/* Motif: the selected window pressed in and lit in the
+		 * selection colour, the one under the pointer raised. */
+		if (sel)
+			panel_motif_box(cr, x, y, SW_TILE_W, SW_TILE_H,
+					PS->accent_fill, 2, TRUE);
+		else if (hov)
+			panel_motif_box(cr, x, y, SW_TILE_W, SW_TILE_H, PS->bg,
+					2, FALSE);
+	} else if (sel || hov) {
 		panel_round_rect(cr, x, y, SW_TILE_W, SW_TILE_H, SW_TILE_RADIUS);
 		cairo_set_source_rgba(cr, 1, 1, 1, sel ? 0.10 : 0.06);
 		cairo_fill(cr);
 	}
-	if (sel) {
+	if (sel && !PS->motif) {
 		panel_round_rect(cr, x + 1.5, y + 1.5, SW_TILE_W - 3,
 				 SW_TILE_H - 3, SW_TILE_RADIUS - 1.5);
-		panel_color(cr, PANEL_TEXT);
+		panel_color(cr, PS->text);
 		cairo_set_line_width(cr, 3);
 		cairo_stroke(cr);
 	}
@@ -8804,19 +9172,42 @@ static void sw_paint_tile(cairo_t *cr, int i, double x, double y)
 	if (it->icon)
 		draw_pixbuf(cr, it->icon, x + (SW_TILE_W - SW_ICON) / 2,
 			    y + SW_ICON_Y, SW_ICON);
-	panel_text_full(cr, x + 12, y + SW_TITLE_Y, SW_TILE_W - 24, it->title,
-			PANEL_FONT, text, 1);
+	if (PS->motif && sel) {
+		STYLE_RGBA(on, PS->on_accent);
+
+		panel_text_full(cr, x + 12, y + SW_TITLE_Y, SW_TILE_W - 24,
+				it->title, PANEL_FONT, on, 1);
+	} else {
+		panel_text_full(cr, x + 12, y + SW_TITLE_Y, SW_TILE_W - 24,
+				it->title, PANEL_FONT, text, 1);
+	}
 
 	/* The close button, on the tile under the pointer. */
 	if (hov) {
 		double cx, cy;
 
 		sw_close_rect(x, y, &cx, &cy);
+		if (PS->motif) {
+			/* A small bevelled button with its X. */
+			panel_motif_box(cr, cx, cy, SW_CLOSE, SW_CLOSE, PS->bg,
+					1, SW.hover_close);
+			double mx = cx + SW_CLOSE / 2.0;
+			double my = cy + SW_CLOSE / 2.0;
+
+			panel_color(cr, PS->text);
+			cairo_set_line_width(cr, 1.5);
+			cairo_move_to(cr, mx - 4, my - 4);
+			cairo_line_to(cr, mx + 4, my + 4);
+			cairo_move_to(cr, mx + 4, my - 4);
+			cairo_line_to(cr, mx - 4, my + 4);
+			cairo_stroke(cr);
+			return;
+		}
 		panel_round_rect(cr, cx, cy, SW_CLOSE, SW_CLOSE, 4);
 		if (SW.hover_close)
 			panel_color(cr, SW_CLOSE_BG);
 		else
-			panel_color(cr, PANEL_RAISED);
+			panel_color(cr, PS->raised);
 		cairo_fill(cr);
 
 		double c = SW.hover_close ? 1.0 : 0xee / 255.0;
@@ -9106,7 +9497,7 @@ static gboolean sw_show(gpointer data)
 	if (!SW.active || SW.shown)
 		return G_SOURCE_REMOVE;
 	if (!SW.win) {
-		SW.win = popup_new(G_CALLBACK(on_sw_draw), PANEL_BG);
+		SW.win = popup_new(G_CALLBACK(on_sw_draw), SHELL_BG);
 		gtk_widget_add_events(SW.win, GDK_BUTTON_PRESS_MASK |
 						      GDK_BUTTON_RELEASE_MASK |
 						      GDK_POINTER_MOTION_MASK |
@@ -9377,11 +9768,11 @@ static void ov_paint(cairo_t *cr, int w, int h)
 			/* A miniature of the load curve. */
 			double gx = x + 12, gy = y + 12;
 
-			panel_color(cr, PANEL_TEXT);
+			panel_color(cr, PS->text);
 			cairo_set_line_width(cr, 1.5);
 			panel_round_rect(cr, gx + 0.75, gy + 0.75, 14.5, 14.5, 3);
 			cairo_stroke(cr);
-			panel_color(cr, PANEL_ACCENT);
+			panel_color(cr, PS->accent);
 			cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
 			cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
 			for (int k = 0; k < 4; k++) {
@@ -9396,10 +9787,10 @@ static void ov_paint(cairo_t *cr, int w, int h)
 			}
 			cairo_stroke(cr);
 		} else if (i == 1) {
-			panel_color(cr, PANEL_TEXT);
+			panel_color(cr, PS->text);
 			glyph_draw(cr, GL_DISPLAY, x + 12, y + 12, 16);
 		} else {
-			panel_color(cr, PANEL_TEXT);
+			panel_color(cr, PS->text);
 			glyph_speaker(cr, x + 12, y + 12,
 				      V.online ? vol_waves() : -1, TRUE);
 		}
@@ -9483,7 +9874,7 @@ static const struct pop_ops g_ov_ops = {
 #define LN_TILE_H 84
 #define LN_HEAD_H 64
 #define LN_FOOT_H 56
-#define LN_RADIUS 14
+#define LN_RADIUS PANEL_R(14)
 #define LN_CHROME 216	/* everything but the page: header, search, switch, footer */
 
 static struct {
@@ -9805,9 +10196,9 @@ static void app_card(const char *id, int x, int y)
 	GtkWidget *card = card_new();
 
 	card_add(card, NULL, "Open", act_launch, id);
-	card_add(card, glyph_image(GL_STAR, 16, PANEL_TEXT), favorite_label(id),
+	card_add(card, glyph_image(GL_STAR, 16, PS->text), favorite_label(id),
 		 act_favorite, id);
-	card_add(card, glyph_image(GL_PIN, 16, PANEL_TEXT), pin_label(id),
+	card_add(card, glyph_image(GL_PIN, 16, PS->text), pin_label(id),
 		 act_pin_bar, id);
 	card_show(card, x, y, FALSE, FALSE);
 }
@@ -9817,7 +10208,7 @@ static void file_card(const char *uri, int x, int y)
 	GtkWidget *card = card_new();
 
 	card_add(card, NULL, "Open", act_open_uri, uri);
-	card_add(card, glyph_image(GL_FOLDER, 16, PANEL_TEXT),
+	card_add(card, glyph_image(GL_FOLDER, 16, PS->text),
 		 "Open file location", act_open_location, uri);
 	card_show(card, x, y, FALSE, FALSE);
 }
@@ -10321,7 +10712,7 @@ static void detail_add_action(GtkWidget *box, enum glyph g, const char *text,
 	GtkWidget *b = gtk_button_new();
 	GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 
-	gtk_box_pack_start(GTK_BOX(row), glyph_image(g, 16, PANEL_TEXT), FALSE,
+	gtk_box_pack_start(GTK_BOX(row), glyph_image(g, 16, PS->text), FALSE,
 			   FALSE, 0);
 	gtk_box_pack_start(GTK_BOX(row), gtk_label_new(text), FALSE, FALSE, 0);
 	gtk_container_add(GTK_CONTAINER(b), row);
@@ -10714,7 +11105,7 @@ static gboolean on_avatar_draw(GtkWidget *w, cairo_t *cr, gpointer d)
 	char *face = g_build_filename(g_get_home_dir(), ".face", NULL);
 	GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(face, s, s, FALSE,
 							  NULL);
-	static const double white[4] = { 1, 1, 1, 1 };
+	STYLE_RGBA(white, PS->on_accent);
 
 	(void)d;
 	g_free(face);
@@ -10733,7 +11124,7 @@ static gboolean on_avatar_draw(GtkWidget *w, cairo_t *cr, gpointer d)
 
 	user_initials(name, ini, sizeof(ini));
 	g_free(name);
-	panel_color(cr, PANEL_ACCENT_FILL);
+	panel_color(cr, PS->accent_fill);
 	cairo_paint(cr);
 	panel_text_full(cr, 0, s / 2.0, s, ini, "Selawik Semibold 12", white, 1);
 	return TRUE;
@@ -10747,12 +11138,12 @@ static void on_user_clicked(GtkButton *b, gpointer d)
 	int x = 0, y = 0;
 
 	(void)d;
-	card_add(card, glyph_image(GL_RESTART, 16, PANEL_TEXT),
+	card_add(card, glyph_image(GL_RESTART, 16, PS->text),
 		 "Restart the desktop", act_restart_desktop, NULL);
-	card_add(card, glyph_image(GL_SIGNOUT, 16, PANEL_TEXT), "Sign out",
+	card_add(card, glyph_image(GL_SIGNOUT, 16, PS->text), "Sign out",
 		 act_sign_out, NULL);
 	if (console_offered())
-		card_add(card, glyph_image(GL_CONSOLE, 16, PANEL_TEXT),
+		card_add(card, glyph_image(GL_CONSOLE, 16, PS->text),
 			 "Console", act_console, NULL);
 	gtk_widget_get_allocation(GTK_WIDGET(b), &a);
 	gtk_widget_translate_coordinates(GTK_WIDGET(b), S.overlay, 0, a.height,
@@ -10772,16 +11163,16 @@ static void on_power_clicked(GtkButton *b, gpointer d)
 
 	(void)d;
 	if (console_offered())
-		card_add(card, glyph_image(GL_CONSOLE, 16, PANEL_TEXT),
+		card_add(card, glyph_image(GL_CONSOLE, 16, PS->text),
 			 "Switch to console", act_console, NULL);
-	card_add(card, glyph_image(GL_SIGNOUT, 16, PANEL_TEXT), "Sign out",
+	card_add(card, glyph_image(GL_SIGNOUT, 16, PS->text), "Sign out",
 		 act_sign_out, NULL);
 	if (lock_offered())
-		card_add(card, glyph_image(GL_LOCK, 16, PANEL_TEXT),
+		card_add(card, glyph_image(GL_LOCK, 16, PS->text),
 			 "Lock screen", act_lock, NULL);
-	card_add(card, glyph_image(GL_RESTART, 16, PANEL_TEXT), "Restart",
+	card_add(card, glyph_image(GL_RESTART, 16, PS->text), "Restart",
 		 act_restart, NULL);
-	card_add(card, glyph_image(GL_POWER, 16, PANEL_TEXT), "Shut down",
+	card_add(card, glyph_image(GL_POWER, 16, PS->text), "Shut down",
 		 act_power_off, NULL);
 	gtk_widget_get_allocation(GTK_WIDGET(b), &a);
 	gtk_widget_translate_coordinates(GTK_WIDGET(b), S.overlay, a.width,
@@ -10828,7 +11219,7 @@ static GtkWidget *header(void)
 
 	power = gtk_button_new();
 	gtk_container_add(GTK_CONTAINER(power),
-			  glyph_image(GL_POWER, 16, PANEL_TEXT));
+			  glyph_image(GL_POWER, 16, PS->text));
 	gtk_button_set_relief(GTK_BUTTON(power), GTK_RELIEF_NONE);
 	add_class(power, "launcher-icon-button");
 	gtk_widget_set_valign(power, GTK_ALIGN_CENTER);
@@ -10851,7 +11242,7 @@ static GtkWidget *chip(enum glyph g, const char *text, card_fn fn,
 	GtkWidget *b = gtk_button_new();
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 
-	gtk_box_pack_start(GTK_BOX(box), glyph_image(g, 16, PANEL_TEXT), FALSE,
+	gtk_box_pack_start(GTK_BOX(box), glyph_image(g, 16, PS->text), FALSE,
 			   FALSE, 0);
 	gtk_box_pack_start(GTK_BOX(box), gtk_label_new(text), FALSE, FALSE, 0);
 	gtk_container_add(GTK_CONTAINER(b), box);
@@ -10926,7 +11317,7 @@ static gboolean on_launcher_draw(GtkWidget *w, cairo_t *cr, gpointer d)
 
 	(void)d;
 	panel_round_rect(cr, 0, 0, ww, hh, LN_RADIUS);
-	panel_color(cr, PANEL_BG);
+	panel_color(cr, PS->bg);
 	cairo_fill(cr);
 	return FALSE; /* the children draw over it */
 }
@@ -10938,7 +11329,12 @@ static gboolean on_launcher_draw_after(GtkWidget *w, cairo_t *cr, gpointer d)
 	int hh = gtk_widget_get_allocated_height(w);
 
 	(void)d;
-	panel_color(cr, PANEL_BORDER);
+	/* Motif: a raised bevel round the whole menu. */
+	if (PS->motif) {
+		panel_bevel(cr, 0, 0, ww, hh, 2, PS->light, PS->dark, FALSE);
+		return FALSE;
+	}
+	panel_color(cr, PS->border);
 	cairo_set_line_width(cr, 1);
 	panel_round_rect(cr, 0.5, 0.5, ww - 1, hh - 1, LN_RADIUS - 0.5);
 	cairo_stroke(cr);
@@ -11155,7 +11551,7 @@ static void launcher_open(gboolean search)
 	}
 	add_class(S.win, "likeos-launcher");
 	g_signal_connect_after(S.win, "realize", G_CALLBACK(on_shell_realize),
-			       GUINT_TO_POINTER(PANEL_BG));
+			       GUINT_TO_POINTER(SHELL_BG));
 	gtk_widget_add_events(S.win, GDK_BUTTON_PRESS_MASK | GDK_KEY_PRESS_MASK);
 	g_signal_connect(S.win, "draw", G_CALLBACK(on_launcher_draw), NULL);
 	g_signal_connect_after(S.win, "draw", G_CALLBACK(on_launcher_draw_after),
@@ -11181,7 +11577,7 @@ static void launcher_open(gboolean search)
 
 	S.entry = gtk_entry_new();
 	add_class(S.entry, "launcher-search");
-	GdkPixbuf *mag = search_pixbuf(16, PANEL_TEXT_DIM);
+	GdkPixbuf *mag = search_pixbuf(16, PS->text_dim);
 
 	gtk_entry_set_icon_from_pixbuf(GTK_ENTRY(S.entry),
 				       GTK_ENTRY_ICON_PRIMARY, mag);
@@ -11263,7 +11659,7 @@ static void launcher_toggle(gboolean search)
  * gone.  There is only ever one.  Without a compositor the screen behind it
  * stays as it is; the card is shaped to its rounded outline. */
 #define CF_W 420
-#define CF_RADIUS 14
+#define CF_RADIUS PANEL_R(14)
 
 static struct {
 	GtkWidget *win, *cancel, *ok;
@@ -11440,9 +11836,9 @@ static gboolean on_confirm_icon_draw(GtkWidget *w, cairo_t *cr, gpointer d)
 	(void)d;
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, s / 2.0, s / 2.0, s / 2.0, 0, 2 * M_PI);
-	panel_color(cr, PANEL_RAISED);
+	panel_color(cr, PS->raised);
 	cairo_fill(cr);
-	panel_color(cr, PANEL_ACCENT);
+	panel_color(cr, PS->accent);
 	glyph_draw(cr, g_confirm[CF.kind].g, (s - 20) / 2.0, (s - 20) / 2.0, 20);
 	return TRUE;
 }
@@ -11471,7 +11867,7 @@ static void confirm_open(enum confirm_kind kind)
 	}
 	add_class(CF.win, "likeos-confirm");
 	g_signal_connect_after(CF.win, "realize", G_CALLBACK(on_shell_realize),
-			       GUINT_TO_POINTER(PANEL_BG));
+			       GUINT_TO_POINTER(SHELL_BG));
 	gtk_widget_add_events(CF.win, GDK_BUTTON_PRESS_MASK | GDK_KEY_PRESS_MASK);
 	g_signal_connect(CF.win, "draw", G_CALLBACK(on_confirm_draw), NULL);
 	g_signal_connect(CF.win, "map-event", G_CALLBACK(on_confirm_map), NULL);
@@ -11559,13 +11955,14 @@ static int hit_test(double x, double y)
 {
 	struct layout L;
 
-	(void)y;
 	layout(NULL, g_panel_w, &L);
 
 	if (x >= L.orb_x && x < L.orb_x + ORB_SLOT)
 		return HIT_LAUNCHER;
-	if (x >= L.ws_x && x < L.ws_x + WS_W)
+	if (x >= L.ws_x && x < L.ws_x + WS_W) {
+		g_ws_sub = PS->motif ? ws_sub_at(&L, x, y) : -1;
 		return HIT_WORKSPACES;
+	}
 	if (L.chev_x >= 0 && x >= L.chev_x && x < L.chev_x + CHEVRON_W)
 		return HIT_CHEVRON;
 	if (L.load_w > 0 && x >= L.load_x && x < L.load_x + L.load_w)
@@ -11592,6 +11989,13 @@ static void bar_activate(int hit)
 		launcher_toggle(FALSE);
 		return;
 	case HIT_WORKSPACES:
+		/* Motif: a workspace's own button goes to it; the current
+		 * one's opens the overview, as the one button does. */
+		if (PS->motif && g_ws_sub >= 0 && g_ws_sub != g_desktop) {
+			popups_close();
+			goto_desktop(g_ws_sub);
+			return;
+		}
 		if (P.up && P.owner == HIT_WORKSPACES)
 			pop_close();
 		else
@@ -12207,6 +12611,8 @@ static GdkFilterReturn event_filter(GdkXEvent *xev, GdkEvent *ev, gpointer data)
 			gtk_widget_queue_draw(g_area);
 		} else if (a == A.display_switch) {
 			display_switch(e->xproperty.state);
+		} else if (a == A.likeos_theme) {
+			theme_follow();
 		} else if (a == A.rootpmap) {
 			/* A new wallpaper: the tint behind the panel changes
 			 * with it. */
@@ -12478,6 +12884,7 @@ static void intern_atoms(void)
 	IA(workarea, "_NET_WORKAREA");
 	IA(moveresize_window, "_NET_MOVERESIZE_WINDOW");
 	IA(net_supported, "_NET_SUPPORTED");
+	IA(likeos_theme, THEME_PROPERTY);
 #undef IA
 }
 
@@ -12599,6 +13006,27 @@ static void on_monitors_changed(GdkScreen *screen, gpointer data)
 	panel_place(&geo);
 }
 
+/* The switcher's icons again, from the icon theme in use, when it is up
+ * while the theme changes. */
+static void sw_reicon(void)
+{
+	for (int i = 0; i < sw_count(); i++) {
+		struct sw_item *it = sw_item(i);
+
+		for (guint k = 0; k < g_tasks->len; k++) {
+			struct task *t = &g_array_index(g_tasks, struct task, k);
+
+			if (t->win != it->win)
+				continue;
+			if (it->icon)
+				g_object_unref(it->icon);
+			it->icon = sw_icon(t);
+			break;
+		}
+	}
+	sw_redraw();
+}
+
 static void on_icon_theme_changed(GtkIconTheme *t, gpointer d)
 {
 	(void)t;
@@ -12607,7 +13035,175 @@ static void on_icon_theme_changed(GtkIconTheme *t, gpointer d)
 		g_hash_table_remove_all(g_icon_cache);
 	orb_forget();
 	buttons_rebuild();
+	sw_reicon();
 	gtk_widget_queue_draw(g_area);
+}
+
+/* --- the desktop theme --------------------------------------------------------
+ *
+ * likeos-themed publishes the theme on the root window (_LIKEOS_THEME:
+ * "classic" or "cde:PALETTE:BACKDROP"); the bar follows it the moment it
+ * changes.  Classic is panel_style_classic, drawn as it always was; CDE is
+ * a Motif style in the palette's colours.  Without the property (themed not
+ * running) the bar reads the system's theme file once at start. */
+static struct panel_style g_cde_style;
+static struct theme_conf g_theme;
+static gboolean g_theme_known;
+
+static unsigned int rgb_mix(unsigned int a, unsigned int b, double t)
+{
+	unsigned int out = 0;
+
+	for (int sh = 16; sh >= 0; sh -= 8) {
+		double ca = (a >> sh) & 0xff, cb = (b >> sh) & 0xff;
+
+		out |= (unsigned int)CLAMP(ca + (cb - ca) * t + 0.5, 0, 255)
+		       << sh;
+	}
+	return out;
+}
+
+static double rgb_luma(unsigned int c)
+{
+	return 0.299 * ((c >> 16) & 0xff) + 0.587 * ((c >> 8) & 0xff) +
+	       0.114 * (c & 0xff);
+}
+
+static void cde_style_build(const char *palette)
+{
+	struct theme_palette pal;
+	struct panel_style *st = &g_cde_style;
+	const struct theme_colors *panel, *sel, *text;
+
+	if (!palette[0] || theme_palette_load(palette, &pal) != 0)
+		theme_palette_fallback(&pal);
+	panel = &pal.slot[TS_PANEL];
+	sel = &pal.slot[TS_SELECT];
+	text = &pal.slot[TS_TEXT];
+
+	memset(st, 0, sizeof(*st));
+	st->motif = 1;
+	st->bg = panel->bg;
+	st->raised = panel->bg;
+	st->border = panel->bs;
+	st->text = panel->fg;
+	st->text_dim = rgb_mix(panel->fg, panel->bg, 0.35);
+	st->text_disabled = rgb_mix(panel->fg, panel->bg, 0.6);
+	/* Indicators in the selection's dark shade: it reads on the panel
+	 * whatever the palette. */
+	st->accent = fabs(rgb_luma(sel->bs) - rgb_luma(panel->bg)) >= 60 ?
+			     sel->bs : panel->fg;
+	st->accent_fill = sel->bg;
+	st->on_accent = sel->fg;
+	st->error = rgb_luma(panel->bg) >= 128 ? 0x8b1a1a : 0xff9a8a;
+	st->light = panel->ts;
+	st->dark = panel->bs;
+	st->well = text->bg;
+	st->well_text = text->fg;
+	for (int i = 0; i < 4; i++) {
+		const struct theme_colors *ws = &pal.slot[TS_WS1 + i];
+
+		st->ws_bg[i] = ws->bg;
+		st->ws_fg[i] = ws->fg;
+		st->ws_light[i] = ws->ts;
+		st->ws_dark[i] = ws->bs;
+	}
+	/* DejaVu Serif at the sizes the bar is laid out for: it runs wider
+	 * than Selawik, and a point more would not fit the bar's labels. */
+	st->family = "DejaVu Serif";
+	st->bold = "Bold";
+	st->font_grow = 0;
+}
+
+/* The theme on the root window, or FALSE when there is none. */
+static gboolean theme_from_root(struct theme_conf *tc)
+{
+	unsigned long n = 0;
+	unsigned char *d = prop_get(g_root, A.likeos_theme, A.utf8, NULL, &n);
+	char buf[160];
+
+	if (!d)
+		return FALSE;
+	g_strlcpy(buf, (const char *)d, MIN(sizeof(buf), (gsize)n + 1));
+	XFree(d);
+	theme_conf_from_property(buf, tc);
+	return TRUE;
+}
+
+/* Take the theme in `tc' into the drawing style. */
+static void theme_take(const struct theme_conf *tc)
+{
+	if (tc->kind == THEME_CDE) {
+		cde_style_build(tc->palette);
+		panel_style_set(&g_cde_style);
+	} else {
+		panel_style_set(NULL);
+	}
+	g_theme = *tc;
+	g_theme_known = TRUE;
+}
+
+/* At start-up, before anything is drawn.  The root's property changes are
+ * selected first, so a change made while it is read is not missed (main()
+ * reads it once more when its event filter is in place). */
+static void theme_init(void)
+{
+	struct theme_conf tc;
+
+	select_more_input(g_root, PropertyChangeMask);
+	if (!theme_from_root(&tc))
+		theme_conf_load(&tc);
+	theme_take(&tc);
+}
+
+/* Every window of the shell in the new style.  The popups are closed (each
+ * is shaped and sized when it opens, by the style in use then), the X
+ * backgrounds of those already made are set again, the switcher -- when it
+ * is up -- is shaped and drawn anew, and the bar is repainted. */
+static void shell_restyle(void)
+{
+	GtkWidget *bgs[] = { F.win, P.win, SW.win, S.win, CF.win };
+
+	popups_close();
+	for (guint i = 0; i < G_N_ELEMENTS(bgs); i++)
+		if (bgs[i] && gtk_widget_get_realized(bgs[i]))
+			window_set_x_background(bgs[i], shell_color(SHELL_BG));
+	if (F.tip && gtk_widget_get_realized(F.tip))
+		window_set_x_background(F.tip, shell_color(SHELL_RAISED));
+	/* The bubble is shaped only when its size changes: shaped again, in
+	 * the new style's corners, the next time it shows. */
+	F.tip_w = F.tip_h = 0;
+	if (SW.shown) {
+		sw_place();
+		sw_reicon();
+	}
+	/* The confirmation stays up (it is waiting for an answer): its card
+	 * takes the new style's corners. */
+	if (CF.up && CF.win) {
+		popup_shape(CF.win, CF.w, CF.h, CF_RADIUS);
+		gtk_widget_queue_draw(CF.win);
+	}
+	orb_forget();
+	if (g_win)
+		panel_x_background(g_win, g_layout_geo.x,
+				   g_layout_geo.y + g_layout_geo.height -
+					   PANEL_HEIGHT,
+				   g_panel_w, PANEL_HEIGHT);
+	if (g_area)
+		gtk_widget_queue_draw(g_area);
+}
+
+/* _LIKEOS_THEME changed on the root window. */
+static void theme_follow(void)
+{
+	struct theme_conf tc;
+
+	if (!theme_from_root(&tc))
+		return; /* removed: keep the one in use */
+	if (g_theme_known && theme_conf_same(&tc, &g_theme))
+		return;
+	theme_take(&tc);
+	shell_restyle();
 }
 
 /* The launcher's look lives in the LikeOS theme (_shell.scss).  Under any
@@ -12650,22 +13246,52 @@ static const char g_fallback_css[] =
 	" border-color: #3f74f2; }\n"
 	".likeos-confirm button.confirm-primary label { color: #ffffff; }\n";
 
-static void load_fallback_css(void)
+/* One of LikeOS's own themes (LikeOS, LikeOS-CDE-<palette>), which style
+ * the launcher themselves. */
+static gboolean theme_is_ours(const char *name)
+{
+	return name && g_str_has_prefix(name, "LikeOS") &&
+	       (name[6] == 0 || name[6] == '-');
+}
+
+static GtkCssProvider *g_fallback; /* in use, or NULL */
+
+static void fallback_css_update(void)
 {
 	char *theme = NULL;
+	gboolean need;
 
 	g_object_get(gtk_settings_get_default(), "gtk-theme-name", &theme, NULL);
-	if (g_strcmp0(theme, "LikeOS") != 0 &&
-	    g_strcmp0(g_getenv("GTK_THEME"), "LikeOS") != 0) {
-		GtkCssProvider *p = gtk_css_provider_new();
-
-		gtk_css_provider_load_from_data(p, g_fallback_css, -1, NULL);
-		gtk_style_context_add_provider_for_screen(
-			gdk_screen_get_default(), GTK_STYLE_PROVIDER(p),
-			GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-		g_object_unref(p);
-	}
+	need = !theme_is_ours(theme) && !theme_is_ours(g_getenv("GTK_THEME"));
 	g_free(theme);
+	if (need && !g_fallback) {
+		g_fallback = gtk_css_provider_new();
+		gtk_css_provider_load_from_data(g_fallback, g_fallback_css, -1,
+						NULL);
+		gtk_style_context_add_provider_for_screen(
+			gdk_screen_get_default(), GTK_STYLE_PROVIDER(g_fallback),
+			GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+	} else if (!need && g_fallback) {
+		gtk_style_context_remove_provider_for_screen(
+			gdk_screen_get_default(),
+			GTK_STYLE_PROVIDER(g_fallback));
+		g_clear_object(&g_fallback);
+	}
+}
+
+static void on_gtk_theme_changed(GObject *o, GParamSpec *ps, gpointer d)
+{
+	(void)o;
+	(void)ps;
+	(void)d;
+	fallback_css_update();
+}
+
+static void load_fallback_css(void)
+{
+	fallback_css_update();
+	g_signal_connect(gtk_settings_get_default(), "notify::gtk-theme-name",
+			 G_CALLBACK(on_gtk_theme_changed), NULL);
 }
 
 /* The taskbar's serious messages, kept where they survive the session:
@@ -12886,6 +13512,7 @@ int main(int argc, char **argv)
 	 * background stays the panel's for good rather than until the first
 	 * frame. */
 	gtk_widget_set_app_paintable(win, TRUE);
+	theme_init();
 	tint_update();
 	gtk_widget_realize(win);
 	panel_x_background(win, geo.x, geo.y + geo.height - PANEL_HEIGHT, sw,
@@ -12902,6 +13529,8 @@ int main(int argc, char **argv)
 	 * select_more_input()). */
 	select_more_input(g_root, PropertyChangeMask | SubstructureNotifyMask);
 	gdk_window_add_filter(NULL, event_filter, NULL);
+	/* A theme change between theme_init() and the filter: taken now. */
+	theme_follow();
 
 	g_ndesktops = prop_card(g_root, A.number_of_desktops, 4);
 	g_desktop = prop_card(g_root, A.current_desktop, 0);

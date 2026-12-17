@@ -822,6 +822,32 @@ static void chevron_render(GtkCellRenderer *r, cairo_t *cr, GtkWidget *w,
 	cy = cell->y + cell->height / 2 + 0.5;
 	cairo_save(cr);
 	gdk_cairo_set_source_rgba(cr, &ink);
+	if (dv_style_cde()) {
+		/* CDE: a filled Motif arrow in the text colour. */
+		double h = 4;
+
+		ink.alpha = 1;
+		gdk_cairo_set_source_rgba(cr, &ink);
+		cx -= 0.5;
+		cy -= 0.5;
+		if (c->open) {
+			cairo_move_to(cr, cx - h, cy - h / 2);
+			cairo_line_to(cr, cx + h, cy - h / 2);
+			cairo_line_to(cr, cx, cy + h / 2 + 1);
+		} else if (gtk_widget_get_direction(w) == GTK_TEXT_DIR_RTL) {
+			cairo_move_to(cr, cx + h / 2, cy - h);
+			cairo_line_to(cr, cx + h / 2, cy + h);
+			cairo_line_to(cr, cx - h / 2 - 1, cy);
+		} else {
+			cairo_move_to(cr, cx - h / 2, cy - h);
+			cairo_line_to(cr, cx - h / 2, cy + h);
+			cairo_line_to(cr, cx + h / 2 + 1, cy);
+		}
+		cairo_close_path(cr);
+		cairo_fill(cr);
+		cairo_restore(cr);
+		return;
+	}
 	cairo_set_line_width(cr, c->open ? 1.3 : 1.0);
 	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
 	cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
@@ -1020,6 +1046,48 @@ static const char css[] =
 	".dv-props-status { padding: 10px 12px; border-radius: 8px; }\n"
 	".dv-props-note { font-size: 92%; }\n";
 
+/* The LikeOS CDE themes (LikeOS-CDE-<palette>) are square throughout: while
+ * one of them is the theme, the rounded corners above are taken back. */
+static const char square_css[] = ".dv-summary, .dv-props-status { border-radius: 0; }\n";
+
+static void square_follow(GtkSettings *s, GParamSpec *ps, gpointer data)
+{
+	static GtkCssProvider *square;
+	const char *env = g_getenv("GTK_THEME");
+	char *name = NULL;
+	gboolean cde;
+
+	(void)ps;
+	(void)data;
+	g_object_get(s, "gtk-theme-name", &name, NULL);
+	/* GTK_THEME wins over the setting, as it does for GTK itself. */
+	cde = env && *env ? g_str_has_prefix(env, "LikeOS-CDE") :
+			    name && g_str_has_prefix(name, "LikeOS-CDE");
+	g_free(name);
+	if (cde && !square) {
+		square = gtk_css_provider_new();
+		gtk_css_provider_load_from_data(square, square_css, -1, NULL);
+		gtk_style_context_add_provider_for_screen(
+			gdk_screen_get_default(), GTK_STYLE_PROVIDER(square),
+			GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+	} else if (!cde && square) {
+		gtk_style_context_remove_provider_for_screen(
+			gdk_screen_get_default(), GTK_STYLE_PROVIDER(square));
+		g_clear_object(&square);
+	}
+}
+
+static void square_install(void)
+{
+	GtkSettings *s = gtk_settings_get_default();
+
+	if (!s)
+		return;
+	g_signal_connect(s, "notify::gtk-theme-name", G_CALLBACK(square_follow),
+			 NULL);
+	square_follow(s, NULL, NULL);
+}
+
 static void install_css(void)
 {
 	GtkCssProvider *p = gtk_css_provider_new();
@@ -1029,6 +1097,7 @@ static void install_css(void)
 		gdk_screen_get_default(), GTK_STYLE_PROVIDER(p),
 		GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 	g_object_unref(p);
+	square_install();
 }
 
 /* ---- the window ------------------------------------------------------------ */

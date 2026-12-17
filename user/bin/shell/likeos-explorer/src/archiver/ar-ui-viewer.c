@@ -9,7 +9,9 @@
 // the archive in a viewer of its own.  The command bar unpacks all or the
 // selection, tests the archive, adds files when its format can be updated
 // and shows its properties.  Items dragged out are unpacked where they are
-// dropped.
+// dropped, the password asked for then when one is needed; files dropped
+// on the list are added to the folder shown, an encrypted archive's
+// password asked for (and tried) first.
 //
 // The listing is read on a thread (either backend) under a "Reading
 // archive" spinner; a password asked for it, or for an encrypted item, is
@@ -203,6 +205,10 @@ typedef struct {
 	char *temp; /* the window's private folder, made when first needed */
 	guint opens;
 	gboolean closed;
+	char **drag_items; /* the items being dragged out, and their folder */
+	char *drag_base;
+	gboolean drop_lit; /* a drop over the list is shown */
+	ArJob *checking; /* a password being tried before files are added */
 } Viewer;
 
 static void load(Viewer *v);
@@ -787,57 +793,6 @@ static void added(ArRun *r, ArResult res, gpointer data)
 		load(v);
 }
 
-static void on_add(GtkButton *b, Viewer *v)
-{
-	GtkWidget *fc = gtk_file_chooser_dialog_new("Add files to the archive",
-						    GTK_WINDOW(v->win),
-						    GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel",
-						    GTK_RESPONSE_CANCEL, "_Add",
-						    GTK_RESPONSE_ACCEPT, NULL);
-	char *dir = g_path_get_dirname(v->archive);
-
-	gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(fc), TRUE);
-	gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(fc), dir);
-	g_free(dir);
-	if (gtk_dialog_run(GTK_DIALOG(fc)) == GTK_RESPONSE_ACCEPT) {
-		GSList *files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(fc));
-		GPtrArray *in = g_ptr_array_new();
-		ArCreateOptions o = { 0 };
-		ArRun *r;
-		gboolean self = FALSE;
-
-		for (GSList *l = files; l; l = l->next) {
-			if (!strcmp(l->data, v->archive))
-				self = TRUE;
-			g_ptr_array_add(in, g_strdup(l->data));
-		}
-		g_ptr_array_add(in, NULL);
-		g_slist_free_full(files, g_free);
-		gtk_widget_destroy(fc);
-		fc = NULL;
-		if (self) {
-			ar_ui_error(GTK_WINDOW(v->win), "The archive cannot hold itself",
-				    "Choose other files to add.");
-			g_strfreev((char **)g_ptr_array_free(in, FALSE));
-			return;
-		}
-		o.inputs = (char **)g_ptr_array_free(in, FALSE);
-		o.output = g_strdup(v->archive);
-		o.format = g_strdup(update_format(v->type));
-		o.level = ar_level_default(o.format);
-		o.update = AR_UPDATE_ADD_REPLACE;
-		/* The archive's own password, so what is added is encrypted
-		 * the same way. */
-		o.password = g_strdup(v->password);
-		r = ar_run_new(GTK_WINDOW(v->win));
-		ar_run_add_create(r, &o);
-		ar_run_start(r, added, v);
-		ar_create_options_clear(&o);
-	}
-	if (fc)
-		gtk_widget_destroy(fc);
-}
-
 static void prop_row(GtkWidget *grid, int *row, const char *key, const char *value)
 {
 	GtkWidget *v = gtk_label_new(value);
@@ -1063,63 +1018,145 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *e, Viewer *v)
 
 /* ---- dragging items out ---------------------------------------------------------- */
 
-static char *drag_password(ArJob *job, const char *archive, const char *entry,
-			   gboolean wrong, gpointer data)
+/* Items are dragged out with the direct save protocol of X: nothing is
+ * unpacked while the drag passes over places.  At the drop the place
+ * names its folder, the drop is answered at once, and the items are then
+ * unpacked there with the progress window -- asking for the password over
+ * it when one is needed.  The desktop and Explorer take such drops. */
+#define XDS_ATOM "XdndDirectSave0"
+#define XDS_TYPE "text/plain"
+
+static void drag_forget(Viewer *v)
 {
-	/* Nothing can be asked while the drop waits: the password known or
-	 * nothing. */
-	return NULL;
+	g_clear_pointer(&v->drag_items, g_strfreev);
+	g_clear_pointer(&v->drag_base, g_free);
 }
 
-static const ArHandler drag_handler = {
-	.ask_password = drag_password,
-};
+/* At the drag's start: what goes, and the name offered to the place (the
+ * item's own; for several items the place's folder is all that counts). */
+static void xds_begin(Viewer *v, GdkDragContext *ctx, GList *sel)
+{
+	GPtrArray *a = g_ptr_array_new();
+	GdkWindow *src = gdk_drag_context_get_source_window(ctx);
+	const char *name = sel->next ? "items" : ((Node *)sel->data)->name;
 
+	drag_forget(v);
+	for (GList *l = sel; l; l = l->next)
+		g_ptr_array_add(a, g_strdup(((Node *)l->data)->path));
+	g_ptr_array_add(a, NULL);
+	v->drag_items = (char **)g_ptr_array_free(a, FALSE);
+	v->drag_base = v->cur && *v->cur->path ? g_strdup(v->cur->path) : NULL;
+	if (src)
+		gdk_property_change(src, gdk_atom_intern_static_string(XDS_ATOM),
+				    gdk_atom_intern_static_string(XDS_TYPE), 8,
+				    GDK_PROP_MODE_REPLACE, (const guchar *)name,
+				    (int)strlen(name));
+}
+
+/* The folder the place named at the drop (a local one), or NULL. */
+static char *xds_folder(GdkDragContext *ctx)
+{
+	GdkWindow *src = gdk_drag_context_get_source_window(ctx);
+	guchar *data = NULL;
+	int len = 0;
+	char *uri, *path, *dir = NULL;
+
+	if (!src || !gdk_property_get(src, gdk_atom_intern_static_string(XDS_ATOM),
+				      gdk_atom_intern_static_string(XDS_TYPE), 0, 4096,
+				      FALSE, NULL, NULL, &len, &data) ||
+	    !data)
+		return NULL;
+	uri = g_strndup((const char *)data, (gsize)len);
+	g_free(data);
+	path = g_filename_from_uri(uri, NULL, NULL);
+	if (path) {
+		dir = g_path_get_dirname(path);
+		if (!g_file_test(dir, G_FILE_TEST_IS_DIR))
+			g_clear_pointer(&dir, g_free);
+	}
+	g_free(path);
+	g_free(uri);
+	return dir;
+}
+
+typedef struct {
+	Viewer *v;
+	char **items;
+	char *base;
+	char *dest;
+} DragOut;
+
+static void drag_out_free(DragOut *d)
+{
+	g_strfreev(d->items);
+	g_free(d->base);
+	g_free(d->dest);
+	g_free(d);
+}
+
+static void dropped_out(ArRun *r, ArResult res, gpointer data)
+{
+	DragOut *d = data;
+
+	if (viewer_alive(d->v))
+		set_password(d->v, ar_run_password(r));
+	drag_out_free(d);
+}
+
+static gboolean unpack_dropped(gpointer data)
+{
+	DragOut *d = data;
+	ArExtractOptions x = { 0 };
+	ArRun *r;
+
+	if (!viewer_alive(d->v)) {
+		drag_out_free(d);
+		return G_SOURCE_REMOVE;
+	}
+	ar_ui_trace("dropped out to %s", d->dest);
+	x.archive = d->v->archive;
+	x.dest = d->dest;
+	x.paths = AR_PATHS_FULL;
+	x.overwrite = AR_OVERWRITE_ASK;
+	x.password = d->v->password;
+	x.only = d->items;
+	x.base = d->base;
+	r = ar_run_new(GTK_WINDOW(d->v->win));
+	ar_run_set_quiet(r, TRUE);
+	ar_run_add_extract(r, &x);
+	ar_run_start(r, dropped_out, d);
+	return G_SOURCE_REMOVE;
+}
+
+/* The place asks at the drop: "S" when the folder it named is taken (the
+ * items follow), "E" when not.  One drop per drag. */
 static void on_drag_data_get(GtkWidget *w, GdkDragContext *ctx, GtkSelectionData *data,
 			     guint info, guint time, Viewer *v)
 {
-	GList *sel = selected_nodes(v);
-	GPtrArray *only = g_ptr_array_new();
-	GPtrArray *uris = g_ptr_array_new_with_free_func(g_free);
-	ArExtractOptions o = { 0 };
-	char *dest;
-	ArJob *j;
+	char *dir = v->drag_items ? xds_folder(ctx) : NULL;
+	guchar answer = dir ? 'S' : 'E';
 
-	if (!sel || !(dest = private_dir(v, "drag"))) {
-		g_list_free(sel);
-		g_ptr_array_unref(only);
-		g_ptr_array_unref(uris);
-		return;
-	}
-	for (GList *l = sel; l; l = l->next)
-		g_ptr_array_add(only, ((Node *)l->data)->path);
-	g_ptr_array_add(only, NULL);
-	o.archive = v->archive;
-	o.dest = dest;
-	o.overwrite = AR_OVERWRITE_ALWAYS;
-	o.password = v->password;
-	o.only = (char **)only->pdata;
-	o.base = *v->cur->path ? v->cur->path : NULL;
-	j = ar_job_new_extract(&o, &drag_handler, NULL);
-	ar_job_start(j);
-	ar_job_wait(j);
-	if (ar_job_result(j) == AR_RESULT_OK) {
-		for (GList *l = sel; l; l = l->next) {
-			char *p = g_build_filename(dest, ((Node *)l->data)->name, NULL);
+	gtk_selection_data_set(data, gtk_selection_data_get_target(data), 8, &answer, 1);
+	if (dir) {
+		DragOut *d = g_new0(DragOut, 1);
 
-			if (g_file_test(p, G_FILE_TEST_EXISTS))
-				g_ptr_array_add(uris, g_filename_to_uri(p, NULL, NULL));
-			g_free(p);
-		}
+		d->v = v;
+		d->items = v->drag_items;
+		d->base = v->drag_base;
+		d->dest = dir;
+		v->drag_items = NULL;
+		v->drag_base = NULL;
+		g_idle_add(unpack_dropped, d);
 	}
-	ar_job_unref(j);
-	g_ptr_array_add(uris, NULL);
-	if (uris->len > 1)
-		gtk_selection_data_set_uris(data, (char **)uris->pdata);
-	g_ptr_array_unref(uris);
-	g_ptr_array_unref(only);
-	g_list_free(sel);
-	g_free(dest);
+}
+
+static void on_drag_end(GtkWidget *w, GdkDragContext *ctx, Viewer *v)
+{
+	GdkWindow *src = gdk_drag_context_get_source_window(ctx);
+
+	if (src)
+		gdk_property_delete(src, gdk_atom_intern_static_string(XDS_ATOM));
+	drag_forget(v);
 }
 
 /* The drag's picture, as Explorer draws it: the first item's icon, with
@@ -1146,6 +1183,7 @@ static void on_drag_begin(GtkWidget *w, GdkDragContext *ctx, Viewer *v)
 
 	if (!n)
 		return;
+	xds_begin(v, ctx, sel);
 	{
 		Node *first = sel->data;
 		GIcon *icon = ar_ui_icon_for_name(first->name, first->dir);
@@ -1201,7 +1239,10 @@ static void on_drag_begin(GtkWidget *w, GdkDragContext *ctx, Viewer *v)
 			cairo_restore(cr);
 		}
 	}
-	if (count) {
+	if (count && ex_style_cde()) {
+		/* CDE: a raised square in the select colours. */
+		ex_style_cde_badge(w, cr, ix + DRAG_ICON - 4, iy + 4, r, count);
+	} else if (count) {
 		/* An accent disc on a white ring, so it stands off the icon. */
 		double cx = ix + DRAG_ICON - 4, cy = iy + 4;
 
@@ -1225,6 +1266,354 @@ out:
 	g_clear_object(&count);
 	g_clear_object(&pix);
 	g_list_free(sel);
+}
+
+/* ---- adding files: the Add command, and files dropped on the list ------------------ */
+
+typedef struct {
+	Viewer *v;
+	char **paths; /* what is added */
+	char *into; /* the archive's folder it goes into, or NULL */
+	char *check; /* the encrypted item the password is tried on */
+	char *password;
+	char *dest; /* where that item is unpacked to try it */
+	ArJob *job;
+} Adding;
+
+static void adding_free(Adding *a)
+{
+	g_strfreev(a->paths);
+	g_free(a->into);
+	g_free(a->check);
+	if (a->password) {
+		memset(a->password, 0, strlen(a->password));
+		g_free(a->password);
+	}
+	if (a->dest) {
+		ar_remove_tree(a->dest);
+		g_free(a->dest);
+	}
+	if (a->job)
+		ar_job_unref(a->job);
+	g_free(a);
+}
+
+static void add_start(Adding *a)
+{
+	Viewer *v = a->v;
+	ArCreateOptions o = { 0 };
+	ArRun *r;
+
+	o.inputs = g_strdupv(a->paths);
+	o.output = g_strdup(v->archive);
+	o.format = g_strdup(update_format(v->type));
+	o.level = ar_level_default(o.format);
+	o.update = AR_UPDATE_ADD_REPLACE;
+	o.into = g_strdup(a->into);
+	/* The archive's own password: what is added is encrypted the same
+	 * way, and what is there is read again with it. */
+	o.password = g_strdup(v->password);
+	r = ar_run_new(GTK_WINDOW(v->win));
+	ar_run_add_create(r, &o);
+	ar_run_start(r, added, v);
+	ar_create_options_clear(&o);
+	adding_free(a);
+}
+
+/* The smallest encrypted file under `n': the password is tried on it. */
+static Node *smallest_encrypted(Node *n, Node *best)
+{
+	for (guint i = 0; n->kids && i < n->kids->len; i++) {
+		Node *k = g_ptr_array_index(n->kids, i);
+
+		if (k->dir)
+			best = smallest_encrypted(k, best);
+		else if (k->encrypted && (!best || k->size < best->size))
+			best = k;
+	}
+	return best;
+}
+
+static void busy(Viewer *v, gboolean on)
+{
+	GdkWindow *g = v->win ? gtk_widget_get_window(v->win) : NULL;
+	GdkCursor *c = NULL;
+
+	if (!g)
+		return;
+	if (on)
+		c = gdk_cursor_new_from_name(gdk_window_get_display(g), "progress");
+	gdk_window_set_cursor(g, c);
+	if (c)
+		g_object_unref(c);
+}
+
+static void check_password(Adding *a, gboolean wrong);
+
+static gboolean password_checked(gpointer data)
+{
+	Adding *a = data;
+	Viewer *v = a->v;
+	ArResult res = ar_job_result(a->job);
+
+	if (!viewer_alive(v)) {
+		adding_free(a);
+		return G_SOURCE_REMOVE;
+	}
+	v->checking = NULL;
+	busy(v, FALSE);
+	g_clear_pointer(&a->job, ar_job_unref);
+	ar_remove_tree(a->dest);
+	g_clear_pointer(&a->dest, g_free);
+	if (res == AR_RESULT_OK || res == AR_RESULT_PARTIAL) {
+		set_password(v, a->password);
+		add_start(a);
+	} else if (res == AR_RESULT_CANCELLED) {
+		/* The password did not open the item. */
+		ar_ui_trace("password does not fit");
+		check_password(a, TRUE);
+	} else {
+		ar_ui_error(GTK_WINDOW(v->win), "The files cannot be added",
+			    "The archive cannot be read to check the password.");
+		adding_free(a);
+	}
+	return G_SOURCE_REMOVE;
+}
+
+static char *check_ask(ArJob *job, const char *archive, const char *entry,
+		       gboolean wrong, gpointer data)
+{
+	/* The password given is the one tried: another is not asked here. */
+	return NULL;
+}
+
+static void check_finished(ArJob *job, gpointer data)
+{
+	g_idle_add(password_checked, data);
+}
+
+static const ArHandler check_handler = {
+	.ask_password = check_ask,
+	.finished = check_finished,
+};
+
+/* What is added to an encrypted archive is encrypted with its password:
+ * it is asked for first and tried on an encrypted item, so a mistyped one
+ * never goes into the archive. */
+static void check_password(Adding *a, gboolean wrong)
+{
+	Viewer *v = a->v;
+	ArExtractOptions x = { 0 };
+	char *only[2] = { a->check, NULL };
+
+	if (a->password) {
+		memset(a->password, 0, strlen(a->password));
+		g_clear_pointer(&a->password, g_free);
+	}
+	a->password = ar_ui_ask_password(GTK_WINDOW(v->win), v->archive, NULL, wrong);
+	if (!a->password || !(a->dest = private_dir(v, "check"))) {
+		adding_free(a);
+		return;
+	}
+	x.archive = v->archive;
+	x.dest = a->dest;
+	x.paths = AR_PATHS_FULL;
+	x.overwrite = AR_OVERWRITE_ALWAYS;
+	x.password = a->password;
+	x.only = only;
+	a->job = ar_job_new_extract(&x, &check_handler, a);
+	v->checking = a->job;
+	busy(v, TRUE);
+	ar_job_start(a->job);
+}
+
+/* Add `paths' to the folder shown; `ask' first when they were dropped. */
+static void add_items(Viewer *v, char **paths, gboolean ask)
+{
+	guint n = g_strv_length(paths), replaced = 0;
+	const char *where = v->cur && *v->cur->path ? v->cur->path : NULL;
+	Adding *a;
+	Node *enc;
+
+	if (!n)
+		return;
+	if (!update_format(v->type)) {
+		ar_ui_error(GTK_WINDOW(v->win), "Files cannot be added to this archive",
+			    "Archives of this kind are written in one go; make a new "
+			    "archive with Explorer's Archive menu instead.");
+		return;
+	}
+	for (guint i = 0; i < n; i++) {
+		char *name = g_path_get_basename(paths[i]);
+
+		if (!strcmp(paths[i], v->archive)) {
+			g_free(name);
+			ar_ui_error(GTK_WINDOW(v->win), "The archive cannot hold itself",
+				    "Choose other files to add.");
+			return;
+		}
+		if (v->cur && v->cur->by_name &&
+		    g_hash_table_contains(v->cur->by_name, name))
+			replaced++;
+		g_free(name);
+	}
+	if (ask) {
+		char *base = g_path_get_basename(paths[0]);
+		char *instr = n == 1 ? g_strdup_printf("Add “%s” to %s?", base, v->name) :
+				       g_strdup_printf("Add %u items to %s?", n, v->name);
+		char *into = where ? g_strdup_printf("They go into the folder “%s” of "
+						     "the archive.", where) :
+				     g_strdup("They go into the top of the archive.");
+		char *text = replaced == 0 ? g_strdup(into) :
+			     replaced == 1 ?
+				     g_strdup_printf("%s An item of the same name there "
+						     "is replaced.", into) :
+				     g_strdup_printf("%s %u items of the same names "
+						     "there are replaced.", into, replaced);
+		int r = ar_ui_message(GTK_WINDOW(v->win), AR_BADGE_QUESTION,
+				      "Add to archive", instr, text, NULL, "_Add",
+				      GTK_RESPONSE_OK, "_Cancel", GTK_RESPONSE_CANCEL,
+				      NULL);
+
+		g_free(base);
+		g_free(instr);
+		g_free(into);
+		g_free(text);
+		if (r != GTK_RESPONSE_OK)
+			return;
+	}
+	a = g_new0(Adding, 1);
+	a->v = v;
+	a->paths = g_strdupv(paths);
+	a->into = g_strdup(where);
+	enc = v->password || !v->top ? NULL : smallest_encrypted(v->top, NULL);
+	if (enc) {
+		a->check = g_strdup(enc->path);
+		check_password(a, FALSE);
+	} else {
+		add_start(a);
+	}
+}
+
+/* Files dropped on the list: added where the list is, once the drop is
+ * over (the place they came from is not kept waiting by the questions). */
+typedef struct {
+	Viewer *v;
+	char **paths;
+} DropIn;
+
+static gboolean add_dropped(gpointer data)
+{
+	DropIn *d = data;
+
+	if (viewer_alive(d->v)) {
+		ar_ui_trace("dropped in %u items", g_strv_length(d->paths));
+		add_items(d->v, d->paths, TRUE);
+	}
+	g_strfreev(d->paths);
+	g_free(d);
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean drop_allowed(Viewer *v, GtkWidget *w, GdkDragContext *ctx)
+{
+	return update_format(v->type) && v->top && !v->listing && !v->checking &&
+	       gtk_drag_get_source_widget(ctx) != v->tree &&
+	       (gdk_drag_context_get_actions(ctx) & GDK_ACTION_COPY) &&
+	       gtk_drag_dest_find_target(w, ctx, NULL) != GDK_NONE;
+}
+
+static void drop_light(Viewer *v, GtkWidget *w, gboolean on)
+{
+	if (on == v->drop_lit)
+		return;
+	v->drop_lit = on;
+	if (on)
+		gtk_drag_highlight(w);
+	else
+		gtk_drag_unhighlight(w);
+}
+
+static gboolean on_drop_motion(GtkWidget *w, GdkDragContext *ctx, int x, int y,
+			       guint time, Viewer *v)
+{
+	gboolean ok = drop_allowed(v, w, ctx);
+
+	drop_light(v, w, ok);
+	gdk_drag_status(ctx, ok ? GDK_ACTION_COPY : 0, time);
+	return TRUE;
+}
+
+static void on_drop_leave(GtkWidget *w, GdkDragContext *ctx, guint time, Viewer *v)
+{
+	drop_light(v, w, FALSE);
+}
+
+static gboolean on_drop(GtkWidget *w, GdkDragContext *ctx, int x, int y, guint time,
+			Viewer *v)
+{
+	drop_light(v, w, FALSE);
+	if (!drop_allowed(v, w, ctx))
+		return FALSE;
+	gtk_drag_get_data(w, ctx, gtk_drag_dest_find_target(w, ctx, NULL), time);
+	return TRUE;
+}
+
+static void on_drop_data(GtkWidget *w, GdkDragContext *ctx, int x, int y,
+			 GtkSelectionData *sd, guint info, guint time, Viewer *v)
+{
+	char **uris = gtk_selection_data_get_uris(sd);
+	GPtrArray *paths = g_ptr_array_new();
+
+	for (int i = 0; uris && uris[i]; i++) {
+		char *p = g_filename_from_uri(uris[i], NULL, NULL);
+
+		if (p)
+			g_ptr_array_add(paths, p);
+	}
+	g_ptr_array_add(paths, NULL);
+	g_strfreev(uris);
+	gtk_drag_finish(ctx, paths->len > 1, FALSE, time);
+	if (paths->len > 1) {
+		DropIn *d = g_new0(DropIn, 1);
+
+		d->v = v;
+		d->paths = (char **)g_ptr_array_free(paths, FALSE);
+		g_idle_add(add_dropped, d);
+	} else {
+		g_ptr_array_free(paths, TRUE);
+	}
+}
+
+static void on_add(GtkButton *b, Viewer *v)
+{
+	GtkWidget *fc = gtk_file_chooser_dialog_new("Add files to the archive",
+						    GTK_WINDOW(v->win),
+						    GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel",
+						    GTK_RESPONSE_CANCEL, "_Add",
+						    GTK_RESPONSE_ACCEPT, NULL);
+	char *dir = g_path_get_dirname(v->archive);
+	GPtrArray *in = NULL;
+
+	gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(fc), TRUE);
+	gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(fc), dir);
+	g_free(dir);
+	if (gtk_dialog_run(GTK_DIALOG(fc)) == GTK_RESPONSE_ACCEPT) {
+		GSList *files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(fc));
+
+		in = g_ptr_array_new();
+		for (GSList *l = files; l; l = l->next)
+			g_ptr_array_add(in, l->data);
+		g_ptr_array_add(in, NULL);
+		g_slist_free(files);
+	}
+	gtk_widget_destroy(fc);
+	if (in) {
+		char **paths = (char **)g_ptr_array_free(in, FALSE);
+
+		add_items(v, paths, FALSE);
+		g_strfreev(paths);
+	}
 }
 
 /* ---- building the window ---------------------------------------------------------- */
@@ -1304,6 +1693,12 @@ static void on_destroy(GtkWidget *w, Viewer *v)
 		/* Its end (listed) frees the job; the window is gone then. */
 		ar_job_cancel(v->listing, FALSE);
 	}
+	if (v->checking) {
+		/* Its end (password_checked) frees what it used. */
+		ar_job_cancel(v->checking, FALSE);
+		v->checking = NULL;
+	}
+	drag_forget(v);
 	if (v->temp) {
 		ar_remove_tree(v->temp);
 		g_free(v->temp);
@@ -1335,7 +1730,8 @@ void ar_viewer_open(const char *archive, const char *password)
 	GtkCellRenderer *r;
 	GtkTreeSelection *sel;
 	char *title;
-	static const GtkTargetEntry drag_targets[] = { { "text/uri-list", 0, 0 } };
+	static const GtkTargetEntry drag_targets[] = { { XDS_ATOM, 0, 0 } };
+	static const GtkTargetEntry drop_targets[] = { { "text/uri-list", 0, 0 } };
 
 	if (!open_viewers)
 		open_viewers = g_ptr_array_new();
@@ -1384,7 +1780,8 @@ void ar_viewer_open(const char *archive, const char *password)
 	v->b_test = command("likeos-check", "_Test archive", G_CALLBACK(on_test), v);
 	v->b_add = command("likeos-add", "_Add files…", G_CALLBACK(on_add), v);
 	v->b_props = command("likeos-properties", "_Properties", G_CALLBACK(on_properties), v);
-	gtk_widget_set_tooltip_text(v->b_add, "Add files at the top of the archive");
+	gtk_widget_set_tooltip_text(v->b_add, "Add files to the folder shown "
+				    "(or drop them on the list)");
 	gtk_box_pack_start(GTK_BOX(bar), v->b_unpack, FALSE, FALSE, 0);
 	gtk_box_pack_start(GTK_BOX(bar), v->b_unpack_sel, FALSE, FALSE, 0);
 	gap = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
@@ -1495,6 +1892,14 @@ void ar_viewer_open(const char *archive, const char *password)
 	g_signal_connect(sel, "changed", G_CALLBACK(on_selection), v);
 	g_signal_connect_after(v->tree, "drag-begin", G_CALLBACK(on_drag_begin), v);
 	g_signal_connect(v->tree, "drag-data-get", G_CALLBACK(on_drag_data_get), v);
+	g_signal_connect(v->tree, "drag-end", G_CALLBACK(on_drag_end), v);
+	/* Files dropped anywhere on the list (or the empty folder's page). */
+	gtk_drag_dest_set(v->stack, 0, drop_targets, G_N_ELEMENTS(drop_targets),
+			  GDK_ACTION_COPY);
+	g_signal_connect(v->stack, "drag-motion", G_CALLBACK(on_drop_motion), v);
+	g_signal_connect(v->stack, "drag-leave", G_CALLBACK(on_drop_leave), v);
+	g_signal_connect(v->stack, "drag-drop", G_CALLBACK(on_drop), v);
+	g_signal_connect(v->stack, "drag-data-received", G_CALLBACK(on_drop_data), v);
 	g_signal_connect(v->crumbs, "crumb-activated", G_CALLBACK(on_crumb), v);
 	g_signal_connect(v->crumbs, "text-activated", G_CALLBACK(on_crumb_text), v);
 	g_signal_connect(v->crumbs, "children-wanted", G_CALLBACK(on_crumb_children), v);

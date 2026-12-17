@@ -50,6 +50,11 @@
  * must not scale.
  *
  * Usage: gen-cursors <output-directory>
+ *        gen-cursors --cde <output-directory>
+ *
+ * The second writes the LikeOS CDE cursor theme (LikeOS-CDE-Cursors): the
+ * two busy cursors in the CDE colours, and an index.theme that inherits
+ * LikeOS for every other cursor (see build_cde).
  *
  * Copyright (C) 2026 The LikeOS Project
  */
@@ -333,9 +338,34 @@ static const char *const CORE_PTR_ROWS[PTR_H] = {
  */
 static const colour OUTLINE = { 0.0, 0.0, 0.0, 1.0 };	   /* #000000 */
 static const colour HILITE = { 1.0, 1.0, 1.0, 1.0 };	   /* #ffffff */
-static const colour RING_EDGE = { 0.078, 0.102, 0.141, 0.92 }; /* #141a24 */
-static const colour RING = { 1.0, 1.0, 1.0, 1.0 };	   /* #ffffff */
-static const colour ARC = { 0.231, 0.455, 0.941, 1.0 };	   /* #3b74f0 */
+
+/* The busy ring's colours: its edge, its body and the arc running round. */
+typedef struct {
+	colour edge, body, arc;
+} ring_colours;
+
+/* LikeOS Classic. */
+static const ring_colours CLASSIC = {
+	{ 0.078, 0.102, 0.141, 0.92 }, /* #141a24 */
+	{ 1.0, 1.0, 1.0, 1.0 },	       /* #ffffff */
+	{ 0.231, 0.455, 0.941, 1.0 },  /* #3b74f0 */
+};
+
+/*
+ * LikeOS CDE (--cde): the CDE desktop's own two colours, those of its
+ * default palette (Harbor, res/xorg/themes/cde): a ring in the dark bevel
+ * grey of the front panel with the panel's light bevel grey for its edge,
+ * and the arc in the salmon of the active window's frame.  One set for
+ * every palette: the cursor theme of the session's X clients is chosen
+ * when the session starts, so a palette change could not reach them.
+ */
+static const ring_colours CDE = {
+	{ 0.831, 0.839, 0.859, 0.92 }, /* #d4d6db */
+	{ 0.318, 0.325, 0.349, 1.0 },  /* #515359 */
+	{ 0.929, 0.659, 0.439, 1.0 },  /* #eda870 */
+};
+
+static const ring_colours *ring_col = &CLASSIC;
 
 /* ---- Frame assembly ----------------------------------------------------- */
 
@@ -346,9 +376,9 @@ static void draw_ring(canvas *c, const ring *r, double head, const xform *xf)
 	ring_ctx edge = { r, one };
 	ring_ctx body = { r, 0.0 };
 
-	fill_shape(c, in_ring, &edge, RING_EDGE, xf);
-	fill_shape(c, in_ring, &body, RING, xf);
-	fill_arc(c, r, head, ARC, xf);
+	fill_shape(c, in_ring, &edge, ring_col->edge, xf);
+	fill_shape(c, in_ring, &body, ring_col->body, xf);
+	fill_arc(c, r, head, ring_col->arc, xf);
 }
 
 /* The core pointer, pixel for pixel, its corner at (x0, y0).  Drawn last so
@@ -685,28 +715,67 @@ static void copy_file(const char *dir, const char *from, const char *to)
 	fclose(b);
 }
 
+/* The two busy cursors, under every name they are asked for by.  GTK's
+ * GDK_WATCH and the CSS "wait" both mean the plain busy ring; "progress"
+ * and "half-busy" mean the pointer variant.  A name a theme does not
+ * provide falls back to the core cursor font, so every spelling has to be
+ * present. */
+static void build_busy_cursors(const char *dir)
+{
+	build_busy(dir, "watch");
+	build_ptr_busy(dir, "left_ptr_watch");
+	copy_file(dir, "watch", "wait");
+	copy_file(dir, "left_ptr_watch", "progress");
+	copy_file(dir, "left_ptr_watch", "half-busy");
+}
+
+/*
+ * gen-cursors --cde <dir>: the LikeOS CDE cursor theme, LikeOS-CDE-Cursors.
+ * The busy cursors alone, the same shapes in the CDE colours; its
+ * index.theme inherits LikeOS, so every other cursor is the one LikeOS
+ * Classic shows, found the same way.
+ */
+static int build_cde(const char *dir)
+{
+	char path[1024];
+	FILE *f;
+
+	ring_col = &CDE;
+	build_busy_cursors(dir);
+	snprintf(path, sizeof path, "%s/index.theme", dir);
+	f = fopen(path, "w");
+	if (!f) {
+		perror(path);
+		return 1;
+	}
+	fprintf(f, "[Icon Theme]\n"
+		   "Name=LikeOS-CDE-Cursors\n"
+		   "Comment=LikeOS CDE cursors\n"
+		   "Inherits=LikeOS\n");
+	if (fclose(f) != 0) {
+		perror(path);
+		return 1;
+	}
+	printf("CDE cursor theme written to %s\n", dir);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir;
 	char path[1024];
 	FILE *f;
 
+	if (argc == 3 && strcmp(argv[1], "--cde") == 0)
+		return build_cde(argv[2]);
 	if (argc != 2) {
-		fprintf(stderr, "usage: %s <theme-directory>\n", argv[0]);
+		fprintf(stderr, "usage: %s [--cde] <theme-directory>\n",
+			argv[0]);
 		return 2;
 	}
 	dir = argv[1];
 
-	build_busy(dir, "watch");
-	build_ptr_busy(dir, "left_ptr_watch");
-
-	/* The names different toolkits ask for.  GTK's GDK_WATCH and the CSS
-	 * "wait" both mean the plain busy ring; "progress" and "half-busy" mean
-	 * the pointer variant.  A name a theme does not provide falls back to
-	 * the core cursor font, so every spelling has to be present. */
-	copy_file(dir, "watch", "wait");
-	copy_file(dir, "left_ptr_watch", "progress");
-	copy_file(dir, "left_ptr_watch", "half-busy");
+	build_busy_cursors(dir);
 
 	/* The resize pointers, under every name they are asked for by: the
 	 * core font's (which libX11 looks up in the theme too, so ctwm's

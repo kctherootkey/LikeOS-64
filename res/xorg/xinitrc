@@ -116,6 +116,54 @@ if [ -x /usr/bin/dbus-launch ] && [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
 	export DBUS_SESSION_BUS_ADDRESS DBUS_SESSION_BUS_PID
 fi
 
+# Cursor theme.  Xcursor reads the X resources (below) for most clients, but a
+# program that starts before resources are loaded -- or one that consults the
+# environment first, which Xcursor does -- needs it here too.  The theme is
+# generated at image-build time into /usr/share/icons/LikeOS and supplies the
+# busy cursors and the resize and link pointers; everything else falls back to
+# the X core cursor font.  LikeOS CDE has its own, LikeOS-CDE-Cursors: the
+# same busy cursors in the CDE colours, LikeOS's for everything else.  The
+# theme's is chosen here, as the session starts (likeos-themed --cursor-theme
+# reads /etc/likeos/theme.conf); GTK programs also follow a change of theme
+# at once, through the settings likeos-themed publishes.  Before
+# likeos-themed, which starts the desktop again on a theme change and must
+# hand it the same environment.
+XCURSOR_THEME=LikeOS
+if [ -x /usr/bin/likeos-themed ]; then
+	cursor_theme=$(likeos-themed --cursor-theme 2>/dev/null) &&
+		[ -n "$cursor_theme" ] &&
+		XCURSOR_THEME=$cursor_theme
+fi
+XCURSOR_SIZE=32
+export XCURSOR_THEME XCURSOR_SIZE
+
+# The desktop theme: LikeOS Classic or LikeOS CDE, one for the machine,
+# named in /etc/likeos/theme.conf (Settings > Themes).  likeos-themed makes
+# the session follow it, now and whenever it changes: it is the XSETTINGS
+# manager every GTK program takes its theme, icons and fonts from, it
+# publishes the theme on the root window for the taskbar, and it writes the
+# window manager's configuration (~/.cache/likeos/ctwmrc, started below)
+# and the session's X resources (~/.cache/likeos/Xresources: the system's,
+# with the theme's terminal colours for CDE).  It returns once all of that
+# is in place and stays in the background; it leaves with the X server.
+#
+# After the session bus, because it gives the terminal its colours through
+# xfconf; before the desktop, the taskbar and the window manager, which
+# all start in the theme.
+LIKEOS_CTWMRC="$HOME/.cache/likeos/ctwmrc"
+if [ -x /usr/bin/likeos-themed ]; then
+	likeos-themed
+fi
+if [ -r "$HOME/.cache/likeos/Xresources" ]; then
+	XENVIRONMENT="$HOME/.cache/likeos/Xresources"
+	export XENVIRONMENT
+fi
+# Without the daemon, or before it could write it: the system's file.
+if [ ! -r "$LIKEOS_CTWMRC" ]; then
+	mkdir -p "$HOME/.cache/likeos" &&
+		cp /etc/X11/ctwm/system.ctwmrc "$LIKEOS_CTWMRC"
+fi
+
 # Desktop background: black, and black is deliberate.
 #
 # Something has to replace the root window's default pattern -- a black-and-white
@@ -193,16 +241,6 @@ fi
 if [ -x /usr/bin/taskbar ]; then
 	taskbar &
 fi
-
-# Cursor theme.  Xcursor reads the resource file above for most clients, but a
-# program that starts before resources are loaded -- or one that consults the
-# environment first, which Xcursor does -- needs it here too.  The theme is
-# generated at image-build time into /usr/share/icons/LikeOS and supplies the
-# busy cursors and the resize and link pointers; everything else falls back to
-# the X core cursor font.
-XCURSOR_THEME=LikeOS
-XCURSOR_SIZE=32
-export XCURSOR_THEME XCURSOR_SIZE
 
 # WebKit: accelerated compositing is ON, and this is where it used to be
 # switched off.
@@ -305,7 +343,21 @@ pcmanfm --desktop &
 # log-out sound is not played here but by likeos-logout, before the window
 # manager is told to quit: played here, it would come after the desktop had
 # already gone.
-ctwm &
+#
+# Its configuration is the theme's (likeos-themed, above), unless the user
+# has a file of their own that ctwm reads -- ~/.ctwmrc or ~/.twmrc, either
+# also with the screen's number after a dot -- which ctwm then reads as it
+# always has.
+own_ctwmrc=
+for f in "$HOME/.ctwmrc" "$HOME"/.ctwmrc.[0-9]* "$HOME/.twmrc" \
+	"$HOME"/.twmrc.[0-9]*; do
+	[ -e "$f" ] && own_ctwmrc=1
+done
+if [ -n "$own_ctwmrc" ] || [ ! -r "$LIKEOS_CTWMRC" ]; then
+	ctwm &
+else
+	ctwm -f "$LIKEOS_CTWMRC" &
+fi
 ctwm_pid=$!
 
 # The window manager's pid, recorded so the desktop can reach it: ctwm

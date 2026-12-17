@@ -1,0 +1,235 @@
+Double-click maximise, a pointer left in place, and resizing from the
+border, for the bevelled frames.
+
+The LikeOS CDE theme draws ctwm's own bevelled frames (UseThreeDTitles,
+UseThreeDBorders) instead of ModernTitles, and there the frame behaved
+the old way in three places where ModernTitles already behaves better:
+
+1. A double click on a title bar maximises the window, or restores it
+   when it is maximised, whatever the frame -- as ModernTitles' captions
+   do.  It used to start a "constrained move" and moved the pointer to the
+   middle of the window; that no longer happens from a title bar.
+
+2. Maximising or restoring (f.zoom, f.fullzoom and the rest) leaves the
+   pointer where it is.  When the window no longer contained it, the
+   pointer was moved to the window's top-left corner -- every time a
+   maximised window was restored from its maximise button.
+
+3. A resize started on the frame's own border (the bevelled one of
+   UseThreeDBorders, or the plain one) moves the side or the two sides of
+   the corner segment under the pointer, from the first motion, in both
+   directions -- the edges BorderResizeCursors shows.  Before, an edge
+   moved only once the pointer had crossed it, so a window could not be
+   made smaller from its border without first being made larger.  The
+   border's edge zones are now one function, BorderEdgesAt(), which
+   SetBorderCursor() uses as well.  Not with ModernTitles, whose resize
+   border already works this way.
+
+Copyright (C) 2026 The LikeOS Project
+
+diff -Nur a/functions_win_moveresize.c b/functions_win_moveresize.c
+--- a/functions_win_moveresize.c
++++ b/functions_win_moveresize.c
+@@ -127,14 +127,14 @@
+ 	PopDownMenu();
+ 
+ 	/*
+-	 * ModernTitles: a double click on a caption maximises the window, or
+-	 * restores it when it is maximised.  The second press
++	 * A double click on a title bar -- ModernTitles' caption or the
++	 * classic bevelled one -- maximises the window, or restores it when
++	 * it is maximised.  The second press
+ 	 * has to come on the same window's caption within the double-click
+ 	 * time (ConstrainedMoveTime) and a few pixels of the first; it then
+ 	 * does nothing else -- no move, and the pointer stays where it is.
+ 	 */
+-	if(Scr->ModernTitles && context == C_TITLE &&
+-	                eventp->type == ButtonPress) {
++	if(context == C_TITLE && eventp->type == ButtonPress) {
+ 		static TwmWindow *dbl_win;
+ 		static Time dbl_time;
+ 		static int dbl_x, dbl_y;
+@@ -300,9 +300,10 @@
+ 	 * Only do the constrained move if timer is set; need to check it
+ 	 * in case of stupid or wicked fast servers
+ 	 */
+-	/* (Not with ModernTitles: there a double click on the caption
+-	 * maximises, above, and the pointer is never moved.) */
+-	if(!Scr->ModernTitles && ConstrainedMoveTime &&
++	/* (Not from a title bar, nor with ModernTitles at all: there a double
++	 * click on the caption maximises, above, and the pointer is never
++	 * moved.) */
++	if(!Scr->ModernTitles && context != C_TITLE && ConstrainedMoveTime &&
+ 	                (eventp->xbutton.time - last_time) < ConstrainedMoveTime) {
+ 		int width, height;
+ 
+diff -Nur a/win_decorations.c b/win_decorations.c
+--- a/win_decorations.c
++++ b/win_decorations.c
+@@ -1598,21 +1598,17 @@
+ 
+ 
+ /*
+- * Setup the mouse cursor for various locations on the border of a
+- * window.
+- *
+- * Formerly in util.c
++ * The edges of a window a point on its border belongs to, as MODERN_EDGE_*
++ * bits (win_modern.h): a side, or two at a corner segment, which reaches
++ * CORNERLEN along each side as PaintBorders() draws it; 0 for no edge.
++ * x and y are relative to the frame.  The border's resize cursors
++ * (BorderResizeCursors) show these edges, and a resize started on the
++ * border moves them.
+  */
+-void
+-SetBorderCursor(TwmWindow *tmp_win, int x, int y)
++int
++BorderEdgesAt(TwmWindow *tmp_win, int x, int y)
+ {
+-	Cursor cursor;
+-	XSetWindowAttributes attr;
+-	int h, fw, fh, wd;
+-
+-	if(!tmp_win) {
+-		return;
+-	}
++	int h, fw, fh, wd, edges;
+ 
+ 	/* Use the max of these, but since one is always 0 we can add them. */
+ 	wd = tmp_win->frame_bw + tmp_win->frame_bw3D;
+@@ -1642,39 +1638,42 @@
+ 	 */
+ 
+ 	if((x < -wd) || (y < -wd)) {
+-		cursor = Scr->FrameCursor;
++		return 0;
+ 	}
+-	else if(x < h) {
+-		if(y < h) {
+-			cursor = TopLeftCursor;
+-		}
+-		else if(y >= fh - h) {
+-			cursor = BottomLeftCursor;
+-		}
+-		else {
+-			cursor = LeftCursor;
+-		}
++	edges = 0;
++	if(x < h) {
++		edges |= MODERN_EDGE_LEFT;
+ 	}
+ 	else if(x >= fw - h) {
+-		if(y < h) {
+-			cursor = TopRightCursor;
+-		}
+-		else if(y >= fh - h) {
+-			cursor = BottomRightCursor;
+-		}
+-		else {
+-			cursor = RightCursor;
+-		}
++		edges |= MODERN_EDGE_RIGHT;
+ 	}
+-	else if(y < h) {    /* also include title bar in top border area */
+-		cursor = TopCursor;
++	if(y < h) {         /* also include title bar in top border area */
++		edges |= MODERN_EDGE_TOP;
+ 	}
+ 	else if(y >= fh - h) {
+-		cursor = BottomCursor;
++		edges |= MODERN_EDGE_BOTTOM;
+ 	}
+-	else {
+-		cursor = Scr->FrameCursor;
++	return edges;
++}
++
++
++/*
++ * Setup the mouse cursor for various locations on the border of a
++ * window.
++ *
++ * Formerly in util.c
++ */
++void
++SetBorderCursor(TwmWindow *tmp_win, int x, int y)
++{
++	Cursor cursor;
++	XSetWindowAttributes attr;
++
++	if(!tmp_win) {
++		return;
+ 	}
++
++	cursor = ModernEdgeCursor(BorderEdgesAt(tmp_win, x, y));
+ 	attr.cursor = cursor;
+ 	XChangeWindowAttributes(dpy, tmp_win->frame, CWCursor, &attr);
+ 	tmp_win->curcurs = cursor;
+diff -Nur a/win_decorations.h b/win_decorations.h
+--- a/win_decorations.h
++++ b/win_decorations.h
+@@ -22,6 +22,7 @@
+ void PaintTitleButton(TwmWindow *tmp_win, TBWindow  *tbw);
+ 
+ void PaintBorders(TwmWindow *tmp_win, bool focus);
++int BorderEdgesAt(TwmWindow *tmp_win, int x, int y);
+ void SetBorderCursor(TwmWindow *tmp_win, int x, int y);
+ 
+ 
+diff -Nur a/win_resize.c b/win_resize.c
+--- a/win_resize.c
++++ b/win_resize.c
+@@ -223,6 +223,16 @@
+ 	 * keeps the edge's double arrow for the whole drag. */
+ 	int edges = ModernResizeEdges(tmp_win, evp, dragx, dragy, (int)dragWidth,
+ 	                              (int)dragHeight);
++	/* Started on the frame's own border -- the bevelled one of
++	 * UseThreeDBorders, or the plain one -- without ModernTitles: the same,
++	 * for the side or the corner segment under the pointer, the edges its
++	 * resize cursor shows.  Without this an edge moved only once the
++	 * pointer had crossed it, so a window could not be made smaller from
++	 * its border without first being made larger. */
++	if(!edges && !Scr->ModernTitles && from3dborder &&
++	                evp->type == ButtonPress) {
++		edges = BorderEdgesAt(tmp_win, evp->xbutton.x, evp->xbutton.y);
++	}
+ 	if(edges) {
+ 		int x = evp->xbutton.x_root, y = evp->xbutton.y_root;
+ 
+@@ -932,7 +942,6 @@
+ {
+ 	Window      junkRoot;
+ 	unsigned int junkbw, junkDepth;
+-	int tmpX, tmpY, tmpW, tmpH;
+ 
+ 	/*
+ 	 * All our callers [need to] do this, so moving it here saves a few
+@@ -1198,23 +1207,11 @@
+ 	*/
+ 	XUngrabServer(dpy);
+ 
+-	/* Classic ctwm moves the pointer into the window when the window no
+-	 * longer contains it -- to its top-left corner.  With ModernTitles the
+-	 * pointer stays where the user put it: restoring a maximised
+-	 * window from its caption button shrinks the window away from the
+-	 * button, and the pointer jumped to the window's left edge. */
+-	if(!Scr->ModernTitles) {
+-		XQueryPointer(dpy,
+-		              tmp_win->w,
+-		              &junkRoot, &junkRoot,
+-		              &tmpX, &tmpY, &tmpW, &tmpH, &junkDepth);
+-		if(tmp_win->frame_x > tmpX ||
+-		                tmp_win->frame_x + tmp_win->frame_width < tmpX ||
+-		                tmp_win->frame_y > tmpY ||
+-		                tmp_win->frame_y + tmp_win->frame_height < tmpY) {
+-			XWarpPointer(dpy, Scr->Root, tmp_win->w, 0, 0, 0, 0, 0, 0);
+-		}
+-	}
++	/* Classic ctwm moved the pointer into the window when the window no
++	 * longer contained it -- to its top-left corner.  The pointer stays
++	 * where the user put it: restoring a maximised window from its
++	 * maximise button shrinks the window away from the button, and the
++	 * pointer jumped to the window's corner. */
+ 
+ #ifdef EWMH
+ 	/*

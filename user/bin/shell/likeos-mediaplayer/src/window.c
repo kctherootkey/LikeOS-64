@@ -825,6 +825,9 @@ static gboolean on_thumb_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 		mp_rounded_rect(cr, 0, 0, aw, ah, 8);
 		gdk_cairo_set_source_rgba(cr, &c);
 		cairo_fill(cr);
+		/* A sunken Motif slot in the CDE look. */
+		if (mp_style_cde())
+			mp_style_bevel(w, cr, 0, 0, aw, ah, "panel", TRUE);
 		c.alpha = 0.35;
 		gdk_cairo_set_source_rgba(cr, &c);
 		mp_glyph_paint(cr, "likeos-music", aw / 2.0, ah / 2.0, 20);

@@ -79,30 +79,37 @@ KEYS
               XKB options, separated by commas (grp:alt_shift_toggle, caps:es-
               cape...).
 
+   Desktop theme
+       theme=classic|cde
+              The  look  of the desktop: classic (LikeOS Classic, the default)
+              or cde (LikeOS CDE, in its default colour palette and  backdrop;
+              Settings     >     Themes    picks    others).     Written    to
+              /etc/likeos/theme.conf.
+
    This computer
        hostname=name
-              The  computer's  name:  letters, digits and hyphens, at most 63,
-              with at least one letter, not starting or ending with a  hyphen,
-              no  dots  (no domain) and not localhost.  The default is likeos-
+              The computer's name: letters, digits and hyphens,  at  most  63,
+              with  at least one letter, not starting or ending with a hyphen,
+              no dots (no domain) and not localhost.  The default  is  likeos-
               followed by four random hexadecimal digits.
 
        root_password=password
               The password of root, as plain text.
 
        root_password_hash=hash
-              The password of root as a crypt(3) hash ($y$...   yescrypt,  $6$
-              ...),  used  when root_password is not given.  One of the two is
+              The  password  of root as a crypt(3) hash ($y$...  yescrypt, $6$
+              ...), used when root_password is not given.  One of the  two  is
               required.
 
    The account
-       The account to  sign  in  with.   It  is  created  when  user_name  (or
+       The  account  to  sign  in  with.   It  is  created  when user_name (or
        user_fullname) is given, and then needs a password too.
 
        user_fullname=name
               The full name of the person ("Erika Mustermann").
 
        user_name=name
-              The  user  name:  lower-case letters, digits, hyphens and under-
+              The user name: lower-case letters, digits,  hyphens  and  under-
               scores, starting with a letter or an underscore, at most 32, and
               not the name of a system account.
 
@@ -110,16 +117,16 @@ KEYS
               The account's password, as plain text.
 
        user_password_hash=hash
-              The account's password as a crypt(3) hash, used when  user_pass-
+              The  account's password as a crypt(3) hash, used when user_pass-
               word is not given.
 
        user_extra_groups=yes|no
-              Put  the  account in the groups audio, render and users (default
+              Put the account in the groups audio, render and  users  (default
               yes), so it can play sound and use the graphics hardware.
 
 SECURITY
-       An answer file with plain-text passwords gives them to anyone  who  can
-       read  it.  Prefer the _hash keys; files the installer saves itself have
+       An  answer  file with plain-text passwords gives them to anyone who can
+       read it.  Prefer the _hash keys; files the installer saves itself  have
        mode 0600 and hold hashes unless asked to keep the plain passwords.
 
 EXAMPLE
@@ -139,6 +146,9 @@ EXAMPLE
        keyboard=de,us
        keyboard_variant=nodeadkeys,
        keyboard_options=grp:alt_shift_toggle
+
+       # Desktop theme
+       theme=classic
 
        # This computer
        hostname=office-pc

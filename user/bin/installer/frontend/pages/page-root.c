@@ -1,4 +1,4 @@
-/* LikeOS installer -- page 8: the password of root.
+/* LikeOS installer -- page 9: the password of root.
  *
  * root can change everything on the system; its password is asked for on
  * its own page, twice, with a strength meter.  Show/hide is on each entry.

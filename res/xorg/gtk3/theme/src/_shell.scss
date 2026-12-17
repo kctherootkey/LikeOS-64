@@ -49,6 +49,7 @@ $sm-focus: $shell-accent;
   }
   // The focus ring only for the keyboard.
   &:not(:focus) { outline-color: transparent; }
+  @include cde-flat-states($shell-bg);
 }
 
 window.likeos-launcher {

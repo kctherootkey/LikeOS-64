@@ -58,7 +58,8 @@ LDLIBS += $(shell pkg-config --libs libzstd) -lcrypt
 endif
 
 OBJS := $(patsubst %.c,$(OUT)/obj/%.o,$(SRCS)) \
-	$(OUT)/obj/keyboard-conf.o $(OUT)/obj/resources.o
+	$(OUT)/obj/keyboard-conf.o $(OUT)/obj/theme-conf.o \
+	$(OUT)/obj/resources.o
 
 all: $(OUT)/likeos-installer
 
@@ -81,6 +82,11 @@ $(OUT)/obj/%.o: $(INSTALLER_FE_DIR)/%.c $(INSTALLER_FE_HDRS) | $(OUT)
 	@$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 $(OUT)/obj/keyboard-conf.o: $(INSTALLER_FE_TOP)/user/bin/shell/keyboard-conf.c $(INSTALLER_FE_TOP)/user/bin/shell/keyboard-conf.h | $(OUT)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $<"
+	@$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+
+$(OUT)/obj/theme-conf.o: $(INSTALLER_FE_TOP)/user/bin/shell/theme-conf.c $(INSTALLER_FE_TOP)/user/bin/shell/theme-conf.h | $(OUT)
 	@mkdir -p $(dir $@)
 	@echo "  CC      $<"
 	@$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<

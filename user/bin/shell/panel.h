@@ -44,6 +44,69 @@
 #define PANEL_FONT "Selawik 9"
 #define PANEL_FONT_BOLD "Selawik Semibold 9"
 
+/* ---------------------------------------------------------------------------
+ * The style: what the panel and its flyouts are drawn in.
+ *
+ * Two looks share every drawing function: LikeOS Classic, the dark shell
+ * above, and LikeOS CDE, Motif's bevelled grey-blue in a palette's colours.
+ * Everything colour, font and shape reads the current style rather than the
+ * constants, and the few drawing primitives whose shape differs (tiles,
+ * surfaces, switches) ask style->motif.  The Classic style holds exactly the
+ * constants above, so Classic draws what it always drew.  datetime(1) and
+ * load(1) never change it.
+ * ------------------------------------------------------------------------ */
+
+struct panel_style {
+	int motif;		  /* 0: LikeOS Classic; 1: CDE (Motif bevels) */
+	unsigned int bg;	  /* the panel and every flyout */
+	unsigned int raised;	  /* cards, fields and tiles on it */
+	unsigned int border;	  /* frames and hairlines */
+	unsigned int text, text_dim, text_disabled;
+	unsigned int accent;	  /* indicators, focus, links */
+	unsigned int accent_fill; /* switches on, slider fill, today */
+	unsigned int on_accent;	  /* text and glyphs on accent_fill */
+	unsigned int error;	  /* an error message on the surface */
+	/* Motif: the bevels of the surface (light top-left, dark
+	 * bottom-right), and the sunken well of entries, lists and troughs
+	 * with its text. */
+	unsigned int light, dark;
+	unsigned int well, well_text;
+	/* Motif: the four workspaces' colours, and their bevels. */
+	unsigned int ws_bg[4], ws_fg[4], ws_light[4], ws_dark[4];
+	/* Fonts: the family, its bold weight's name and how much larger
+	 * than Classic's sizes (Selawik 9 is the size everything is laid
+	 * out for). */
+	const char *family;
+	const char *bold;
+	double font_grow; /* points added */
+};
+
+/* The style in use, and Classic's. */
+extern const struct panel_style *panel_st;
+extern const struct panel_style panel_style_classic;
+#define PS panel_st
+
+/* Take a style (NULL: Classic).  The caller keeps it alive. */
+void panel_style_set(const struct panel_style *s);
+
+/* A Classic font name ("Selawik 9", "Selawik Semibold 10.5") in the style
+ * in use: the same string under Classic, the style's family, bold weight
+ * and size under another.  The string returned stays valid. */
+const char *panel_font(const char *classic);
+
+/* A radius in the style: itself under Classic, 0 (square) under Motif. */
+#define PANEL_R(r) (panel_st->motif ? 0.0 : (double)(r))
+
+/* A Motif bevel `t' pixels deep around (x, y, w, h): `light' along the top
+ * and left, `dark' along the bottom and right; swapped when `sunken'. */
+void panel_bevel(cairo_t *cr, double x, double y, double w, double h, int t,
+		 unsigned int light, unsigned int dark, gboolean sunken);
+
+/* A Motif box: filled with `fill' inside a bevel of the style's light and
+ * dark, raised or sunken. */
+void panel_motif_box(cairo_t *cr, double x, double y, double w, double h,
+		     unsigned int fill, int t, gboolean sunken);
+
 /* Set the Cairo source to a 0xRRGGBB colour. */
 void panel_color(cairo_t *cr, unsigned int rgb);
 

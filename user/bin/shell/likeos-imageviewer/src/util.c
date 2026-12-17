@@ -507,10 +507,25 @@ cairo_pattern_t *iv_checker_pattern(int square)
 	cairo_matrix_t m;
 
 	/* Two dark greys a step apart: visible behind a picture, quiet
-	 * next to the shell colours round it. */
-	cairo_set_source_rgb(cr, 0x2b / 255.0, 0x31 / 255.0, 0x3d / 255.0);
-	cairo_paint(cr);
-	cairo_set_source_rgb(cr, 0x3a / 255.0, 0x41 / 255.0, 0x4f / 255.0);
+	 * next to the shell colours round it -- under CDE the panel's
+	 * shadow colour and a step between it and the panel's own. */
+	if (iv_style_cde()) {
+		GdkRGBA a, b;
+
+		iv_style_cde_color(NULL, "panel_bs", &a);
+		iv_style_cde_color(NULL, "panel_bg", &b);
+		gdk_cairo_set_source_rgba(cr, &a);
+		cairo_paint(cr);
+		cairo_set_source_rgb(cr, (a.red + b.red) / 2,
+				     (a.green + b.green) / 2,
+				     (a.blue + b.blue) / 2);
+	} else {
+		cairo_set_source_rgb(cr, 0x2b / 255.0, 0x31 / 255.0,
+				     0x3d / 255.0);
+		cairo_paint(cr);
+		cairo_set_source_rgb(cr, 0x3a / 255.0, 0x41 / 255.0,
+				     0x4f / 255.0);
+	}
 	cairo_rectangle(cr, 0, 0, square, square);
 	cairo_rectangle(cr, square, square, square, square);
 	cairo_fill(cr);
@@ -528,7 +543,8 @@ void iv_rounded_rect(cairo_t *cr, double x, double y, double w, double h,
 		     double r)
 {
 	r = MIN(r, MIN(w / 2, h / 2));
-	if (r <= 0) {
+	/* Square in the CDE look. */
+	if (r <= 0 || iv_style_cde()) {
 		cairo_rectangle(cr, x, y, w, h);
 		return;
 	}

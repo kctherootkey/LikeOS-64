@@ -83,6 +83,7 @@ static guint sigs[N_SIGS];
 
 static const GtkTargetEntry drop_targets[] = {
 	{ (char *)"text/uri-list", 0, 0 },
+	{ (char *)EX_XDS_TARGET, 0, 1 },
 };
 
 static void resync(ExSidebar *s);
@@ -741,7 +742,12 @@ static void head_render(GtkCellRenderer *r, cairo_t *cr, GtkWidget *w,
 	gtk_style_context_set_state(sc, GTK_STATE_FLAG_NORMAL);
 	gtk_style_context_get(sc, GTK_STATE_FLAG_NORMAL, "background-color",
 			      &base, NULL);
-	if (!gtk_style_context_lookup_color(sc, "likeos_text_secondary", &ink))
+	if (ex_style_cde())
+		/* CDE: the pane's own text colour -- the secondary one belongs
+		 * to the window colour, not to the text colour of the well. */
+		gtk_style_context_get_color(sc, GTK_STATE_FLAG_NORMAL, &ink);
+	else if (!gtk_style_context_lookup_color(sc, "likeos_text_secondary",
+						 &ink))
 		gtk_style_context_get_color(sc, GTK_STATE_FLAG_INSENSITIVE, &ink);
 	fd = pango_font_description_copy(
 		pango_context_get_font_description(gtk_widget_get_pango_context(w)));
@@ -826,6 +832,19 @@ static void chevron_render(GtkCellRenderer *r, cairo_t *cr, GtkWidget *w,
 	/* The centre on a pixel's middle, so the point is sharp. */
 	cx = cell->x + cell->width / 2 + 0.5;
 	cy = cell->y + cell->height / 2 + 0.5;
+	if (ex_style_cde()) {
+		/* CDE: a filled Motif arrow in the text colour. */
+		ink.alpha = 1;
+		cairo_save(cr);
+		gdk_cairo_set_source_rgba(cr, &ink);
+		ex_style_triangle(cr, cx - 0.5, cy - 0.5, 8,
+				  c->open ? GTK_POS_BOTTOM :
+				  gtk_widget_get_direction(w) == GTK_TEXT_DIR_RTL ?
+					    GTK_POS_LEFT :
+					    GTK_POS_RIGHT);
+		cairo_restore(cr);
+		return;
+	}
 	cairo_save(cr);
 	gdk_cairo_set_source_rgba(cr, &ink);
 	cairo_set_line_width(cr, c->open ? 1.3 : 1.0);
@@ -1309,6 +1328,11 @@ static gboolean drag_motion(GtkWidget *w, GdkDragContext *ctx, int x, int y,
 
 		if (!a && !trash && !ex_file_view_dragging(ctx))
 			a = gdk_drag_context_get_suggested_action(ctx);
+		/* Items saved where they are dropped are new: never into
+		 * the Trash. */
+		if (trash && ex_file_view_xds_offered(ctx) &&
+		    !ex_file_view_dragging(ctx))
+			a = 0;
 		gtk_tree_view_set_drag_dest_row(GTK_TREE_VIEW(s->tree),
 						a ? p : NULL,
 						GTK_TREE_VIEW_DROP_INTO_OR_AFTER);
@@ -1338,6 +1362,27 @@ static gboolean drag_drop(GtkWidget *w, GdkDragContext *ctx, int x, int y,
 			  guint time, ExSidebar *s)
 {
 	drag_expand_stop(s);
+	if (gtk_drag_dest_find_target(w, ctx, NULL) ==
+	    gdk_atom_intern_static_string(EX_XDS_TARGET)) {
+		GtkTreePath *p = NULL;
+		GtkTreeViewDropPosition pos;
+		ExLocation *l = NULL;
+
+		if (gtk_tree_view_get_dest_row_at_pos(GTK_TREE_VIEW(s->tree), x, y,
+						      &p, &pos))
+			l = loc_at(s, p);
+		ex_file_view_xds_drop(w, ctx,
+				      l && ex_location_kind(l) == EX_LOC_FOLDER ?
+					      ex_location_file(l) :
+					      NULL,
+				      time);
+		gtk_tree_view_set_drag_dest_row(GTK_TREE_VIEW(s->tree), NULL, 0);
+		if (l)
+			ex_location_unref(l);
+		if (p)
+			gtk_tree_path_free(p);
+		return TRUE;
+	}
 	gtk_drag_get_data(w, ctx, gdk_atom_intern_static_string("text/uri-list"),
 			  time);
 	return TRUE;
@@ -1349,9 +1394,14 @@ static void drag_received(GtkWidget *w, GdkDragContext *ctx, int x, int y,
 {
 	GtkTreePath *p = NULL;
 	GtkTreeViewDropPosition pos;
-	char **uris = gtk_selection_data_get_uris(sd);
+	char **uris;
 	ExLocation *l = NULL;
 
+	if (ex_file_view_xds_received(ctx, sd, time)) {
+		gtk_tree_view_set_drag_dest_row(GTK_TREE_VIEW(s->tree), NULL, 0);
+		return;
+	}
+	uris = gtk_selection_data_get_uris(sd);
 	if (gtk_tree_view_get_dest_row_at_pos(GTK_TREE_VIEW(s->tree), x, y, &p,
 					      &pos))
 		l = loc_at(s, p);

@@ -78,7 +78,7 @@ NETMGR_LDFLAGS = -L$(LIBNETMGR_DIR) -rpath-link $(LIBC_DIR):$(LIBNETMGR_DIR):$(R
 FSTAB_PROGS = init mount umount
 
 all: $(PROGRAMS) $(FSTAB_PROGS) $(TEST_BINS) tests/test_libc login passwd su addgroup delgroup reboot halt \
-	$(AUDIO_PROGS) $(NETMGR_PROGS)
+	$(AUDIO_PROGS) $(NETMGR_PROGS) likeos-theme-save
 
 # Generic link rule: crt1.o + program.o → PIE binary linked against libc.so + libpthread.so
 define LINK_RULE
@@ -117,6 +117,17 @@ endef
 
 $(foreach prog,$(NETMGR_PROGS),$(eval $(call NETMGR_LINK_RULE,$(prog))))
 
+# likeos-theme-save reads the theme setting and the CDE palettes with the
+# desktop's own code (shell/theme-conf.c).
+theme-conf.o: shell/theme-conf.c shell/theme-conf.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+likeos-theme-save.o: likeos-theme-save.c shell/theme-conf.h
+	$(CC) $(CFLAGS) -Ishell -c $< -o $@
+
+likeos-theme-save: $(CRT1) likeos-theme-save.o theme-conf.o $(LDSCRIPT)
+	$(LD) $(LDFLAGS) $(CRT1) likeos-theme-save.o theme-conf.o $(LIBS) -o $@
+
 # passwd hashes with libcrypt (crypt + crypt_gensalt) directly.
 passwd: $(CRT1) passwd.o $(LDSCRIPT)
 	$(LD) $(LDFLAGS) $(AUTH_LDFLAGS) $(CRT1) passwd.o -lcrypt $(LIBS) -o $@
@@ -148,7 +159,7 @@ halt: poweroff
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -f *.o $(PROGRAMS) $(FSTAB_PROGS) login passwd su addgroup delgroup reboot halt tests/*.o $(TEST_BINS) tests/test_libc
+	rm -f *.o $(PROGRAMS) likeos-theme-save $(FSTAB_PROGS) login passwd su addgroup delgroup reboot halt tests/*.o $(TEST_BINS) tests/test_libc
 	rm -f $(AUDIO_PROGS) $(NETMGR_PROGS)
 	rm -f *.d tests/*.d shell/*.d
 

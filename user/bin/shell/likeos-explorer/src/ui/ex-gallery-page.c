@@ -285,10 +285,24 @@ static void draw_thumb(cairo_t *cr, GdkPixbuf *th, const GdkRectangle *r)
 	cairo_restore(cr);
 }
 
-static void draw_play(cairo_t *cr, const GdkRectangle *r)
+static void draw_play(GtkWidget *w, cairo_t *cr, const GdkRectangle *r)
 {
 	double cx = r->x + 22, cy = r->y + r->height - 22;
 
+	if (ex_style_cde()) {
+		/* CDE: a raised square button with a filled arrow. */
+		GdkRGBA bg, fg;
+
+		ex_style_cde_color(w, "window_bg", &bg);
+		ex_style_cde_color(w, "window_fg", &fg);
+		cairo_rectangle(cr, cx - 13, cy - 13, 26, 26);
+		gdk_cairo_set_source_rgba(cr, &bg);
+		cairo_fill(cr);
+		ex_style_bevel(w, cr, cx - 13, cy - 13, 26, 26, "window", FALSE);
+		gdk_cairo_set_source_rgba(cr, &fg);
+		ex_style_triangle(cr, cx, cy, 12, GTK_POS_RIGHT);
+		return;
+	}
 	cairo_arc(cr, cx, cy, 13, 0, 2 * G_PI);
 	cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
 	cairo_fill(cr);
@@ -301,10 +315,40 @@ static void draw_play(cairo_t *cr, const GdkRectangle *r)
 }
 
 /* Selected: the accent frame and the ticked box in the corner. */
-static void draw_selected(cairo_t *cr, const GdkRectangle *r)
+static void draw_selected(GtkWidget *w, cairo_t *cr, const GdkRectangle *r)
 {
 	double bx = r->x + r->width - 26, by = r->y + 6;
 
+	if (ex_style_cde()) {
+		/* CDE: the select colour as wash and frame, the box a raised
+		 * square with a square-cut tick. */
+		GdkRGBA sel, fg;
+
+		ex_style_cde_color(w, "select_bg", &sel);
+		ex_style_cde_color(w, "select_fg", &fg);
+		cairo_set_source_rgba(cr, sel.red, sel.green, sel.blue, 0.25);
+		cairo_rectangle(cr, r->x, r->y, r->width, r->height);
+		cairo_fill(cr);
+		gdk_cairo_set_source_rgba(cr, &sel);
+		cairo_set_line_width(cr, 3);
+		cairo_rectangle(cr, r->x + 1.5, r->y + 1.5, r->width - 3,
+				r->height - 3);
+		cairo_stroke(cr);
+		cairo_rectangle(cr, bx, by, 20, 20);
+		cairo_fill(cr);
+		ex_style_bevel(w, cr, bx, by, 20, 20, "select", FALSE);
+		gdk_cairo_set_source_rgba(cr, &fg);
+		cairo_save(cr);
+		cairo_set_line_width(cr, 2);
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+		cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+		cairo_move_to(cr, bx + 5, by + 10.5);
+		cairo_line_to(cr, bx + 8.5, by + 14);
+		cairo_line_to(cr, bx + 15, by + 6.5);
+		cairo_stroke(cr);
+		cairo_restore(cr);
+		return;
+	}
 	cairo_set_source_rgba(cr, 0, 0.47, 0.83, 0.12);
 	cairo_rectangle(cr, r->x, r->y, r->width, r->height);
 	cairo_fill(cr);
@@ -379,9 +423,23 @@ static gboolean canvas_draw(GtkWidget *w, cairo_t *cr, ExGalleryPage *p)
 			GdkPixbuf *icon = ex_icons_for_file(c->f, 48, scale, FALSE,
 							    FALSE);
 
-			cairo_set_source_rgb(cr, 0.953, 0.953, 0.953);
-			cairo_rectangle(cr, c->r.x, c->r.y, c->r.width, c->r.height);
-			cairo_fill(cr);
+			if (ex_style_cde()) {
+				/* CDE: a sunken well in the text colour. */
+				GdkRGBA well;
+
+				ex_style_cde_color(w, "text_bg", &well);
+				gdk_cairo_set_source_rgba(cr, &well);
+				cairo_rectangle(cr, c->r.x, c->r.y, c->r.width,
+						c->r.height);
+				cairo_fill(cr);
+				ex_style_bevel(w, cr, c->r.x, c->r.y, c->r.width,
+					       c->r.height, "text", TRUE);
+			} else {
+				cairo_set_source_rgb(cr, 0.953, 0.953, 0.953);
+				cairo_rectangle(cr, c->r.x, c->r.y, c->r.width,
+						c->r.height);
+				cairo_fill(cr);
+			}
 			if (icon) {
 				cairo_save(cr);
 				cairo_translate(cr, c->r.x + (c->r.width - 48) / 2.0,
@@ -405,9 +463,13 @@ static gboolean canvas_draw(GtkWidget *w, cairo_t *cr, ExGalleryPage *p)
 			}
 		}
 		if (!strcmp(ex_file_get_kind(c->f), "video"))
-			draw_play(cr, &c->r);
+			draw_play(w, cr, &c->r);
 		if (g_hash_table_contains(p->selected, c->f)) {
-			draw_selected(cr, &c->r);
+			draw_selected(w, cr, &c->r);
+		} else if (i == p->hover && ex_style_cde()) {
+			/* CDE: a raised edge under the pointer. */
+			ex_style_bevel(w, cr, c->r.x, c->r.y, c->r.width,
+				       c->r.height, "window", FALSE);
 		} else if (i == p->hover) {
 			cairo_set_source_rgba(cr, 1, 1, 1, 0.12);
 			cairo_rectangle(cr, c->r.x, c->r.y, c->r.width, c->r.height);

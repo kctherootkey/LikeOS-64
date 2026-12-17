@@ -1,4 +1,4 @@
-/* LikeOS installer -- page 7: the computer's name (its host name).
+/* LikeOS installer -- page 8: the computer's name (its host name).
  *
  * Checked while it is typed with the backend's il_validate_hostname (the
  * rules of an internet host name label).  Upper-case letters are folded and

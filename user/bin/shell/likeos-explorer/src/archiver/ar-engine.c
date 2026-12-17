@@ -57,6 +57,7 @@ static void copy_create(ArCreateOptions *d, const ArCreateOptions *s)
 	d->output = g_strdup(s->output);
 	d->format = g_strdup(s->format);
 	d->password = g_strdup(s->password);
+	d->into = s->into && *s->into ? g_strdup(s->into) : NULL;
 }
 
 static void secret_free(char *s)
@@ -164,6 +165,7 @@ void ar_job_unref(ArJob *j)
 	g_strfreev(j->c.inputs);
 	g_free(j->c.output);
 	g_free(j->c.format);
+	g_free(j->c.into);
 	secret_free(j->c.password);
 	secret_free(j->password);
 	g_free(j->p.current);
@@ -1085,8 +1087,12 @@ GPtrArray *ar_walk_inputs(ArJob *j, char **inputs, guint64 *total)
 
 	*total = 0;
 	for (char **in = inputs; in && *in; in++) {
-		char *name = g_path_get_basename(*in);
+		char *base = g_path_get_basename(*in);
+		/* Under the folder of the archive they go into. */
+		char *name = j->c.into ? g_strconcat(j->c.into, "/", base, NULL) :
+					 g_strdup(base);
 
+		g_free(base);
 		walk(j, out, *in, name, total);
 		g_free(name);
 	}

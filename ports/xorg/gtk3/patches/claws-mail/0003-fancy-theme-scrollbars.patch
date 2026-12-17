@@ -1,0 +1,214 @@
+The HTML view in the desktop theme's scroll bars.
+
+Claws Mail's own lists and text views are GTK widgets and draw the GTK
+theme's scroll bars; the Fancy HTML view's are WebKit's own, which no GTK
+theme reaches.  A GTK theme may now ship the scroll bars for web pages as a
+style sheet of ::-webkit-scrollbar rules, webkit/scrollbars.css in its
+directory (looked for under the user's and the system's data directories,
+like the theme itself); the LikeOS CDE themes do.  The view adds the style
+sheet of the theme in use as a user style sheet, in all frames, beside the
+one its preferences name, and follows a change of theme while it runs
+(GtkSettings' gtk-theme-name, which the session's settings manager
+changes): the sheet is replaced or dropped, and the message shown has its
+document's scroll bars made anew (overflow turned off and on in each frame,
+by a script in a world of its own, which runs also where the message's
+scripts may not).  A theme without the file -- LikeOS Classic, any other --
+changes nothing.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/src/plugins/fancy/fancy_viewer.h
++++ b/src/plugins/fancy/fancy_viewer.h
+@@ -108,6 +108,11 @@
+ 	gulong            doc_handle;
+ 	gint              loading;
+ 
++	/* The desktop theme's scroll bars for web pages: the GTK theme's
++	 * change, and the pending remake of the page's scroll bars. */
++	gulong            theme_handler;
++	guint             remake_id;
++
+ 	/* Coordinates of the last mouse click. */
+ 	gint              click_x;
+ 	gint              click_y;
+--- a/src/plugins/fancy/fancy_viewer.c
++++ b/src/plugins/fancy/fancy_viewer.c
+@@ -70,8 +70,126 @@
+ static void *download_file_curl (void *data);
+ static void download_file_cb(GtkWidget *widget, FancyViewer *viewer);
+ static gboolean fancy_set_contents(FancyViewer *viewer, gboolean use_defaults);
++static void fancy_apply_style_sheets(FancyViewer *viewer);
+ 
+ /*------*/
++
++/* The scroll bars of the desktop's GTK theme for web pages: a theme may ship
++ * them as a style sheet of ::-webkit-scrollbar rules, webkit/scrollbars.css
++ * in its directory (the LikeOS CDE themes do).  NULL when the theme in use
++ * has none. */
++static gchar *fancy_theme_scrollbars(void)
++{
++	GtkSettings *settings = gtk_settings_get_default();
++	const gchar * const *dirs = g_get_system_data_dirs();
++	gchar *name = NULL, *css = NULL;
++
++	if (!settings)
++		return NULL;
++	g_object_get(settings, "gtk-theme-name", &name, NULL);
++	if (name && *name && !strchr(name, '/') && strcmp(name, "..") != 0) {
++		gchar *path = g_build_filename(g_get_user_data_dir(), "themes",
++					       name, "webkit", "scrollbars.css", NULL);
++
++		if (!g_file_get_contents(path, &css, NULL, NULL))
++			css = NULL;
++		g_free(path);
++		for (; !css && dirs && *dirs; dirs++) {
++			path = g_build_filename(*dirs, "themes", name, "webkit",
++						"scrollbars.css", NULL);
++			if (!g_file_get_contents(path, &css, NULL, NULL))
++				css = NULL;
++			g_free(path);
++		}
++	}
++	g_free(name);
++	return css;
++}
++
++/* The view's user style sheets: the one the preferences name, and the
++ * theme's scroll bars. */
++static void fancy_apply_style_sheets(FancyViewer *viewer)
++{
++	WebKitUserContentManager *ucm =
++		webkit_web_view_get_user_content_manager(viewer->view);
++	gchar *stylesheet;
++
++	webkit_user_content_manager_remove_all_style_sheets(ucm);
++	if (viewer->override_stylesheet) {
++		/* copied from vimb */
++		if (g_file_get_contents(viewer->override_stylesheet, &stylesheet, NULL, NULL)) {
++			WebKitUserStyleSheet *style;
++
++			style = webkit_user_style_sheet_new(
++						stylesheet, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
++						WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
++			webkit_user_content_manager_add_style_sheet(ucm, style);
++			webkit_user_style_sheet_unref(style);
++			g_free(stylesheet);
++		} else {
++			debug_print("Could not read style file: %s\n", viewer->override_stylesheet);
++		}
++	}
++	stylesheet = fancy_theme_scrollbars();
++	if (stylesheet) {
++		WebKitUserStyleSheet *style = webkit_user_style_sheet_new(
++					stylesheet, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
++					WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
++
++		webkit_user_content_manager_add_style_sheet(ucm, style);
++		webkit_user_style_sheet_unref(style);
++		g_free(stylesheet);
++	}
++}
++
++/* A document shown before its scroll bars got a style sheet keeps the ones
++ * it has until they are made anew: its overflow is turned off and on again,
++ * in each frame -- in a world of its own, which runs also where the
++ * message's scripts may not. */
++static const gchar fancy_remake_scrollbars[] =
++	"(function () {"
++	"  function remake(d) {"
++	"    var r = d && d.documentElement;"
++	"    if (!r) return;"
++	"    var had = r.hasAttribute('style'), s = r.style;"
++	"    var v = s.getPropertyValue('overflow'), p = s.getPropertyPriority('overflow');"
++	"    s.setProperty('overflow', 'hidden', 'important');"
++	"    void r.offsetWidth;"
++	"    if (v) s.setProperty('overflow', v, p); else s.removeProperty('overflow');"
++	"    if (!had) r.removeAttribute('style');"
++	"  }"
++	"  (function walk(w) {"
++	"    try { remake(w.document); } catch (e) { return; }"
++	"    for (var i = 0; i < w.frames.length; i++) walk(w.frames[i]);"
++	"  })(window);"
++	"})();";
++
++static gboolean fancy_remake_scrollbars_cb(gpointer data)
++{
++	FancyViewer *viewer = (FancyViewer *) data;
++
++	viewer->remake_id = 0;
++	webkit_web_view_evaluate_javascript(viewer->view, fancy_remake_scrollbars,
++					    -1, "claws-fancy-theme", NULL, NULL,
++					    NULL, NULL);
++	return G_SOURCE_REMOVE;
++}
++
++/* The desktop's theme changed: its scroll bars (or none), on the message
++ * shown too -- a moment later, once the web process has the style sheet. */
++static void fancy_theme_changed_cb(GObject *settings, GParamSpec *pspec,
++				   gpointer data)
++{
++	FancyViewer *viewer = (FancyViewer *) data;
++
++	(void) settings;
++	(void) pspec;
++	fancy_apply_style_sheets(viewer);
++	if (!viewer->remake_id)
++		viewer->remake_id = g_timeout_add(300, fancy_remake_scrollbars_cb,
++						  viewer);
++}
++
+ static GtkWidget *fancy_get_widget(MimeViewer *_viewer)
+ {
+ 	FancyViewer *viewer = (FancyViewer *) _viewer;
+@@ -116,27 +234,7 @@
+ 		NULL,
+ 		NULL);
+ 
+-	if (viewer->override_stylesheet) {
+-		/* copied from vimb */
+-		gchar *stylesheet;
+-
+-		if (g_file_get_contents(viewer->override_stylesheet, &stylesheet, NULL, NULL)) {
+-			WebKitUserContentManager *ucm;
+-			WebKitUserStyleSheet *style;
+-
+-            ucm = webkit_web_view_get_user_content_manager(viewer->view);
+-			style = webkit_user_style_sheet_new(
+-						stylesheet, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+-						WEBKIT_USER_STYLE_LEVEL_USER, NULL, NULL);
+-
+-			webkit_user_content_manager_remove_all_style_sheets(ucm);
+-			webkit_user_content_manager_add_style_sheet(ucm, style);
+-			webkit_user_style_sheet_unref(style);
+-			g_free(stylesheet);
+-		} else {
+-			debug_print("Could not read style file: %s\n", viewer->override_stylesheet);
+-		}
+-	}
++	fancy_apply_style_sheets(viewer);
+ }
+ 
+ static void fancy_auto_load_images_activated(GtkCheckMenuItem *item, FancyViewer *viewer) {
+@@ -441,6 +539,11 @@
+ 	FancyViewer *viewer = (FancyViewer *) _viewer;
+ 	fancy_prefs.zoom_level = (int) webkit_web_view_get_zoom_level(viewer->view) * 100;
+ 	debug_print("fancy_destroy_viewer\n");
++	if (viewer->theme_handler)
++		g_signal_handler_disconnect(gtk_settings_get_default(),
++					    viewer->theme_handler);
++	if (viewer->remake_id)
++		g_source_remove(viewer->remake_id);
+ 	g_free(viewer->menu_link);
+ 	g_free(viewer->filename);
+ 	g_free(viewer);
+@@ -1029,6 +1132,10 @@
+ 
+ 	viewer->settings = webkit_settings_new();
+ 	g_object_set(viewer->settings, "user-agent", "Fancy Viewer", NULL);
++	if (gtk_settings_get_default())
++		viewer->theme_handler = g_signal_connect(gtk_settings_get_default(),
++				"notify::gtk-theme-name",
++				G_CALLBACK(fancy_theme_changed_cb), viewer);
+ 	viewer->scrollwin = gtk_scrolled_window_new(NULL, NULL);
+ 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(viewer->scrollwin),
+ 				       GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);

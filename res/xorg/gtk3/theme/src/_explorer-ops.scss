@@ -46,6 +46,7 @@ $ops-badge: $color-selection;
   -gtk-outline-radius: $radius-control;
   &:hover { background-color: $ops-hover; }
   &:active { background-color: $ops-pressed; }
+  @include cde-flat-states;
 }
 
 window.ex-ops-window {

@@ -135,6 +135,9 @@ typedef struct {
 	ArUpdate update; /* when `output' exists */
 	gboolean delete_inputs; /* to the Trash, after the archive tested whole */
 	ArBackend backend;
+	/* The folder of the archive the inputs go into (a clean path:
+	 * "docs/2026"), or NULL for its top. */
+	char *into;
 } ArCreateOptions;
 
 typedef enum {

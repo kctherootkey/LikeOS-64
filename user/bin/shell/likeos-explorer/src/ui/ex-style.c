@@ -4,6 +4,7 @@
 
 #include "ui/ex-style.h"
 
+#include <math.h>
 #include <string.h>
 
 /* Only used under a theme other than LikeOS: spacing and structure, in
@@ -21,13 +22,42 @@ static const char fallback_css[] =
 
 static GtkCssProvider *g_fallback;
 
+/* A LikeOS CDE theme (LikeOS-CDE-<palette>) is the theme. */
+static gboolean g_cde;
+/* Counts theme changes, for pictures made once in a theme's colours. */
+static guint g_theme_gen;
+static char *g_theme_name;
+
 static void theme_changed(GtkSettings *s, GParamSpec *ps, gpointer data)
 {
 	char *name = NULL;
 	GdkScreen *scr = gdk_screen_get_default();
+	const char *env = g_getenv("GTK_THEME");
+	gboolean cde;
 
 	g_object_get(s, "gtk-theme-name", &name, NULL);
-	gboolean ours = name && strcmp(name, "LikeOS") == 0;
+	if (env && *env) {
+		g_free(name);
+		name = g_strdup(env);
+	}
+	/* The parts Explorer draws itself follow at once. */
+	cde = name && g_str_has_prefix(name, "LikeOS-CDE");
+	if (g_strcmp0(name, g_theme_name)) {
+		g_free(g_theme_name);
+		g_theme_name = g_strdup(name);
+		g_theme_gen++;
+	}
+	if (cde != g_cde) {
+		GList *tops = gtk_window_list_toplevels();
+
+		g_cde = cde;
+		for (GList *l = tops; l; l = l->next)
+			gtk_widget_queue_draw(l->data);
+		g_list_free(tops);
+	}
+	/* "LikeOS" and the LikeOS CDE themes (LikeOS-CDE-<palette>) all carry
+	 * the explorer's own styling. */
+	gboolean ours = name && g_str_has_prefix(name, "LikeOS");
 
 	if (!ours && !g_fallback) {
 		g_fallback = gtk_css_provider_new();
@@ -153,6 +183,161 @@ void ex_style_fixed_dialog(GtkWidget *dialog)
 				 NULL);
 }
 
+/* ---- the LikeOS CDE look ---------------------------------------------------- */
+
+gboolean ex_style_cde(void)
+{
+	return g_cde;
+}
+
+void ex_style_round_rect(cairo_t *cr, double x, double y, double w, double h,
+			 double r)
+{
+	if (g_cde || r <= 0) {
+		cairo_rectangle(cr, x, y, w, h);
+		return;
+	}
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, x + w - r, y + r, r, -G_PI / 2, 0);
+	cairo_arc(cr, x + w - r, y + h - r, r, 0, G_PI / 2);
+	cairo_arc(cr, x + r, y + h - r, r, G_PI / 2, G_PI);
+	cairo_arc(cr, x + r, y + r, r, G_PI, 3 * G_PI / 2);
+	cairo_close_path(cr);
+}
+
+guint ex_style_theme_generation(void)
+{
+	return g_theme_gen;
+}
+
+void ex_style_cde_color(GtkWidget *w, const char *name, GdkRGBA *out)
+{
+	static GtkStyleContext *screen_sc;
+	GtkStyleContext *sc;
+	char key[40];
+
+	if (w) {
+		sc = gtk_widget_get_style_context(w);
+	} else {
+		/* No widget at hand: the screen's colours. */
+		if (!screen_sc) {
+			GtkWidgetPath *wp = gtk_widget_path_new();
+
+			gtk_widget_path_append_type(wp, GTK_TYPE_WINDOW);
+			screen_sc = gtk_style_context_new();
+			gtk_style_context_set_path(screen_sc, wp);
+			gtk_style_context_set_screen(screen_sc,
+						     gdk_screen_get_default());
+			gtk_widget_path_unref(wp);
+		}
+		sc = screen_sc;
+	}
+	g_snprintf(key, sizeof(key), "cde_%s", name);
+	if (gtk_style_context_lookup_color(sc, key, out))
+		return;
+	/* Not a CDE theme: neutral Motif greys. */
+	gdk_rgba_parse(out, g_str_has_suffix(name, "_ts")   ? "#ffffff" :
+			    g_str_has_suffix(name, "_bs")   ? "#636363" :
+			    g_str_has_suffix(name, "_fg")   ? "#000000" :
+			    g_str_has_suffix(name, "_arm")  ? "#a0a0a0" :
+							      "#bdbdbd");
+}
+
+void ex_style_bevel_rgba(cairo_t *cr, double x, double y, double w, double h,
+			 const GdkRGBA *light, const GdkRGBA *dark, double t)
+{
+	cairo_save(cr);
+	cairo_new_path(cr);
+	gdk_cairo_set_source_rgba(cr, light);
+	cairo_move_to(cr, x, y);
+	cairo_line_to(cr, x + w, y);
+	cairo_line_to(cr, x + w - t, y + t);
+	cairo_line_to(cr, x + t, y + t);
+	cairo_line_to(cr, x + t, y + h - t);
+	cairo_line_to(cr, x, y + h);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	gdk_cairo_set_source_rgba(cr, dark);
+	cairo_move_to(cr, x + w, y + h);
+	cairo_line_to(cr, x, y + h);
+	cairo_line_to(cr, x + t, y + h - t);
+	cairo_line_to(cr, x + w - t, y + h - t);
+	cairo_line_to(cr, x + w - t, y + t);
+	cairo_line_to(cr, x + w, y);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	cairo_restore(cr);
+}
+
+void ex_style_bevel(GtkWidget *w, cairo_t *cr, double x, double y, double wd,
+		    double h, const char *slot, gboolean sunken)
+{
+	char n[32];
+	GdkRGBA ts, bs;
+
+	g_snprintf(n, sizeof(n), "%s_ts", slot);
+	ex_style_cde_color(w, n, &ts);
+	g_snprintf(n, sizeof(n), "%s_bs", slot);
+	ex_style_cde_color(w, n, &bs);
+	ex_style_bevel_rgba(cr, x, y, wd, h, sunken ? &bs : &ts,
+			    sunken ? &ts : &bs, 2);
+}
+
+void ex_style_cde_badge(GtkWidget *w, cairo_t *cr, double cx, double cy,
+			double r, PangoLayout *text)
+{
+	GdkRGBA sbg, sfg, ink;
+	double x = floor(cx - r), y = floor(cy - r), d = ceil(2 * r);
+	int tw, th;
+
+	ex_style_cde_color(w, "select_bg", &sbg);
+	ex_style_cde_color(w, "select_fg", &sfg);
+	ex_style_cde_color(w, "window_bs", &ink);
+	cairo_rectangle(cr, x, y, d, d);
+	gdk_cairo_set_source_rgba(cr, &ink);
+	cairo_fill(cr);
+	cairo_rectangle(cr, x + 1, y + 1, d - 2, d - 2);
+	gdk_cairo_set_source_rgba(cr, &sbg);
+	cairo_fill(cr);
+	ex_style_bevel(w, cr, x + 1, y + 1, d - 2, d - 2, "select", FALSE);
+	pango_layout_get_pixel_size(text, &tw, &th);
+	gdk_cairo_set_source_rgba(cr, &sfg);
+	cairo_move_to(cr, cx - tw / 2.0, cy - th / 2.0);
+	pango_cairo_show_layout(cr, text);
+}
+
+void ex_style_triangle(cairo_t *cr, double cx, double cy, double s,
+		       GtkPositionType towards)
+{
+	double h = s / 2;
+
+	cairo_new_path(cr);
+	switch (towards) {
+	case GTK_POS_TOP:
+		cairo_move_to(cr, cx - h, cy + h / 2);
+		cairo_line_to(cr, cx + h, cy + h / 2);
+		cairo_line_to(cr, cx, cy - h / 2 - 1);
+		break;
+	case GTK_POS_BOTTOM:
+		cairo_move_to(cr, cx - h, cy - h / 2);
+		cairo_line_to(cr, cx + h, cy - h / 2);
+		cairo_line_to(cr, cx, cy + h / 2 + 1);
+		break;
+	case GTK_POS_LEFT:
+		cairo_move_to(cr, cx + h / 2, cy - h);
+		cairo_line_to(cr, cx + h / 2, cy + h);
+		cairo_line_to(cr, cx - h / 2 - 1, cy);
+		break;
+	case GTK_POS_RIGHT:
+		cairo_move_to(cr, cx - h / 2, cy - h);
+		cairo_line_to(cr, cx - h / 2, cy + h);
+		cairo_line_to(cr, cx + h / 2 + 1, cy);
+		break;
+	}
+	cairo_close_path(cr);
+	cairo_fill(cr);
+}
+
 /* ---- pictures ------------------------------------------------------------- */
 
 GIcon *ex_style_gicon(const char *name, const char *fallback)
@@ -198,6 +383,12 @@ GtkWidget *ex_style_icon(const char *name, const char *fallback, int px)
 static void glyph_rrect(cairo_t *cr, double x0, double y0, double x1,
 			double y1, double r)
 {
+	if (g_cde) {
+		/* Square, as everything in the CDE look. */
+		cairo_new_sub_path(cr);
+		cairo_rectangle(cr, x0, y0, x1 - x0, y1 - y0);
+		return;
+	}
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, x1 - r, y0 + r, r, -0.5 * G_PI, 0);
 	cairo_arc(cr, x1 - r, y1 - r, r, 0, 0.5 * G_PI);
@@ -227,8 +418,10 @@ static gboolean draw_glyph(GtkWidget *w, cairo_t *cr, gpointer data)
 	cairo_translate(cr, (width - size) / 2, (height - size) / 2);
 	cairo_scale(cr, k, k);
 	cairo_set_line_width(cr, EX_GLYPH_STROKE / k);
-	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+	cairo_set_line_cap(cr, g_cde ? CAIRO_LINE_CAP_SQUARE :
+				       CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_join(cr, g_cde ? CAIRO_LINE_JOIN_MITER :
+					CAIRO_LINE_JOIN_ROUND);
 	gdk_cairo_set_source_rgba(cr, &c);
 	switch (g) {
 	case EX_GLYPH_MINIMIZE:

@@ -73,6 +73,14 @@ static gboolean swatch_draw(GtkWidget *w, cairo_t *cr, gpointer which)
 		color(w, USED_COLOR, &c);
 	else
 		color(w, FREE_COLOR, &c);
+	if (ex_style_cde()) {
+		/* CDE: a square chip with a sunken edge. */
+		cairo_rectangle(cr, 0, y, s, s);
+		gdk_cairo_set_source_rgba(cr, &c);
+		cairo_fill(cr);
+		ex_style_bevel(w, cr, 0, y, s, s, "window", TRUE);
+		return TRUE;
+	}
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, s - r, y + r, r, -G_PI / 2, 0);
 	cairo_arc(cr, s - r, y + s - r, r, 0, G_PI / 2);

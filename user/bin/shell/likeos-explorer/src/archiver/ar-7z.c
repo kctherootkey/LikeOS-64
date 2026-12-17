@@ -1367,6 +1367,95 @@ static void c_progress(Run *r, int pct, guint files, const char *name)
 		ar_job_set_current(r->j, name);
 }
 
+/* 7-Zip keeps the paths it is given: "docs/2026/a.txt" is stored as
+ * that.  Items going into a folder of the archive are named through a
+ * stage, a private folder next to the archive: the folder's path made in
+ * it, and under it the items as hard links -- copies where they are on
+ * another drive -- links as links, folders with their modes and dates.
+ * (7-Zip takes a link on the way to an item for the item's own.) */
+static gboolean stage_copy(const char *from, const char *to)
+{
+	GFile *a = g_file_new_for_path(from), *b = g_file_new_for_path(to);
+	gboolean ok = g_file_copy(a, b, G_FILE_COPY_NOFOLLOW_SYMLINKS |
+					     G_FILE_COPY_ALL_METADATA,
+				  NULL, NULL, NULL, NULL);
+
+	g_object_unref(a);
+	g_object_unref(b);
+	return ok;
+}
+
+static gboolean stage_fill(ArJob *j, const char *stage, GPtrArray *inputs)
+{
+	char *top = g_build_filename(stage, j->c.into, NULL);
+	gboolean ok = g_mkdir_with_parents(top, 0700) == 0;
+
+	g_free(top);
+	if (!ok) {
+		ar_job_fail(j, "The items cannot be put into %s: %s", j->c.into,
+			    g_strerror(errno));
+		return FALSE;
+	}
+	for (guint i = 0; i < inputs->len && ok; i++) {
+		const ArInput *in = inputs->pdata[i];
+		char *to = g_build_filename(stage, in->name, NULL);
+
+		if (!ar_job_go_on(j)) {
+			g_free(to);
+			return FALSE;
+		}
+		if (in->is_dir) {
+			ok = mkdir(to, 0700) == 0 || errno == EEXIST;
+		} else if (in->is_link) {
+			char *t = g_file_read_link(in->abs, NULL);
+
+			ok = t && symlink(t, to) == 0;
+			g_free(t);
+		} else {
+			ok = link(in->abs, to) == 0 || stage_copy(in->abs, to);
+		}
+		if (!ok)
+			ar_job_fail(j, "%s cannot be prepared for 7-Zip: %s", in->name,
+				    g_strerror(errno));
+		g_free(to);
+	}
+	/* The folders' modes and dates, and the links' dates, once all is in
+	 * them: the deepest first. */
+	for (guint i = inputs->len; ok && i-- > 0;) {
+		const ArInput *in = inputs->pdata[i];
+		char *to = g_build_filename(stage, in->name, NULL);
+		struct stat st;
+
+		if ((in->is_dir || in->is_link) && lstat(in->abs, &st) == 0) {
+			struct timespec t[2] = { st.st_atim, st.st_mtim };
+
+			if (in->is_dir)
+				chmod(to, st.st_mode & 07777);
+			utimensat(AT_FDCWD, to, t, AT_SYMLINK_NOFOLLOW);
+		}
+		g_free(to);
+	}
+	return ok;
+}
+
+/* The stage away again: only the links and copies in it go (folders made
+ * writable first), never what they were made from. */
+static void unstage(char *stage, GPtrArray *inputs)
+{
+	for (guint i = 0; inputs && i < inputs->len; i++) {
+		const ArInput *in = inputs->pdata[i];
+
+		if (in->is_dir) {
+			char *to = g_build_filename(stage, in->name, NULL);
+
+			chmod(to, 0700);
+			g_free(to);
+		}
+	}
+	ar_remove_tree(stage);
+	g_free(stage);
+}
+
 void ar_7z_create(ArJob *j)
 {
 	char *dir = g_path_get_dirname(j->c.output);
@@ -1384,6 +1473,7 @@ void ar_7z_create(ArJob *j)
 	Run r = { .j = j, .progress = c_progress };
 	CProgress cp = { 0 };
 	char *input = NULL;
+	char *stage = NULL;
 	GError *err = NULL;
 
 	ar_job_set_phase(j, AR_PHASE_PREPARING);
@@ -1413,6 +1503,18 @@ void ar_7z_create(ArJob *j)
 	}
 	if (exists)
 		g_array_append_vals(j->skip, &(ArFileId){ out_st.st_dev, out_st.st_ino }, 1);
+	if (j->c.into) {
+		/* Made before the items are looked at: never one of them. */
+		stage = ar_temp_path(dir);
+		if (mkdir(stage, 0700) != 0) {
+			ar_job_fail(j, "The items cannot be put into %s: %s", j->c.into,
+				    g_strerror(errno));
+			g_clear_pointer(&stage, g_free);
+			goto out;
+		}
+		if (stat(stage, &st) == 0)
+			g_array_append_vals(j->skip, &(ArFileId){ st.st_dev, st.st_ino }, 1);
+	}
 	inputs = ar_walk_inputs(j, j->c.inputs, &total);
 	for (guint i = 0; i < inputs->len; i++)
 		if (!((ArInput *)inputs->pdata[i])->is_dir)
@@ -1421,6 +1523,8 @@ void ar_7z_create(ArJob *j)
 	if (ar_job_cancelled(j))
 		goto out;
 
+	if (stage && !stage_fill(j, stage, inputs))
+		goto out;
 	tmp = ar_temp_path(dir);
 	cp.total = total;
 	cp.tmp = tmp;
@@ -1461,14 +1565,21 @@ void ar_7z_create(ArJob *j)
 	g_ptr_array_add(args, g_strdup("-scsUTF-8"));
 	g_ptr_array_add(args, g_strdup("-spd"));
 	g_ptr_array_add(args, g_strdup("-snl"));
-	/* The archive saved inside a folder being packed stays out of it. */
-	if (g_str_has_prefix(j->c.output, base) && j->c.output[strlen(base)] == '/')
+	/* The archive saved inside a folder being packed stays out of it (a
+	 * stage holds only what is packed). */
+	if (!stage && g_str_has_prefix(j->c.output, base) &&
+	    j->c.output[strlen(base)] == '/')
 		g_ptr_array_add(args, g_strconcat("-xr-!",
 						  j->c.output + strlen(base) + 1, NULL));
 	g_ptr_array_add(args, g_strdup("--"));
 	g_ptr_array_add(args, g_strdup(update ? j->c.output : tmp));
-	for (char **in = j->c.inputs; *in; in++)
-		g_ptr_array_add(args, g_path_get_basename(*in));
+	for (char **in = j->c.inputs; *in; in++) {
+		char *name = g_path_get_basename(*in);
+
+		g_ptr_array_add(args, stage ? g_strconcat(j->c.into, "/", name, NULL) :
+					      g_strdup(name));
+		g_free(name);
+	}
 	g_ptr_array_add(args, NULL);
 
 	/* 7-Zip asks for a new password twice (and an old archive's once
@@ -1476,7 +1587,8 @@ void ar_7z_create(ArJob *j)
 	if (pw)
 		input = password_input(j->c.password, 3);
 	ar_job_set_phase(j, AR_PHASE_RUNNING);
-	if (!run_7z(&r, (const char *const *)args->pdata, base, input, &err)) {
+	if (!run_7z(&r, (const char *const *)args->pdata, stage ? stage : base,
+		    input, &err)) {
 		if (err) {
 			ar_job_fail(j, "7-Zip cannot be started: %s", err->message);
 			g_clear_error(&err);
@@ -1533,6 +1645,8 @@ out:
 		unlink(tmp);
 		g_free(tmp);
 	}
+	if (stage)
+		unstage(stage, inputs);
 	secret_free(input);
 	if (inputs)
 		g_ptr_array_unref(inputs);

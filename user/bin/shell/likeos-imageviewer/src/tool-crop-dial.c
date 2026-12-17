@@ -18,6 +18,7 @@
 #include <math.h>
 
 #include "tool-crop-dial.h"
+#include "imageviewer.h"
 
 /* Pixels per degree on the ruler: the panel is about 300 px wide, so a
  * little more than +-20 degrees are in view at once. */
@@ -199,12 +200,19 @@ static gboolean dial_draw(GtkWidget *w, cairo_t *cr, gpointer unused)
 		double x0 = 12, x1 = W - 12, mid = (x0 + x1) / 2;
 		double xv = mid + (x1 - x0) / 2 * d->value / IV_DIAL_LIMIT;
 
-		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-		cairo_set_line_width(cr, 3.0);
-		cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.16);
-		cairo_move_to(cr, x0, TRAVEL_Y);
-		cairo_line_to(cr, x1, TRAVEL_Y);
-		cairo_stroke(cr);
+		if (iv_style_cde()) {
+			/* CDE: a sunken Motif trough. */
+			iv_style_bevel(w, cr, x0 - 2, TRAVEL_Y - 4, x1 - x0 + 4,
+				       8, "panel", TRUE);
+		} else {
+			cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+			cairo_set_line_width(cr, 3.0);
+			cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue,
+					      0.16);
+			cairo_move_to(cr, x0, TRAVEL_Y);
+			cairo_line_to(cr, x1, TRAVEL_Y);
+			cairo_stroke(cr);
+		}
 		cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.4);
 		cairo_set_line_width(cr, 1.0);
 		cairo_move_to(cr, floor(mid) + 0.5, TRAVEL_Y - 3);
@@ -216,8 +224,15 @@ static gboolean dial_draw(GtkWidget *w, cairo_t *cr, gpointer unused)
 			cairo_move_to(cr, mid, TRAVEL_Y);
 			cairo_line_to(cr, xv, TRAVEL_Y);
 			cairo_stroke(cr);
-			cairo_arc(cr, xv, TRAVEL_Y, 3.5, 0, 2 * G_PI);
-			cairo_fill(cr);
+			if (iv_style_cde()) {
+				/* A raised square slider. */
+				iv_style_cde_panel(w, cr, floor(xv) - 4,
+						   TRAVEL_Y - 4, 8, 8, "panel",
+						   FALSE);
+			} else {
+				cairo_arc(cr, xv, TRAVEL_Y, 3.5, 0, 2 * G_PI);
+				cairo_fill(cr);
+			}
 		}
 	}
 
@@ -225,12 +240,17 @@ static gboolean dial_draw(GtkWidget *w, cairo_t *cr, gpointer unused)
 	if (gtk_widget_has_visible_focus(w)) {
 		double r = 8, x = 1, y = 1, ww = W - 2, hh = DIAL_H - 2;
 
-		cairo_new_sub_path(cr);
-		cairo_arc(cr, x + ww - r, y + r, r, -G_PI / 2, 0);
-		cairo_arc(cr, x + ww - r, y + hh - r, r, 0, G_PI / 2);
-		cairo_arc(cr, x + r, y + hh - r, r, G_PI / 2, G_PI);
-		cairo_arc(cr, x + r, y + r, r, G_PI, 1.5 * G_PI);
-		cairo_close_path(cr);
+		/* Square in the CDE look. */
+		if (iv_style_cde()) {
+			cairo_rectangle(cr, x, y, ww, hh);
+		} else {
+			cairo_new_sub_path(cr);
+			cairo_arc(cr, x + ww - r, y + r, r, -G_PI / 2, 0);
+			cairo_arc(cr, x + ww - r, y + hh - r, r, 0, G_PI / 2);
+			cairo_arc(cr, x + r, y + hh - r, r, G_PI / 2, G_PI);
+			cairo_arc(cr, x + r, y + r, r, G_PI, 1.5 * G_PI);
+			cairo_close_path(cr);
+		}
 		cairo_set_line_width(cr, 2.0);
 		cairo_set_source_rgba(cr, accent.red, accent.green, accent.blue,
 				      0.9);

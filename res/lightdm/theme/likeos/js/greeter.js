@@ -597,6 +597,118 @@
 
 	el.card.addEventListener('animationend', function () { el.card.classList.remove('shake'); });
 
+	/* --- LikeOS CDE ------------------------------------------------------ */
+
+	/* Under the LikeOS CDE desktop theme the page is a Motif-style dialog
+	 * on the desktop's backdrop, in the desktop's palette.  The page cannot
+	 * read /etc/likeos/theme.conf; the greeter's own settings carry a copy
+	 * in their [likeos] section (likeos-theme-save keeps it in step):
+	 * theme = cde, the palette's colours as <slot>_bg/_fg/_ts/_bs and the
+	 * backdrop's picture, whose directory is the settings' background
+	 * directory -- the one place outside the theme the page may load
+	 * pictures from.  Its look is css/cde.css, loaded only then.  Under
+	 * LikeOS Classic, or when any of that is missing, nothing here changes
+	 * the page. */
+	var CDE_SLOTS = ['active', 'inactive', 'panel', 'window', 'text', 'select'];
+	var CDE_PARTS = ['bg', 'fg', 'ts', 'bs'];
+	var cde = { known: false, on: false, title: null };
+
+	function likeosConf(key) {
+		try {
+			var c = window.__GreeterConfig;
+			var v = c ? c.get_str('likeos', key) : null;
+			return typeof v === 'string' ? v.trim() : null;
+		} catch (e) { return null; }
+	}
+
+	/* The page's dialog title: the machine's name. */
+	function cdeTitle() {
+		if (cde.title) cde.title.textContent = hostname() || 'LikeOS';
+	}
+
+	/* The CDE parts of the page: the dialog's frame and title bar around
+	 * the card's contents, and the etched line above its button.  The
+	 * card's own elements move into the frame, keeping their handlers. */
+	function cdeBuild() {
+		var card = el.card;
+		var bar = document.createElement('div');
+		var inner = document.createElement('div');
+		var sep = document.createElement('div');
+		bar.className = 'cde-titlebar';
+		bar.setAttribute('aria-hidden', 'true');
+		['cde-menu', 'cde-title', 'cde-min', 'cde-max'].forEach(function (c) {
+			var s = document.createElement('span');
+			s.className = c;
+			bar.appendChild(s);
+			if (c === 'cde-title') cde.title = s;
+		});
+		inner.className = 'cde-client';
+		while (card.firstChild) inner.appendChild(card.firstChild);
+		sep.className = 'cde-sep';
+		sep.setAttribute('aria-hidden', 'true');
+		inner.insertBefore(sep, el.submit);
+		card.appendChild(bar);
+		card.appendChild(inner);
+		cdeTitle();
+	}
+
+	/* Decide once the greeter's settings can be read: false while they
+	 * cannot be yet (the caller asks again later). */
+	function applyCde() {
+		if (cde.known) return true;
+		if (!window.__GreeterConfig) return false;
+		cde.known = true;
+		if (likeosConf('theme') !== 'cde') return true;
+		var vars = [];
+		for (var i = 0; i < CDE_SLOTS.length; i++) {
+			for (var j = 0; j < CDE_PARTS.length; j++) {
+				var name = CDE_SLOTS[i] + '_' + CDE_PARTS[j];
+				var v = likeosConf(name);
+				if (!v || !/^#[0-9a-fA-F]{6}$/.test(v)) return true;
+				vars.push(['--cde-' + CDE_SLOTS[i] + '-' + CDE_PARTS[j], v]);
+			}
+		}
+		var image = likeosConf('backdrop_image');
+		if (!image || !/^\/[A-Za-z0-9_.\/-]+\.png$/.test(image) || /\.\./.test(image))
+			return true;
+		var tile = likeosConf('backdrop_tile') === 'true';
+
+		/* Nothing shows until the look is there: a moment of the Classic
+		 * page first would be a flash of the wrong theme. */
+		var shown = false;
+		var show = function () {
+			if (shown) return;
+			shown = true;
+			body.style.visibility = '';
+		};
+		var enable = safe(function () {
+			if (cde.on) return;
+			cde.on = true;
+			var root = document.documentElement;
+			vars.forEach(function (p) { root.style.setProperty(p[0], p[1]); });
+			root.style.setProperty('--cde-backdrop', 'url("file://' + image + '")');
+			root.classList.add('cde', tile ? 'cde-tile' : 'cde-stretch');
+			cdeBuild();
+		});
+		var link = document.createElement('link');
+		link.rel = 'stylesheet';
+		link.href = 'css/cde.css';
+		link.onload = function () { enable(); show(); };
+		link.onerror = show;
+		body.style.visibility = 'hidden';
+		setTimeout(show, 2000);
+		document.head.appendChild(link);
+		return true;
+	}
+
+	/* The greeter's settings are there before the page runs, as a rule;
+	 * when they are not, they are looked for again for a while. */
+	var cdeTries = 0;
+	function watchCde() {
+		if (safe(applyCde)() === false && ++cdeTries < 200)
+			setTimeout(watchCde, 50);
+	}
+
 	/* --- start ------------------------------------------------------------ */
 
 	var started = false;
@@ -605,6 +717,7 @@
 	var start = function () {
 		if (started) return;
 		started = true;
+		safe(cdeTitle)();
 		safe(setupPower)();
 		safe(setupLayout)();
 		safe(function () {
@@ -613,6 +726,7 @@
 		})();
 	};
 
+	watchCde();
 	tick();
 	setOther();
 	if (ld()) {

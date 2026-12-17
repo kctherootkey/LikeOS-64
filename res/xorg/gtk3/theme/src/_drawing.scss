@@ -442,6 +442,12 @@
   }
 }
 
+// The pressed and pointer states a flat button takes in another look: the
+// CDE theme (_cde-drawing.scss) gives it Motif bevels.  Here it adds
+// nothing, so the flat buttons of the program partials that include it
+// stay as they are drawn above.
+@mixin cde-flat-states($face: $bg_color) {}
+
 // The theme's own glyphs (build.py draws them into ../gtk-3.0/assets):
 // chevrons, the menu check, dash and bullet.  They are symbolic images,
 // recoloured to the text colour wherever they are shown.

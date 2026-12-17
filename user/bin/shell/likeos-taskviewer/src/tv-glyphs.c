@@ -9,6 +9,101 @@
 
 #define PI G_PI
 
+/* ---- the LikeOS CDE look ---------------------------------------------------- */
+
+static gboolean cde;
+
+static void theme_changed(GtkSettings *s, GParamSpec *ps, gpointer data)
+{
+	const char *env = g_getenv("GTK_THEME");
+	char *name = NULL;
+	gboolean now;
+
+	(void)ps;
+	(void)data;
+	g_object_get(s, "gtk-theme-name", &name, NULL);
+	now = env && *env ? g_str_has_prefix(env, "LikeOS-CDE") :
+			    name && g_str_has_prefix(name, "LikeOS-CDE");
+	g_free(name);
+	if (now != cde) {
+		GList *tops = gtk_window_list_toplevels();
+
+		cde = now;
+		for (GList *l = tops; l; l = l->next)
+			gtk_widget_queue_draw(l->data);
+		g_list_free(tops);
+	}
+}
+
+gboolean tv_style_cde(void)
+{
+	static gboolean hooked;
+
+	if (!hooked) {
+		GtkSettings *s = gtk_settings_get_default();
+
+		hooked = TRUE;
+		if (s) {
+			g_signal_connect(s, "notify::gtk-theme-name",
+					 G_CALLBACK(theme_changed), NULL);
+			theme_changed(s, NULL, NULL);
+		}
+	}
+	return cde;
+}
+
+void tv_style_cde_color(GtkWidget *w, const char *name, GdkRGBA *out)
+{
+	char key[40];
+
+	g_snprintf(key, sizeof(key), "cde_%s", name);
+	if (gtk_style_context_lookup_color(gtk_widget_get_style_context(w), key,
+					   out))
+		return;
+	/* Not a CDE theme: neutral Motif greys. */
+	gdk_rgba_parse(out, g_str_has_suffix(name, "_ts")  ? "#ffffff" :
+			    g_str_has_suffix(name, "_bs")  ? "#636363" :
+			    g_str_has_suffix(name, "_fg")  ? "#000000" :
+			    g_str_has_suffix(name, "_arm") ? "#a0a0a0" :
+							     "#bdbdbd");
+}
+
+void tv_style_bevel(GtkWidget *w, cairo_t *cr, double x, double y, double wd,
+		    double h, const char *slot, gboolean sunken)
+{
+	char n[32];
+	GdkRGBA ts, bs;
+	const double t = 2;
+
+	g_snprintf(n, sizeof(n), "%s_ts", slot);
+	tv_style_cde_color(w, n, &ts);
+	g_snprintf(n, sizeof(n), "%s_bs", slot);
+	tv_style_cde_color(w, n, &bs);
+	cairo_save(cr);
+	cairo_new_path(cr);
+	gdk_cairo_set_source_rgba(cr, sunken ? &bs : &ts);
+	cairo_move_to(cr, x, y);
+	cairo_line_to(cr, x + wd, y);
+	cairo_line_to(cr, x + wd - t, y + t);
+	cairo_line_to(cr, x + t, y + t);
+	cairo_line_to(cr, x + t, y + h - t);
+	cairo_line_to(cr, x, y + h);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	gdk_cairo_set_source_rgba(cr, sunken ? &ts : &bs);
+	cairo_move_to(cr, x + wd, y + h);
+	cairo_line_to(cr, x, y + h);
+	cairo_line_to(cr, x + t, y + h - t);
+	cairo_line_to(cr, x + wd - t, y + h - t);
+	cairo_line_to(cr, x + wd - t, y + t);
+	cairo_line_to(cr, x + wd, y);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	cairo_restore(cr);
+}
+
+/* ---- the glyphs ------------------------------------------------------------- */
+
 static void line(cairo_t *cr, double x0, double y0, double x1, double y1)
 {
 	cairo_move_to(cr, x0, y0);
@@ -26,6 +121,12 @@ static void dot(cairo_t *cr, double cx, double cy, double r)
 static void rrect(cairo_t *cr, double x0, double y0, double x1, double y1,
 		  double r)
 {
+	/* Square in the CDE look. */
+	if (cde) {
+		cairo_rectangle(cr, x0, y0, x1 - x0, y1 - y0);
+		cairo_stroke(cr);
+		return;
+	}
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, x1 - r, y0 + r, r, -0.5 * PI, 0);
 	cairo_arc(cr, x1 - r, y1 - r, r, 0, 0.5 * PI);
@@ -203,8 +304,11 @@ void tv_glyph_paint(cairo_t *cr, TvGlyph g, double cx, double cy, double size)
 	cairo_translate(cr, round(cx - size / 2.0), round(cy - size / 2.0));
 	cairo_scale(cr, s, s);
 	cairo_set_line_width(cr, px / s);
-	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+	/* Square-cut strokes in the CDE look. */
+	cairo_set_line_cap(cr, tv_style_cde() ? CAIRO_LINE_CAP_SQUARE :
+						CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_join(cr, tv_style_cde() ? CAIRO_LINE_JOIN_MITER :
+						 CAIRO_LINE_JOIN_ROUND);
 	painters[g](cr);
 	cairo_restore(cr);
 }

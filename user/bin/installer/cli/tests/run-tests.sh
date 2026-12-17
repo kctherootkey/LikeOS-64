@@ -74,6 +74,9 @@ head -c 200000 /dev/urandom > usr/lib/likeos/efi/BOOTX64.EFI
 printf '#!/bin/sh\necho hello\n' > usr/bin/hello
 chmod 0755 usr/bin/hello
 printf 'TZif-ish\n' > usr/share/zoneinfo/Europe/Berlin
+mkdir -p usr/share/likeos/themes/cde
+printf '# palettes\nharbor\nfjord\n' > usr/share/likeos/themes/cde/palettes.list
+printf 'sky\nbrocade\n' > usr/share/likeos/themes/cde/backdrops.list
 chmod 0700 root boot/efi
 chmod 1777 tmp
 chown -R 0:0 .
@@ -224,13 +227,14 @@ check "answers: progress lines in the transcript" grep -q '^\[100%\]' "$work/ans
 check "answers: every step reported done" sh -c "test \$(grep -c '^\[done\]' '$work/answers.out') -eq 8"
 check "answers: home 0700 owned by ada" grep -q "^1000:1000 700 " "$work/answers-owners.out"
 check_install "$img" "$target" "answers" ada "de,us" Europe/Berlin en_GB.UTF-8
+check "answers: no theme answer installs Classic" grep -qx "theme=classic" "$target/etc/likeos/theme.conf"
 rm -f "$img" "$img".p*.fs
 
 # ---- interactive: the questions answered by a script ------------------------------------
 # Enter, language 1, format 2, keyboard: the exact id "de" (listed first),
-# then "us" added, disk 1, the whole disk, Berlin, the name, the root
-# password twice, an account (the suggested user name), its password
-# twice, YES.
+# then "us" added, disk 1, the whole disk, Berlin, the look (2: LikeOS
+# CDE), the name, the root password twice, an account (the suggested user
+# name), its password twice, YES.
 img=$work/wizard.img
 target=$work/wizard-target
 truncate -s 3G "$img"
@@ -247,6 +251,7 @@ n
 1
 1
 berlin
+2
 simbox
 Wizard-root-pw-1
 Wizard-root-pw-1
@@ -277,6 +282,10 @@ check "interactive: the summary was shown" grep -q "Ready to install" "$work/wiz
 check "interactive: the user name was suggested" grep -q "User name (to log in with) \[grace\]" "$work/wizard.out"
 check "interactive: passwords never echoed" sh -c "! grep -q 'Wizard-root-pw-1\|Wizard-user-pw-2' '$work/wizard.out'"
 check "interactive: answers saved" grep -qx "user_name=grace" "$work/wizard-saved.conf"
+check "interactive: the look saved" grep -qx "theme=cde" "$work/wizard-saved.conf"
+check "interactive: the look in the summary" grep -q "Look: *LikeOS CDE" "$work/wizard.out"
+check "interactive: theme.conf with the default palette and backdrop" sh -c \
+	"grep -qx theme=cde '$target/etc/likeos/theme.conf' && grep -qx palette=harbor '$target/etc/likeos/theme.conf' && grep -qx backdrop=sky '$target/etc/likeos/theme.conf'"
 check_install "$img" "$target" "interactive" grace "de,us" Europe/Berlin en_GB.UTF-8
 rm -f "$img" "$img".p*.fs
 
@@ -315,6 +324,8 @@ n
 nowhere
 utc
 1
+3
+
 -bad-name-
 simbox
 x
@@ -340,6 +351,7 @@ check "retry: a number out of range is refused" grep -q "Please type a number fr
 check "retry: an unknown layout is said so" grep -q 'No layout matches "nosuchlayout"' "$work/retry.out"
 check "retry: an unknown disk number is refused" grep -q "Please type a disk number" "$work/retry.out"
 check "retry: an unknown zone is said so" grep -q 'No time zone matches "nowhere"' "$work/retry.out"
+check "retry: a look out of range is refused" grep -q "Please type a number from 1 to 2" "$work/retry.out"
 check "retry: a bad host name is refused" grep -q "^Error: " "$work/retry.out"
 check "retry: differing passwords are refused" grep -q "The two passwords differ" "$work/retry.out"
 check "retry: a short password is warned about" grep -q "^Note: This password is short" "$work/retry.out"
@@ -369,6 +381,7 @@ new F1 2G
 y
 done
 
+
 simbox
 Manual-root-pw-7
 Manual-root-pw-7
@@ -397,7 +410,7 @@ if command -v python3 >/dev/null 2>&1; then
 	tests=$(cd "$(dirname "$0")" && pwd)
 	img=$work/tty.img
 	truncate -s 3G "$img"
-	head -n 13 "$work/wizard.in" > "$work/tty.in"
+	head -n 14 "$work/wizard.in" > "$work/tty.in"
 	for mode in reset sigterm; do
 		if [ $mode = reset ]; then
 			python3 -I "$tests/tty-test.py" reset "$prog" \

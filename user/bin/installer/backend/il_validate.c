@@ -392,6 +392,10 @@ int il_config_validate(const struct il_config *cfg, char *why, size_t len)
 	if (!il_xkb_options_ok(cfg->xkb_options))
 		return il_bad(why, len, "The keyboard options are not valid XKB "
 			      "options");
+	if (cfg->theme[0] && strcmp(cfg->theme, "classic") != 0 &&
+	    strcmp(cfg->theme, "cde") != 0)
+		return il_bad(why, len, "The theme %s is not offered (classic "
+			      "or cde)", cfg->theme);
 	rc = il_validate_hostname(cfg->hostname, sub, sizeof(sub));
 	if (rc)
 		return il_bad(why, len, "Computer name: %s", sub);
@@ -434,4 +438,5 @@ void il_config_defaults(struct il_config *cfg)
 	il_strlcpy(cfg->layouts[0], "us", sizeof(cfg->layouts[0]));
 	il_suggest_hostname(cfg->hostname, sizeof(cfg->hostname));
 	cfg->user_extra_groups = 1;
+	il_strlcpy(cfg->theme, "classic", sizeof(cfg->theme));
 }

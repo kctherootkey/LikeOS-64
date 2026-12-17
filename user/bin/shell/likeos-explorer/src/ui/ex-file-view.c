@@ -30,6 +30,11 @@
 static const GtkTargetEntry drag_targets[] = {
 	{ (char *)"text/uri-list", 0, 0 },
 };
+/* What the views take: files, and items saved where they are dropped. */
+static const GtkTargetEntry drop_targets[] = {
+	{ (char *)"text/uri-list", 0, 0 },
+	{ (char *)EX_XDS_TARGET, 0, 1 },
+};
 
 struct _ExFileView {
 	GtkStack parent;
@@ -534,6 +539,17 @@ static gboolean header_draw(GtkWidget *b, cairo_t *cr, GtkTreeViewColumn *c)
 
 	if (!g_object_get_data(G_OBJECT(c), "ex-sorted"))
 		return FALSE;
+	if (ex_style_cde()) {
+		/* CDE: a filled Motif arrow in the title's colour. */
+		gtk_style_context_get_color(sc, gtk_style_context_get_state(sc),
+					    &col);
+		cairo_save(cr);
+		gdk_cairo_set_source_rgba(cr, &col);
+		ex_style_triangle(cr, cx, floor(mid) + 0.5, 8,
+				  up ? GTK_POS_TOP : GTK_POS_BOTTOM);
+		cairo_restore(cr);
+		return FALSE;
+	}
 	if (!gtk_style_context_lookup_color(sc, "likeos_accent_fill", &col))
 		gtk_style_context_get_color(sc, gtk_style_context_get_state(sc),
 					    &col);
@@ -656,7 +672,10 @@ static void tree_style_updated(GtkWidget *w, ExFileView *v)
 	GtkTreeViewColumn *cols[] = { v->c_2, v->c_3, v->c_size };
 	GdkRGBA c;
 
-	if (!gtk_style_context_lookup_color(sc, "likeos_text_secondary", &c)) {
+	/* Under CDE the list is in the text colour, which the secondary
+	 * colour (the window's) does not suit: the list's own, lighter. */
+	if (ex_style_cde() ||
+	    !gtk_style_context_lookup_color(sc, "likeos_text_secondary", &c)) {
 		gtk_style_context_get_color(sc, GTK_STATE_FLAG_NORMAL, &c);
 		c.alpha *= 0.7;
 	}
@@ -1209,7 +1228,12 @@ static void drag_paint(ExFileView *v)
 			cairo_restore(cr);
 		}
 	}
-	if (count) {
+	if (count && ex_style_cde()) {
+		/* CDE: a raised square in the select colours. */
+		cx = ix + EX_DRAG_ICON - 4;
+		cy = iy + 4;
+		ex_style_cde_badge(w, cr, cx, cy, r, count);
+	} else if (count) {
 		/* An accent disc on a white ring, so it stands off the icon. */
 		cx = ix + EX_DRAG_ICON - 4;
 		cy = iy + 4;
@@ -1227,13 +1251,27 @@ static void drag_paint(ExFileView *v)
 		double hx = (width - hw) / 2.0 - 2 * EX_DRAG_PAD;
 		double hy = iy + EX_DRAG_ICON + 4;
 
-		rounded(cr, hx + 0.5, hy + 0.5, hw + 4 * EX_DRAG_PAD,
-			hh + 2 * EX_DRAG_PAD, 4);
-		gdk_cairo_set_source_rgba(cr, &card);
-		cairo_fill_preserve(cr);
-		gdk_cairo_set_source_rgba(cr, &stroke);
-		cairo_set_line_width(cr, 1);
-		cairo_stroke(cr);
+		if (ex_style_cde()) {
+			/* CDE: a raised card in the window colour. */
+			double x0 = floor(hx), y0 = floor(hy);
+			double cwd = ceil(hw + 4 * EX_DRAG_PAD) + 1;
+			double chd = ceil(hh + 2 * EX_DRAG_PAD) + 1;
+
+			ex_style_cde_color(w, "window_bg", &card);
+			ex_style_cde_color(w, "window_fg", &text);
+			cairo_rectangle(cr, x0, y0, cwd, chd);
+			gdk_cairo_set_source_rgba(cr, &card);
+			cairo_fill(cr);
+			ex_style_bevel(w, cr, x0, y0, cwd, chd, "window", FALSE);
+		} else {
+			rounded(cr, hx + 0.5, hy + 0.5, hw + 4 * EX_DRAG_PAD,
+				hh + 2 * EX_DRAG_PAD, 4);
+			gdk_cairo_set_source_rgba(cr, &card);
+			cairo_fill_preserve(cr);
+			gdk_cairo_set_source_rgba(cr, &stroke);
+			cairo_set_line_width(cr, 1);
+			cairo_stroke(cr);
+		}
 		gdk_cairo_set_source_rgba(cr, &text);
 		cairo_move_to(cr, hx + 2 * EX_DRAG_PAD, hy + EX_DRAG_PAD);
 		pango_cairo_show_layout(cr, hint);
@@ -1471,6 +1509,93 @@ static void drag_leave(GtkWidget *w, GdkDragContext *ctx, guint time,
 		gtk_icon_view_set_drag_dest_item(GTK_ICON_VIEW(v->icons), NULL, 0);
 }
 
+/* ---- items saved where they are dropped ---------------------------------- */
+
+/* The source names the items on its drag's window; the place answers with
+ * the full address they are to be saved at, then asks for them: the source
+ * saves them and says "S" (done), "E" (an error) or "F" (it cannot, and
+ * would send the files themselves -- which such a source does not). */
+#define XDS_TYPE "text/plain"
+
+gboolean ex_file_view_xds_offered(GdkDragContext *ctx)
+{
+	GdkAtom t = gdk_atom_intern_static_string(EX_XDS_TARGET);
+
+	return g_list_find(gdk_drag_context_list_targets(ctx), t) != NULL;
+}
+
+static void xds_set(GdkWindow *src, const char *value)
+{
+	gdk_property_change(src, gdk_atom_intern_static_string(EX_XDS_TARGET),
+			    gdk_atom_intern_static_string(XDS_TYPE), 8,
+			    GDK_PROP_MODE_REPLACE, (const guchar *)value,
+			    (int)strlen(value));
+}
+
+gboolean ex_file_view_xds_drop(GtkWidget *w, GdkDragContext *ctx, GFile *folder,
+			       guint time)
+{
+	GdkWindow *src = gdk_drag_context_get_source_window(ctx);
+	guchar *data = NULL;
+	int len = 0;
+	char *path = folder ? g_file_get_path(folder) : NULL;
+
+	if (!src || !path ||
+	    !gdk_property_get(src, gdk_atom_intern_static_string(EX_XDS_TARGET),
+			      gdk_atom_intern_static_string(XDS_TYPE), 0, 1024, FALSE,
+			      NULL, NULL, &len, &data) ||
+	    !data || len <= 0) {
+		if (src)
+			xds_set(src, "");
+		g_free(data);
+		g_free(path);
+		gtk_drag_finish(ctx, FALSE, FALSE, time);
+		return FALSE;
+	}
+	{
+		char *raw = g_strndup((const char *)data, (gsize)len);
+		/* A name, never a path out of the folder. */
+		char *name = g_path_get_basename(raw);
+		GFile *child = g_file_get_child(folder, strcmp(name, "/") &&
+							strcmp(name, ".") &&
+							strcmp(name, "..") ?
+							name :
+							"items");
+		char *uri = g_file_get_uri(child);
+
+		xds_set(src, uri);
+		g_free(uri);
+		g_object_unref(child);
+		g_free(name);
+		g_free(raw);
+	}
+	g_free(data);
+	g_free(path);
+	gtk_drag_get_data(w, ctx, gdk_atom_intern_static_string(EX_XDS_TARGET),
+			  time);
+	return TRUE;
+}
+
+gboolean ex_file_view_xds_received(GdkDragContext *ctx, GtkSelectionData *sd,
+				   guint time)
+{
+	const guchar *d = gtk_selection_data_get_data(sd);
+	gboolean ok;
+
+	if (gtk_selection_data_get_target(sd) !=
+	    gdk_atom_intern_static_string(EX_XDS_TARGET))
+		return FALSE;
+	ok = gtk_selection_data_get_length(sd) == 1 && d && d[0] == 'S';
+	if (!ok && gtk_selection_data_get_length(sd) == 1 && d && d[0] == 'F') {
+		GdkWindow *src = gdk_drag_context_get_source_window(ctx);
+
+		if (src)
+			xds_set(src, "");
+	}
+	gtk_drag_finish(ctx, ok, FALSE, time);
+	return TRUE;
+}
+
 static gboolean drag_drop(GtkWidget *w, GdkDragContext *ctx, int x, int y,
 			  guint time, ExFileView *v)
 {
@@ -1481,6 +1606,14 @@ static gboolean drag_drop(GtkWidget *w, GdkDragContext *ctx, int x, int y,
 	g_signal_stop_emission_by_name(w, "drag-drop");
 	if (t == GDK_NONE)
 		return FALSE;
+	if (t == gdk_atom_intern_static_string(EX_XDS_TARGET)) {
+		ExFile *f = v->model ? folder_at(v, x, y, NULL) : NULL;
+
+		ex_file_view_xds_drop(w, ctx, f ? ex_file_get_file(f) : v->folder,
+				      time);
+		drag_leave(w, ctx, time, v);
+		return TRUE;
+	}
 	gtk_drag_get_data(w, ctx, t, time);
 	return TRUE;
 }
@@ -1496,6 +1629,11 @@ static void drag_received(GtkWidget *w, GdkDragContext *ctx, int x, int y,
 	guint action;
 
 	g_signal_stop_emission_by_name(w, "drag-data-received");
+	if (ex_file_view_xds_received(ctx, sd, time)) {
+		g_strfreev(uris);
+		drag_leave(w, ctx, time, v);
+		return;
+	}
 	gdk_window_get_device_position(gtk_widget_get_window(w),
 				       gdk_seat_get_pointer(seat), NULL, NULL,
 				       &mods);
@@ -1529,7 +1667,7 @@ static void setup_dnd(ExFileView *v, GtkWidget *w)
 		gtk_icon_view_enable_model_drag_source(GTK_ICON_VIEW(w),
 						       GDK_BUTTON1_MASK,
 						       drag_targets, 1, acts);
-	gtk_drag_dest_set(w, 0, drag_targets, 1, acts);
+	gtk_drag_dest_set(w, 0, drop_targets, G_N_ELEMENTS(drop_targets), acts);
 	g_signal_connect(w, "drag-data-get", G_CALLBACK(drag_data_get), v);
 	g_signal_connect_after(w, "drag-begin", G_CALLBACK(drag_begin), v);
 	g_signal_connect(w, "drag-end", G_CALLBACK(drag_end), v);

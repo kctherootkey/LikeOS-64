@@ -211,6 +211,11 @@ static void rounded_rect(cairo_t *cr, double x, double y, double w, double h,
 		r = w / 2;
 	if (r > h / 2)
 		r = h / 2;
+	/* Square in the CDE look. */
+	if (mp_style_cde()) {
+		cairo_rectangle(cr, x, y, w, h);
+		return;
+	}
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, x + w - r, y + r, r, -G_PI / 2, 0);
 	cairo_arc(cr, x + w - r, y + h - r, r, 0, G_PI / 2);
@@ -234,8 +239,16 @@ void mp_cover_draw(cairo_t *cr, GdkPixbuf *cover, double x, double y,
 		double dw = pw * s, dh = ph * s;
 		double dx = x + (w - dw) / 2, dy = y + (h - dh) / 2;
 
-		/* A soft shadow under the picture, as a card has. */
-		for (int i = 4; i >= 1; i--) {
+		/* A soft shadow under the picture, as a card has -- under CDE
+		 * a raised Motif edge round it. */
+		if (mp_style_cde() && widget != NULL) {
+			cairo_save(cr);
+			mp_style_bevel(widget, cr, floor(dx) - 2, floor(dy) - 2,
+				       ceil(dw) + 4, ceil(dh) + 4, "window",
+				       FALSE);
+			cairo_restore(cr);
+		}
+		for (int i = 4; i >= 1 && !mp_style_cde(); i--) {
 			rounded_rect(cr, dx - i, dy - i + 2, dw + 2 * i,
 				     dh + 2 * i, radius + i);
 			cairo_set_source_rgba(cr, 0, 0, 0, 0.035);
@@ -257,6 +270,21 @@ void mp_cover_draw(cairo_t *cr, GdkPixbuf *cover, double x, double y,
 	 * (or film frame) drawn on it. */
 	double side = MIN(w, h);
 	double dx = x + (w - side) / 2, dy = y + (h - side) / 2;
+	if (mp_style_cde() && widget != NULL) {
+		/* CDE: a raised tile in the select colours, the note in its
+		 * foreground. */
+		GdkRGBA fg;
+		mp_style_cde_panel(widget, cr, floor(dx), floor(dy), floor(side),
+				   floor(side), "select", FALSE);
+		if (fallback_icon != NULL && side >= 24) {
+			mp_style_cde_color(widget, "select_fg", &fg);
+			gdk_cairo_set_source_rgba(cr, &fg);
+			mp_glyph_paint(cr, fallback_icon, dx + side / 2,
+				       dy + side / 2, round(side * 0.4));
+		}
+		cairo_restore(cr);
+		return;
+	}
 	cairo_pattern_t *g = cairo_pattern_create_linear(dx, dy, dx + side,
 							 dy + side);
 	cairo_pattern_add_color_stop_rgb(g, 0.0, 0x7f / 255.0, 0xb2 / 255.0,

@@ -578,8 +578,11 @@ gboolean mp_glyph_paint(cairo_t *cr, const char *name, double cx, double cy,
 				round(cy - size / 2.0));
 		cairo_scale(cr, s, s);
 		cairo_set_line_width(cr, px / s);
-		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-		cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+		/* Square-cut strokes in the CDE look. */
+		cairo_set_line_cap(cr, mp_style_cde() ? CAIRO_LINE_CAP_SQUARE
+						      : CAIRO_LINE_CAP_ROUND);
+		cairo_set_line_join(cr, mp_style_cde() ? CAIRO_LINE_JOIN_MITER
+						       : CAIRO_LINE_JOIN_ROUND);
 		cairo_new_path(cr);
 		painters[i].paint(cr);
 		cairo_restore(cr);

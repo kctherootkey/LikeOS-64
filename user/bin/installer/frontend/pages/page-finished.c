@@ -1,4 +1,4 @@
-/* LikeOS installer -- page 12: done.
+/* LikeOS installer -- page 13: done.
  *
  * LikeOS is on the disk (il_install() has unmounted it again).  The
  * medium should come out, then the computer restarts -- by itself after

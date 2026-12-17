@@ -99,6 +99,7 @@ void ar_create_options_clear(ArCreateOptions *o)
 	g_strfreev(o->inputs);
 	g_free(o->output);
 	g_free(o->format);
+	g_free(o->into);
 	if (o->password) {
 		memset(o->password, 0, strlen(o->password));
 		g_free(o->password);

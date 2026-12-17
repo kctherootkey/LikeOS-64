@@ -123,6 +123,25 @@ void mp_draw_picture(cairo_t *cr, GdkPixbuf *pb, double x, double y,
 void mp_rounded_rect(cairo_t *cr, double x, double y, double w, double h,
 		     double r);
 
+/* ---- the LikeOS CDE look (style.c) ------------------------------------ */
+
+/* TRUE under a LikeOS CDE theme (LikeOS-CDE-<palette>): what the player
+ * draws itself has square corners, Motif bevels and the palette's colours
+ * (mp_rounded_rect() draws square then); under any other theme it is drawn
+ * as before.  A theme change redraws every window. */
+gboolean mp_style_cde(void);
+/* A colour of the CDE palette, "<slot>_<bg|fg|ts|bs>" or "<slot>_arm" with
+ * slot window, text, select, panel or active (the theme's @cde_* colours);
+ * neutral greys under another theme. */
+void mp_style_cde_color(GtkWidget *w, const char *name, GdkRGBA *out);
+/* A 2-pixel Motif shadow inside the rectangle in `slot''s colours: raised,
+ * or `sunken'. */
+void mp_style_bevel(GtkWidget *w, cairo_t *cr, double x, double y,
+		    double wd, double h, const char *slot, gboolean sunken);
+/* The same over a fill in the slot's background colour. */
+void mp_style_cde_panel(GtkWidget *w, cairo_t *cr, double x, double y,
+			double wd, double h, const char *slot, gboolean sunken);
+
 /* ---- settings cards --------------------------------------------------- */
 
 /* One row of a settings card: glyph, title and description at the left,

@@ -358,9 +358,23 @@ static gboolean card_area_draw(GtkWidget *w, cairo_t *cr, gpointer data)
 	if (!editor || !has_mask(editor)) {
 		/* Nothing to show the action on yet. */
 		iv_rounded_rect(cr, 0, 0, W, H, 6);
-		cairo_set_source_rgba(cr, 0x16 / 255.0, 0x1c / 255.0, 0x2a / 255.0,
-				      0.55);
+		if (iv_style_cde()) {
+			/* CDE: veiled in the panel colour. */
+			GdkRGBA veil;
+
+			iv_style_cde_color(w, "panel_bg", &veil);
+			cairo_set_source_rgba(cr, veil.red, veil.green,
+					      veil.blue, 0.55);
+		} else {
+			cairo_set_source_rgba(cr, 0x16 / 255.0, 0x1c / 255.0,
+					      0x2a / 255.0, 0.55);
+		}
 		cairo_fill(cr);
+	}
+	if (iv_style_cde()) {
+		/* A sunken Motif edge. */
+		iv_style_bevel(w, cr, 0, 0, W, H, "panel", TRUE);
+		return TRUE;
 	}
 	iv_rounded_rect(cr, 0.5, 0.5, W - 1, H - 1, 6);
 	cairo_set_source_rgba(cr, 1, 1, 1, 0.1);

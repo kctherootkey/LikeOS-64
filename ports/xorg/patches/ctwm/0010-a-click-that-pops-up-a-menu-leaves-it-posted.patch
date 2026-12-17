@@ -1,0 +1,86 @@
+A click that pops up a menu leaves it posted.
+
+With StayUpMenus, a menu stays on the screen when the button is let go
+without picking an entry.  But a menu popped up at the pointer -- the
+LikeOS CDE theme's window menu on a right click on the title bar -- opens
+with its first entry under the pointer, and the slightest movement during
+the click made that entry the active one: letting go picked it, so a
+right click on a title bar could maximise the window instead of showing
+its menu.
+
+The release of the press that popped up a menu now picks nothing while
+the pointer is within a few pixels of where it was pressed: the click
+leaves the menu posted, and a click on one of its entries picks that
+entry.  Pressing, moving onto an entry and letting go still picks it.
+
+Copyright (C) 2026 The LikeOS Project
+
+diff -Nur a/event_handlers.c b/event_handlers.c
+--- a/event_handlers.c
++++ b/event_handlers.c
+@@ -2257,6 +2257,14 @@
+ }
+ 
+ 
++/*
++ * The press that popped up the menu on the screen, until its button is
++ * let go: MenuPostButton is its button (0 when there is none), MenuPostX
++ * and MenuPostY where it was pressed.  Set by do_menu().
++ */
++static unsigned int MenuPostButton;
++static int MenuPostX, MenuPostY;
++
+ /***********************************************************************
+  *
+  *  Procedure:
+@@ -2432,6 +2440,27 @@
+ 		EndResize();
+ 	}
+ 
++	/*
++	 * A click that pops up a menu leaves it posted (StayUpMenus): the
++	 * release of the press that brought it up, with the pointer where it
++	 * was pressed, selects nothing -- the entry under the pointer is only
++	 * where the menu happened to open, and a menu opened at the pointer
++	 * has its first entry there.  Pressing, moving onto an entry and
++	 * letting go still picks it; so does a click on an entry of the posted
++	 * menu.
++	 */
++	if(MenuPostButton != 0 && Event.xbutton.button == MenuPostButton) {
++		const bool still = abs(Event.xbutton.x_root - MenuPostX) <= 4 &&
++		                   abs(Event.xbutton.y_root - MenuPostY) <= 4;
++
++		MenuPostButton = 0;
++		if(still && ActiveMenu != NULL && RootFunction == 0 &&
++		                Scr->StayUpMenus) {
++			ButtonPressed = -1;
++			return;
++		}
++	}
++
+ 	if(ActiveMenu != NULL && RootFunction == 0) {
+ 		if(ActiveItem) {
+ 			int func = ActiveItem->func;
+@@ -2550,6 +2579,8 @@
+ {
+ 	int x = Event.xbutton.x_root;
+ 	int y = Event.xbutton.y_root;
++	const bool pressed = (Event.type == ButtonPress);
++	const XButtonEvent press = Event.xbutton;
+ 	bool center;
+ 
+ 	if(!Scr->NoGrabServer) {
+@@ -2566,6 +2597,13 @@
+ 		center = true;
+ 	}
+ 	if(PopUpMenu(menu, x, y, center)) {
++		/* The release of this press does not pick an entry when the
++		 * pointer has stayed put (HandleButtonRelease()). */
++		if(pressed) {
++			MenuPostButton = press.button;
++			MenuPostX = press.x_root;
++			MenuPostY = press.y_root;
++		}
+ 		UpdateMenu();
+ 	}
+ 	else {

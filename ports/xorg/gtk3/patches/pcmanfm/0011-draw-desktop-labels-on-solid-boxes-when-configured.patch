@@ -1,0 +1,138 @@
+Draw desktop labels on solid boxes when the configuration says so.
+
+A new desktop setting, desktop_label_box (in pcmanfm.conf's [desktop] group
+or a desktop-items-N.conf group, like the other desktop keys), puts each
+icon label on a solid rectangle in the desktop_shadow colour, just around
+the text, with the text in desktop_fg on it -- the look of the LikeOS CDE
+desktop, whose theme daemon turns it on.  A selected item (or the drop
+target) gets the colours the other way round, the item under the pointer a
+one-pixel frame in the label colour round its box, and the icon of a
+selected item is drawn in the selected state as before.  The translucent
+box around icon and label and the soft label shadow (patch 0005) are left
+out then.
+
+The box is clipped to the label's own rectangle, which is all
+redraw_item() repaints, so a state change never leaves part of it behind.
+
+Off by default, and saved only when on: a configuration that never asked
+for it looks and is written exactly as before.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/src/app-config.c
++++ b/src/app-config.c
+@@ -648,6 +648,7 @@
+     fm_key_file_get_int(kf, group, "reserve_bottom", &cfg->reserve_bottom);
+     fm_key_file_get_int(kf, group, "reserve_left", &cfg->reserve_left);
+     fm_key_file_get_int(kf, group, "reserve_right", &cfg->reserve_right);
++    fm_key_file_get_bool(kf, group, "desktop_label_box", &cfg->desktop_label_box);
+     _parse_sort(kf, group, &cfg->desktop_sort_type, &cfg->desktop_sort_by);
+ #if FM_CHECK_VERSION(1, 2, 0)
+     fm_key_file_get_bool(kf, group, "show_documents", &cfg->show_documents);
+@@ -1072,6 +1073,10 @@
+     g_string_append_printf(buf, "reserve_bottom=%d\n", cfg->reserve_bottom);
+     g_string_append_printf(buf, "reserve_left=%d\n", cfg->reserve_left);
+     g_string_append_printf(buf, "reserve_right=%d\n", cfg->reserve_right);
++    /* Only when on: a configuration that never asked for it stays as it
++     * was written before the setting existed. */
++    if(cfg->desktop_label_box)
++        g_string_append_printf(buf, "desktop_label_box=1\n");
+     _save_sort(buf, cfg->desktop_sort_type, cfg->desktop_sort_by);
+ #if FM_CHECK_VERSION(1, 2, 0)
+     g_string_append_printf(buf, "show_documents=%d\n", cfg->show_documents);
+--- a/src/app-config.h
++++ b/src/app-config.h
+@@ -90,6 +90,9 @@
+      * and the first row of icons ends up underneath them.  These say, in the
+      * config, what the missing strut would have said. */
+     int reserve_top, reserve_bottom, reserve_left, reserve_right;
++    /* Each label on a solid box in desktop_shadow, its text in desktop_fg
++     * (the LikeOS CDE desktop), instead of over a soft shadow. */
++    gboolean desktop_label_box;
+ #if FM_CHECK_VERSION(1, 0, 2)
+     FmSortMode desktop_sort_type;
+     FmFolderModelCol desktop_sort_by;
+--- a/src/desktop.c
++++ b/src/desktop.c
+@@ -585,6 +585,7 @@
+     dst->reserve_bottom = src->reserve_bottom;
+     dst->reserve_left = src->reserve_left;
+     dst->reserve_right = src->reserve_right;
++    dst->desktop_label_box = src->desktop_label_box;
+     dst->configured = TRUE;
+     dst->changed = FALSE;
+     dst->desktop_bg = src->desktop_bg;
+@@ -1965,8 +1966,14 @@
+      * icon and label together: the accent blue, translucent and edged in
+      * the solid accent, for a selection; a faint white wash under the
+      * pointer.  The label itself stays white over its shadow in every
+-     * state, so it reads the same against any wallpaper. */
+-    if(item->is_selected || item == self->drop_hilight || item == self->hover_item)
++     * state, so it reads the same against any wallpaper.  Labels on boxes
++     * (desktop_label_box) mark these on the box instead, below. */
++    if(self->conf.desktop_label_box)
++    {
++        if(item->is_selected || item == self->drop_hilight)
++            state = GTK_CELL_RENDERER_SELECTED;
++    }
++    else if(item->is_selected || item == self->drop_hilight || item == self->hover_item)
+     {
+         GdkRectangle box;
+         gboolean selected = item->is_selected || item == self->drop_hilight;
+@@ -1995,10 +2002,46 @@
+         cairo_restore(cr);
+     }
+ 
++    /* A label on a box: a solid rectangle in the shadow colour just around
++     * the text, the text on it in the label colour -- the other way round
++     * for a selected item -- and a frame in the label colour round the box
++     * of the item under the pointer.  Kept inside the label's rectangle,
++     * like everything drawn here (see above). */
++    if(self->conf.desktop_label_box)
++    {
++        PangoRectangle logical;
++        GdkRectangle box, clip;
++        gboolean selected = item->is_selected || item == self->drop_hilight;
++        const GdkColor *back = selected ? &self->conf.desktop_fg : &self->conf.desktop_shadow;
++        const GdkColor *text = selected ? &self->conf.desktop_shadow : &self->conf.desktop_fg;
++
++        pango_layout_get_pixel_extents(self->pl, NULL, &logical);
++        box.x = text_x + logical.x - 3;
++        box.y = text_y + logical.y - 1;
++        box.width = logical.width + 6;
++        box.height = logical.height + 2;
++        if(gdk_rectangle_intersect(&box, &item->text_rect, &clip))
++        {
++            cairo_save(cr);
++            gdk_cairo_set_source_color(cr, back);
++            cairo_rectangle(cr, clip.x, clip.y, clip.width, clip.height);
++            cairo_fill(cr);
++            if(item == self->hover_item && !selected && clip.width > 2 && clip.height > 2)
++            {
++                cairo_set_line_width(cr, 1.0);
++                gdk_cairo_set_source_color(cr, &self->conf.desktop_fg);
++                cairo_rectangle(cr, clip.x + 0.5, clip.y + 0.5, clip.width - 1, clip.height - 1);
++                cairo_stroke(cr);
++            }
++            cairo_restore(cr);
++        }
++        gdk_cairo_set_source_color(cr, text);
++    }
+     /* The shadow: a blur rather than a copy of the text -- the text laid
+      * down a few times at low opacity in a small cloud of offsets, densest
+      * one pixel down and right, which gives the label a soft dark glow
+      * that leans away from the light. */
++    else
+     {
+         static const struct { int dx, dy; double a; } blur[] = {
+             { 1, 1, 0.42 }, { 0, 1, 0.22 }, { 1, 0, 0.18 }, { 2, 2, 0.18 },
+@@ -2018,8 +2061,8 @@
+             pango_cairo_show_layout(cr, self->pl);
+         }
+         cairo_restore(cr);
++        gdk_cairo_set_source_color(cr, &self->conf.desktop_fg);
+     }
+-    gdk_cairo_set_source_color(cr, &self->conf.desktop_fg);
+ 
+     /* real text */
+     cairo_move_to(cr, text_x, text_y);

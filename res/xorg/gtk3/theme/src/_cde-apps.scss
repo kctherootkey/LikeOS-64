@@ -1,0 +1,573 @@
+// LikeOS CDE theme: the LikeOS programs.
+//
+// The program partials draw their own surfaces -- cards, bars, flat command
+// buttons, segmented switches -- on selectors more specific than the widget
+// rules of _cde.scss.  Their colours already follow the palette (they use
+// the role names of _tokens.scss); this file gives those surfaces the Motif
+// shapes: a group is an etched frame on the window colour, a content area
+// a sunken well in the text colour, a command button flat until the pointer
+// raises it.  Same selectors as the partials, later, so they win.
+//
+// Copyright (C) 2026 The LikeOS Project
+
+// A group of settings or facts: an etched frame on the window colour.
+@mixin cde-card {
+  border: 2px groove $cde-window-bs;
+  background-color: $bg_color;
+  box-shadow: none;
+}
+// A content area: sunken, in the text colour.
+@mixin cde-well {
+  border: 2px solid;
+  border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+  background-color: $base_color;
+  color: $text_color;
+}
+// A strip along a window's edge (a header or a footer): the window colour,
+// set off by an etched line.
+@mixin cde-strip($side: bottom) {
+  background-color: $bg_color;
+  border: none;
+  border-#{$side}: 2px groove $cde-window-bs;
+}
+// A command button drawn inline by a partial: flat at rest, raised under the
+// pointer, sunken while pressed or on.
+@mixin cde-tool($face: $bg_color) {
+  border: 2px solid transparent;
+  background-image: none;
+  &:hover { border-color: cde-light($face) cde-dark($face) cde-dark($face) cde-light($face); background-image: none; background-color: transparent; }
+  &:active, &:checked, &:checked:hover {
+    border-color: cde-dark($face) cde-light($face) cde-light($face) cde-dark($face);
+    background-image: none;
+    background-color: cde-arm($face);
+    color: $fg_color;
+  }
+  &:disabled { border-color: transparent; background-color: transparent; }
+}
+// A button that is always a button: raised, sunken while pressed.
+@mixin cde-push {
+  border: 2px solid;
+  border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+  background-image: none;
+  background-color: $bg_color;
+  color: $fg_color;
+  &:hover { border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts; background-color: $bg_color; }
+  &:active, &:checked {
+    border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+    background-color: cde-arm($bg_color);
+  }
+}
+// A row of choices of which one is on (a segmented switch): raised
+// buttons, the chosen one pressed in.
+@mixin cde-segments {
+  padding: 0;
+  border: none;
+  background-color: transparent;
+  button {
+    @include cde-push;
+    margin: 0;
+    &:checked, &:checked:hover {
+      border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+      background-color: cde-arm($bg_color);
+      color: $fg_color;
+    }
+    &:checked image { color: $fg_color; }
+  }
+}
+// A command filled in the selection colour (the partials' accent-filled
+// buttons): raised in the selection colours, its text and glyphs in the
+// selection's own text colour -- never a fixed white, which some palettes'
+// selection colours do not carry.
+@mixin cde-select-push {
+  border: 2px solid;
+  border-color: $cde-select-ts $cde-select-bs $cde-select-bs $cde-select-ts;
+  background-image: none;
+  background-color: $cde-select-bg;
+  color: $cde-select-fg;
+  .iv-glyph, label, image { color: $cde-select-fg; }
+  &:hover { background-image: none; background-color: $cde-select-bg; }
+  &:active {
+    border-color: $cde-select-bs $cde-select-ts $cde-select-ts $cde-select-bs;
+    background-image: none;
+    background-color: cde-arm($cde-select-bg);
+    color: $cde-select-fg;
+  }
+  &:disabled {
+    background-color: $cde-select-bg;
+    color: mix($cde-select-fg, $cde-select-bg, 45%);
+    .iv-glyph, label, image { color: mix($cde-select-fg, $cde-select-bg, 45%); }
+  }
+}
+// A Motif progress bar inside a partial.
+@mixin cde-progress {
+  &.horizontal trough, trough {
+    min-height: 12px;
+    border: 2px solid;
+    border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+    background-color: $base_color;
+  }
+  progress { min-height: 12px; background-color: $cde-select-bg; }
+}
+
+/****************
+ * LikeOS widgets *
+ ****************/
+lx-breadcrumb {
+  @include cde-well;
+  button.lx-crumb, button.lx-chevron { @include cde-tool($base_color); color: $text_color; }
+  entry { border: none; box-shadow: none; }
+}
+lx-segmented { @include cde-segments; }
+popover.lx-flyout { border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts; }
+
+/************
+ * Settings *
+ ************/
+.st-window {
+  .st-header, .st-hub-header { @include cde-strip(bottom); }
+  .st-footer { @include cde-strip(top); }
+  label.st-subtitle, label.st-heading, label.st-row-detail, label.st-note,
+  label.st-status, label.st-empty { color: $fg_color; }
+  .st-card { @include cde-card; }
+  list.st-list {
+    background-color: transparent;
+    row + row { border-top: 2px groove $cde-window-bs; }
+  }
+  .st-card > .st-row + .st-row { border-top: 2px groove $cde-window-bs; }
+  label.st-badge {
+    border: 2px solid;
+    border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+    background-color: $base_color;
+    color: $text_color;
+  }
+  label.st-badge.st-badge-primary { background-color: $cde-select-bg; color: $cde-select-fg; }
+  label.st-pill { background-color: $cde-select-bg; color: $cde-select-fg; }
+  button.st-icon-button { @include cde-tool; color: $fg_color; }
+  button.st-add-row {
+    border: none;
+    border-top: 2px groove $cde-window-bs;
+    color: $fg_color;
+    &:hover { background-color: transparent; }
+    &:active { background-color: cde-arm($bg_color); }
+  }
+  &.st-add-dialog {
+    .st-add-head { background-color: $bg_color; }
+    scrolledwindow.st-pick-scroll { @include cde-well; }
+    list.st-pick-list {
+      background-color: $base_color;
+      row {
+        color: $text_color;
+        &:hover { background-color: transparent; }
+        &:selected, &:selected:focus, &:selected:hover {
+          background-color: $cde-select-bg;
+          color: $cde-select-fg;
+          label, label.st-row-detail { color: $cde-select-fg; }
+          label.st-badge { background-color: $base_color; color: $text_color; }
+        }
+      }
+    }
+    .dialog-action-box { @include cde-strip(top); }
+  }
+  button.st-hub-card {
+    @include cde-push;
+    label.st-card-desc, label.st-card-state, image.st-card-chevron { color: $fg_color; }
+    &:hover { image.st-card-chevron { color: $fg_color; } }
+  }
+}
+
+/************
+ * Explorer *
+ ************/
+window.likeos-explorer {
+  background-color: $bg_color;
+  .ex-titlebar { background-color: $cde-active-bg; border-bottom: none; }
+  &:backdrop .ex-titlebar { background-color: $cde-inactive-bg; }
+  .ex-tabs tab {
+    &, &:hover { background-color: cde-arm($bg_color); color: $fg_color; }
+    &:checked { background-color: $bg_color; color: $fg_color; }
+  }
+  &:backdrop .ex-tabs tab:checked { background-color: $bg_color; color: $fg_color; }
+  button.ex-tab-close, button.ex-new-tab, button.ex-caption { @include cde-tool; color: $fg_color; }
+  // The buttons on the title row itself sit on the frame's colour (active,
+  // or inactive in the backdrop): its text colour, bevelled in its shadows.
+  .ex-titlebar > button.ex-new-tab, .ex-titlebar > button.ex-caption {
+    @include cde-tool($cde-active-bg);
+    &, &:hover, &:active, &:checked, &.close:hover, &.close:active {
+      color: $cde-active-fg;
+      background-image: none;
+    }
+    &:disabled { color: mix($cde-active-fg, $cde-active-bg, 45%); }
+  }
+  &:backdrop .ex-titlebar > button.ex-new-tab, &:backdrop .ex-titlebar > button.ex-caption {
+    @include cde-tool($cde-inactive-bg);
+    &, &:hover, &:active, &:checked, &.close:hover, &.close:active {
+      color: $cde-inactive-fg;
+      background-image: none;
+    }
+    &:disabled { color: mix($cde-inactive-fg, $cde-inactive-bg, 45%); }
+  }
+  > box > notebook, > box > notebook > stack, .ex-main { background-color: $bg_color; }
+
+  .ex-navbar, .ex-commandbar, .ex-statusbar { background-color: $bg_color; color: $fg_color; }
+  .ex-commandbar {
+    border-bottom: none;
+    separator { margin: 8px 4px; }
+  }
+  .ex-statusbar { label.ex-status-separator { color: $fg_color; } }
+  button.ex-nav-button, button.ex-command { @include cde-tool; color: $fg_color; }
+  button.ex-command {
+    image.ex-dropdown-arrow { color: $fg_color; }
+    &.ex-new {
+      @include cde-push;
+      font-weight: bold;
+      image.ex-dropdown-arrow { color: $fg_color; }
+      &:disabled { color: $insensitive_fg_color; image.ex-dropdown-arrow { color: $insensitive_fg_color; } }
+    }
+  }
+  .ex-pane-switch { @include cde-segments; }
+  lx-breadcrumb, entry.search {
+    @include cde-well;
+    &:hover { border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs; }
+  }
+  entry.search:focus { box-shadow: inset 0 0 0 1px $text_color; border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs; }
+  lx-breadcrumb entry { box-shadow: inset 0 0 0 1px $text_color; }
+  lx-breadcrumb image.lx-crumb-separator { color: $text_color; }
+  // The crumbs and the search field's icon are on the text colour of the
+  // well, not on the window's.
+  lx-breadcrumb button.lx-crumb, lx-breadcrumb button.lx-chevron {
+    @include cde-tool($base_color);
+    &, &:hover, &:active, &:checked { color: $text_color; background-image: none; }
+  }
+  entry.search image.right { color: $text_color; }
+  paned > separator { min-width: 2px; background-color: transparent; }
+
+  // The content beside the navigation pane, and the pane itself, are
+  // sunken wells.
+  .ex-main > box > stack { @include cde-well; }
+  .ex-sidebar {
+    @include cde-well;
+    treeview.view {
+      background-color: $base_color;
+      color: $text_color;
+      &:hover { background-color: transparent; }
+      &:selected, &:selected:focus, &:backdrop:selected, &:selected:hover {
+        background-color: $cde-select-bg;
+        color: $cde-select-fg;
+      }
+    }
+  }
+  .ex-pane {
+    background-color: $bg_color;
+    border-left: 2px groove $cde-window-bs;
+    .ex-dim { color: $fg_color; }
+  }
+
+  treeview.view.ex-items, iconview.ex-items {
+    background-color: $base_color;
+    color: $text_color;
+    outline-color: $text_color;
+    &:hover { background-color: transparent; }
+    &:selected, &:selected:focus, &:backdrop:selected, &:selected:hover {
+      background-color: $cde-select-bg;
+      color: $cde-select-fg;
+    }
+    &.rubberband, rubberband { border: 1px solid $text_color; background-color: transparent; }
+  }
+  treeview.view.ex-items header button {
+    padding: 2px 6px;
+    border: 2px solid;
+    border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+    background-color: $bg_color;
+    color: $fg_color;
+    &:hover { background-color: $bg_color; color: $fg_color; }
+    &:active { background-color: cde-arm($bg_color); color: $fg_color; border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs; }
+    &:last-child { border-right: 2px solid $cde-window-bs; }
+  }
+
+  .ex-home {
+    background-color: $base_color;
+    color: $text_color;
+    button.ex-fold, button.ex-group-header { @include cde-tool($base_color); color: $text_color; image.ex-fold-chevron { color: $text_color; } }
+    button.ex-folder-card, button.ex-drive-tile {
+      border: 2px solid;
+      border-color: $cde-text-ts $cde-text-bs $cde-text-bs $cde-text-ts;
+      background-color: $base_color;
+      color: $text_color;
+      &:hover { background-color: $base_color; border-color: $cde-text-ts $cde-text-bs $cde-text-bs $cde-text-ts; }
+      &:active { background-color: cde-arm($base_color); border-color: $cde-text-bs $cde-text-ts $cde-text-ts $cde-text-bs; }
+    }
+    .ex-dim, .ex-list-header { color: $text_color; }
+    .ex-pin { color: $text_color; }
+    .ex-switch { @include cde-segments; }
+    button.ex-switch-button { @include cde-push; &:checked { color: $fg_color; border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs; background-color: cde-arm($bg_color); } &:checked image { color: $fg_color; } }
+    list.ex-file-list {
+      border: 2px groove $cde-text-bs;
+      background-color: $base_color;
+      row {
+        &:hover { background-color: transparent; }
+        &:selected, &:selected:focus, &:selected:hover { background-color: $cde-select-bg; color: $cde-select-fg; }
+      }
+    }
+    .ex-placeholder { border: 2px groove $cde-text-bs; color: $text_color; }
+  }
+  .ex-computer levelbar.ex-usage {
+    trough {
+      min-height: 10px;
+      border: 2px solid;
+      border-color: $cde-text-bs $cde-text-ts $cde-text-ts $cde-text-bs;
+      background-color: $base_color;
+    }
+    block { min-height: 10px; }
+    block.filled { background-color: $cde-select-bg; }
+  }
+  .ex-gallery-canvas, .ex-gallery-years { background-color: $base_color; color: $text_color; }
+  .ex-gallery-years button.ex-gallery-year { @include cde-tool($base_color); color: $text_color; &:hover { color: $text_color; } }
+}
+
+// The explorer's own context menu window: a Motif menu.
+window.ex-menu {
+  background-color: $bg_color;
+  border: 2px solid;
+  border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts;
+  padding: 2px;
+  color: $fg_color;
+  .ex-menu-item {
+    margin: 0;
+    border: 2px solid transparent;
+    &:hover { background-color: transparent; border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts; }
+  }
+  .ex-menu-hint, .ex-menu-chevron, .ex-menu-dot { color: $fg_color; }
+  .ex-menu-item:disabled .ex-menu-hint { color: $insensitive_fg_color; }
+  .ex-menu-separator {
+    min-height: 0;
+    margin: 3px 0;
+    background: none;
+    border-top: 1px solid $cde-window-bs;
+    border-bottom: 1px solid $cde-window-ts;
+  }
+}
+
+// Copy and move progress, questions, properties.
+window.ex-ops-window {
+  list.ex-op-list { background-color: $bg_color; }
+  .ex-op-item {
+    @include cde-card;
+    label.ex-op-status, .ex-op-details label.ex-op-caption { color: $fg_color; }
+    .ex-op-badge { background-color: transparent; image { color: $fg_color; } }
+    button.ex-op-action { color: $fg_color; }
+    button.ex-op-action.ex-op-cancel:hover { background-color: transparent; color: $fg_color; }
+    speedgraph.ex-op-graph { color: $fg_color; }
+    progressbar.ex-op-bar { @include cde-progress; }
+    &.finished .ex-op-badge { background-color: transparent; image { color: $fg_color; } }
+  }
+  label.ex-op-empty { color: $fg_color; }
+  .ex-op-footer {
+    @include cde-strip(top);
+    button { color: $fg_color; }
+    button.ex-op-clear { color: $fg_color; }
+  }
+}
+
+dialog.ex-ask {
+  &, &.background, &:backdrop { background-color: $bg_color; color: $fg_color; }
+  .ex-ask-body { background-color: $bg_color; }
+  .ex-ask-badge { background-color: transparent; image { color: $fg_color; } &.warning { background-color: transparent; image { color: $fg_color; } } }
+  label.ex-op-header.ex-ask-context, label.ex-ask-more-text { color: $fg_color; }
+  label.ex-ask-more-text { background-color: $bg_color; }
+  .ex-ask-side {
+    @include cde-card;
+    label.ex-ask-side-title { color: $fg_color; }
+  }
+  .ex-ask-item label.ex-ask-item-detail { color: $fg_color; }
+  .ex-ask-footer {
+    @include cde-strip(top);
+    button.ex-ask-more { color: $fg_color; image { color: $fg_color; } }
+  }
+}
+
+dialog.ex-properties {
+  .ex-props-header { @include cde-strip(bottom); }
+  lx-segmented.ex-props-switch { @include cde-segments; }
+  .ex-props-card { @include cde-card; }
+  .ex-dim, label.ex-settings-heading, label.ex-drive-short { color: $fg_color; }
+  separator.ex-settings-separator { min-height: 0; background: none; border-top: 1px solid $cde-window-bs; border-bottom: 1px solid $cde-window-ts; }
+  progressbar.ex-format-progress { @include cde-progress; }
+  .dialog-action-box { @include cde-strip(top); }
+}
+
+/************
+ * Archiver *
+ ************/
+dialog.ar-dialog {
+  label.ar-details { color: $fg_color; }
+}
+dialog.ar-progress {
+  label.ar-figure-key, label.ar-current { color: $fg_color; }
+  separator.ar-figures-gap { min-width: 0; background: none; border-left: 1px solid $cde-window-bs; border-right: 1px solid $cde-window-ts; }
+  progressbar.ar-bar { @include cde-progress; }
+  textview.ar-report, textview.ar-report text { background-color: $base_color; color: $text_color; }
+}
+window.ar-viewer {
+  .ar-viewer-message .ex-dim, .ex-statusbar label { color: $fg_color; }
+}
+
+/*********************
+ * The shell surfaces *
+ *********************/
+// The launcher, the shut-down question and the panel's menus are in the
+// panel's colours (the panel draws their window; these are what is on it).
+window.likeos-launcher {
+  entry.launcher-search {
+    border: 2px solid;
+    border-color: $cde-panel-bs $cde-panel-ts $cde-panel-ts $cde-panel-bs;
+    background: $base_color;
+    color: $text_color;
+    caret-color: $text_color;
+    &:focus { border-color: $cde-panel-bs $cde-panel-ts $cde-panel-ts $cde-panel-bs; box-shadow: inset 0 0 0 1px $text_color; }
+    image.left { color: $text_color; }
+    selection { background-color: $cde-select-bg; color: $cde-select-fg; }
+  }
+  .launcher-switch {
+    background: $shell-bg;
+    border: 2px solid;
+    border-color: $cde-panel-bs $cde-panel-ts $cde-panel-ts $cde-panel-bs;
+  }
+  button.launcher-segment:checked, button.launcher-segment:checked:hover, button.launcher-segment:checked:backdrop {
+    border-color: $cde-panel-bs $cde-panel-ts $cde-panel-ts $cde-panel-bs;
+    background: cde-arm($shell-bg);
+  }
+  .launcher-letter { color: $shell-text; }
+  list.launcher-results row {
+    border: 2px solid transparent;
+    &:hover { background: none; border-color: $cde-panel-ts $cde-panel-bs $cde-panel-bs $cde-panel-ts; }
+    &:selected {
+      background: $cde-select-bg;
+      color: $cde-select-fg;
+      label, .launcher-item-sub { color: $cde-select-fg; }
+    }
+  }
+  .launcher-detail, .launcher-card {
+    background: $shell-bg;
+    border: 2px solid;
+    border-color: $cde-panel-ts $cde-panel-bs $cde-panel-bs $cde-panel-ts;
+    box-shadow: none;
+  }
+  .launcher-footer {
+    background-color: $shell-bg;
+    border-top: 2px groove $cde-panel-bs;
+  }
+  button.launcher-chip {
+    background: $shell-bg;
+    border: 2px solid;
+    border-color: $cde-panel-ts $cde-panel-bs $cde-panel-bs $cde-panel-ts;
+    &:hover { background: $shell-bg; border-color: $cde-panel-ts $cde-panel-bs $cde-panel-bs $cde-panel-ts; }
+    &:active { background: cde-arm($shell-bg); border-color: $cde-panel-bs $cde-panel-ts $cde-panel-ts $cde-panel-bs; }
+  }
+  button.launcher-link { color: $shell-text; }
+  scrollbar {
+    background-color: cde-arm($shell-bg);
+    border: 2px solid;
+    border-color: $cde-panel-bs $cde-panel-ts $cde-panel-ts $cde-panel-bs;
+    slider {
+      background-color: $shell-bg;
+      border: 2px solid;
+      border-color: $cde-panel-ts $cde-panel-bs $cde-panel-bs $cde-panel-ts;
+    }
+    slider:hover { background-color: $shell-bg; }
+  }
+}
+window.likeos-confirm {
+  button.confirm-cancel, button.confirm-primary {
+    background: $shell-bg;
+    color: $shell-text;
+    border: 2px solid;
+    border-color: $cde-panel-ts $cde-panel-bs $cde-panel-bs $cde-panel-ts;
+    font-weight: normal;
+    label { color: $shell-text; }
+    &:hover { background: $shell-bg; border-color: $cde-panel-ts $cde-panel-bs $cde-panel-bs $cde-panel-ts; }
+    &:active { background: cde-arm($shell-bg); border-color: $cde-panel-bs $cde-panel-ts $cde-panel-ts $cde-panel-bs; }
+  }
+  button.confirm-primary { box-shadow: 0 0 0 1px $cde-panel-bs; }
+}
+menu.likeos-shell-menu {
+  background-color: $shell-bg;
+  border: 2px solid;
+  border-color: $cde-panel-ts $cde-panel-bs $cde-panel-bs $cde-panel-ts;
+  menuitem {
+    color: $shell-text;
+    &:hover, &:backdrop:hover {
+      background-color: $shell-bg;
+      color: $shell-text;
+      border-color: $cde-panel-ts $cde-panel-bs $cde-panel-bs $cde-panel-ts;
+    }
+    &:active { background-color: $shell-bg; }
+  }
+  separator { background: none; border-top: 1px solid $cde-panel-bs; border-bottom: 1px solid $cde-panel-ts; }
+  .likeos-menu-key { color: $shell-text; }
+}
+
+/********************************
+ * Image viewer and media player *
+ ********************************/
+// Both draw their frame in the shell palette, here the panel colours; their
+// flat buttons take bevels through the cde-flat-states hook.  What is left:
+// the bars that are not buttons, and the fields.
+window.iv-window {
+  .iv-titlebar { border-bottom: 2px groove $cde-panel-bs; }
+  entry.iv-info-name {
+    border: 2px solid;
+    border-color: $cde-panel-bs $cde-panel-ts $cde-panel-ts $cde-panel-bs;
+    background-color: $base_color;
+    color: $text_color;
+  }
+  // Done, Apply and the other accent-filled commands.
+  .iv-split button, button.iv-accent-button,
+  button.iv-panel-button.iv-accent-button, button.iv-card-button.iv-accent {
+    @include cde-select-push;
+  }
+  .iv-split button.iv-done-menu { border-left: 2px solid $cde-select-ts; }
+  // The editor's canvas, and the darker background either canvas can
+  // take: the panel's bottom shadow and a deeper shade of it, so the
+  // picture sits in a dark tone of the palette.
+  .iv-canvas.iv-edit-canvas { background-color: $cde-panel-bs; }
+  .iv-canvas.darker, .iv-canvas.iv-edit-canvas.darker {
+    background-color: mix(black, $cde-panel-bs, 35%);
+  }
+}
+window.mp-window {
+  .mp-nav { border-right: 2px groove $cde-window-bs; }
+  list.mp-nav-list row {
+    &:hover { background-color: transparent; }
+    &:selected, &:selected:hover {
+      background-color: $cde-select-bg;
+      color: $cde-select-fg;
+      label { color: $cde-select-fg; }
+    }
+  }
+  .mp-segmented { @include cde-segments; }
+  button.mp-segment { @include cde-push; &:checked { border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs; background-color: cde-arm($bg_color); color: $fg_color; } }
+  flowboxchild.mp-tile { border: 2px solid transparent; }
+  // A tile without a picture: a flat face in the selection colour, its
+  // glyph or initial in the selection's text colour (the Classic gradient
+  // ends in the very colour the glyph is drawn in).  The play button over a
+  // hovered tile and the play button of the bar: raised in the same.
+  .mp-tile-art, .mp-tile-art.mp-tile-art-round {
+    background-image: none;
+    background-color: $cde-select-bg;
+    color: $cde-select-fg;
+  }
+  .mp-tile-art.mp-tile-play { @include cde-select-push; }
+  button.mp-play { @include cde-select-push; }
+  flowboxchild.mp-tile:hover { border-color: $cde-window-ts $cde-window-bs $cde-window-bs $cde-window-ts; }
+}
+
+// The transfer graph of the file operations window: dark ink on the text
+// colour, the select colour under the line.
+@define-color lx_graph_bg #{$cde-text-bg};
+@define-color lx_graph_line #{$cde-text-fg};
+@define-color lx_graph_fill #{$cde-select-bg};
+@define-color lx_graph_grid #{$cde-text-bs};
+@define-color lx_graph_border #{$cde-window-bs};
+// The drive usage ring: used in the select colour, free in the text one.
+@define-color ex_drive_used #{$cde-select-bg};
+@define-color ex_drive_free #{$cde-text-bg};

@@ -26,15 +26,41 @@ static const char fallback_css[] =
 	".iv-secondary { color: #a4adbf; }\n";
 
 static GtkCssProvider *fallback;
+/* A LikeOS CDE theme (LikeOS-CDE-<palette>) is the theme. */
+static gboolean cde;
+/* Counts theme changes, for pictures made once in a theme's colours. */
+static guint theme_gen;
+static char *theme_name;
 
 static void theme_changed(GtkSettings *s, GParamSpec *ps, gpointer data)
 {
 	char *name = NULL;
 	GdkScreen *scr = gdk_screen_get_default();
-	gboolean ours;
+	const char *env = g_getenv("GTK_THEME");
+	gboolean ours, now;
 
 	g_object_get(s, "gtk-theme-name", &name, NULL);
-	ours = name && !strcmp(name, "LikeOS");
+	if (env && *env) {
+		g_free(name);
+		name = g_strdup(env);
+	}
+	/* What the viewer draws itself follows at once. */
+	now = name && g_str_has_prefix(name, "LikeOS-CDE");
+	if (g_strcmp0(name, theme_name)) {
+		g_free(theme_name);
+		theme_name = g_strdup(name);
+		theme_gen++;
+	}
+	if (now != cde) {
+		GList *tops = gtk_window_list_toplevels();
+
+		cde = now;
+		for (GList *l = tops; l; l = l->next)
+			gtk_widget_queue_draw(l->data);
+		g_list_free(tops);
+	}
+	/* "LikeOS" and the LikeOS CDE themes (LikeOS-CDE-<palette>). */
+	ours = name && g_str_has_prefix(name, "LikeOS");
 	if (!ours && !fallback) {
 		fallback = gtk_css_provider_new();
 		gtk_css_provider_load_from_data(fallback, fallback_css, -1, NULL);
@@ -58,6 +84,104 @@ void iv_style_install(void)
 	g_signal_connect(s, "notify::gtk-theme-name", G_CALLBACK(theme_changed),
 			 NULL);
 	theme_changed(s, NULL, NULL);
+}
+
+/* ---- the LikeOS CDE look ---------------------------------------------------- */
+
+gboolean iv_style_cde(void)
+{
+	return cde;
+}
+
+guint iv_style_theme_generation(void)
+{
+	return theme_gen;
+}
+
+void iv_style_cde_color(GtkWidget *w, const char *name, GdkRGBA *out)
+{
+	static GtkStyleContext *screen_sc;
+	GtkStyleContext *sc;
+	char key[40];
+
+	if (w) {
+		sc = gtk_widget_get_style_context(w);
+	} else {
+		/* No widget at hand: the screen's colours. */
+		if (!screen_sc) {
+			GtkWidgetPath *wp = gtk_widget_path_new();
+
+			gtk_widget_path_append_type(wp, GTK_TYPE_WINDOW);
+			screen_sc = gtk_style_context_new();
+			gtk_style_context_set_path(screen_sc, wp);
+			gtk_style_context_set_screen(screen_sc,
+						     gdk_screen_get_default());
+			gtk_widget_path_unref(wp);
+		}
+		sc = screen_sc;
+	}
+	g_snprintf(key, sizeof(key), "cde_%s", name);
+	if (gtk_style_context_lookup_color(sc, key, out))
+		return;
+	/* Not a CDE theme: neutral Motif greys. */
+	gdk_rgba_parse(out, g_str_has_suffix(name, "_ts")  ? "#ffffff" :
+			    g_str_has_suffix(name, "_bs")  ? "#636363" :
+			    g_str_has_suffix(name, "_fg")  ? "#000000" :
+			    g_str_has_suffix(name, "_arm") ? "#a0a0a0" :
+							     "#bdbdbd");
+}
+
+void iv_style_bevel(GtkWidget *w, cairo_t *cr, double x, double y, double wd,
+		    double h, const char *slot, gboolean sunken)
+{
+	char n[32];
+	GdkRGBA ts, bs, *light, *dark;
+	const double t = 2;
+
+	g_snprintf(n, sizeof(n), "%s_ts", slot);
+	iv_style_cde_color(w, n, &ts);
+	g_snprintf(n, sizeof(n), "%s_bs", slot);
+	iv_style_cde_color(w, n, &bs);
+	light = sunken ? &bs : &ts;
+	dark = sunken ? &ts : &bs;
+	cairo_save(cr);
+	cairo_new_path(cr);
+	gdk_cairo_set_source_rgba(cr, light);
+	cairo_move_to(cr, x, y);
+	cairo_line_to(cr, x + wd, y);
+	cairo_line_to(cr, x + wd - t, y + t);
+	cairo_line_to(cr, x + t, y + t);
+	cairo_line_to(cr, x + t, y + h - t);
+	cairo_line_to(cr, x, y + h);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	gdk_cairo_set_source_rgba(cr, dark);
+	cairo_move_to(cr, x + wd, y + h);
+	cairo_line_to(cr, x, y + h);
+	cairo_line_to(cr, x + t, y + h - t);
+	cairo_line_to(cr, x + wd - t, y + h - t);
+	cairo_line_to(cr, x + wd - t, y + t);
+	cairo_line_to(cr, x + wd, y);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	cairo_restore(cr);
+}
+
+void iv_style_cde_panel(GtkWidget *w, cairo_t *cr, double x, double y,
+			double wd, double h, const char *slot, gboolean sunken)
+{
+	char n[32];
+	GdkRGBA bg;
+
+	g_snprintf(n, sizeof(n), "%s_bg", slot);
+	iv_style_cde_color(w, n, &bg);
+	cairo_save(cr);
+	cairo_new_path(cr);
+	cairo_rectangle(cr, x, y, wd, h);
+	gdk_cairo_set_source_rgba(cr, &bg);
+	cairo_fill(cr);
+	cairo_restore(cr);
+	iv_style_bevel(w, cr, x, y, wd, h, slot, sunken);
 }
 
 void iv_add_class(GtkWidget *w, const char *cls)

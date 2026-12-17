@@ -70,6 +70,38 @@ void ex_style_set_glyph(GtkWidget *glyph, ExGlyph kind);
 GtkWidget *ex_style_icon_button(GtkWidget *child, const char *tip,
 				const char *action);
 
+/* The LikeOS CDE look.  Under a LikeOS CDE theme (LikeOS-CDE-<palette>)
+ * what Explorer draws itself follows it: square corners, Motif bevels and
+ * the palette's colours; under any other theme it is drawn as before.  A
+ * theme change redraws every window. */
+gboolean ex_style_cde(void);
+/* A rectangle path with corners of radius `r' -- square under CDE. */
+void ex_style_round_rect(cairo_t *cr, double x, double y, double w, double h,
+			 double r);
+/* A colour of the CDE palette, "<slot>_<bg|fg|ts|bs>" or "<slot>_arm" with
+ * slot window, text, select, panel or active (the theme's @cde_* colours);
+ * neutral greys under another theme.  `w' may be NULL: the screen's. */
+void ex_style_cde_color(GtkWidget *w, const char *name, GdkRGBA *out);
+/* Grows at every theme change: pictures kept on an item note it and are
+ * made again in the new theme's colours. */
+guint ex_style_theme_generation(void);
+/* The CDE count badge on a drag picture: a raised square of radius `r'
+ * round (cx, cy) in the select colours with `text' in its middle. */
+void ex_style_cde_badge(GtkWidget *w, cairo_t *cr, double cx, double cy,
+			double r, PangoLayout *text);
+/* A Motif shadow `t' pixels wide inside the rectangle: `light' along the
+ * top and left, `dark' along the bottom and right. */
+void ex_style_bevel_rgba(cairo_t *cr, double x, double y, double w, double h,
+			 const GdkRGBA *light, const GdkRGBA *dark, double t);
+/* The same, two pixels wide, in the shadows of a palette slot ("window",
+ * "text", ...): raised, or sunken (the shadows swapped). */
+void ex_style_bevel(GtkWidget *w, cairo_t *cr, double x, double y, double wd,
+		    double h, const char *slot, gboolean sunken);
+/* A filled Motif arrow, `s' pixels across, centred on (cx, cy), pointing
+ * `towards' that side, in the current source. */
+void ex_style_triangle(cairo_t *cr, double cx, double cy, double s,
+		       GtkPositionType towards);
+
 G_END_DECLS
 
 #endif

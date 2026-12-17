@@ -1,0 +1,251 @@
+#
+# The window manager's configuration for the LikeOS CDE theme, installed as
+# /usr/share/likeos/themes/cde/ctwmrc.in.
+#
+# A template: likeos-themed fills in the palette's colours -- each token
+# names a slot of the palette (active, inactive, ws1..ws4, panel, window,
+# text, select) and one of its four colours (BG the background, FG the text
+# on it, TS the light top shadow, BS the dark bottom shadow) -- and writes
+# the result to ~/.cache/likeos/ctwmrc, which xinitrc starts ctwm with.
+# The bindings, menus and rules are those of LikeOS Classic
+# (/etc/X11/ctwm/system.ctwmrc, which explains each of them); what differs
+# is the frame.  Instead of the flat ModernTitles bar, ctwm draws its own
+# bevelled frames:
+#  - a thick bevelled border with resize segments at the corners;
+#  - a bevelled title bar with the title centred in DejaVu Serif, the
+#    window menu button at its left and Minimize and Maximize at its right;
+#  - the window with the focus in the palette's active colour, every other
+#    in the inactive colour (TitleFocusBackground, a LikeOS addition --
+#    ports/xorg/patches/ctwm/0008);
+#  - bevelled menus.
+#
+# Copyright (C) 2026 The LikeOS Project
+#
+
+# Fonts: DejaVu Serif, regular, at 10 points; a character
+# it has no glyph for comes from the next font that has one (patch 0004).
+TitleFont	"xft:DejaVu Serif,Noto Serif:size=10"
+ResizeFont	"xft:DejaVu Serif,Noto Serif:size=10"
+MenuFont	"xft:DejaVu Serif,Noto Serif:size=10"
+IconFont	"xft:DejaVu Serif,Noto Serif:size=10"
+IconManagerFont	"xft:DejaVu Serif,Noto Serif:size=10"
+
+# The frame: bevels everywhere, a 6-pixel border with a 2-pixel bevel on
+# either side of it, a 22-pixel title bar whose buttons fill its height.
+UseThreeDTitles
+UseThreeDBorders
+UseThreeDMenus
+UseThreeDIconManagers
+ThreeDBorderWidth	6
+BorderShadowDepth	2
+TitleShadowDepth	1
+TitleButtonShadowDepth	1
+MenuShadowDepth		2
+TitleBarHeight		22
+TitleButtonBorderWidth	0
+FramePadding		0
+TitlePadding		0
+ButtonIndent		0
+BorderWidth		0
+TitleJustification	"center"
+NoTitleHighlight
+BorderResizeCursors
+# The bevels' shades from the colours themselves: light a half of the way
+# to white, dark two fifths of the way to black.
+ClearShadowContrast	50
+DarkShadowContrast	40
+
+ClickToFocus
+RaiseOnClick
+IconifyByUnmapping
+NoDefaults
+
+# The window menu at the left (the "-" bar), Minimize (the small square)
+# and Maximize (the large one) at the right.  Close is on the window menu.
+LeftTitleButton  ":xpm:bar"      = f.menu "cdewindow"
+RightTitleButton ":xpm:dot"      = f.iconify
+RightTitleButton ":xpm:largebox" = f.fullzoom
+
+WorkSpaces {
+    "1" {"@WS1_BG@" "@WS1_FG@" "@WS1_BG@" "@WS1_FG@"}
+    "2" {"@WS2_BG@" "@WS2_FG@" "@WS2_BG@" "@WS2_FG@"}
+    "3" {"@WS3_BG@" "@WS3_FG@" "@WS3_BG@" "@WS3_FG@"}
+    "4" {"@WS4_BG@" "@WS4_FG@" "@WS4_BG@" "@WS4_FG@"}
+}
+
+Cursors
+{
+    Frame    "left_ptr"
+    Title    "left_ptr"
+    Icon     "left_ptr"
+    IconMgr  "left_ptr"
+    Button   "left_ptr"
+    Menu     "left_ptr"
+    Select   "left_ptr"
+    Move     "fleur"
+    Resize   "fleur"
+    Wait     "watch"
+    Destroy  "pirate"
+}
+
+DontPaintRootWindow
+NoIconManagers
+
+# The names in the window lists are regular expressions that match anywhere
+# in WM_NAME, res_name or res_class unless anchored; each is ^name$, so that
+# "load" is the load monitor and not every window with "Downloads" in its
+# title.
+NoTitle
+{
+    "^taskbar$"
+    "^datetime$"
+    "^load$"
+}
+# Explorer and the Image Viewer ask for a border only and draw a title row
+# of their own; here they get the bevelled CDE title bar like every other
+# window, and their title rows keep only the tabs and tools, without
+# caption buttons of their own.
+MakeTitle
+{
+    "^likeos-explorer$"
+    "^imageviewer$"
+}
+NoBorder
+{
+    "^taskbar$"
+    "^datetime$"
+    "^load$"
+}
+OccupyAll
+{
+    "^taskbar$"
+    "^datetime$"
+    "^load$"
+}
+
+Color
+{
+    # The frame of the window with the focus, and of every other.
+    BorderColor           "@ACTIVE_BG@"
+    BorderTileBackground  "@INACTIVE_BG@"
+    BorderTileForeground  "@INACTIVE_BG@"
+    TitleBackground       "@INACTIVE_BG@"
+    TitleForeground       "@INACTIVE_FG@"
+    TitleFocusBackground  "@ACTIVE_BG@"
+    TitleFocusForeground  "@ACTIVE_FG@"
+    FrameBackground       "@WINDOW_BG@"
+    DefaultBackground     "@WINDOW_BG@"
+    DefaultForeground     "@WINDOW_FG@"
+    # Menus in the front panel's colours, as a CDE workspace menu is,
+    # the entry under the pointer in the selection colours (the pair after
+    # each menu's name below).
+    MenuBackground        "@PANEL_BG@"
+    MenuForeground        "@PANEL_FG@"
+    MenuTitleBackground   "@PANEL_BG@"
+    MenuTitleForeground   "@PANEL_FG@"
+    MenuShadowColor       "@PANEL_BS@"
+    IconBackground        "@WINDOW_BG@"
+    IconForeground        "@WINDOW_FG@"
+    IconBorderColor       "@WINDOW_BS@"
+    IconManagerBackground "@WINDOW_BG@"
+    IconManagerForeground "@WINDOW_FG@"
+    IconManagerHighlight  "@SELECT_BG@"
+    MapWindowBackground   "@SELECT_BG@"
+    MapWindowForeground   "@SELECT_FG@"
+}
+
+MoveDelta 3
+Function "move-or-lower" { f.move f.deltastop f.lower }
+Function "move-or-raise" { f.move f.deltastop f.raise }
+Function "move-or-iconify" { f.move f.deltastop f.iconify }
+
+StayUpMenus
+NoMenuShadows
+
+OnTopPriority -8
+{
+    "^pcmanfm-desktop$"
+}
+NoTitle
+{
+    "^pcmanfm-desktop$"
+}
+NoBorder
+{
+    "^pcmanfm-desktop$"
+}
+
+Button1 =	: root		: f.menu "defops"
+Button2 =	: root		: f.menu "windowops"
+"F1" = m	: all		: f.menu "defops"
+"F2" = m	: all		: f.menu "windowops"
+Button1 = m	: window|icon	: f.function "move-or-lower"
+Button2 = m	: window|icon	: f.iconify
+Button3 = m	: window|icon	: f.function "move-or-raise"
+Button1 =	: title		: f.function "move-or-raise"
+Button2 =	: title		: f.raiselower
+Button3 =	: title		: f.menu "cdewindow"
+Button1 = m     : title		: f.movetitlebar
+Button1 =	: icon		: f.function "move-or-iconify"
+Button2 =	: icon		: f.iconify
+Button1 =	: iconmgr	: f.iconify
+Button2 =	: iconmgr	: f.iconify
+Button3 =	: iconmgr	: f.raise
+Button1 =	: frame		: f.resize
+Button1 = m	: frame		: f.move
+Button2 =	: frame		: f.raiselower
+
+menu "defops" ("@SELECT_FG@":"@SELECT_BG@")
+{
+    "LikeOS"		f.title
+    "Xterm"		!"xterm&"
+    "LikeOS Explorer"	!"likeos-explorer &"
+    "Editor"		!"mousepad &"
+    "Mail"		!"claws-mail &"
+    "Luakit Web Browser"	!"luakit &"
+    "LikeOS Media Player"	!"mediaplayer &"
+    "Calculator"	!"galculator &"
+    ""			f.separator
+    "Restart session"	f.restart
+    "Exit session"	f.function "exit-session"
+}
+
+Function "exit-session"
+{
+    f.exec "likeos-logout &"
+}
+
+# The window menu of the title bar's left button (and of a right click on
+# the title).  Only what shows at once: Lower and Occupy All are left to
+# the Alt+F2 menu below (a lowered window with nothing behind it looks
+# unchanged, and a window on every workspace looks the same until the
+# workspace changes).
+menu "cdewindow" ("@SELECT_FG@":"@SELECT_BG@") {
+    "Maximize"		f.fullzoom
+    "Move"		f.move
+    "Size"		f.resize
+    "Minimize"		f.iconify
+    ""			f.separator
+    "Close"		f.delete
+}
+
+# The Alt+F2 window menu, Classic's (without Animate and Don't animate,
+# which act on animated images and there are none).
+menu "windowops" ("@SELECT_FG@":"@SELECT_BG@") {
+    "Window"		f.title
+    "Occupy"		f.occupy
+    "Occupy All"	f.occupyall
+    "Iconify"		f.iconify
+    "Refresh"		f.refresh
+    "Vanish"		f.vanish
+    "Info"		f.identify
+    ""			f.separator
+    "Resize"		f.resize
+    "Move"		f.move
+    "Raise"		f.raise
+    "Lower"		f.lower
+    ""			f.separator
+    "Send Delete"	f.delete
+    "Kill Window"	f.destroy
+    "Pin menu"		f.pin
+}

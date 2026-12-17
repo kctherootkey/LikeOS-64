@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "mediaplayer.h"
+#include "ui.h"
 
 static const char fallback_css[] =
 	".mp-content { border-left: 1px solid @borders; }\n"
@@ -104,6 +105,8 @@ static const char fallback_css[] =
 	"  padding: 1px 6px; border: 1px solid @borders; border-radius: 6px; }\n";
 
 static GtkCssProvider *fallback;
+/* A LikeOS CDE theme (LikeOS-CDE-<palette>) is the theme. */
+static gboolean cde;
 
 /* The fallback is wanted exactly while the theme is not LikeOS; the theme
  * can change while the program runs. */
@@ -116,9 +119,20 @@ static void theme_changed(GtkSettings *s, GParamSpec *ps, gpointer data)
 	const char *env = g_getenv("GTK_THEME");
 	gboolean ours = (env != NULL && *env)
 				? g_str_has_prefix(env, "LikeOS")
-				: name != NULL && strcmp(name, "LikeOS") == 0;
+				: name != NULL && g_str_has_prefix(name, "LikeOS");
 	GdkScreen *scr = gdk_screen_get_default();
+	/* What the player draws itself follows at once. */
+	gboolean now = (env != NULL && *env)
+			       ? g_str_has_prefix(env, "LikeOS-CDE")
+			       : name != NULL && g_str_has_prefix(name, "LikeOS-CDE");
 
+	if (now != cde) {
+		GList *tops = gtk_window_list_toplevels();
+		cde = now;
+		for (GList *l = tops; l != NULL; l = l->next)
+			gtk_widget_queue_draw(l->data);
+		g_list_free(tops);
+	}
 	if (!ours && fallback == NULL) {
 		fallback = gtk_css_provider_new();
 		GError *err = NULL;
@@ -148,6 +162,77 @@ void mp_style_install(void)
 	g_signal_connect(s, "notify::gtk-theme-name", G_CALLBACK(theme_changed),
 			 NULL);
 	theme_changed(s, NULL, NULL);
+}
+
+/* ---- the LikeOS CDE look ---------------------------------------------- */
+
+gboolean mp_style_cde(void)
+{
+	return cde;
+}
+
+void mp_style_cde_color(GtkWidget *w, const char *name, GdkRGBA *out)
+{
+	char key[40];
+	g_snprintf(key, sizeof(key), "cde_%s", name);
+	if (gtk_style_context_lookup_color(gtk_widget_get_style_context(w), key,
+					   out))
+		return;
+	/* Not a CDE theme: neutral Motif greys. */
+	gdk_rgba_parse(out, g_str_has_suffix(name, "_ts")  ? "#ffffff"
+			    : g_str_has_suffix(name, "_bs")  ? "#636363"
+			    : g_str_has_suffix(name, "_fg")  ? "#000000"
+			    : g_str_has_suffix(name, "_arm") ? "#a0a0a0"
+							     : "#bdbdbd");
+}
+
+void mp_style_bevel(GtkWidget *w, cairo_t *cr, double x, double y,
+		    double wd, double h, const char *slot, gboolean sunken)
+{
+	char n[32];
+	GdkRGBA ts, bs;
+	const double t = 2;
+	g_snprintf(n, sizeof(n), "%s_ts", slot);
+	mp_style_cde_color(w, n, &ts);
+	g_snprintf(n, sizeof(n), "%s_bs", slot);
+	mp_style_cde_color(w, n, &bs);
+	cairo_save(cr);
+	cairo_new_path(cr);
+	gdk_cairo_set_source_rgba(cr, sunken ? &bs : &ts);
+	cairo_move_to(cr, x, y);
+	cairo_line_to(cr, x + wd, y);
+	cairo_line_to(cr, x + wd - t, y + t);
+	cairo_line_to(cr, x + t, y + t);
+	cairo_line_to(cr, x + t, y + h - t);
+	cairo_line_to(cr, x, y + h);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	gdk_cairo_set_source_rgba(cr, sunken ? &ts : &bs);
+	cairo_move_to(cr, x + wd, y + h);
+	cairo_line_to(cr, x, y + h);
+	cairo_line_to(cr, x + t, y + h - t);
+	cairo_line_to(cr, x + wd - t, y + h - t);
+	cairo_line_to(cr, x + wd - t, y + t);
+	cairo_line_to(cr, x + wd, y);
+	cairo_close_path(cr);
+	cairo_fill(cr);
+	cairo_restore(cr);
+}
+
+void mp_style_cde_panel(GtkWidget *w, cairo_t *cr, double x, double y,
+			double wd, double h, const char *slot, gboolean sunken)
+{
+	char n[32];
+	GdkRGBA bg;
+	g_snprintf(n, sizeof(n), "%s_bg", slot);
+	mp_style_cde_color(w, n, &bg);
+	cairo_save(cr);
+	cairo_new_path(cr);
+	cairo_rectangle(cr, x, y, wd, h);
+	gdk_cairo_set_source_rgba(cr, &bg);
+	cairo_fill(cr);
+	cairo_restore(cr);
+	mp_style_bevel(w, cr, x, y, wd, h, slot, sunken);
 }
 
 void mp_style_set_fullscreen(MpApp *app, gboolean on)

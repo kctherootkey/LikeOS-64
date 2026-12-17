@@ -164,7 +164,7 @@ $(INSTALLER_FE_GEN)/resources.c: $(INSTALLER_FE_RES_DEPS) | $(BUILD_DIR)
 		$(INSTALLER_FE_DIR)/style/installer.gresource.xml
 
 $(BUILD_DIR)/likeos-installer: $(INSTALLER_FE_CSRCS) $(INSTALLER_FE_HDRS) \
-		$(KBDCONF_SRC) $(INSTALLER_FE_GEN)/resources.c \
+		$(KBDCONF_SRC) $(THEMECONF_SRC) $(INSTALLER_FE_GEN)/resources.c \
 		$(INSTALLER_FE_LIBDEPS) \
 		| $(BUILD_DIR) $(GTK3_SENTINEL) \
 		$(if $(INSTALLER_FE_REAL),userland-libcrypt)
@@ -174,7 +174,7 @@ $(BUILD_DIR)/likeos-installer: $(INSTALLER_FE_CSRCS) $(INSTALLER_FE_HDRS) \
 		-I$(INSTALLER_FE_DIR) -I$(INSTALLER_FE_TOP)/user/bin/installer/backend/include \
 		-I$(INSTALLER_FE_TOP)/user/bin/shell \
 		-o $@ $(INSTALLER_FE_CSRCS) user/bin/shell/keyboard-conf.c \
-		$(INSTALLER_FE_GEN)/resources.c $(INSTALLER_FE_LIBS) $(GTK3_BAR_LIBS)
+		user/bin/shell/theme-conf.c $(INSTALLER_FE_GEN)/resources.c $(INSTALLER_FE_LIBS) $(GTK3_BAR_LIBS)
 # --- frontend end ---
 
 # --- efiboot begin ---

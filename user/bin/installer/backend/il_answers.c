@@ -14,6 +14,7 @@
  *   keyboard=de,us                    XKB layouts (up to four)
  *   keyboard_variant=nodeadkeys,      their variants
  *   keyboard_options=grp:alt_shift_toggle
+ *   theme=classic|cde                 the desktop theme (default classic)
  *   hostname=likeos-3fa2
  *   root_password= / root_password_hash=
  *   user_fullname= / user_name=
@@ -204,6 +205,13 @@ int il_answers_load(il_ctx *ctx, const char *path, struct il_answers *out)
 		} else if (!strcmp(key, "keyboard_options")) {
 			rc = il_set_str(out->cfg.xkb_options,
 					sizeof(out->cfg.xkb_options), val);
+		} else if (!strcmp(key, "theme")) {
+			if (strcmp(val, "classic") != 0 &&
+			    strcmp(val, "cde") != 0)
+				rc = -EINVAL;
+			else
+				rc = il_set_str(out->cfg.theme,
+						sizeof(out->cfg.theme), val);
 		} else if (!strcmp(key, "hostname")) {
 			rc = il_set_str(out->cfg.hostname,
 					sizeof(out->cfg.hostname), val);
@@ -397,6 +405,8 @@ int il_answers_save(il_ctx *ctx, const char *path, const struct il_answers *a,
 		il_put_kv(&b, "keyboard_variant", any ? var : "");
 	}
 	il_put_kv(&b, "keyboard_options", c->xkb_options);
+	il_put_raw(&b, "\n# Desktop theme\n");
+	il_put_kv(&b, "theme", c->theme[0] ? c->theme : "classic");
 	il_put_raw(&b, "\n# This computer\n");
 	il_put_kv(&b, "hostname", c->hostname);
 	if (include_passwords && c->root_password[0]) {

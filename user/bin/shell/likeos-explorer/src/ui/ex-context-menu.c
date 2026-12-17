@@ -867,7 +867,9 @@ static void build_items(Build *b, GMenuModel *m)
 static void shape_rounded(GtkWidget *w, GdkRectangle *a, gpointer data)
 {
 	cairo_region_t *r = cairo_region_create();
-	int R = MIN(EX_MENU_RADIUS, MIN(a->width, a->height) / 2);
+	/* Square corners in the CDE look. */
+	int R = ex_style_cde() ? 0 :
+				 MIN(EX_MENU_RADIUS, MIN(a->width, a->height) / 2);
 	cairo_rectangle_int_t mid = { 0, R, a->width, a->height - 2 * R };
 
 	for (int y = 0; y < R; y++) {

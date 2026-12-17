@@ -12,6 +12,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "tv-glyphs.h"
 #include "tv-graph.h"
 
 #define MAX_SAMPLES 1024 /* 60 s at the fastest update speed, with room */
@@ -170,7 +171,16 @@ static gboolean draw(GtkWidget *w, cairo_t *cr, gpointer data)
 			      (g->style == TV_GRAPH_LARGE ? 1 : 2);
 		gint64 t = newest - newest % step;
 
-		cairo_set_source_rgba(cr, g->r, g->g, g->b, 0.16);
+		/* Under CDE the grid is in the palette's shadow colour. */
+		if (tv_style_cde()) {
+			GdkRGBA grid;
+
+			tv_style_cde_color(w, "text_bs", &grid);
+			grid.alpha = 0.5;
+			gdk_cairo_set_source_rgba(cr, &grid);
+		} else {
+			cairo_set_source_rgba(cr, g->r, g->g, g->b, 0.16);
+		}
 		cairo_set_line_width(cr, 1);
 		for (int i = 1; i < rows; i++) {
 			double y = floor(ph * i / rows) + 0.5;
@@ -187,7 +197,8 @@ static gboolean draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
 	if (g->n > 0) {
 		lw = g->style == TV_GRAPH_LARGE ? 1.5 : 1.0;
-		cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+		cairo_set_line_join(cr, tv_style_cde() ? CAIRO_LINE_JOIN_MITER :
+							 CAIRO_LINE_JOIN_ROUND);
 
 		/* The first series: the area, then its line. */
 		trace(cr, g, 0, newest, pw, ph);
@@ -213,7 +224,12 @@ static gboolean draw(GtkWidget *w, cairo_t *cr, gpointer data)
 	}
 	cairo_restore(cr);
 
-	/* The frame. */
+	/* The frame -- under CDE a sunken Motif edge.  The series keep
+	 * their resource's colour in every theme: it tells them apart. */
+	if (tv_style_cde()) {
+		tv_style_bevel(w, cr, 0, 0, width, height, "text", TRUE);
+		return FALSE;
+	}
 	cairo_rectangle(cr, 0.5, 0.5, width - 1, height - 1);
 	cairo_set_source_rgba(cr, g->r, g->g, g->b, 0.85);
 	cairo_set_line_width(cr, 1);

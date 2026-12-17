@@ -90,7 +90,10 @@ static int save(unsigned w, unsigned h)
 			strerror(errno));
 		return -1;
 	}
-	if (write(fd, text, (size_t)len) != len || fsync(fd) != 0) {
+	/* Setuid gives root's user but keeps the caller's group: the file
+	 * would be root:<caller's group> without this. */
+	if (fchown(fd, 0, 0) != 0 ||
+	    write(fd, text, (size_t)len) != len || fsync(fd) != 0) {
 		fprintf(stderr, "likeos-display-save: %s: %s\n", CONF_TMP,
 			strerror(errno));
 		close(fd);

@@ -1,4 +1,4 @@
-/* LikeOS installer -- page 10: ready to install.
+/* LikeOS installer -- page 11: ready to install.
  *
  * Everything that was chosen, the list of the changes the disk is going to
  * get, and a clear warning when something is erased.  Two extras: checking
@@ -102,6 +102,8 @@ static void fill(Page *p)
 		  "Keyboard layout", t);
 	g_free(t);
 	add_recap(s, ICON_CLOCK, "Time zone", app_timezone_label(app->cfg.timezone));
+	add_recap(s, ICON_COMPUTER, "Look", strcmp(app->cfg.theme, "cde") == 0 ?
+		  "LikeOS CDE" : "LikeOS Classic");
 	add_recap(s, ICON_COMPUTER, "Computer name", app->cfg.hostname);
 	if (app->cfg.user.fullname[0])
 		t = g_strdup_printf("root and %s (%s)", app->cfg.user.fullname,

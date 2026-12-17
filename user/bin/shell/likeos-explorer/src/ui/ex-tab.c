@@ -1936,6 +1936,18 @@ static gboolean chip_draw(GtkWidget *w, cairo_t *cr)
 
 	gtk_style_context_get(sc, st, "background-color", &bg,
 			      "border-top-color", &edge, NULL);
+	if (ex_style_cde()) {
+		/* CDE: square Motif tabs, the current one standing out of the
+		 * row, the others pressed into it. */
+		cairo_rectangle(cr, x, y, cw, ch);
+		gdk_cairo_set_source_rgba(cr, bg);
+		cairo_fill(cr);
+		ex_style_bevel(w, cr, x, y, cw, ch, "window",
+			       !(st & GTK_STATE_FLAG_CHECKED));
+		gdk_rgba_free(bg);
+		gdk_rgba_free(edge);
+		return GTK_WIDGET_CLASS(ex_tab_chip_parent_class)->draw(w, cr);
+	}
 	if (bg->alpha > 0) {
 		rounded(cr, x, y, cw, ch, TAB_RADIUS);
 		gdk_cairo_set_source_rgba(cr, bg);

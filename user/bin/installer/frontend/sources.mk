@@ -16,7 +16,8 @@ INSTALLER_FE_SRCS := \
 	pages/page-common.c pages/password-pair.c \
 	pages/page-splash.c pages/page-language.c pages/page-keyboard.c \
 	pages/page-preparing.c pages/page-disk.c pages/page-region.c \
-	pages/page-layout.c pages/page-hostname.c pages/page-root.c \
+	pages/page-layout.c pages/page-theme.c pages/page-hostname.c \
+	pages/page-root.c \
 	pages/page-account.c pages/page-summary.c pages/page-installing.c \
 	pages/page-finished.c pages/page-error.c
 

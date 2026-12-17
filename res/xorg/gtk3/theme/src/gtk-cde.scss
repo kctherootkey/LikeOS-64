@@ -1,0 +1,33 @@
+// The LikeOS CDE GTK 3 theme: the Motif look of a CDE desktop -- bevelled
+// controls on flat palette colours, square corners, serif type, X check
+// marks, diamond radio buttons and scroll bars with arrow buttons -- on the
+// same widget structure as the Classic theme (gtk-contained.scss).
+//
+// One theme per palette, LikeOS-CDE-<id>.  build.py compiles this file once
+// for each palette of res/xorg/themes/cde/palettes.list, with the palette's
+// colours ($cde-<slot>-bg/-fg/-ts/-bs) put in front of it; it cannot be
+// compiled on its own.
+//
+// Copyright (C) 2026 The LikeOS Project
+
+$variant: 'light';
+
+@import 'cde-colors';
+@import 'tokens';
+@import 'cde-tokens';
+@import 'drawing';
+@import 'cde-drawing';
+@import 'common';
+@import 'likeos';
+@import 'likeos-widgets';
+@import 'explorer';
+@import 'explorer-views';
+@import 'explorer-ops';
+@import 'archiver';
+@import 'mediaplayer';
+@import 'imageviewer';
+@import 'settings';
+@import 'shell';
+@import 'colors-public';
+@import 'cde';
+@import 'cde-apps';

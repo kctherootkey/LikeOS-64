@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "glyphs.h"
+#include "imageviewer.h"
 
 typedef void (*Painter)(cairo_t *cr);
 
@@ -77,6 +78,11 @@ static void rrect_path(cairo_t *cr, double x0, double y0, double x1,
 		       double y1, double r)
 {
 	r = MIN(r, MIN((x1 - x0) / 2, (y1 - y0) / 2));
+	if (iv_style_cde()) {
+		/* Square in the CDE look. */
+		cairo_rectangle(cr, x0, y0, x1 - x0, y1 - y0);
+		return;
+	}
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, x1 - r, y0 + r, r, -0.5 * PI, 0);
 	cairo_arc(cr, x1 - r, y1 - r, r, 0, 0.5 * PI);
@@ -1192,8 +1198,11 @@ void iv_glyph_paint(cairo_t *cr, IvGlyph g, double cx, double cy,
 		cairo_scale(cr, s, s);
 		cairo_set_line_width(cr, px / s);
 	}
-	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+	/* Square-cut strokes in the CDE look. */
+	cairo_set_line_cap(cr, iv_style_cde() ? CAIRO_LINE_CAP_SQUARE :
+						CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_join(cr, iv_style_cde() ? CAIRO_LINE_JOIN_MITER :
+						 CAIRO_LINE_JOIN_ROUND);
 	painters[g].paint(cr);
 	cairo_restore(cr);
 }

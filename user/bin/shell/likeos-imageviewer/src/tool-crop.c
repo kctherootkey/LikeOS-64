@@ -460,10 +460,20 @@ static void draw_size_label(IvEditor *ed, cairo_t *cr, double x0, double y0,
 	}
 	bx = round(bx);
 	by = round(by);
-	cairo_set_source_rgba(cr, 0.06, 0.08, 0.12, 0.82);
-	pill(cr, bx, by, bw, bh);
-	cairo_fill(cr);
-	cairo_set_source_rgba(cr, 0.93, 0.95, 0.98, 1);
+	if (iv_style_cde()) {
+		/* CDE: a raised label in the panel colours. */
+		GtkWidget *cw = IV_CANVAS_GTK(iv_editor_canvas(ed));
+		GdkRGBA fg;
+
+		iv_style_cde_panel(cw, cr, bx, by, bw, bh, "panel", FALSE);
+		iv_style_cde_color(cw, "panel_fg", &fg);
+		gdk_cairo_set_source_rgba(cr, &fg);
+	} else {
+		cairo_set_source_rgba(cr, 0.06, 0.08, 0.12, 0.82);
+		pill(cr, bx, by, bw, bh);
+		cairo_fill(cr);
+		cairo_set_source_rgba(cr, 0.93, 0.95, 0.98, 1);
+	}
 	cairo_move_to(cr, bx + 10, by + 4);
 	pango_cairo_show_layout(cr, l);
 	g_object_unref(l);
@@ -567,6 +577,22 @@ static void draw_overlay(IvEditor *ed, cairo_t *cr)
 			cairo_fill(cr);
 		}
 		for (guint i = 0; i < G_N_ELEMENTS(knobs); i++) {
+			if (iv_style_cde()) {
+				/* CDE: square knobs, the grabbed one filled
+				 * in the accent. */
+				cairo_rectangle(cr, knobs[i].x - KNOB_R,
+						knobs[i].y - KNOB_R, 2 * KNOB_R,
+						2 * KNOB_R);
+				cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
+				cairo_set_line_width(cr, 2);
+				cairo_stroke_preserve(cr);
+				if (active == knobs[i].hit)
+					gdk_cairo_set_source_rgba(cr, &accent);
+				else
+					cairo_set_source_rgb(cr, 1, 1, 1);
+				cairo_fill(cr);
+				continue;
+			}
 			cairo_arc(cr, knobs[i].x, knobs[i].y, KNOB_R, 0, 2 * G_PI);
 			cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
 			cairo_set_line_width(cr, 2);

@@ -1,0 +1,230 @@
+// LikeOS CDE theme: the drawing mixins, Motif style.
+//
+// Imported after _drawing.scss; the mixins of the same names below replace
+// the Classic ones for everything that includes them afterwards -- all of
+// _common.scss, _likeos.scss and the program partials.  So every push
+// button, field and check box of the widget structure is drawn as a Motif
+// bevel without a rule of its own:
+//
+//   raised   light top and left edges, dark bottom and right edges
+//   sunken   the same edges swapped: pressed buttons, fields, lists
+//
+// Faces are flat, corners square, and nothing changes under the pointer.
+//
+// Copyright (C) 2026 The LikeOS Project
+
+// The four edge colours of a bevel on face $c: the palette's own shadows on
+// the window colour, computed ones on any other colour.
+@function cde-light($c) {
+  @if $c == $cde-window-bg { @return $cde-window-ts; }
+  @if $c == $cde-panel-bg { @return $cde-panel-ts; }
+  @if $c == $cde-text-bg { @return $cde-text-ts; }
+  @if $c == $cde-select-bg { @return $cde-select-ts; }
+  @return cde-ts($c);
+}
+@function cde-dark($c) {
+  @if $c == $cde-window-bg { @return $cde-window-bs; }
+  @if $c == $cde-panel-bg { @return $cde-panel-bs; }
+  @if $c == $cde-text-bg { @return $cde-text-bs; }
+  @if $c == $cde-select-bg { @return $cde-select-bs; }
+  @return cde-bs($c);
+}
+
+@mixin cde-raised($c: $bg_color) {
+  border-style: solid;
+  border-color: cde-light($c) cde-dark($c) cde-dark($c) cde-light($c);
+}
+@mixin cde-sunken($c: $bg_color) {
+  border-style: solid;
+  border-color: cde-dark($c) cde-light($c) cde-light($c) cde-dark($c);
+}
+// An etched line round a group: dark outside top-left, light inside; light
+// outside bottom-right, dark inside (GTK draws "groove" exactly so, the
+// light half being the dark colour lightened).
+@mixin cde-etched($c: $bg_color) {
+  border-style: groove;
+  border-color: cde-dark($c);
+}
+
+@mixin button($t, $c:$bg_color, $tc:$fg_color, $edge: none, $backimage: null) {
+  // $c is the face; a button given another colour than the window's keeps
+  // it (a coloured button), with its own shadows.
+  $_c: if($c == $headerbar_color, $bg_color, $c);
+  $_tc: if($c == $bg_color, $fg_color, $tc);
+
+  @if $t==normal or $t==backdrop or $t==normal-alt or $t==hover or $t==hover-alt {
+    color: $_tc;
+    outline-color: $focus-ring-color;
+    @include cde-raised($_c);
+    background-image: image($_c), $backimage;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    box-shadow: none;
+  }
+
+  @else if $t==active or $t==backdrop-active {
+    color: $_tc;
+    @include cde-sunken($_c);
+    background-image: image(cde-arm($_c));
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+  }
+
+  @else if $t==insensitive or $t==backdrop-insensitive or
+           $t==insensitive-active or $t==backdrop-insensitive-active {
+    color: mix($_tc, $_c, 45%);
+    @if $t==insensitive-active or $t==backdrop-insensitive-active {
+      @include cde-sunken($_c);
+      background-image: image(cde-arm($_c));
+    }
+    @else {
+      @include cde-raised($_c);
+      background-image: image($_c);
+    }
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    box-shadow: none;
+  }
+
+  @else if $t==osd or $t==osd-hover or $t==osd-backdrop {
+    color: $osd_fg_color;
+    @include cde-raised($shell_bg_color);
+    background-color: transparent;
+    background-image: image($shell_bg_color);
+    background-clip: border-box;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    outline-color: $osd_fg_color;
+  }
+
+  @else if $t==osd-active {
+    color: $osd_fg_color;
+    @include cde-sunken($shell_bg_color);
+    background-color: transparent;
+    background-image: image(cde-arm($shell_bg_color));
+    background-clip: border-box;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    outline-color: $osd_fg_color;
+  }
+
+  @else if $t==osd-insensitive {
+    color: $osd_insensitive_fg_color;
+    @include cde-raised($shell_bg_color);
+    background-color: transparent;
+    background-image: image($shell_bg_color);
+    background-clip: border-box;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+  }
+
+  @else if $t==undecorated {
+    border-color: transparent;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+  }
+}
+
+// Fields: sunken, in the text colours.  With the keyboard in them a
+// one-pixel ring in the text colour runs inside the bevel (Motif's
+// highlight).
+@mixin entry($t, $fc:$accent_highlight_color, $edge: none) {
+  @if $t==normal or $t==backdrop {
+    color: $text_color;
+    @include cde-sunken($bg_color);
+    background-color: $base_color;
+    box-shadow: none;
+  }
+  @if $t==focus {
+    @include cde-sunken($bg_color);
+    background-color: $base_color;
+    box-shadow: inset 0 0 0 1px $text_color;
+  }
+  @if $t==insensitive or $t==backdrop-insensitive {
+    color: mix($text_color, $base_color, 45%);
+    @include cde-sunken($bg_color);
+    background-color: $base_color;
+    box-shadow: none;
+  }
+  @if $t==osd or $t==osd-backdrop {
+    color: $osd_text_color;
+    @include cde-sunken($shell_bg_color);
+    background-color: $base_color;
+    background-clip: border-box;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+  }
+  @if $t==osd-focus {
+    color: $text_color;
+    @include cde-sunken($shell_bg_color);
+    background-color: $base_color;
+    background-clip: border-box;
+    box-shadow: inset 0 0 0 1px $text_color;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+  }
+  @if $t==osd-insensitive {
+    color: $osd_insensitive_fg_color;
+    @include cde-sunken($shell_bg_color);
+    background-color: $shell_bg_color;
+    background-clip: border-box;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+  }
+}
+
+@mixin headerbar_fill($c:$headerbar_color, $hc:$top_hilight, $ov: none) {
+  @if $ov != none { background: $c $ov; }
+  @else { background: $c; }
+  box-shadow: none;
+}
+
+// Check boxes: a sunken square in the window colour, the mark (an X, see
+// _cde.scss) in the text colour of the window.  Radio buttons are diamonds
+// drawn as images (_cde.scss); their box is left bare.
+@mixin check($t, $c:$bg_color, $tc:$fg_color, $checked: false) {
+  @if $t==normal or $t==backdrop or $t==hover {
+    background-clip: border-box;
+    background-image: image($bg_color);
+    @include cde-sunken($bg_color);
+    box-shadow: none;
+    color: $fg_color;
+  }
+  @if $t==active {
+    background-image: image(cde-arm($bg_color));
+    @include cde-sunken($bg_color);
+    box-shadow: none;
+  }
+  @if $t==insensitive or $t==backdrop-insensitive {
+    box-shadow: none;
+    background-image: image($bg_color);
+    @include cde-sunken($bg_color);
+    color: $insensitive_fg_color;
+  }
+}
+
+// The flat buttons of the program partials (the hook of the same name in
+// _drawing.scss): nothing at rest, a raised bevel under the pointer, sunk
+// in the armed shade while pressed.  The frame is there, transparent, at
+// rest too, so nothing moves when it appears.
+@mixin cde-flat-states($face: $bg_color) {
+  border: 2px solid transparent;
+  &:hover {
+    border-color: cde-light($face) cde-dark($face) cde-dark($face) cde-light($face);
+    background-color: transparent;
+  }
+  &:active, &:checked, &:checked:hover {
+    border-color: cde-dark($face) cde-light($face) cde-light($face) cde-dark($face);
+    background-color: cde-arm($face);
+  }
+  &:disabled { border-color: transparent; background-color: transparent; }
+}

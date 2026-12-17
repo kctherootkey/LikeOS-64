@@ -359,13 +359,21 @@ static gboolean hist_draw(GtkWidget *w, cairo_t *cr, gpointer unused)
 	lookup(w, "likeos_shell_text", "#eef2fa", &text);
 	lookup(w, "likeos_shell_text_secondary", "#a4adbf", &dim);
 
-	/* The box. */
-	iv_rounded_rect(cr, 0.5, 0.5, W - 1, H - 1, 10);
-	gdk_cairo_set_source_rgba(cr, &bg);
-	cairo_fill_preserve(cr);
-	cairo_set_source_rgba(cr, text.red, text.green, text.blue, 0.08);
-	cairo_set_line_width(cr, 1);
-	cairo_stroke(cr);
+	/* The box -- under CDE a well in the text colours with a sunken
+	 * Motif edge. */
+	if (iv_style_cde()) {
+		iv_style_cde_color(w, "text_fg", &text);
+		dim = text;
+		iv_style_cde_panel(w, cr, 0, 0, W, H, "text", TRUE);
+	} else {
+		iv_rounded_rect(cr, 0.5, 0.5, W - 1, H - 1, 10);
+		gdk_cairo_set_source_rgba(cr, &bg);
+		cairo_fill_preserve(cr);
+		cairo_set_source_rgba(cr, text.red, text.green, text.blue,
+				      0.08);
+		cairo_set_line_width(cr, 1);
+		cairo_stroke(cr);
+	}
 
 	/* Quarter lines. */
 	cairo_set_source_rgba(cr, text.red, text.green, text.blue, 0.06);
@@ -391,11 +399,13 @@ static gboolean hist_draw(GtkWidget *w, cairo_t *cr, gpointer unused)
 	peak = histogram_peak();
 
 	/* The colours, added on each other: where all three meet the
-	 * histogram is white, where two meet it is their mix. */
+	 * histogram is white, where two meet it is their mix.  On the light
+	 * CDE well they are laid over each other instead. */
 	cairo_save(cr);
 	cairo_rectangle(cr, x, y, iw, ih);
 	cairo_clip(cr);
-	cairo_set_operator(cr, CAIRO_OPERATOR_ADD);
+	if (!iv_style_cde())
+		cairo_set_operator(cr, CAIRO_OPERATOR_ADD);
 	for (int c = 0; c < 3; c++) {
 		hist_path(cr, A.bins[c], x, y, iw, ih, peak, TRUE);
 		cairo_set_source_rgba(cr, rgb[c][0], rgb[c][1], rgb[c][2], 0.55);
@@ -406,7 +416,8 @@ static gboolean hist_draw(GtkWidget *w, cairo_t *cr, gpointer unused)
 	hist_path(cr, A.bins[3], x, y, iw, ih, peak, FALSE);
 	cairo_set_source_rgba(cr, text.red, text.green, text.blue, 0.85);
 	cairo_set_line_width(cr, 1.25);
-	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+	cairo_set_line_join(cr, iv_style_cde() ? CAIRO_LINE_JOIN_MITER :
+						 CAIRO_LINE_JOIN_ROUND);
 	cairo_stroke(cr);
 	cairo_restore(cr);
 

@@ -297,6 +297,10 @@ struct il_config {
 	 * instead of the plain password when the plain one is empty. */
 	char root_password_hash[256];
 	char user_password_hash[256];
+	/* The desktop theme: "classic" (LikeOS Classic, the default) or
+	 * "cde" (LikeOS CDE in its default palette and backdrop); written
+	 * to /etc/likeos/theme.conf.  Empty means classic. */
+	char theme[16];
 };
 
 void il_config_defaults(struct il_config *cfg);

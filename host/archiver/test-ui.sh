@@ -162,6 +162,10 @@ run() { # ARGS... : likeos-archiver in the background; $LAST its pid
 	PIDS+=($LAST)
 }
 mark() { echo "---- $1" >>"$LOG"; }
+# Where the drags start, within the windows placed for them: the viewer's
+# second row, Explorer's first.
+DND_VX=${DND_VX:-40} DND_VY2=${DND_VY2:-172}
+DND_EX=${DND_EX:-220} DND_EY=${DND_EY:-168}
 
 # ---- the archives ------------------------------------------------------------------
 
@@ -469,6 +473,113 @@ if [ -x "$BIN/likeos-explorer" ]; then
 	[ -f "$W/e/top.txt" ]; check $? "the files are beside the archive"
 	sleep 1.5
 	shot 24-explorer-after-unpack
+	kill "$EPID" 2>/dev/null
+
+	# ---- drag and drop between Explorer and the viewer -------------------------
+
+	# A drag with the mouse, from one point of the screen to another, in
+	# steps (the places see the pointer move over them).
+	drag() { # X1 Y1 X2 Y2
+		local i
+		"$XDO" mousemove "$1" "$2"
+		sleep 0.3
+		"$XDO" mousedown 1
+		sleep 0.2
+		for i in 1 2 3 4 5 6; do
+			"$XDO" mousemove $(($1 + i * 4)) $(($2 + i * 2))
+			sleep 0.05
+		done
+		for i in $(seq 1 20); do
+			"$XDO" mousemove $(($1 + ($3 - $1) * i / 20)) $(($2 + ($4 - $2) * i / 20))
+			sleep 0.05
+		done
+		sleep 0.5
+		"$XDO" mouseup 1
+		sleep 0.5
+	}
+	place() { # WINDOW X Y W H
+		"$XDO" windowsize --sync "$1" "$4" "$5" 2>/dev/null
+		"$XDO" windowmove --sync "$1" "$2" "$3" 2>/dev/null
+		sleep 0.5
+	}
+
+	mark dnd-out
+	mkdir -p "$W/d/out" "$W/d/in"
+	cp "$F/locked.zip" "$W/d/"
+	echo "dropped in" >"$W/d/in/dropped.txt"
+	run --open "$W/d/locked.zip"
+	VPID=$LAST
+	V=$(win "locked.zip - LikeOS Archiver")
+	traced "listed"
+	place "$V" 0 0 620 560
+	"$BIN/likeos-explorer" "$W/d/out" >>"$LOG" 2>&1 &
+	EPID=$!
+	PIDS+=($EPID)
+	E=$(timeout 20 "$XDO" search --sync --onlyvisible --pid "$EPID" 2>/dev/null | tail -1)
+	place "$E" 640 0 620 560
+	shot 25-dnd-windows
+	# top.txt: the list's second row (the folder docs comes first),
+	# selected with a click, then dragged.
+	"$XDO" mousemove $((0 + DND_VX)) $((0 + DND_VY2)) click 1
+	sleep 0.5
+	drag $((0 + DND_VX)) $((0 + DND_VY2)) 950 300
+	Q=$(win "^Enter password$" 10)
+	[ -n "$Q" ]; check $? "items dragged out of an encrypted archive ask for the password at the drop"
+	shot 26-dnd-out-password
+	focus "$Q"
+	typ "SECRET"
+	keys Return
+	for _ in $(seq 50); do [ -f "$W/d/out/top.txt" ] && break; sleep 0.2; done
+	[ "$(cat "$W/d/out/top.txt" 2>/dev/null)" = "the top file" ]
+	check $? "and are unpacked where they were dropped"
+	traced "dropped out to $W/d/out"; check $? "into the folder the drop named"
+
+	mark dnd-in
+	kill "$EPID" 2>/dev/null
+	"$BIN/likeos-explorer" "$W/d/in" >>"$LOG" 2>&1 &
+	EPID=$!
+	PIDS+=($EPID)
+	E=$(timeout 20 "$XDO" search --sync --onlyvisible --pid "$EPID" 2>/dev/null | tail -1)
+	place "$E" 640 0 620 560
+	# A new viewer: the password of the one before is not known to it.
+	focus "$V"
+	keys ctrl+w
+	gone "$VPID" 10
+	run --open "$W/d/locked.zip"
+	VPID=$LAST
+	V=$(win "locked.zip - LikeOS Archiver")
+	traced "listed"
+	place "$V" 0 0 620 560
+	shot 27-dnd-in-windows
+	drag $((640 + DND_EX)) $((0 + DND_EY)) 300 400
+	A=$(win "^Add to archive$" 10)
+	[ -n "$A" ]; check $? "files dropped on the viewer ask before they are added"
+	shot 28-dnd-in-confirm
+	focus "$A"
+	keys Return
+	Q=$(win "^Enter password$" 10)
+	[ -n "$Q" ]; check $? "an encrypted archive asks for its password first"
+	focus "$Q"
+	typ "wrong"
+	keys Return
+	sleep 1.5
+	Q=$(win "^Enter password$" 10)
+	[ -n "$Q" ]; check $? "a wrong one is asked again, nothing added with it"
+	traced "password does not fit"; check $? "the wrong password was tried"
+	shot 29-dnd-in-password-wrong
+	focus "$Q"
+	typ "SECRET"
+	keys Return
+	traced "job Packing locked.zip: ok" 30; check $? "the dropped file is added"
+	"$SEVENZ" l -pSECRET "$W/d/locked.zip" 2>/dev/null | grep -q " dropped.txt$"
+	check $? "at the top of the archive"
+	"$SEVENZ" t -pSECRET "$W/d/locked.zip" >/dev/null 2>&1; check $? "the archive tests whole with its password"
+	! "$SEVENZ" t -pnope "$W/d/locked.zip" >/dev/null 2>&1; check $? "and the added file is encrypted too"
+	sleep 1
+	shot 30-dnd-in-added
+	focus "$V"
+	keys ctrl+w
+	gone "$VPID" 10
 	kill "$EPID" 2>/dev/null
 fi
 

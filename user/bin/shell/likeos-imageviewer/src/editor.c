@@ -2433,6 +2433,70 @@ static gboolean swatch_draw(GtkWidget *w, cairo_t *cr, GtkWidget *box)
 	GtkStyleContext *sc = gtk_widget_get_style_context(w);
 
 	gtk_style_context_get_color(sc, gtk_widget_get_state_flags(w), &ring);
+	if (iv_style_cde()) {
+		/* CDE: square colour buttons in a sunken Motif edge; the
+		 * custom one a band of hues with the picked colour in its
+		 * middle; the chosen one framed in the text colour. */
+		double x = floor(W / 2 - r), y = floor(H / 2 - r);
+		double d = floor(2 * r);
+		gboolean marked = custom ? !swatches_offer(s, s->current) :
+					   c == s->current;
+
+		if (custom) {
+			for (int i = 0; i < 12; i++) {
+				double rr, gg, bb;
+
+				gtk_hsv_to_rgb(i / 12.0, 0.8, 1.0, &rr, &gg, &bb);
+				cairo_set_source_rgb(cr, rr, gg, bb);
+				cairo_rectangle(cr, x + d * i / 12.0, y,
+						d / 12.0 + 0.5, d);
+				cairo_fill(cr);
+			}
+			if (marked) {
+				double q = floor(d * 0.29);
+
+				rgba_to_gdk(s->current, &g);
+				if (g.alpha < 1) {
+					cairo_pattern_t *ch = iv_checker_pattern(3);
+
+					cairo_rectangle(cr, x + q, y + q,
+							d - 2 * q, d - 2 * q);
+					cairo_set_source(cr, ch);
+					cairo_fill(cr);
+					cairo_pattern_destroy(ch);
+				}
+				gdk_cairo_set_source_rgba(cr, &g);
+				cairo_rectangle(cr, x + q, y + q, d - 2 * q,
+						d - 2 * q);
+				cairo_fill(cr);
+				iv_style_bevel(w, cr, x + q - 2, y + q - 2,
+					       d - 2 * q + 4, d - 2 * q + 4,
+					       "window", FALSE);
+			}
+		} else {
+			rgba_to_gdk(c, &g);
+			if (g.alpha < 1) {
+				cairo_pattern_t *ch = iv_checker_pattern(3);
+
+				cairo_rectangle(cr, x, y, d, d);
+				cairo_set_source(cr, ch);
+				cairo_fill(cr);
+				cairo_pattern_destroy(ch);
+			}
+			gdk_cairo_set_source_rgba(cr, &g);
+			cairo_rectangle(cr, x, y, d, d);
+			cairo_fill(cr);
+		}
+		iv_style_bevel(w, cr, x, y, d, d, "window", TRUE);
+		if (marked) {
+			cairo_set_source_rgba(cr, ring.red, ring.green, ring.blue,
+					      1);
+			cairo_set_line_width(cr, 2);
+			cairo_rectangle(cr, x - 2, y - 2, d + 4, d + 4);
+			cairo_stroke(cr);
+		}
+		return TRUE;
+	}
 	if (custom) {
 		/* A ring of hues: any colour. */
 		for (int i = 0; i < 12; i++) {

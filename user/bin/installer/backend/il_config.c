@@ -6,6 +6,8 @@
  *   /etc/hostname, /etc/hosts   the computer's name
  *   /etc/likeos/keyboard.conf   the keyboard layouts (the format
  *                               likeos-keyboard-save writes)
+ *   /etc/likeos/theme.conf      the desktop theme (the format
+ *                               likeos-theme-save writes)
  *   /etc/timezone               the Olson name, and /etc/localtime when the
  *                               zone file exists in the image
  *   /etc/locale.conf            LANG and LC_TIME
@@ -307,6 +309,82 @@ static int il_write_keyboard(il_ctx *ctx, const struct il_config *cfg,
 	return il_put(ctx, t->root_dir, "/etc/likeos/keyboard.conf", text, 0644);
 }
 
+/* ---- desktop theme ---------------------------------------------------- */
+
+#define IL_THEME_CDE_DIR "/usr/share/likeos/themes/cde"
+
+/* The first id of a list of the CDE theme's (palettes.list,
+ * backdrops.list) on the system at root: letters, digits, '_' and '-';
+ * comment and blank lines skipped.  "" when there is none. */
+static void il_theme_list_first(const char *root, const char *list, char *out,
+				size_t len)
+{
+	char rel[128], path[IL_PATH_MAX], line[128];
+	FILE *f;
+
+	out[0] = '\0';
+	snprintf(rel, sizeof(rel), IL_THEME_CDE_DIR "/%s.list", list);
+	if (il_path_in(path, sizeof(path), root, rel))
+		return;
+	f = fopen(path, "r");
+	if (!f)
+		return;
+	while (!out[0] && fgets(line, sizeof(line), f)) {
+		size_t n = strspn(line, "abcdefghijklmnopqrstuvwxyz"
+				  "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-");
+
+		if (n == 0 || n >= len || (line[n] != '\n' &&
+					  line[n] != '\0' && line[n] != '\r'))
+			continue;
+		line[n] = '\0';
+		il_strlcpy(out, line, len);
+	}
+	fclose(f);
+}
+
+int il_theme_conf_text(const struct il_config *cfg, const char *root,
+		       char *buf, size_t len)
+{
+	char palette[48], backdrop[48];
+	int w;
+
+	if (strcmp(cfg->theme, "cde") != 0) {
+		w = snprintf(buf, len,
+			     "# The desktop theme, chosen in LikeOS Setup "
+			     "(Settings > Themes changes it).\n"
+			     "theme=classic\n");
+		return w < 0 || (size_t)w >= len ? -ENOSPC : 0;
+	}
+	il_theme_list_first(root, "palettes", palette, sizeof(palette));
+	il_theme_list_first(root, "backdrops", backdrop, sizeof(backdrop));
+	/* Without the lists the session takes the defaults itself. */
+	if (palette[0] && backdrop[0])
+		w = snprintf(buf, len,
+			     "# The desktop theme, chosen in LikeOS Setup "
+			     "(Settings > Themes changes it).\n"
+			     "theme=cde\n"
+			     "palette=%s\n"
+			     "backdrop=%s\n",
+			     palette, backdrop);
+	else
+		w = snprintf(buf, len,
+			     "# The desktop theme, chosen in LikeOS Setup "
+			     "(Settings > Themes changes it).\n"
+			     "theme=cde\n");
+	return w < 0 || (size_t)w >= len ? -ENOSPC : 0;
+}
+
+static int il_write_theme(il_ctx *ctx, const struct il_config *cfg,
+			  const struct il_target *t)
+{
+	char text[512];
+
+	if (il_theme_conf_text(cfg, t->root_dir, text, sizeof(text)) != 0)
+		return il_set_error(ctx, ENOSPC, "The theme setting is too "
+				    "long");
+	return il_put(ctx, t->root_dir, "/etc/likeos/theme.conf", text, 0644);
+}
+
 /* ---- time zone and locale --------------------------------------------- */
 
 static int il_write_timezone(il_ctx *ctx, const struct il_config *cfg,
@@ -479,6 +557,8 @@ int il_configure_target(il_ctx *ctx, const struct il_config *cfg,
 		il_step_progress(ctx, 0.15, "Saving the keyboard layout");
 		rc = il_write_keyboard(ctx, cfg, t);
 	}
+	if (!rc)
+		rc = il_write_theme(ctx, cfg, t);
 	if (!rc) {
 		il_step_progress(ctx, 0.25, "Setting the time zone");
 		rc = il_write_timezone(ctx, cfg, t);

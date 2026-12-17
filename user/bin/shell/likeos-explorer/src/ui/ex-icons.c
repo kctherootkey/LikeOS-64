@@ -3,6 +3,7 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include "ui/ex-icons.h"
+#include "ui/ex-style.h"
 #include "backend/ex-thumbs.h"
 #include "backend/ex-util.h"
 
@@ -88,6 +89,7 @@ static GdkPixbuf *dim(GdkPixbuf *src)
 typedef struct {
 	GdkPixbuf *src;
 	GdkPixbuf *out;
+	guint gen; /* the theme it was made in */
 } Framed;
 
 static void framed_free(gpointer data)
@@ -103,6 +105,16 @@ static void framed_free(gpointer data)
  * the picture on white inside it where it is clear. */
 #define EX_FRAME_RGBA 0xd0d0d0ffu
 
+static guint32 cde_pixel(const char *name)
+{
+	GdkRGBA c;
+
+	ex_style_cde_color(NULL, name, &c);
+	return (guint32)(c.red * 255 + 0.5) << 24 |
+	       (guint32)(c.green * 255 + 0.5) << 16 |
+	       (guint32)(c.blue * 255 + 0.5) << 8 | 0xffu;
+}
+
 static GdkPixbuf *frame(GdkPixbuf *src, int line)
 {
 	int w = gdk_pixbuf_get_width(src), h = gdk_pixbuf_get_height(src);
@@ -110,6 +122,25 @@ static GdkPixbuf *frame(GdkPixbuf *src, int line)
 					w + 2 * line, h + 2 * line);
 	GdkPixbuf *inner;
 
+	if (ex_style_cde()) {
+		/* CDE: a sunken Motif edge -- dark along the top and left,
+		 * light along the bottom and right -- round the text colour. */
+		GdkPixbuf *part;
+
+		gdk_pixbuf_fill(out, cde_pixel("window_ts"));
+		part = gdk_pixbuf_new_subpixbuf(out, 0, 0, w + line, line);
+		gdk_pixbuf_fill(part, cde_pixel("window_bs"));
+		g_object_unref(part);
+		part = gdk_pixbuf_new_subpixbuf(out, 0, 0, line, h + line);
+		gdk_pixbuf_fill(part, cde_pixel("window_bs"));
+		g_object_unref(part);
+		inner = gdk_pixbuf_new_subpixbuf(out, line, line, w, h);
+		gdk_pixbuf_fill(inner, cde_pixel("text_bg"));
+		g_object_unref(inner);
+		gdk_pixbuf_composite(src, out, line, line, w, h, line, line, 1,
+				     1, GDK_INTERP_NEAREST, 255);
+		return out;
+	}
 	gdk_pixbuf_fill(out, EX_FRAME_RGBA);
 	inner = gdk_pixbuf_new_subpixbuf(out, line, line, w, h);
 	gdk_pixbuf_fill(inner, 0xffffffffu);
@@ -133,7 +164,7 @@ static GdkPixbuf *thumbnail_for_box(ExFile *f, GdkPixbuf *th, int box,
 
 	g_snprintf(key, sizeof(key), "ex-thumb-%d", box);
 	fr = g_object_get_data(G_OBJECT(f), key);
-	if (fr && fr->src == th)
+	if (fr && fr->src == th && fr->gen == ex_style_theme_generation())
 		return g_object_ref(fr->out);
 	/* Room for the frame inside the box, so framed and unframed items
 	 * line up. */
@@ -144,6 +175,7 @@ static GdkPixbuf *thumbnail_for_box(ExFile *f, GdkPixbuf *th, int box,
 						    GDK_INTERP_BILINEAR);
 	fr = g_new0(Framed, 1);
 	fr->src = g_object_ref(th);
+	fr->gen = ex_style_theme_generation();
 	if (framed) {
 		fr->out = frame(scaled, line);
 		g_object_unref(scaled);
@@ -218,6 +250,55 @@ static GdkPixbuf *with_arrow(GdkPixbuf *src, int scale)
 
 	gdk_cairo_set_source_pixbuf(cr, src, 0, 0);
 	cairo_paint(cr);
+	if (ex_style_cde()) {
+		/* CDE: a raised Motif tile in the window colours and a
+		 * straight arrow, square-cut, in the select colour. */
+		GdkRGBA bg, ts, bs, sel;
+		double t = MAX(1.0, a / 12.0);
+
+		ex_style_cde_color(NULL, "window_bg", &bg);
+		ex_style_cde_color(NULL, "window_ts", &ts);
+		ex_style_cde_color(NULL, "window_bs", &bs);
+		ex_style_cde_color(NULL, "select_bg", &sel);
+		x = 0;
+		y = h - a;
+		s = a;
+		cairo_rectangle(cr, x, y, s, s);
+		gdk_cairo_set_source_rgba(cr, &bs);
+		cairo_fill(cr);
+		cairo_rectangle(cr, x, y, s - 1, s - 1);
+		gdk_cairo_set_source_rgba(cr, &bg);
+		cairo_fill(cr);
+		ex_style_bevel_rgba(cr, x + 1, y + 1, s - 2, s - 2, &ts, &bs,
+				    (int)t);
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+		cairo_set_line_join(cr, CAIRO_LINE_JOIN_MITER);
+		/* The arrow edged in the dark bevel colour first: the select
+		 * colour alone is faint on the window colour in some
+		 * palettes (the desktop's mark is drawn the same way). */
+		for (int pass = 0; pass < 2; pass++) {
+			gdk_cairo_set_source_rgba(cr, pass ? &sel : &bs);
+			cairo_set_line_width(cr, pass ? lw : lw + 2);
+			cairo_move_to(cr, x + s * 0.3, y + s * 0.72);
+			cairo_line_to(cr, x + s * 0.66, y + s * 0.36);
+			cairo_stroke(cr);
+			cairo_move_to(cr, x + s * 0.36, y + s * 0.3);
+			cairo_line_to(cr, x + s * 0.74, y + s * 0.26);
+			cairo_line_to(cr, x + s * 0.7, y + s * 0.64);
+			cairo_close_path(cr);
+			if (pass) {
+				cairo_fill(cr);
+			} else {
+				cairo_fill_preserve(cr);
+				cairo_set_line_width(cr, 2);
+				cairo_stroke(cr);
+			}
+		}
+		cairo_destroy(cr);
+		out = gdk_pixbuf_get_from_surface(cs, 0, 0, w, h);
+		cairo_surface_destroy(cs);
+		return out;
+	}
 	cairo_rectangle(cr, x, y, s, s);
 	cairo_set_source_rgb(cr, 1, 1, 1);
 	cairo_fill_preserve(cr);

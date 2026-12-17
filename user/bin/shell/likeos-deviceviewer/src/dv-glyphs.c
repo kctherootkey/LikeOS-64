@@ -8,6 +8,51 @@
 
 #define PI G_PI
 
+/* ---- the LikeOS CDE look ---------------------------------------------------- */
+
+static gboolean cde;
+
+static void theme_changed(GtkSettings *s, GParamSpec *ps, gpointer data)
+{
+	const char *env = g_getenv("GTK_THEME");
+	char *name = NULL;
+	gboolean now;
+
+	(void)ps;
+	(void)data;
+	g_object_get(s, "gtk-theme-name", &name, NULL);
+	now = env && *env ? g_str_has_prefix(env, "LikeOS-CDE") :
+			    name && g_str_has_prefix(name, "LikeOS-CDE");
+	g_free(name);
+	if (now != cde) {
+		GList *tops = gtk_window_list_toplevels();
+
+		cde = now;
+		for (GList *l = tops; l; l = l->next)
+			gtk_widget_queue_draw(l->data);
+		g_list_free(tops);
+	}
+}
+
+gboolean dv_style_cde(void)
+{
+	static gboolean hooked;
+
+	if (!hooked) {
+		GtkSettings *s = gtk_settings_get_default();
+
+		hooked = TRUE;
+		if (s) {
+			g_signal_connect(s, "notify::gtk-theme-name",
+					 G_CALLBACK(theme_changed), NULL);
+			theme_changed(s, NULL, NULL);
+		}
+	}
+	return cde;
+}
+
+/* ---- the glyphs ------------------------------------------------------------- */
+
 static void line(cairo_t *cr, double x0, double y0, double x1, double y1)
 {
 	cairo_move_to(cr, x0, y0);
@@ -32,6 +77,11 @@ static void ring(cairo_t *cr, double cx, double cy, double r)
 static void rrect_path(cairo_t *cr, double x0, double y0, double x1, double y1,
 		       double r)
 {
+	/* Square in the CDE look. */
+	if (cde) {
+		cairo_rectangle(cr, x0, y0, x1 - x0, y1 - y0);
+		return;
+	}
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, x1 - r, y0 + r, r, -0.5 * PI, 0);
 	cairo_arc(cr, x1 - r, y1 - r, r, 0, 0.5 * PI);
@@ -419,8 +469,11 @@ void dv_glyph_paint(cairo_t *cr, DvGlyph g, double cx, double cy, double size)
 	cairo_translate(cr, round(cx - size / 2.0), round(cy - size / 2.0));
 	cairo_scale(cr, s, s);
 	cairo_set_line_width(cr, px / s);
-	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+	/* Square-cut strokes in the CDE look. */
+	cairo_set_line_cap(cr, dv_style_cde() ? CAIRO_LINE_CAP_SQUARE :
+						CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_join(cr, dv_style_cde() ? CAIRO_LINE_JOIN_MITER :
+						 CAIRO_LINE_JOIN_ROUND);
 	painters[g](cr);
 	cairo_restore(cr);
 }
@@ -434,6 +487,43 @@ void dv_badge_paint(cairo_t *cr, DvBadge b, double cx, double cy, double size,
 
 	if (b == DV_BADGE_NONE)
 		return;
+	if (dv_style_cde() && b != DV_BADGE_OFF) {
+		/* CDE: a square tile in the status colour with a hard outline
+		 * in the text colour and a square-cut white mark. */
+		double x = floor(bx - r), y = floor(by - r), d = ceil(2 * r);
+		double k = r * 0.4;
+
+		cairo_save(cr);
+		cairo_new_path(cr);
+		if (bg && bg->alpha > 0) {
+			gdk_cairo_set_source_rgba(cr, bg);
+			cairo_rectangle(cr, x - 1, y - 1, d + 2, d + 2);
+			cairo_fill(cr);
+		}
+		gdk_cairo_set_source_rgba(cr, fg);
+		cairo_rectangle(cr, x, y, d, d);
+		cairo_fill(cr);
+		if (b == DV_BADGE_NO_DRIVER)
+			gdk_cairo_set_source_rgba(cr, warn);
+		else
+			cairo_set_source_rgb(cr, 0xcc / 255.0, 0x4b / 255.0,
+					     0x3c / 255.0);
+		cairo_rectangle(cr, x + 1, y + 1, d - 2, d - 2);
+		cairo_fill(cr);
+		cairo_set_source_rgb(cr, 1, 1, 1);
+		cairo_set_line_width(cr, MAX(1.0, floor(r * 0.36)));
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+		if (b == DV_BADGE_NO_DRIVER) {
+			line(cr, bx - k, by, bx + k, by);
+		} else {
+			line(cr, bx - k * 0.9, by - k * 0.9, bx + k * 0.9,
+			     by + k * 0.9);
+			line(cr, bx - k * 0.9, by + k * 0.9, bx + k * 0.9,
+			     by - k * 0.9);
+		}
+		cairo_restore(cr);
+		return;
+	}
 	cairo_save(cr);
 	cairo_new_path(cr);
 	/* A margin of the background around the badge parts it from the
@@ -468,7 +558,8 @@ void dv_badge_paint(cairo_t *cr, DvBadge b, double cx, double cy, double size,
 		c.alpha *= 0.8;
 		gdk_cairo_set_source_rgba(cr, &c);
 		cairo_set_line_width(cr, MAX(1.0, r * 0.3));
-		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+		cairo_set_line_cap(cr, dv_style_cde() ? CAIRO_LINE_CAP_SQUARE :
+							CAIRO_LINE_CAP_ROUND);
 		ring(cr, bx, by, r * 0.8);
 		line(cr, bx - r * 0.55, by + r * 0.55, bx + r * 0.55,
 		     by - r * 0.55);

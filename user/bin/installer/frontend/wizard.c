@@ -507,6 +507,7 @@ static void (*const g_page_init[PAGE_COUNT])(Page *) = {
 	[PAGE_DISK] = page_disk_init,
 	[PAGE_REGION] = page_region_init,
 	[PAGE_LAYOUT] = page_layout_init,
+	[PAGE_THEME] = page_theme_init,
 	[PAGE_HOSTNAME] = page_hostname_init,
 	[PAGE_ROOT] = page_root_init,
 	[PAGE_ACCOUNT] = page_account_init,

@@ -1,0 +1,129 @@
+Draw the desktop's shortcut mark in the LikeOS CDE colours.
+
+Under the LikeOS CDE desktop the mark on a shortcut's icon (patch 0009) was
+still the Classic one, a disc in the LikeOS blue with a white arrow, which
+does not belong among the Motif colours.  When the GTK theme names its
+palette's colours (cde_window_bg, _ts, _bs and cde_select_bg, as the LikeOS
+CDE themes do) the mark is now a raised Motif tile in the window colours,
+square, a little larger than the disc and with the same bottom-right
+corner, and on it a straight arrow, pixel for pixel, in the select colour
+edged in the dark bevel colour so that it shows in every palette -- the
+way the file manager marks shortcuts under CDE.  The colours are looked up
+on the screen's style at each paint, so a change of theme is followed at
+the next redraw.  Any other theme gets the disc, unchanged.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/src/desktop.c
++++ b/src/desktop.c
+@@ -1911,11 +1911,109 @@
+ /* The mark of a shortcut: a small disc in the LikeOS accent, ringed in
+  * white so it stands off any icon, with a white arrow pointing up and to the
+  * right -- over the bottom-right corner of the icon, in place of libfm's
+- * black arrow in the top-left one.  (x, y) is the disc's top-left corner. */
++ * black arrow in the top-left one.  (x, y) is the disc's top-left corner.
++ *
++ * Under the LikeOS CDE desktop (a GTK theme that names its palette's
++ * colours cde_*) the mark is a raised Motif tile in the window colours
++ * instead, square, with a straight arrow in the select colour, as the file
++ * manager marks shortcuts there; paint_link_mark_cde() draws it. */
++#if GTK_CHECK_VERSION(3, 0, 0)
++static gboolean cde_color(const char *name, GdkRGBA *out)
++{
++    static GtkStyleContext *sc;
++
++    /* No widget at hand: the screen's style, which follows a change of
++     * theme by itself. */
++    if (!sc)
++    {
++        GtkWidgetPath *wp = gtk_widget_path_new();
++
++        gtk_widget_path_append_type(wp, GTK_TYPE_WINDOW);
++        sc = gtk_style_context_new();
++        gtk_style_context_set_path(sc, wp);
++        gtk_style_context_set_screen(sc, gdk_screen_get_default());
++        gtk_widget_path_unref(wp);
++    }
++    return gtk_style_context_lookup_color(sc, name, out);
++}
++
++static gboolean paint_link_mark_cde(cairo_t *cr, double x, double y)
++{
++    /* The arrow, pixel for pixel: a solid head in the top right corner and
++     * a shaft two pixels wide down to the bottom left. */
++    static const char *const arrow[8] = {
++        "..######",
++        "...#####",
++        "....####",
++        "....####",
++        "...##.##",
++        "..##...#",
++        ".##.....",
++        "##......",
++    };
++    GdkRGBA bg, ts, bs, sel;
++    const int s = 16;
++    int r, c;
++
++    if (!cde_color("cde_window_bg", &bg) || !cde_color("cde_window_ts", &ts) ||
++        !cde_color("cde_window_bs", &bs) || !cde_color("cde_select_bg", &sel))
++        return FALSE;
++
++    /* A little larger than the disc, with the same bottom-right corner. */
++    x = floor(x) - 2;
++    y = floor(y) - 2;
++    cairo_save(cr);
++    cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
++    /* the tile: a dark edge all round, then the bevel -- light above and
++     * left, dark below and right -- and the face */
++    cairo_rectangle(cr, x, y, s, s);
++    gdk_cairo_set_source_rgba(cr, &bs);
++    cairo_fill(cr);
++    cairo_rectangle(cr, x + 1, y + 1, s - 3, 1);
++    cairo_rectangle(cr, x + 1, y + 2, 1, s - 4);
++    gdk_cairo_set_source_rgba(cr, &ts);
++    cairo_fill(cr);
++    cairo_rectangle(cr, x + 2, y + 2, s - 4, s - 4);
++    gdk_cairo_set_source_rgba(cr, &bg);
++    cairo_fill(cr);
++
++    /* the arrow in the select colour, edged all round in the dark bevel
++     * colour so that it stands out of the face in every palette */
++    for (r = -1; r <= 8; r++)
++        for (c = -1; c <= 8; c++)
++        {
++            gboolean in = r >= 0 && r < 8 && c >= 0 && c < 8 && arrow[r][c] == '#';
++            gboolean edge = FALSE;
++            int dr, dc;
++
++            for (dr = -1; dr <= 1 && !in && !edge; dr++)
++                for (dc = -1; dc <= 1; dc++)
++                    if (r + dr >= 0 && r + dr < 8 && c + dc >= 0 && c + dc < 8 &&
++                        arrow[r + dr][c + dc] == '#')
++                    {
++                        edge = TRUE;
++                        break;
++                    }
++            if (in || edge)
++            {
++                cairo_rectangle(cr, x + 4 + c, y + 4 + r, 1, 1);
++                gdk_cairo_set_source_rgba(cr, in ? &sel : &bs);
++                cairo_fill(cr);
++            }
++        }
++    cairo_restore(cr);
++    return TRUE;
++}
++#endif
++
+ static void paint_link_mark(cairo_t *cr, double x, double y)
+ {
+     const double r = 7, cx = x + r, cy = y + r;
+ 
++#if GTK_CHECK_VERSION(3, 0, 0)
++    if (paint_link_mark_cde(cr, x, y))
++        return;
++#endif
+     cairo_save(cr);
+     cairo_new_sub_path(cr);
+     cairo_arc(cr, cx, cy, r, 0, 2 * G_PI);

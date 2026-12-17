@@ -91,6 +91,7 @@ struct _IvCanvas {
 
 	IvBackdrop backdrop;
 	cairo_pattern_t *checker;
+	guint checker_gen;		/* the theme it was made in */
 
 	guint view_idle;		/* "view-changed" after an allocation */
 
@@ -788,6 +789,18 @@ static void style_color(IvCanvas *c, const char *cls, GdkRGBA *out)
 	gtk_style_context_restore(sc);
 }
 
+/* The checkerboard, made again after a theme change (its colours follow
+ * the CDE palette). */
+static cairo_pattern_t *checker(IvCanvas *c)
+{
+	if (c->checker_gen != iv_style_theme_generation()) {
+		cairo_pattern_destroy(c->checker);
+		c->checker = iv_checker_pattern(8);
+		c->checker_gen = iv_style_theme_generation();
+	}
+	return c->checker;
+}
+
 static void draw_backdrop(IvCanvas *c, cairo_t *cr, int aw, int ah)
 {
 	GtkStyleContext *sc = gtk_widget_get_style_context(GTK_WIDGET(c));
@@ -795,7 +808,7 @@ static void draw_backdrop(IvCanvas *c, cairo_t *cr, int aw, int ah)
 	gtk_render_background(sc, cr, 0, 0, aw, ah);
 	if (c->backdrop == IV_BACKDROP_CHECKER) {
 		cairo_save(cr);
-		cairo_set_source(cr, c->checker);
+		cairo_set_source(cr, checker(c));
 		cairo_paint(cr);
 		cairo_restore(cr);
 	}
@@ -842,7 +855,7 @@ static void draw_image(IvCanvas *c, cairo_t *cr, gboolean final)
 		cairo_rectangle(cr, x, y, w, h);
 		cairo_clip(cr);
 		cairo_translate(cr, x, y);
-		cairo_set_source(cr, c->checker);
+		cairo_set_source(cr, checker(c));
 		cairo_paint(cr);
 		cairo_restore(cr);
 	}
@@ -919,12 +932,20 @@ static void draw_spinner(IvCanvas *c, cairo_t *cr)
 	style_color(c, "iv-canvas-accent", &accent);
 	style_color(c, "iv-canvas-secondary", &track);
 	track.alpha *= 0.35;
-	/* A dark disc behind, for pictures as light as the ring. */
-	cairo_set_source_rgba(cr, 0.086, 0.11, 0.165, 0.72);
-	cairo_arc(cr, mx, my, r + 12, 0, 2 * G_PI);
-	cairo_fill(cr);
+	/* A dark disc behind, for pictures as light as the ring -- under
+	 * CDE a raised square in the panel colours. */
+	if (iv_style_cde()) {
+		iv_style_cde_panel(GTK_WIDGET(c), cr, floor(mx - r - 12),
+				   floor(my - r - 12), 2 * (r + 12), 2 * (r + 12),
+				   "panel", FALSE);
+	} else {
+		cairo_set_source_rgba(cr, 0.086, 0.11, 0.165, 0.72);
+		cairo_arc(cr, mx, my, r + 12, 0, 2 * G_PI);
+		cairo_fill(cr);
+	}
 	cairo_set_line_width(cr, 3);
-	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+	cairo_set_line_cap(cr, iv_style_cde() ? CAIRO_LINE_CAP_BUTT :
+						CAIRO_LINE_CAP_ROUND);
 	gdk_cairo_set_source_rgba(cr, &track);
 	cairo_arc(cr, mx, my, r, 0, 2 * G_PI);
 	cairo_stroke(cr);
@@ -1270,6 +1291,7 @@ static void iv_canvas_init(IvCanvas *c)
 	c->drag_pan = TRUE;
 	c->playing = TRUE;
 	c->checker = iv_checker_pattern(8);
+	c->checker_gen = iv_style_theme_generation();
 	gtk_widget_add_events(w, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
 					 GDK_POINTER_MOTION_MASK |
 					 GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK |

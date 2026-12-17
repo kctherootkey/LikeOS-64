@@ -1,0 +1,161 @@
+// LikeOS CDE theme colours.
+//
+// The CDE look takes every colour from the palette build.py puts in front of
+// gtk-cde.scss: for each slot S of res/xorg/themes/cde/palettes/<id>.conf
+// the variables $cde-S-bg (the colour), $cde-S-fg (its text), $cde-S-ts (the
+// light, top-left shadow) and $cde-S-bs (the dark, bottom-right shadow).
+//
+// This file gives the names _colors.scss defines for the Classic look their
+// CDE values, so the whole widget structure (_common.scss, _likeos.scss and
+// the program partials) follows the palette:
+//
+//   window, buttons, menus      window slot
+//   lists, fields, text         text slot
+//   selection, progress         select slot
+//   an active title             active slot
+//   the shell's own surfaces    panel slot (the launcher, the panel's
+//                               menus, and the programs drawn in the shell
+//                               palette: image viewer, media player)
+//
+// Motif has no hover colours: a control looks the same under the pointer,
+// and a pressed one sinks into a darker "armed" shade of its face.
+//
+// Copyright (C) 2026 The LikeOS Project
+
+// The armed (pressed) shade of a face, and the shadows of a colour that is
+// not a palette slot (a coloured button): the same rule gen.py applies.
+@function cde-arm($c) { @return mix(black, $c, 15%); }
+@function cde-ts($c) { @return mix(white, $c, 56%); }
+@function cde-bs($c) { @return mix(black, $c, 48.5%); }
+
+$base_color: $cde-text-bg;
+$text_color: $cde-text-fg;
+$caret_color: $cde-text-fg;
+$bg_color: $cde-window-bg;
+$fg_color: $cde-window-fg;
+
+$title_active_color: $cde-active-bg;
+
+$accent_color: $cde-select-bg;
+$accent_hover_color: $cde-select-bg;
+$accent_active_color: cde-arm($cde-select-bg);
+$accent_highlight_color: $cde-select-bg;
+
+$selected_fg_color: $cde-select-fg;
+$selected_bg_color: $cde-select-bg;
+$selected_borders_color: $cde-select-bs;
+
+$borders_color: $cde-window-bs;
+$alt_borders_color: $cde-window-bs;
+$strong_borders_color: $cde-window-bs;
+$borders_edge: transparent;
+$link_color: $cde-window-fg;
+$link_visited_color: $cde-window-fg;
+$top_hilight: transparent;
+$dark_fill: cde-arm($cde-window-bg);
+$headerbar_color: $bg_color;
+$menu_color: $cde-window-bg;
+$menu_border_color: $cde-window-bs;
+$menu_separator_color: $cde-window-bs;
+$popover_bg_color: $cde-window-bg;
+$popover_hover_color: $cde-select-bg;
+
+$subtle_hover_color: transparent;
+$subtle_active_color: cde-arm($cde-window-bg);
+
+$control_color: $cde-window-bg;
+$control_hover_color: $cde-window-bg;
+$control_active_color: cde-arm($cde-window-bg);
+$control_disabled_color: $cde-window-bg;
+$secondary_text_color: mix($cde-window-fg, $cde-window-bg, 78%);
+$control_active_text_color: $cde-window-fg;
+
+$list_hover_color: transparent;
+$list_selected_color: $cde-select-bg;
+$list_selected_hover_color: $cde-select-bg;
+$list_inactive_selected_color: $cde-select-bg;
+
+$scrollbar_bg_color: cde-arm($cde-window-bg);
+$scrollbar_slider_color: $cde-window-bg;
+$scrollbar_slider_hover_color: $cde-window-bg;
+$scrollbar_slider_active_color: $cde-window-bg;
+
+$warning_color: #c88400;
+$error_color: #c02c2c;
+$success_color: #1d8a4a;
+$destructive_color: #c02c2c;
+$warning_text_color: if(lightness($cde-window-bg) < 50%, #ffd27a, #7a4c00);
+$error_text_color: if(lightness($cde-window-bg) < 50%, #ffb0a8, #8e1d1d);
+$success_text_color: if(lightness($cde-window-bg) < 50%, #a8f0c0, #125c30);
+$info_bg_color: $cde-window-bg;
+$info_border_color: $cde-window-bs;
+$success_bg_color: $cde-window-bg;
+$success_border_color: $cde-window-bs;
+$warning_bg_color: $cde-window-bg;
+$warning_border_color: $cde-window-bs;
+$error_bg_color: $cde-window-bg;
+$error_border_color: $cde-window-bs;
+
+$close_hover_color: $cde-active-bg;
+$close_active_color: cde-arm($cde-active-bg);
+
+$window_border_color: $cde-active-bg;
+$window_border_inactive_color: $cde-inactive-bg;
+
+// The shell surfaces are the panel's colour.  Solid colours throughout:
+// there is no compositing manager, and Motif knows no translucency.
+$shell_bg_color: $cde-panel-bg;
+$shell_raised_color: $cde-panel-bg;
+$shell_hover_color: mix($cde-panel-ts, $cde-panel-bg, 30%);
+$shell_active_color: cde-arm($cde-panel-bg);
+$shell_border_color: $cde-panel-bs;
+$shell_text_color: $cde-panel-fg;
+$shell_text_secondary_color: mix($cde-panel-fg, $cde-panel-bg, 75%);
+$shell_text_disabled_color: mix($cde-panel-fg, $cde-panel-bg, 45%);
+$shell_accent_color: $cde-panel-fg;
+$shell_accent_fill_color: $cde-select-bg;
+
+$osd_fg_color: $shell_text_color;
+$osd_text_color: $shell_text_color;
+$osd_bg_color: $shell_bg_color;
+$osd_insensitive_bg_color: $shell_bg_color;
+$osd_insensitive_fg_color: $shell_text_disabled_color;
+$osd_borders_color: $shell_border_color;
+
+$sidebar_bg_color: $bg_color;
+$base_hover_color: $subtle_hover_color;
+
+// Tool tips: the text colours in a thin dark frame.
+$tooltip_bg_color: $cde-text-bg;
+$tooltip_fg_color: $cde-text-fg;
+$tooltip_borders_color: $cde-text-bs;
+$shadow_color: rgba(0, 0, 0, 0.3);
+
+$drop_target_color: $cde-select-bg;
+
+$insensitive_fg_color: mix($cde-window-fg, $cde-window-bg, 45%);
+$insensitive_bg_color: $control_disabled_color;
+$insensitive_borders_color: $borders_color;
+
+$backdrop_base_color: $base_color;
+$backdrop_text_color: $text_color;
+$backdrop_bg_color: $bg_color;
+$backdrop_fg_color: $fg_color;
+$backdrop_insensitive_color: $insensitive_fg_color;
+$backdrop_selected_fg_color: $selected_fg_color;
+$backdrop_borders_color: $borders_color;
+$backdrop_dark_fill: $dark_fill;
+$backdrop_sidebar_bg_color: $sidebar_bg_color;
+
+$backdrop_scrollbar_bg_color: $scrollbar_bg_color;
+$backdrop_scrollbar_slider_color: $scrollbar_slider_color;
+
+$backdrop_menu_color: $menu_color;
+
+$suggested_bg_color: $cde-window-bg;
+$suggested_border_color: $cde-window-bs;
+$progress_bg_color: $cde-select-bg;
+$progress_border_color: $cde-select-bs;
+$checkradio_bg_color: $cde-window-bg;
+$checkradio_fg_color: $cde-window-fg;
+$checkradio_borders_color: $cde-window-bs;

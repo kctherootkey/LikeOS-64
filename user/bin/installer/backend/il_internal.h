@@ -374,6 +374,10 @@ int il_configure_target(il_ctx *ctx, const struct il_config *cfg,
 			const struct il_target *t);
 /* The text of /etc/likeos/keyboard.conf for cfg. */
 int il_keyboard_conf_text(const struct il_config *cfg, char *buf, size_t len);
+/* The text of /etc/likeos/theme.conf for cfg, on the system at root (its
+ * CDE palette and backdrop lists give the defaults). */
+int il_theme_conf_text(const struct il_config *cfg, const char *root,
+		       char *buf, size_t len);
 /* il_accounts.c */
 int il_accounts_apply(il_ctx *ctx, const char *root,
 		      const struct il_config *cfg);

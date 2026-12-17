@@ -420,20 +420,37 @@ static GtkWidget *caption_button(IvGlyph g, const char *tip, const char *klass,
 	return b;
 }
 
+/* Under the LikeOS CDE theme the window manager's title bar has the window
+ * menu, Minimize and Maximize, and the title rows keep only the commands:
+ * the caption buttons of both rows follow the theme as it changes. */
+static void sync_captions(GtkWidget *row, IvWindow *w)
+{
+	for (int r = 0; r < 2; r++)
+		for (int i = 0; i < 3; i++)
+			if (w->captions[r][i])
+				gtk_widget_set_visible(w->captions[r][i],
+						       !iv_style_cde());
+}
+
 static void add_captions(IvWindow *w, GtkWidget *row, int which)
 {
-	gtk_box_pack_end(GTK_BOX(row),
-			 caption_button(IV_GLYPH_CLOSE, "Close", "close",
-					G_CALLBACK(close_clicked), w, NULL),
-			 FALSE, FALSE, 0);
+	GtkWidget **c = w->captions[which];
+
+	c[0] = caption_button(IV_GLYPH_CLOSE, "Close", "close",
+			      G_CALLBACK(close_clicked), w, NULL);
 	w->max_btn[which] = caption_button(IV_GLYPH_MAXIMIZE, "Maximize",
 					   "maximize", G_CALLBACK(maximize_clicked),
 					   w, &w->max_glyph[which]);
-	gtk_box_pack_end(GTK_BOX(row), w->max_btn[which], FALSE, FALSE, 0);
-	gtk_box_pack_end(GTK_BOX(row),
-			 caption_button(IV_GLYPH_MINIMIZE, "Minimize", "minimize",
-					G_CALLBACK(minimize_clicked), w, NULL),
-			 FALSE, FALSE, 0);
+	c[1] = w->max_btn[which];
+	c[2] = caption_button(IV_GLYPH_MINIMIZE, "Minimize", "minimize",
+			      G_CALLBACK(minimize_clicked), w, NULL);
+	for (int i = 0; i < 3; i++) {
+		gtk_widget_show_all(c[i]);
+		gtk_widget_set_no_show_all(c[i], TRUE);
+		gtk_box_pack_end(GTK_BOX(row), c[i], FALSE, FALSE, 0);
+	}
+	g_signal_connect(row, "style-updated", G_CALLBACK(sync_captions), w);
+	sync_captions(row, w);
 }
 
 static GtkWidget *title_box(IvWindow *w, GtkWidget **row_out)
@@ -641,7 +658,9 @@ static void destroyed(GtkWidget *wid, IvWindow *w)
 }
 
 /* The window draws its own title row: the window manager is asked for the
- * border alone (it keeps the frame, its corners and its resize edges). */
+ * border alone (it keeps the frame, its corners and its resize edges).  The
+ * LikeOS CDE theme's window manager configuration gives the viewer its
+ * title bar all the same. */
 static void realized(GtkWidget *wid, IvWindow *w)
 {
 	gdk_window_set_decorations(gtk_widget_get_window(wid), GDK_DECOR_BORDER);
