@@ -1,0 +1,322 @@
+GN: the LikeOS build arguments (is_likeos, likeos_root, likeos_sysroot) and the x86_64-unknown-linux-likeos Rust target (custom JSON spec, --target and -Zunstable-options, libc crate sources; Crubit's C++ bindings generator gets the spec path)
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/third_party/rust/libc/v0_2/BUILD.gn
++++ b/third_party/rust/libc/v0_2/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2023 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ # @generated from third_party/rust/chromium_crates_io/BUILD.gn.hbs by
+ # tools/crates/gnrt.
+@@ -171,6 +173,11 @@
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/illumos/unistd.rs",
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/l4re/mod.rs",
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/l4re/packet.rs",
++    "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/likeos/mod.rs",
++    "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/likeos/pthread.rs",
++    "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/likeos/signal.rs",
++    "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/likeos/socket.rs",
++    "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/likeos/unistd.rs",
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/linux_uapi/arch/mips/asm/socket.rs",
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/linux_uapi/arch/powerpc/asm/socket.rs",
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/new/linux_uapi/arch/sparc/asm/socket.rs",
+@@ -390,6 +397,8 @@
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/unix/linux_like/linux/gnu/b64/x86_64/not_x32.rs",
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/unix/linux_like/linux/gnu/b64/x86_64/x32.rs",
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/unix/linux_like/linux/gnu/mod.rs",
++    "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/unix/linux_like/linux/likeos/lfs64.rs",
++    "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/unix/linux_like/linux/likeos/mod.rs",
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/unix/linux_like/linux/mod.rs",
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/unix/linux_like/linux/musl/b32/arm/mod.rs",
+     "//third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/unix/linux_like/linux/musl/b32/hexagon.rs",
+--- a/build/rust/std/rules/BUILD.gn
++++ b/build/rust/std/rules/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2023 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ # @generated from build/rust/std/BUILD.gn.hbs by tools/crates/gnrt. Do not edit!
+ 
+@@ -1351,6 +1353,11 @@
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/illumos/unistd.rs",
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/l4re/mod.rs",
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/l4re/packet.rs",
++    "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/likeos/mod.rs",
++    "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/likeos/pthread.rs",
++    "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/likeos/signal.rs",
++    "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/likeos/socket.rs",
++    "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/likeos/unistd.rs",
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/linux_uapi/arch/mips/asm/socket.rs",
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/linux_uapi/arch/powerpc/asm/socket.rs",
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/new/linux_uapi/arch/sparc/asm/socket.rs",
+@@ -1570,6 +1577,8 @@
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/unix/linux_like/linux/gnu/b64/x86_64/not_x32.rs",
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/unix/linux_like/linux/gnu/b64/x86_64/x32.rs",
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/unix/linux_like/linux/gnu/mod.rs",
++    "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/unix/linux_like/linux/likeos/lfs64.rs",
++    "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/unix/linux_like/linux/likeos/mod.rs",
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/unix/linux_like/linux/mod.rs",
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/unix/linux_like/linux/musl/b32/arm/mod.rs",
+     "//third_party/rust-toolchain/lib/rustlib/src/rust/library/vendor/libc-0.2.191/src/unix/linux_like/linux/musl/b32/hexagon.rs",
+--- /dev/null
++++ b/build/rust/likeos/x86_64-unknown-linux-likeos.json
+@@ -0,0 +1,47 @@
++{
++  "arch": "x86_64",
++  "cpu": "x86-64",
++  "crt-objects-fallback": "false",
++  "crt-static-respected": false,
++  "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
++  "default-uwtable": true,
++  "dynamic-linking": true,
++  "env": "likeos",
++  "has-rpath": true,
++  "has-thread-local": true,
++  "linker-flavor": "gnu-cc",
++  "llvm-target": "x86_64-unknown-linux",
++  "max-atomic-width": 64,
++  "metadata": {
++    "description": "LikeOS x86-64",
++    "host_tools": false,
++    "std": true,
++    "tier": 3
++  },
++  "os": "linux",
++  "plt-by-default": false,
++  "position-independent-executables": true,
++  "pre-link-args": {
++    "gnu-cc": [
++      "-m64",
++      "-Wl,-dynamic-linker,/lib/ld-likeos.so"
++    ],
++    "gnu-lld-cc": [
++      "-m64",
++      "-Wl,-dynamic-linker,/lib/ld-likeos.so"
++    ]
++  },
++  "relro-level": "full",
++  "stack-probes": {
++    "kind": "inline"
++  },
++  "supported-split-debuginfo": [
++    "packed",
++    "unpacked",
++    "off"
++  ],
++  "target-family": [
++    "unix"
++  ],
++  "target-pointer-width": 64
++}
+--- a/build/rust/gni_impl/rustc_print_cfg.py
++++ b/build/rust/gni_impl/rustc_print_cfg.py
+@@ -3,6 +3,8 @@
+ # Copyright 2025 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ """Invokes `rustc --print=cfg --target=...` and writes results to a file.
+ 
+ This script is typically invoked using the
+@@ -34,6 +36,9 @@
+     # output of `--print-cfg`.  If so, then consider also passing extra `args`
+     # (derived from `rustflags` maybe?).
+     args = [rustc_path, "--print=cfg", f"--target={target}"]
++    if target.endswith(".json"):
++        # A custom target spec (LikeOS) is accepted only with this flag.
++        args.append("-Zunstable-options")
+ 
+     os.makedirs(os.path.dirname(output_path), exist_ok=True)
+     with open(output_path, 'w') as output_file:
+--- a/build/rust/gni_impl/BUILD.gn
++++ b/build/rust/gni_impl/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2025 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/rust.gni")
+ import("//build/rust/gni_impl/rustc_print_cfg.gni")
+@@ -78,11 +80,14 @@
+     "--rust-prefix",
+     rebase_path("${rust_sysroot}/bin", root_build_dir),
+     "--target",
+-    rust_abi_target,
++    rust_target_arg,
+     "--output-path",
+     rebase_path(rustc_print_cfg_path, root_build_dir),
+   ]
+   inputs = []
++  if (rust_target_spec != "") {
++    inputs += [ rust_target_spec ]
++  }
+   if (host_os == "win") {
+     inputs += [ "${rust_sysroot}/bin/rustc.exe" ]
+   } else {
+--- a/build/config/compiler/BUILD.gn
++++ b/build/config/compiler/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2013 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/buildflag_header.gni")
+ import("//build/config/android/config.gni")
+@@ -1000,7 +1002,10 @@
+     rustflags += [ "--color=always" ]
+   }
+   if (rust_abi_target != "") {
+-    rustflags += [ "--target=$rust_abi_target" ]
++    rustflags += [ "--target=$rust_target_arg" ]
++    if (rust_target_spec != "") {
++      rustflags += [ "-Zunstable-options" ]
++    }
+   }
+   if (!use_thin_lto || !toolchain_supports_rust_thin_lto) {
+     # Don't include bitcode if it won't be used.
+--- /dev/null
++++ b/build/config/likeos.gni
+@@ -0,0 +1,53 @@
++# Build arguments for LikeOS.
++#
++# LikeOS builds use target_os = "linux" (its system interfaces follow that
++# family) and set is_likeos = true in args.gn to select what differs: the
++# LikeOS C library, its runtime linker and the Rust target.
++#
++# BUILDCONFIG.gn imports this file to pick the default toolchain, at a point
++# where no toolchain is known yet, so nothing here may depend on
++# current_toolchain.  Whether the current toolchain builds for LikeOS is
++# is_likeos_toolchain in //build/toolchain/toolchain.gni.
++#
++# Copyright (C) 2026 The LikeOS Project
++
++declare_args() {
++  # Build for LikeOS.  Requires target_os = "linux" and target_cpu = "x64".
++  is_likeos = false
++
++  # The LikeOS source tree (absolute path).  Its C library, runtime linker and
++  # program linker script are used from there: user/lib/libc,
++  # user/lib/rtld and user/bin/user_dyn.lds.
++  likeos_root = ""
++
++  # The sysroot the LikeOS ports are installed into (absolute path): the
++  # headers, libraries and pkg-config files of every system library the
++  # build uses.  Default: build/xorg-sysroot of likeos_root.
++  likeos_sysroot = ""
++}
++
++assert(!is_likeos || (target_os == "linux" && target_cpu == "x64"),
++       "is_likeos requires target_os = \"linux\" and target_cpu = \"x64\"")
++assert(!is_likeos || likeos_root != "",
++       "is_likeos requires likeos_root, the LikeOS source tree")
++
++if (is_likeos) {
++  if (likeos_sysroot != "") {
++    likeos_sysroot_dir = likeos_sysroot
++  } else {
++    likeos_sysroot_dir = "$likeos_root/build/xorg-sysroot"
++  }
++
++  # The C library (headers, crt1.o, crti.o, crtn.o, libc.so) and the runtime
++  # linker (ld-likeos.so), as the LikeOS build leaves them.
++  likeos_libc_dir = "$likeos_root/user/lib/libc"
++  likeos_rtld_dir = "$likeos_root/user/lib/rtld"
++
++  # The layout every LikeOS program is linked with.  It defines
++  # __init_array_start/__init_array_end with default visibility, which the C
++  # library's constructor runner looks up in the program.
++  likeos_program_linker_script = "$likeos_root/user/bin/user_dyn.lds"
++
++  # The path of the runtime linker on LikeOS.
++  likeos_dynamic_linker = "/lib/ld-likeos.so"
++}
+--- a/build/config/rust.gni
++++ b/build/config/rust.gni
+@@ -1,9 +1,12 @@
+ # Copyright 2021 The Chromium Project. All rights reserved.
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/chrome_build.gni")
+ import("//build/config/compiler/compiler.gni")
++import("//build/config/likeos.gni")
+ import("//build/config/sanitizers/sanitizers.gni")
+ import("//build/toolchain/toolchain.gni")
+ 
+@@ -373,11 +376,34 @@
+   }
+ }
+ 
++# LikeOS is a custom target (target_os "linux", target_env "likeos") that
++# rustc reads from a JSON spec.  It applies to the LikeOS toolchains only:
++# host tools and proc macros keep the host's target.
++rust_target_spec = ""
++if (is_likeos && current_os == "linux" && current_cpu == "x64" &&
++    current_toolchain != host_toolchain &&
++    !toolchain_for_rust_host_build_tools) {
++  rust_abi_target = "x86_64-unknown-linux-likeos"
++  rust_target_spec = "//build/rust/likeos/x86_64-unknown-linux-likeos.json"
++}
++
++# The value of rustc's `--target`: the triple, or for a custom target the path
++# of its spec, which rustc accepts only with `-Zunstable-options`.  The target
++# name (and the sysroot's `lib/rustlib/<name>` directory) is the spec's file
++# name without `.json`, i.e. `rust_abi_target` either way.
++if (rust_target_spec != "") {
++  rust_target_arg = rebase_path(rust_target_spec, root_build_dir)
++} else {
++  rust_target_arg = rust_abi_target
++}
++
+ if (toolchain_has_rust) {
+   assert(rust_abi_target != "")
+ 
+   _known_rust_target_triples_filepath = "//build/rust/known-target-triples.txt"
+-  _is_rust_abi_target_a_known_triple = false
++
++  # A custom target is not one rustc knows, so it is not listed there.
++  _is_rust_abi_target_a_known_triple = rust_target_spec != ""
+   _known_rust_target_triples_ =
+       read_file(_known_rust_target_triples_filepath, "list lines")
+   foreach(_known_triple, _known_rust_target_triples_) {
+--- a/build/rust/gni_impl/cpp_api_from_rust.gni
++++ b/build/rust/gni_impl/cpp_api_from_rust.gni
+@@ -1,6 +1,8 @@
+ # Copyright 2026 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/rust.gni")
+ import("//build/rust/gni_impl/crubit_shared_args.gni")
+@@ -232,9 +234,13 @@
+ 
+       "--enable-rmeta-interface=true",
+       "--source-crate-name=${_crate_name}",
+-      "--target=${rust_abi_target}",
++      "--target=${rust_target_arg}",
+       "--sysroot=" + rebase_path(_sysroot, root_build_dir),
+     ]
++    if (rust_target_spec != "") {
++      # A custom target is named by the path of its spec.
++      inputs += [ rust_target_spec ]
++    }
+     if (defined(invoker.rmeta_path)) {
+       args += [ "--extern=${_crate_name}=" +
+                 rebase_path(invoker.rmeta_path, root_build_dir) ]

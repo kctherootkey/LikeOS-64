@@ -73,6 +73,7 @@
 #include <kernel/io/console.h>
 #include <kernel/uapi/stat.h>
 #include <kernel/uapi/bug.h>
+#include <kernel/ke/ida.h>
 
 #define VFS_MOUNT_MAX 64
 /* A slot reserved by a mount(2) still setting the filesystem up. */
@@ -104,6 +105,61 @@ static volatile int g_mount_setup;
 static volatile int g_mnt_sweep;
 
 static void mnt_unlock(void);
+
+/* ---- device numbers -------------------------------------------------------
+ *
+ * Every filesystem instance has a device number of its own, which stat()
+ * reports as st_dev for each of its files and mountinfo shows: (st_dev,
+ * st_ino) then names one file across all mounts.  An instance on a block
+ * device has that device's number; the others (devfs, /proc, /sys, tmpfs, a
+ * root without a known device) get an anonymous one -- major 0, a minor from
+ * this pool, given back when the instance goes.  Minors below
+ * VFS_ANON_DEV_MINOR_FIRST are fixed (vfs.h: pipes, sockets, anonymous
+ * files). */
+#define VFS_ANON_DEV_MINOR_FIRST 16u
+static DEFINE_IDA(g_anon_dev_ida);
+/* The devfs instance's number (devfs_fstat reports it for its handles). */
+static volatile uint64_t g_devfs_dev;
+
+int vfs_anon_dev_get(uint64_t *dev)
+{
+	int minor = ida_alloc_range(&g_anon_dev_ida, VFS_ANON_DEV_MINOR_FIRST,
+				    KDEV_MINOR_MAX);
+
+	if (minor < 0)
+		return ST_NOMEM;
+	*dev = kdev_encode(0, (uint32_t)minor);
+	return ST_OK;
+}
+
+void vfs_anon_dev_put(uint64_t dev)
+{
+	uint32_t minor = kdev_minor(dev);
+
+	if (kdev_major(dev) != 0 || minor < VFS_ANON_DEV_MINOR_FIRST) {
+		WARN_ON_ONCE(1);
+		return;
+	}
+	ida_free(&g_anon_dev_ida, minor);
+}
+
+uint64_t vfs_devfs_dev(void)
+{
+	return __atomic_load_n(&g_devfs_dev, __ATOMIC_ACQUIRE);
+}
+
+/* Give `m' an anonymous device number. */
+static int mnt_anon_dev(vfs_mount_t *m)
+{
+	uint64_t dev;
+	int r = vfs_anon_dev_get(&dev);
+
+	if (r != ST_OK)
+		return r;
+	m->dev = dev;
+	m->dev_anon = 1;
+	return ST_OK;
+}
 
 /* ---- small string helpers ------------------------------------------------ */
 
@@ -199,7 +255,7 @@ static vfs_mount_t *slot_alloc(void)
 		m->options[0] = '\0';
 		m->show_flags = NULL;
 		m->dev = 0;
-		m->dev_override = 0;
+		m->dev_anon = 0;
 		m->ops = NULL;
 		m->type = NULL;
 		m->fs_data = NULL;
@@ -231,14 +287,22 @@ static void slot_publish(vfs_mount_t *m)
  * a finished unmount (even). */
 static void slot_free(vfs_mount_t *m)
 {
-	uint64_t fl;
+	uint64_t fl, dev = 0;
 
 	spin_lock_irqsave(&g_mnt_slot_lock, &fl);
 	if (!(m->seq & 1))
 		slot_write_begin(m);
+	if (m->dev_anon) {
+		dev = m->dev;
+		m->dev_anon = 0;
+	}
 	__atomic_store_n(&m->state, VFS_MNT_FREE, __ATOMIC_SEQ_CST);
 	slot_write_end(m);
 	spin_unlock_irqrestore(&g_mnt_slot_lock, fl);
+	/* The number is free for the next instance only once nothing can
+	 * reach this one any more. */
+	if (dev)
+		vfs_anon_dev_put(dev);
 }
 
 static void slot_set_state(vfs_mount_t *m, int state)
@@ -678,6 +742,11 @@ int vfs_register_root(const vfs_ops_t *ops, void *fs_data,
 					   fs_data, 0, NULL, 0, 0, 1);
 	if (!m)
 		return ST_NOMEM;
+	/* Until the storage bootstrap names the root's device. */
+	if (mnt_anon_dev(m) != ST_OK) {
+		slot_free(m);
+		return ST_NOMEM;
+	}
 	m->sb = sb;
 	m->type = type;
 	slot_publish(m);
@@ -688,19 +757,23 @@ int vfs_register_root(const vfs_ops_t *ops, void *fs_data,
 void vfs_root_set_source(const char *source, uint64_t dev)
 {
 	vfs_mount_t *m = g_mnt_root;
-	uint64_t fl;
+	uint64_t fl, old = 0;
 
 	if (!m)
 		return;
 	spin_lock_irqsave(&g_mnt_slot_lock, &fl);
 	mnt_strcpy(m->source, source, VFS_MAX_PATH);
-	m->dev = dev;
-	/* stat() on the root reports its device, the number mountinfo shows
-	 * and every other disk mount reports for its own files -- not the
-	 * driver's 0.  Before the device is known (and for a root without
-	 * one) the driver's value stands. */
-	m->dev_override = dev != 0;
+	/* From now on stat() on the root reports its device, the number
+	 * mountinfo shows.  A root without one keeps its anonymous number. */
+	if (dev) {
+		if (m->dev_anon)
+			old = m->dev;
+		m->dev = dev;
+		m->dev_anon = 0;
+	}
 	spin_unlock_irqrestore(&g_mnt_slot_lock, fl);
+	if (old)
+		vfs_anon_dev_put(old);
 }
 
 static int mnt_take_id(void)
@@ -721,7 +794,11 @@ int vfs_register_devfs(const vfs_ops_t *ops)
 					   mnt_take_id());
 	if (!m)
 		return ST_INVALID;
-	m->dev = kdev_encode(0, 5);
+	if (mnt_anon_dev(m) != ST_OK) {
+		slot_free(m);
+		return ST_NOMEM;
+	}
+	__atomic_store_n(&g_devfs_dev, m->dev, __ATOMIC_RELEASE);
 	slot_publish(m);
 	return ST_OK;
 }
@@ -735,7 +812,10 @@ int vfs_register_mount(const char *prefix, const vfs_ops_t *ops,
 					   flags, show, full_paths, 1, id);
 	if (!m)
 		return ST_INVALID;
-	m->dev = kdev_encode(0, 16 + (uint32_t)id);
+	if (mnt_anon_dev(m) != ST_OK) {
+		slot_free(m);
+		return ST_NOMEM;
+	}
 	slot_publish(m);
 	return ST_OK;
 }
@@ -770,7 +850,10 @@ int vfs_mount_boot(const char *prefix, const vfs_fstype_t *type,
 	m->inject = 1;
 	m->id = id;
 	m->parent_id = 1;
-	m->dev = kdev_encode(0, 16 + (uint32_t)id);
+	if (mnt_anon_dev(m) != ST_OK) {
+		slot_free(m);
+		return ST_NOMEM;
+	}
 	m->type = type;
 
 	int s = type->mount(m, NULL, m->flags, data);
@@ -1573,9 +1656,12 @@ static int vfs_mount_in(const char *source, const char *target,
 		vfs_mnt_put(parent);
 	}
 	m->bdev = bdev;
-	m->dev = bdev ? kdev_encode(bdev->major, bdev->minor) :
-			kdev_encode(0, 128 + (uint32_t)m->id);
-	m->dev_override = 1;
+	if (bdev) {
+		m->dev = kdev_encode(bdev->major, bdev->minor);
+	} else if (mnt_anon_dev(m) != ST_OK) {
+		r = -ENOMEM;
+		goto fail;
+	}
 	m->type = type;
 
 	int s = type->mount(m, bdev, m->flags, data);

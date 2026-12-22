@@ -736,6 +736,10 @@ static int is_reply_type(uint32_t t)
 	case AUD_MSG_KILL_STREAM:
 	case AUD_MSG_GET_CARDS:
 	case AUD_MSG_SET_CARD:
+	case AUD_MSG_CAPTURE_OPEN:
+	case AUD_MSG_CAPTURE_START:
+	case AUD_MSG_CAPTURE_STOP:
+	case AUD_MSG_GET_CAPTURE_INFO:
 		return 1;
 	default:
 		return 0;

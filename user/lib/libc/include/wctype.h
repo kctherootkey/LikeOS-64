@@ -42,6 +42,27 @@ int iswctype(wint_t wc, wctype_t type);
 wctrans_t wctrans(const char *name);
 wint_t towctrans(wint_t wc, wctrans_t trans);
 
+/* The same in a given locale; there is one locale here. */
+#include <bits/locale_t.h>
+int iswalpha_l(wint_t wc, locale_t loc);
+int iswdigit_l(wint_t wc, locale_t loc);
+int iswalnum_l(wint_t wc, locale_t loc);
+int iswspace_l(wint_t wc, locale_t loc);
+int iswblank_l(wint_t wc, locale_t loc);
+int iswprint_l(wint_t wc, locale_t loc);
+int iswgraph_l(wint_t wc, locale_t loc);
+int iswpunct_l(wint_t wc, locale_t loc);
+int iswupper_l(wint_t wc, locale_t loc);
+int iswlower_l(wint_t wc, locale_t loc);
+int iswcntrl_l(wint_t wc, locale_t loc);
+int iswxdigit_l(wint_t wc, locale_t loc);
+wint_t towupper_l(wint_t wc, locale_t loc);
+wint_t towlower_l(wint_t wc, locale_t loc);
+wctype_t wctype_l(const char *name, locale_t loc);
+int iswctype_l(wint_t wc, wctype_t type, locale_t loc);
+wctrans_t wctrans_l(const char *name, locale_t loc);
+wint_t towctrans_l(wint_t wc, wctrans_t trans, locale_t loc);
+
 #ifdef __cplusplus
 }
 #endif

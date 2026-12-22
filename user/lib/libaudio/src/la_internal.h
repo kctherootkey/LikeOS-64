@@ -181,6 +181,8 @@ LAI_HIDDEN int lai_conn_take_async_err(struct lai_conn *c);
 
 /* ---- helpers ------------------------------------------------------------------ */
 
+/* Is `fmt' a format, rate and channel count the protocol takes? */
+LAI_HIDDEN int lai_check_format(const la_format *fmt);
 /* Copy a name into a fixed protocol field: truncated at a character
  * boundary, control characters replaced, the rest of the field zeroed. */
 LAI_HIDDEN void lai_copy_name(char *dst, size_t dstsz, const char *src);
@@ -206,6 +208,10 @@ LAI_HIDDEN la_stream *lai_stream_open_fd(int fd, const la_format *fmt,
 					 const la_stream_options *opt,
 					 int *err);
 LAI_HIDDEN la_ctl *lai_ctl_open_fd(int fd, const char *app_name, int *err);
+LAI_HIDDEN la_capture *lai_capture_open_fd(int fd, const la_format *fmt,
+					   const la_capture_options *opt,
+					   int *err);
+LAI_HIDDEN struct lai_conn *lai_capture_conn(la_capture *c);
 LAI_HIDDEN struct lai_conn *lai_stream_conn(la_stream *s);
 LAI_HIDDEN struct lai_conn *lai_ctl_conn(la_ctl *c);
 

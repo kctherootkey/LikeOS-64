@@ -61,8 +61,12 @@ int64_t sys_futex(uint64_t uaddr, uint64_t op, uint64_t val,
 		int have_timeout = 0;
 		if (timeout) {
 			// timeout points to struct timespec
-			if (validate_user_ptr(timeout,
-					      sizeof(struct k_timespec))) {
+			/* One the process cannot read (PROT_NONE, nothing
+			 * mapped) is -EFAULT, never "no timeout". */
+			if (!user_access_ok(timeout,
+					    sizeof(struct k_timespec)))
+				return -EFAULT;
+			{
 				smap_disable();
 				struct k_timespec *ts =
 					(struct k_timespec *)timeout;
@@ -99,8 +103,11 @@ int64_t sys_futex(uint64_t uaddr, uint64_t op, uint64_t val,
 		uint64_t timeout_ns = 0;
 
 		if (timeout) {
-			if (validate_user_ptr(timeout,
-					      sizeof(struct k_timespec))) {
+			/* As for FUTEX_WAIT: unreadable is -EFAULT. */
+			if (!user_access_ok(timeout,
+					    sizeof(struct k_timespec)))
+				return -EFAULT;
+			{
 				struct k_timespec ts;
 
 				smap_disable();
@@ -143,7 +150,7 @@ int64_t sys_futex(uint64_t uaddr, uint64_t op, uint64_t val,
 		 * a count) waiters on uaddr2.  How a condition variable's
 		 * broadcast wakes both its waiters and the mutex's in one
 		 * call. */
-		if (!validate_user_ptr(uaddr2, sizeof(uint32_t)))
+		if (!user_access_ok(uaddr2, sizeof(uint32_t)))
 			return -EFAULT;
 
 		uint32_t enc = (uint32_t)val3;
@@ -222,6 +229,9 @@ int64_t sys_futex(uint64_t uaddr, uint64_t op, uint64_t val,
 			return -EFAULT;
 		}
 		// For CMP_REQUEUE, val3 is the expected value to compare
+		if (cmd == FUTEX_CMP_REQUEUE &&
+		    !user_access_ok(uaddr, sizeof(uint32_t)))
+			return -EFAULT;
 		if (cmd == FUTEX_CMP_REQUEUE) {
 			smap_disable();
 			uint32_t curval = *(volatile uint32_t *)uaddr;
@@ -286,8 +296,8 @@ int64_t sys_get_robust_list(uint64_t pid, uint64_t head_ptr,
 		return -EPERM;
 	}
 
-	if (!validate_user_ptr(head_ptr, sizeof(void *)) ||
-	    !validate_user_ptr(len_ptr, sizeof(size_t))) {
+	if (!user_access_ok(head_ptr, sizeof(void *)) ||
+	    !user_access_ok(len_ptr, sizeof(size_t))) {
 		return -EFAULT;
 	}
 

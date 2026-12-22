@@ -432,7 +432,6 @@ static void cb_slot_poll_wake(hrtimer_t *t)
 	task_t *task = t->arg;
 
 	if (sched_claim_wake(task, TASK_BLOCKED)) {
-		task->wait_channel = NULL;
 		sched_enqueue_ready(task);
 	}
 }
@@ -467,7 +466,7 @@ static void cb_slot_sleep(struct vmw_device *v)
 	local_irq_restore(fl);
 	sched_schedule();
 	if (highres)
-		hrtimer_cancel(&poll_timer);
+		hrtimer_cancel_sync(&poll_timer);
 	/* Disarm: this deadline belongs to this wait and to nothing after
 	 * it -- see the note above sched_claim_wake(). */
 	cur->wakeup_tick = 0;

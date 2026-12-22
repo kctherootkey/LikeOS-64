@@ -1,7 +1,8 @@
 // audiod host integration test: runs a host build of the daemon (null
-// output, every path under a scratch directory) and talks the real wire
-// protocol to it over its socket - streaming with flow control, drain,
-// latency, the control requests, event sounds, rate limiting, protocol
+// output, a generated capture signal, every path under a scratch directory)
+// and talks the real wire protocol to it over its socket - streaming with
+// flow control, drain, latency, capture with conversion, timestamps and
+// overruns, the control requests, event sounds, rate limiting, protocol
 // violations, a fuzzing barrage, SIGHUP and SIGTERM.
 //
 // usage: test_daemon <audiod binary> <scratch dir>
@@ -668,6 +669,366 @@ static void scenario_control(void)
 	close(fd2);
 }
 
+/* ---- capture ---------------------------------------------------------------- */
+
+struct cap_rx {
+	uint64_t frames, msgs, next_pos, gaps, gap_frames;
+	uint64_t last_ts, ts_backwards, max_age_ns;
+	uint32_t overruns;
+	double peak;
+	int bad;
+	int fmt, ch;
+	uint8_t first[4096]; /* the start of the first message's frames */
+	uint32_t first_len;
+};
+
+static uint64_t mono_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* Take capture data for `secs' seconds (or until a reply of another type
+ * arrives, whose type is returned; 0 when the time ran out). */
+static int cap_collect(int fd, struct cap_rx *rx, double secs, void *rep,
+		       size_t cap, uint32_t *replen)
+{
+	double end = now_s() + secs;
+	static uint8_t tmp[70000];
+	while (now_s() < end) {
+		struct pollfd p = { fd, POLLIN, 0 };
+		int ms = (int)((end - now_s()) * 1000.0) + 1;
+		if (poll(&p, 1, ms) <= 0)
+			continue;
+		uint32_t l = 0;
+		int t = recv_msg(fd, tmp, sizeof(tmp), &l);
+		if (t < 0)
+			return -1;
+		if (t != AUD_MSG_CAPTURE_DATA) {
+			if (l > cap)
+				return -1;
+			if (l)
+				memcpy(rep, tmp, l);
+			if (replen)
+				*replen = l;
+			return t;
+		}
+		struct aud_capture_data h;
+		if (l < sizeof(h)) {
+			rx->bad++;
+			continue;
+		}
+		memcpy(&h, tmp, sizeof(h));
+		size_t sb = rx->fmt == AUD_FMT_S16_LE ? 2 : 4;
+		size_t fb = sb * (size_t)rx->ch;
+		if (h.frames == 0 || l != sizeof(h) + h.frames * fb) {
+			rx->bad++;
+			continue;
+		}
+		if (rx->msgs && h.position != rx->next_pos) {
+			rx->gaps++;
+			if (h.position > rx->next_pos)
+				rx->gap_frames += h.position - rx->next_pos;
+			else
+				rx->bad++;
+		}
+		if (rx->msgs && h.timestamp_ns < rx->last_ts)
+			rx->ts_backwards++;
+		uint64_t now = mono_ns();
+		if (h.timestamp_ns <= now && now - h.timestamp_ns > rx->max_age_ns)
+			rx->max_age_ns = now - h.timestamp_ns;
+		if (h.timestamp_ns > now + 5000000ull)
+			rx->bad++; /* recorded in the future */
+		if (!rx->msgs) {
+			rx->first_len = l - (uint32_t)sizeof(h);
+			if (rx->first_len > sizeof(rx->first))
+				rx->first_len = sizeof(rx->first);
+			memcpy(rx->first, tmp + sizeof(h), rx->first_len);
+		}
+		for (uint32_t i = 0; i < h.frames * (uint32_t)rx->ch; i++) {
+			double v;
+			if (rx->fmt == AUD_FMT_S16_LE) {
+				int16_t x;
+				memcpy(&x, tmp + sizeof(h) + 2 * i, 2);
+				v = x / 32768.0;
+			} else {
+				float x;
+				memcpy(&x, tmp + sizeof(h) + 4 * i, 4);
+				v = x;
+			}
+			if (fabs(v) > rx->peak)
+				rx->peak = fabs(v);
+		}
+		rx->last_ts = h.timestamp_ns;
+		rx->next_pos = h.position + h.frames;
+		rx->frames += h.frames;
+		rx->overruns = h.overruns;
+		rx->msgs++;
+	}
+	return 0;
+}
+
+static int cap_open_conn(uint32_t fmt, uint32_t rate, uint32_t ch,
+			 uint32_t buffer_ms, struct aud_capture_opened *op)
+{
+	int fd = connect_sock();
+	if (fd < 0)
+		return -1;
+	if (hello(fd, AUD_CLIENT_CAPTURE, NULL) < 0) {
+		close(fd);
+		return -1;
+	}
+	struct aud_capture_open o;
+	memset(&o, 0, sizeof(o));
+	o.format = fmt;
+	o.rate = rate;
+	o.channels = ch;
+	o.buffer_ms = buffer_ms;
+	snprintf(o.name, sizeof(o.name), "mic test");
+	send_msg(fd, AUD_MSG_CAPTURE_OPEN, &o, sizeof(o));
+	uint32_t l = 0;
+	struct aud_capture_opened rep;
+	if (recv_reply(fd, &rep, sizeof(rep), &l) != AUD_MSG_CAPTURE_OPEN ||
+	    l != sizeof(rep)) {
+		close(fd);
+		return -1;
+	}
+	if (op)
+		*op = rep;
+	return fd;
+}
+
+static int cap_request(int fd, uint32_t type, struct cap_rx *rx)
+{
+	uint8_t rep[256];
+	uint32_t l = 0;
+	send_msg(fd, type, NULL, 0);
+	return cap_collect(fd, rx, 3.0, rep, sizeof(rep), &l);
+}
+
+static void scenario_capture(void)
+{
+	int ctl = connect_sock();
+	uint32_t l = 0;
+	struct aud_capture_info ci;
+
+	CHECK(ctl >= 0 && hello(ctl, AUD_CLIENT_CONTROL, NULL) == 0,
+	      "capture: control hello");
+	send_msg(ctl, AUD_MSG_GET_CAPTURE_INFO, NULL, 0);
+	memset(&ci, 0, sizeof(ci));
+	CHECK(recv_reply(ctl, &ci, sizeof(ci), &l) ==
+			      AUD_MSG_GET_CAPTURE_INFO &&
+		      l == sizeof(ci) && ci.present == 1 && ci.rate == 48000 &&
+		      ci.channels == 2 && ci.format == AUD_FMT_S16_LE &&
+		      ci.running == 0 && ci.streams == 0,
+	      "capture info before: present %u rate %u ch %u running %u",
+	      ci.present, ci.rate, ci.channels, ci.running);
+
+	/* a 16 kHz mono float client: converted, resampled */
+	struct aud_capture_opened op;
+	int a = cap_open_conn(AUD_FMT_F32_LE, 16000, 1, 0, &op);
+	CHECK(a >= 0 && op.stream_id != 0 && op.period_frames == 160 &&
+		      op.buffer_bytes >= 4 * 160 * 4,
+	      "capture open: id %u period %u buffer %u", op.stream_id,
+	      op.period_frames, op.buffer_bytes);
+	/* the device's own format: the bytes as recorded */
+	int b = cap_open_conn(AUD_FMT_S16_LE, 48000, 2, 100, NULL);
+	CHECK(b >= 0, "second capture open");
+	if (a < 0 || b < 0) {
+		if (a >= 0)
+			close(a);
+		if (b >= 0)
+			close(b);
+		close(ctl);
+		return;
+	}
+	/* nothing flows before START */
+	struct cap_rx ra, rb;
+	memset(&ra, 0, sizeof(ra));
+	memset(&rb, 0, sizeof(rb));
+	ra.fmt = AUD_FMT_F32_LE;
+	ra.ch = 1;
+	rb.fmt = AUD_FMT_S16_LE;
+	rb.ch = 2;
+	CHECK(cap_collect(a, &ra, 0.2, NULL, 0, NULL) == 0 && ra.msgs == 0,
+	      "capture data before START");
+
+	CHECK(cap_request(a, AUD_MSG_CAPTURE_START, &ra) == AUD_MSG_OK,
+	      "capture start a");
+	CHECK(cap_request(b, AUD_MSG_CAPTURE_START, &rb) == AUD_MSG_OK,
+	      "capture start b");
+	send_msg(ctl, AUD_MSG_GET_CAPTURE_INFO, NULL, 0);
+	CHECK(recv_reply(ctl, &ci, sizeof(ci), &l) ==
+			      AUD_MSG_GET_CAPTURE_INFO &&
+		      ci.running == 1 && ci.streams == 2,
+	      "capture info while running: running %u streams %u", ci.running,
+	      ci.streams);
+
+	/* one second from both, read in turns */
+	double t0 = now_s();
+	while (now_s() - t0 < 1.0) {
+		cap_collect(a, &ra, 0.02, NULL, 0, NULL);
+		cap_collect(b, &rb, 0.02, NULL, 0, NULL);
+	}
+	double el = now_s() - t0;
+	CHECK(ra.bad == 0 && rb.bad == 0, "malformed capture data %d %d",
+	      ra.bad, rb.bad);
+	CHECK(ra.frames > (uint64_t)(16000 * (el - 0.15)) &&
+		      ra.frames < (uint64_t)(16000 * (el + 0.15)),
+	      "16 kHz client got %llu frames in %.2f s",
+	      (unsigned long long)ra.frames, el);
+	CHECK(rb.frames > (uint64_t)(48000 * (el - 0.15)) &&
+		      rb.frames < (uint64_t)(48000 * (el + 0.15)),
+	      "48 kHz client got %llu frames in %.2f s",
+	      (unsigned long long)rb.frames, el);
+	CHECK(ra.gaps == 0 && rb.gaps == 0 && ra.overruns == 0 &&
+		      rb.overruns == 0,
+	      "gaps %llu/%llu overruns %u/%u while reading",
+	      (unsigned long long)ra.gaps, (unsigned long long)rb.gaps,
+	      ra.overruns, rb.overruns);
+	CHECK(ra.ts_backwards == 0 && rb.ts_backwards == 0,
+	      "timestamps went backwards");
+	CHECK(ra.max_age_ns < 150000000ull && rb.max_age_ns < 150000000ull,
+	      "capture data %.1f / %.1f ms old",
+	      (double)ra.max_age_ns / 1e6, (double)rb.max_age_ns / 1e6);
+	/* the generated signal is at half scale: the device's own format
+	 * carries it untouched, the downmixed one keeps a sensible level */
+	CHECK(rb.peak > 0.49 && rb.peak < 0.51, "S16 peak %.3f", rb.peak);
+	CHECK(ra.peak > 0.2 && ra.peak < 0.55, "mono peak %.3f", ra.peak);
+	{
+		int16_t v0, v1;
+		memcpy(&v0, rb.first, 2);
+		memcpy(&v1, rb.first + 2, 2);
+		CHECK(rb.first_len >= 4 && v0 == v1 &&
+			      (v0 == 0 || abs(v0) < 16385),
+		      "first S16 frame %d %d", v0, v1);
+	}
+
+	/* a client that stops reading: data is dropped, never queued without
+	 * bound, and the position tells how much */
+	struct cap_rx rc;
+	memset(&rc, 0, sizeof(rc));
+	rc.fmt = AUD_FMT_F32_LE;
+	rc.ch = 2;
+	int c = cap_open_conn(AUD_FMT_F32_LE, 48000, 2, 50, NULL);
+	CHECK(c >= 0, "slow capture open");
+	if (c >= 0) {
+		CHECK(cap_request(c, AUD_MSG_CAPTURE_START, &rc) == AUD_MSG_OK,
+		      "slow capture start");
+		/* keep the other two drained meanwhile */
+		t0 = now_s();
+		while (now_s() - t0 < 2.0) {
+			cap_collect(a, &ra, 0.02, NULL, 0, NULL);
+			cap_collect(b, &rb, 0.02, NULL, 0, NULL);
+		}
+		cap_collect(c, &rc, 0.5, NULL, 0, NULL);
+		CHECK(rc.overruns > 0 && rc.gaps > 0 && rc.gap_frames > 0,
+		      "slow reader: overruns %u gaps %llu (%llu frames)",
+		      rc.overruns, (unsigned long long)rc.gaps,
+		      (unsigned long long)rc.gap_frames);
+		CHECK(ra.overruns == 0 && rb.overruns == 0,
+		      "a slow reader cost the others data");
+		close(c);
+	}
+
+	/* STOP: an OK, then silence */
+	CHECK(cap_request(a, AUD_MSG_CAPTURE_STOP, &ra) == AUD_MSG_OK,
+	      "capture stop");
+	uint64_t before = ra.msgs;
+	cap_collect(a, &ra, 0.3, NULL, 0, NULL);
+	CHECK(ra.msgs == before, "data after STOP (%llu messages)",
+	      (unsigned long long)(ra.msgs - before));
+	/* START again resumes, position carries on */
+	uint64_t pos = ra.next_pos;
+	CHECK(cap_request(a, AUD_MSG_CAPTURE_START, &ra) == AUD_MSG_OK,
+	      "capture restart");
+	cap_collect(a, &ra, 0.3, NULL, 0, NULL);
+	CHECK(ra.msgs > before && ra.next_pos > pos, "no data after restart");
+
+	/* the capture info request works on a capture connection too, and
+	 * server info as well */
+	uint8_t rep[512];
+	send_msg(b, AUD_MSG_GET_CAPTURE_INFO, NULL, 0);
+	CHECK(cap_collect(b, &rb, 2.0, rep, sizeof(rep), &l) ==
+			      AUD_MSG_GET_CAPTURE_INFO &&
+		      l == sizeof(struct aud_capture_info),
+	      "capture info on a capture connection");
+	send_msg(b, AUD_MSG_GET_SERVER_INFO, NULL, 0);
+	CHECK(cap_collect(b, &rb, 2.0, rep, sizeof(rep), &l) ==
+			      AUD_MSG_GET_SERVER_INFO,
+	      "server info on a capture connection");
+
+	close(a);
+	close(b);
+	/* the device closes once nobody records */
+	double until = now_s() + 2.0;
+	do {
+		struct timespec ts = { 0, 50000000 };
+		nanosleep(&ts, NULL);
+		send_msg(ctl, AUD_MSG_GET_CAPTURE_INFO, NULL, 0);
+		recv_reply(ctl, &ci, sizeof(ci), &l);
+	} while ((ci.running || ci.streams) && now_s() < until);
+	CHECK(ci.running == 0 && ci.streams == 0,
+	      "capture device still open: running %u streams %u", ci.running,
+	      ci.streams);
+
+	/* violations close the connection */
+	int v = connect_sock();
+	if (v >= 0) {
+		hello(v, AUD_CLIENT_CAPTURE, NULL);
+		send_msg(v, AUD_MSG_CAPTURE_START, NULL, 0);
+		CHECK(is_closed(v), "START without OPEN not closed");
+		close(v);
+	}
+	v = cap_open_conn(AUD_FMT_S16_LE, 48000, 2, 0, NULL);
+	if (v >= 0) {
+		uint8_t pcm[64] = { 0 };
+		send_msg(v, AUD_MSG_DATA, pcm, sizeof(pcm));
+		CHECK(is_closed(v), "DATA on a capture connection not closed");
+		close(v);
+	}
+	v = connect_sock();
+	if (v >= 0) {
+		hello(v, AUD_CLIENT_STREAM, NULL);
+		struct aud_capture_open o;
+		memset(&o, 0, sizeof(o));
+		o.format = AUD_FMT_S16_LE;
+		o.rate = 48000;
+		o.channels = 2;
+		send_msg(v, AUD_MSG_CAPTURE_OPEN, &o, sizeof(o));
+		CHECK(is_closed(v), "CAPTURE_OPEN on a stream connection");
+		close(v);
+	}
+	v = cap_open_conn(AUD_FMT_S16_LE, 48000, 2, 0, NULL);
+	if (v >= 0) {
+		struct aud_capture_open o;
+		memset(&o, 0, sizeof(o));
+		o.format = AUD_FMT_S16_LE;
+		o.rate = 48000;
+		o.channels = 2;
+		send_msg(v, AUD_MSG_CAPTURE_OPEN, &o, sizeof(o));
+		CHECK(is_closed(v), "second CAPTURE_OPEN not closed");
+		close(v);
+	}
+	v = connect_sock();
+	if (v >= 0) {
+		hello(v, AUD_CLIENT_CAPTURE, NULL);
+		struct aud_capture_open o;
+		memset(&o, 0, sizeof(o));
+		o.format = AUD_FMT_S16_LE;
+		o.rate = 1000;
+		o.channels = 2;
+		send_msg(v, AUD_MSG_CAPTURE_OPEN, &o, sizeof(o));
+		struct aud_error e;
+		CHECK(recv_reply(v, &e, sizeof(e), &l) == AUD_MSG_ERROR &&
+			      e.code == -EINVAL,
+		      "bad capture rate not refused");
+		close(v);
+	}
+	close(ctl);
+}
+
 static void scenario_fuzz(void)
 {
 	uint32_t seed = 4711;
@@ -678,7 +1039,10 @@ static void scenario_fuzz(void)
 			continue;
 		}
 		if (c % 3)
-			hello(fd, c % 2 ? AUD_CLIENT_STREAM : AUD_CLIENT_CONTROL,
+			hello(fd,
+			      c % 5 == 1	  ? AUD_CLIENT_CAPTURE :
+			      c % 2	  ? AUD_CLIENT_STREAM :
+					    AUD_CLIENT_CONTROL,
 			      NULL);
 		uint8_t buf[2048];
 		for (size_t i = 0; i < sizeof(buf); i++) {
@@ -688,7 +1052,7 @@ static void scenario_fuzz(void)
 		if (c % 4 == 0) {
 			/* plausible headers with random payloads */
 			for (size_t i = 0; i + 8 < sizeof(buf); i += 64) {
-				uint32_t t = 1 + (buf[i] % 60);
+				uint32_t t = 1 + (buf[i] % 70);
 				uint32_t l = buf[i + 1] % 56;
 				memcpy(buf + i, &t, 4);
 				memcpy(buf + i + 4, &l, 4);
@@ -778,6 +1142,7 @@ int main(int argc, char **argv)
 		scenario_underrun();
 		scenario_violations();
 		scenario_control();
+		scenario_capture();
 		kill(pid, SIGHUP);
 		scenario_fuzz();
 	}

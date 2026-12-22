@@ -15,9 +15,18 @@ static int ext4_fsync(vfs_file_t *f)
 	 * can no longer be made durable. */
 	if (ext4_journal_aborted(fs))
 		return ST_IO;
+	/* The file's data first, with no filesystem lock held: writeback
+	 * maps under the shared mapping lock and writes unlocked, so the
+	 * rest of the system goes on meanwhile.  What is dirtied after this
+	 * is stored again below, under the lock (usually nothing). */
+	if (!ef->is_dir)
+		pagecache_flush_file(&fs->sb, EXT4_BID_ENC(ef->ino, 0));
 	ext4_io_lock(fs);
 	if (!ef->is_dir) {
 		pagecache_flush_file(&fs->sb, EXT4_BID_ENC(ef->ino, 0));
+		/* Pages of it another writeback took before are still on their
+		 * way with no lock held: on the device before fsync returns. */
+		pagecache_wait_wb_transfers(&fs->sb);
 		if (ef->inode)
 			icache_flush((ic_inode_t *)ef->inode);
 	}
@@ -27,12 +36,29 @@ static int ext4_fsync(vfs_file_t *f)
 	 * pass is cheaper than working out which of them matters. */
 	ext4_di_flush(fs);
 	ext4_flush_meta(fs);
-	/* Merge this op into the batch, then durably commit + clean the journal: an
-     * explicit sync is a consistency point, so a reboot after it must not replay.
-     * journal_clean flushes the batch (one log commit + checkpoint) and syncs. */
+	/* Merge this op into the batch and commit it durably.  Only that:
+	 * fsync promises this file is on the device, not that the journal
+	 * is marked clean.  Cleaning it as well cleared needs-recovery in the
+	 * superblock (a write and a device flush), and the next commit set it
+	 * again (another write and flush) -- four of those extra on every
+	 * fsync, all under the filesystem's exclusive lock, which every other
+	 * reader and writer of the filesystem waits for.  A program that
+	 * syncs its databases often stalled the whole system on a disk whose
+	 * cache flushes are slow.  needs-recovery stays set while mounted;
+	 * with the log empty after the commit a mount replays nothing, and
+	 * sync(2) and unmount still clean the journal. */
 	ext4_txn_flush(fs);
+	int had_batch = fs->st->ckpt.n != 0;
+	int jerr = ST_OK;
+
+	ext4_journal_flush(fs);
 	/* A batch that could not be committed is not on the device. */
-	int jerr = ext4_journal_clean(fs);
+	if (ext4_journal_aborted(fs) || fs->st->ckpt.n != 0)
+		jerr = ST_IO;
+	else if (!had_batch && ext4_dev_sync(fs, "fsync") != ST_OK)
+		/* Nothing to commit: the file's data written above still has
+		 * to leave the device's cache. */
+		jerr = ST_IO;
 	/* Write-back defers data-write I/O errors past write(); surface them here. */
 	int werr = fs->st->wb_err;
 	fs->st->wb_err = 0;
@@ -241,9 +267,10 @@ static struct pc_page *ext4_cache_page_op(vfs_file_t *f, unsigned long idx)
 /* A write of `bytes' from `buf' (user memory) at *posp, or at the end of
  * the file with `append'.  User memory is never touched with a filesystem
  * lock held (see ext4_rwsem_t): the data is copied into a kernel buffer
- * first, then written under the inode lock and the metadata lock, both
- * exclusive -- a piece of up to EXT4_WCHUNK bytes at a time, each one an
- * operation of its own.  A write that fits in one piece is still atomic
+ * first, then written under the inode lock, exclusive -- and, when it gives
+ * the file blocks or leaves a gap, the metadata lock exclusive as well -- a
+ * piece of up to EXT4_WCHUNK bytes at a time, each one an operation of its
+ * own.  A write that fits in one piece is still atomic
  * against every other write and read of the file (an O_APPEND write of
  * it lands whole at the end); a larger one is so piece by piece. */
 static long ext4_write_common(vfs_file_t *f, const void *buf, long bytes,
@@ -293,10 +320,21 @@ static long ext4_write_common(vfs_file_t *f, const void *buf, long bytes,
 		mm_memcpy(kbuf, (const uint8_t *)buf + done, n);
 		smap_enable();
 		ext4_ilock_excl(fs, ef->ino);
-		ext4_io_lock(fs);
-		r = ext4_write_impl_at(f, kbuf, (long)n, posp, append);
-		ext4_io_unlock(fs);
+		int slow = 1;
+
+		/* Within the file's own blocks: the inode lock is enough. */
+		r = ext4_write_inplace(f, kbuf, (long)n, posp, append, &slow);
+		if (slow) {
+			ext4_io_lock(fs);
+			r = ext4_write_impl_at(f, kbuf, (long)n, posp, append);
+			ext4_io_unlock(fs);
+		}
 		ext4_iunlock_excl(fs, ef->ino);
+		/* Too much written and not yet stored: the writer takes a turn
+		 * at storing it -- with no lock held, so nobody waits for that
+		 * but the writer itself. */
+		if (r > 0)
+			pagecache_balance_dirty(&fs->sb);
 		if (r <= 0)
 			break;
 		done += (unsigned long)r;

@@ -107,9 +107,18 @@ static void timerfd_release(vfs_file_t *f)
 {
 	struct timerfd_ctx *c = device_file_priv(f);
 
+	uint64_t fl;
+
 	if (!c)
 		return;
-	hrtimer_cancel(&c->timer);
+	/* Disarmed first, so a callback that is running does not arm an
+	 * interval timer again; then waited for, since it uses `c' until it
+	 * has woken the pollers. */
+	spin_lock_irqsave(&c->lock, &fl);
+	c->expires_ns = 0;
+	c->interval_ns = 0;
+	spin_unlock_irqrestore(&c->lock, fl);
+	hrtimer_cancel_sync(&c->timer);
 	kfree(c);
 }
 

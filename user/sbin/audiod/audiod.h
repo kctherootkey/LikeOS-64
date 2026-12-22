@@ -217,6 +217,13 @@ int dev_select_pcm(struct audio_dev *d, const struct audiod_config *cfg,
 int dev_has_pcm_for(struct audio_dev *d, uint32_t output_id);
 /* All cards, the one in use from cache */
 int dev_list_cards(const struct audio_dev *d, struct aud_cards *out);
+/* Helpers the capture side shares: format codes (SF_* <-> AUDIO_FMT_*,
+ * 0 / SF_NONE when unknown), a received name made printable, and the path
+ * of a card's mixer node. */
+uint32_t dev_fmt_to_hw(int sf);
+int dev_fmt_from_hw(uint32_t hw);
+void dev_copy_name(char *dst, size_t cap, const char *src, size_t srccap);
+void dev_mixer_path(int card, char *buf, size_t cap);
 uint64_t now_ns(void);
 uint64_t now_ms(void);
 
@@ -228,6 +235,7 @@ uint64_t now_ms(void);
 #define STRM_UNDERRUN 3
 
 struct client;
+struct capstream;
 
 struct stream {
 	struct stream *next;
@@ -282,6 +290,7 @@ struct client {
 	size_t out_off, out_len, out_cap;
 
 	struct stream *stream; /* stream connection */
+	struct capstream *cap; /* capture connection */
 	uint32_t sub_mask;
 	int blocked; /* waiting to reply (drain, event wait) */
 	int dead;
@@ -388,6 +397,23 @@ size_t streams_render(float *acc, size_t frames);
 int control_handle(struct client *c, uint32_t type, const uint8_t *p,
 		   uint32_t len);
 void control_fill_server_info(struct aud_server_info *si);
+
+/* capture.c: the recording device and the capture streams */
+void capture_msg(struct client *c, uint32_t type, const uint8_t *p,
+		 uint32_t len);
+void capture_client_gone(struct client *c);
+/* access.c: may a client with these ids record?  Root always; anyone else
+ * when `audio_gid' ((uint32_t)-1: there is no such group) is its group or
+ * one of `groups'. */
+int capture_access_ok(uint32_t uid, uint32_t gid, uint32_t audio_gid,
+		      const gid_t *groups, int ngroups);
+void capture_fill_info(struct aud_capture_info *ci);
+/* Milliseconds until capture_service() has work, -1 for none. */
+int capture_timeout_ms(uint64_t now);
+/* Read the device and hand the frames to every running stream. */
+void capture_service(uint64_t now);
+void capture_shutdown(void);
+void capture_log_status(void);
 
 /* events.c */
 int events_play(struct client *c, const char name[AUD_EVENT_NAME_MAX],

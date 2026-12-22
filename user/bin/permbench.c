@@ -282,7 +282,7 @@ int main(void)
 
 	run_suite("root");
 
-	int g = 1000;
+	gid_t g = 1000;
 	setgroups(1, &g);
 	if (setresgid(1000, 1000, 1000) != 0 || setresuid(1000, 1000, 1000) != 0) {
 		printf("PB FAILED to drop privileges\n");

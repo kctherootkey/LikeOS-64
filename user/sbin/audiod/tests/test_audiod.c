@@ -1,6 +1,7 @@
 // audiod host unit tests: conversion, channel mapping, resampling, mixing,
-// the per-stream pipeline, the wire protocol parser, the WAV reader and the
-// configuration and state parsers - including hostile input.
+// the per-stream pipeline, the capture conversion, the wire protocol parser,
+// the WAV reader and the configuration and state parsers - including
+// hostile input.
 //
 // Built for the build machine with -fsanitize=address,undefined (see the
 // Makefile next to this file).  It only computes; it opens no files and no
@@ -736,6 +737,148 @@ static void test_protocol(void)
 	strcpy(pe.name, "notify");
 	pe.wait = 2;
 	CHECK(proto_check_play_event(&pe, en) == -EINVAL, "event wait 2");
+
+	/* capture */
+	struct aud_hello hc = h;
+	hc.kind = AUD_CLIENT_CAPTURE;
+	CHECK(proto_check_hello(&hc, name) == 0, "capture hello refused");
+	struct aud_capture_open co;
+	struct capture_req cq;
+	memset(&co, 0, sizeof(co));
+	co.format = AUD_FMT_F32_LE;
+	co.rate = 48000;
+	co.channels = 1;
+	strcpy(co.name, "mic");
+	CHECK(proto_check_capture_open(&co, &cq) == 0 && cq.fmt == SF_F32LE &&
+		      cq.buffer_ms == PROTO_DEFAULT_CAPTURE_BUFFER_MS &&
+		      !strcmp(cq.name, "mic"),
+	      "capture open ok");
+	struct aud_capture_open co2;
+#define BADCAP(field, val, want)                                               \
+	do {                                                                   \
+		co2 = co;                                                      \
+		co2.field = val;                                               \
+		CHECK(proto_check_capture_open(&co2, &cq) == want,             \
+		      "capture open " #field "=" #val);                        \
+	} while (0)
+	BADCAP(format, 0, -EINVAL);
+	BADCAP(format, 99, -EINVAL);
+	BADCAP(rate, 3999, -EINVAL);
+	BADCAP(rate, 384001, -EINVAL);
+	BADCAP(channels, 0, -EINVAL);
+	BADCAP(channels, 9, -EINVAL);
+	BADCAP(buffer_ms, 2001, -EINVAL);
+	BADCAP(flags, 1, -EINVAL);
+	BADCAP(buffer_ms, 2000, 0);
+	co2 = co;
+	memset(co2.name, 'x', sizeof(co2.name));
+	CHECK(proto_check_capture_open(&co2, &cq) == -EBADMSG,
+	      "capture open name");
+	CHECK(proto_kind_of(AUD_MSG_CAPTURE_OPEN) == 4 &&
+		      proto_kind_of(AUD_MSG_CAPTURE_START) == 4 &&
+		      proto_kind_of(AUD_MSG_CAPTURE_STOP) == 4 &&
+		      proto_kind_of(AUD_MSG_GET_CAPTURE_INFO) == 6 &&
+		      (proto_kind_of(AUD_MSG_HELLO) & 7) == 7 &&
+		      (proto_kind_of(AUD_MSG_GET_SERVER_INFO) & 4) &&
+		      !(proto_kind_of(AUD_MSG_DATA) & 4) &&
+		      !(proto_kind_of(AUD_MSG_LIST_STREAMS) & 4),
+	      "capture message kinds");
+	{
+		struct aud_header hh = { AUD_MSG_CAPTURE_DATA, 24 };
+		size_t used;
+		mr_init(&mr);
+		CHECK(mr_feed(&mr, (uint8_t *)&hh, sizeof(hh), &used) ==
+			      MR_ERROR,
+		      "server-only CAPTURE_DATA accepted");
+		mr_free(&mr);
+		hh.type = AUD_MSG_CAPTURE_START;
+		hh.len = 4;
+		mr_init(&mr);
+		CHECK(mr_feed(&mr, (uint8_t *)&hh, sizeof(hh), &used) ==
+			      MR_ERROR,
+		      "CAPTURE_START with a payload accepted");
+		mr_free(&mr);
+	}
+}
+
+/* ---- capture conversion ------------------------------------------------------ */
+
+static void test_cappipe(void)
+{
+	struct cap_pipe p;
+
+	/* same format: the samples come out exactly as recorded */
+	CHECK(cap_pipe_init(&p, SF_S16LE, 48000, 2, SF_S16LE, 48000, 2,
+			    RS_QUALITY_GOOD) == 0,
+	      "cap pipe init");
+	int16_t in[3000 * 2], out[4000 * 2];
+	for (int i = 0; i < 3000 * 2; i++)
+		in[i] = (int16_t)(rnd() & 0xffff);
+	CHECK(cap_pipe_out_max(&p, 3000) <= 4000, "out max %zu",
+	      cap_pipe_out_max(&p, 3000));
+	size_t got = cap_pipe_run(&p, in, 3000, out, 4000);
+	CHECK(got == 3000 && !memcmp(in, out, sizeof(in)),
+	      "S16 identity: %zu frames, equal %d", got,
+	      got == 3000 && !memcmp(in, out, sizeof(in)));
+	CHECK(cap_pipe_held_in(&p) == 0.0, "identity holds frames");
+	cap_pipe_free(&p);
+
+	/* S16 stereo to F32 stereo: exact scaling */
+	CHECK(cap_pipe_init(&p, SF_S16LE, 48000, 2, SF_F32LE, 48000, 2,
+			    RS_QUALITY_GOOD) == 0,
+	      "cap pipe f32 init");
+	float fo[3000 * 2];
+	got = cap_pipe_run(&p, in, 3000, fo, 3000 + 64);
+	int exact = got == 3000;
+	for (size_t i = 0; exact && i < 3000 * 2; i++)
+		exact = fo[i] == (float)in[i] / 32768.0f;
+	CHECK(exact, "S16 -> F32 not exact (%zu frames)", got);
+	cap_pipe_free(&p);
+
+	/* 48 kHz stereo device to a 16 kHz mono client, fed in uneven reads:
+	 * a second in gives a second out, and a sine survives */
+	CHECK(cap_pipe_init(&p, SF_S16LE, 48000, 2, SF_F32LE, 16000, 1,
+			    RS_QUALITY_GOOD) == 0,
+	      "cap pipe resample init");
+	static int16_t sine[48000 * 2];
+	for (int i = 0; i < 48000; i++) {
+		int16_t v = (int16_t)(16000 * sin(2 * M_PI * 1000.0 * i / 48000.0));
+		sine[2 * i] = v;
+		sine[2 * i + 1] = v;
+	}
+	static float mono[17000];
+	size_t total = 0, off = 0;
+	while (off < 48000) {
+		size_t n = 1 + rnd() % 2000;
+		if (n > 48000 - off)
+			n = 48000 - off;
+		size_t cap = cap_pipe_out_max(&p, n);
+		CHECK(total + cap <= 17000, "out max too large");
+		if (total + cap > 17000)
+			break;
+		total += cap_pipe_run(&p, sine + 2 * off, n, mono + total, cap);
+		off += n;
+	}
+	double held = cap_pipe_held_in(&p);
+	CHECK(total + (size_t)(held / 3.0) + 2 >= 16000 && total <= 16000,
+	      "1 s at 48k gave %zu frames at 16k (%.1f held)", total, held);
+	CHECK(held >= 0.0 && held < 200.0, "held %.1f device frames", held);
+	/* amplitude of the 1 kHz tone after the filter settled */
+	double peak = 0.0;
+	for (size_t i = 2000; i < total; i++)
+		if (fabs(mono[i]) > peak)
+			peak = fabs(mono[i]);
+	CHECK(peak > 0.47 && peak < 0.51, "1 kHz peak %.3f", peak);
+	/* a reset forgets the history */
+	cap_pipe_reset(&p);
+	CHECK(cap_pipe_held_in(&p) == 0.0, "reset kept frames");
+	cap_pipe_free(&p);
+
+	/* refused setups */
+	CHECK(cap_pipe_init(&p, SF_NONE, 48000, 2, SF_S16LE, 48000, 2, 0) < 0,
+	      "bad input format");
+	CHECK(cap_pipe_init(&p, SF_S16LE, 48000, 2, SF_S16LE, 48000, 9, 0) < 0,
+	      "nine channels");
 }
 
 /* ---- WAV -------------------------------------------------------------------------- */
@@ -1007,15 +1150,40 @@ static void test_config(void)
 	      "bad state values accepted");
 }
 
+/* Recording: root, or the `audio' group as the connection's group or one of
+ * the account's groups; nobody else, and only root without such a group. */
+static void test_capture_access(void)
+{
+	const gid_t none[1] = { 0 };
+	const gid_t with[3] = { 1000, 100, 29 };
+	const gid_t without[2] = { 1000, 100 };
+
+	CHECK(capture_access_ok(0, 0, 29, none, 0), "root records");
+	CHECK(capture_access_ok(0, 0, (uint32_t)-1, none, 0),
+	      "root records without an audio group");
+	CHECK(capture_access_ok(1000, 1000, 29, with, 3),
+	      "a member of audio records");
+	CHECK(capture_access_ok(1000, 29, 29, without, 2),
+	      "audio as the connection's group records");
+	CHECK(!capture_access_ok(1000, 1000, 29, without, 2),
+	      "a non-member is refused");
+	CHECK(!capture_access_ok(1000, 1000, 29, none, 0),
+	      "an account without groups is refused");
+	CHECK(!capture_access_ok(1000, 29, (uint32_t)-1, with, 3),
+	      "without an audio group only root records");
+}
+
 int main(void)
 {
 	log_set_level(AL_ERR);
+	test_capture_access();
 	test_convert();
 	test_chmap();
 	test_resample();
 	test_mixer();
 	test_stream();
 	test_protocol();
+	test_cappipe();
 	test_wav();
 	test_config();
 	printf("%d checks, %d failures\n", checks, failures);

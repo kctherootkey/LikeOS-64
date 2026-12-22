@@ -1,0 +1,1262 @@
+LikeOS: colours of the LikeOS Classic and LikeOS CDE desktop themes in the browser, following the GTK theme live
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/ui/color/BUILD.gn
++++ b/ui/color/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2019 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/buildflag_header.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+@@ -105,6 +107,15 @@
+     frameworks = [ "AppKit.framework" ]
+   }
+ 
++  # The LikeOS desktop themes (Classic and CDE) the browser follows.
++  if (is_likeos) {
++    sources += [
++      "likeos/likeos_palette.h",
++      "likeos/likeos_theme.cc",
++      "likeos/likeos_theme.h",
++    ]
++  }
++
+   if (is_android) {
+     sources += [
+       "android/android_color_roles.h",
+--- /dev/null
++++ b/ui/color/likeos/likeos_palette.h
+@@ -0,0 +1,553 @@
++// The colours of the LikeOS desktop themes for the browser: LikeOS Classic,
++// and LikeOS CDE with one of its palettes.
++//
++// Everything here is plain arithmetic on 0xRRGGBB values, with no other
++// dependency, so the same code computes the browser's colours and is checked
++// on the build host (host/test-chromium-theme.sh measures every text and
++// background pair it produces, for Classic and for every CDE palette).
++//
++// Classic takes the values of the LikeOS GTK theme and of luakit's Classic
++// theme.  CDE derives everything from the palette's slots the way luakit's
++// CDE theme does: bars in the window colour, tabs a shade darker with the
++// selected tab in the window colour, the address field and its list as a
++// Motif text field (the text slot), the select slot for selected rows and
++// selected text.  A palette's own text colour that is too faint on a face is
++// replaced by black or white, whichever reads better.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#ifndef UI_COLOR_LIKEOS_LIKEOS_PALETTE_H_
++#define UI_COLOR_LIKEOS_LIKEOS_PALETTE_H_
++
++#include <cmath>
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace ui::likeos {
++
++// A colour as 0xRRGGBB.
++using Rgb = uint32_t;
++
++inline constexpr Rgb kBlack = 0x000000;
++inline constexpr Rgb kWhite = 0xffffff;
++
++// Text is readable at 4.5:1; a control's outline or a mark is visible at 3:1.
++inline constexpr double kReadable = 4.5;
++inline constexpr double kVisible = 3.0;
++
++inline int Red(Rgb c) {
++  return static_cast<int>((c >> 16) & 0xff);
++}
++inline int Green(Rgb c) {
++  return static_cast<int>((c >> 8) & 0xff);
++}
++inline int Blue(Rgb c) {
++  return static_cast<int>(c & 0xff);
++}
++inline Rgb MakeRgb(int r, int g, int b) {
++  return (static_cast<Rgb>(r) << 16) | (static_cast<Rgb>(g) << 8) |
++         static_cast<Rgb>(b);
++}
++
++// a mixed with b, t of the way to b.
++inline Rgb Mix(Rgb a, Rgb b, double t) {
++  auto m = [t](int x, int y) {
++    return static_cast<int>(std::floor(x + (y - x) * t + 0.5));
++  };
++  return MakeRgb(m(Red(a), Red(b)), m(Green(a), Green(b)),
++                 m(Blue(a), Blue(b)));
++}
++
++// The pressed (armed) shade of a Motif face.
++inline Rgb Arm(Rgb c) {
++  return Mix(c, kBlack, 0.15);
++}
++
++// The trough of a Motif scroll bar under the face c: the armed shade as the
++// GTK theme's generator computes it (each channel times 0.85, rounded half
++// to even), so it equals the desktop's own scroll bars.
++inline Rgb Trough(Rgb c) {
++  auto t = [](int v) {
++    return static_cast<int>(std::nearbyint(v / 255.0 * 0.85 * 255.0));
++  };
++  return MakeRgb(t(Red(c)), t(Green(c)), t(Blue(c)));
++}
++
++inline double Luminance(Rgb c) {
++  auto lin = [](int v) {
++    const double x = v / 255.0;
++    return x <= 0.03928 ? x / 12.92 : std::pow((x + 0.055) / 1.055, 2.4);
++  };
++  return 0.2126 * lin(Red(c)) + 0.7152 * lin(Green(c)) +
++         0.0722 * lin(Blue(c));
++}
++
++inline double Contrast(Rgb a, Rgb b) {
++  double la = Luminance(a);
++  double lb = Luminance(b);
++  if (la < lb) {
++    const double t = la;
++    la = lb;
++    lb = t;
++  }
++  return (la + 0.05) / (lb + 0.05);
++}
++
++// A background is dark when white text reads better on it than black text.
++inline bool IsDark(Rgb c) {
++  return Contrast(kWhite, c) > Contrast(kBlack, c);
++}
++
++// The lowest contrast of c on any of bgs.
++inline double Worst(Rgb c, const std::vector<Rgb>& bgs) {
++  double k = 1e9;
++  for (Rgb bg : bgs) {
++    const double x = Contrast(c, bg);
++    if (x < k) {
++      k = x;
++    }
++  }
++  return k;
++}
++
++// fg where it is readable on all of bgs, else black or white, whichever
++// reads better.
++inline Rgb Ink(const std::vector<Rgb>& bgs, Rgb fg) {
++  if (Worst(fg, bgs) >= kReadable) {
++    return fg;
++  }
++  return Worst(kBlack, bgs) >= Worst(kWhite, bgs) ? kBlack : kWhite;
++}
++
++// The first of the candidates that reaches `need` on all of bgs; else the
++// best of them taken step by step towards black or white (the one that reads
++// better) until it does: the hue kept, only lighter or darker.
++inline Rgb Tint(const std::vector<Rgb>& bgs,
++                const std::vector<Rgb>& candidates,
++                double need = kReadable) {
++  Rgb c = candidates.empty() ? kBlack : candidates.front();
++  double best = 0;
++  for (Rgb x : candidates) {
++    const double k = Worst(x, bgs);
++    if (k >= need) {
++      return x;
++    }
++    if (k > best) {
++      c = x;
++      best = k;
++    }
++  }
++  const Rgb to = Worst(kBlack, bgs) >= Worst(kWhite, bgs) ? kBlack : kWhite;
++  for (int i = 1; i <= 20; ++i) {
++    const Rgb m = Mix(c, to, i / 20.0);
++    if (Worst(m, bgs) >= need) {
++      return m;
++    }
++  }
++  return to;
++}
++
++// fg faded towards bg as far as it stays readable, at most half way (the
++// grey of disabled text).
++inline Rgb Faded(Rgb fg, Rgb bg) {
++  for (int i = 10; i >= 1; --i) {
++    const Rgb m = Mix(fg, bg, i / 20.0);
++    if (Contrast(m, bg) >= kReadable) {
++      return m;
++    }
++  }
++  return fg;
++}
++
++// The face bg, moved away from the text colour fg (lighter under dark text,
++// darker under light text) as far as fg needs to stay readable on it.
++inline Rgb Face(Rgb bg, Rgb fg) {
++  const Rgb to =
++      Contrast(fg, kBlack) > Contrast(fg, kWhite) ? kBlack : kWhite;
++  for (int i = 0; i <= 20; ++i) {
++    const Rgb m = Mix(bg, to, i / 20.0);
++    if (Contrast(fg, m) >= kReadable) {
++      return m;
++    }
++  }
++  return to;
++}
++
++// ---------------------------------------------------------------------------
++// CDE palettes (/usr/share/likeos/themes/cde/palettes/<id>.conf)
++// ---------------------------------------------------------------------------
++
++// One slot of a palette: its colour, the readable text on it, and its light
++// (top-left) and dark (bottom-right) shadows.
++struct Slot {
++  Rgb bg = 0;
++  Rgb fg = 0;
++  Rgb ts = 0;
++  Rgb bs = 0;
++};
++
++struct Palette {
++  Slot active;
++  Slot window;
++  Slot text;
++  Slot select;
++  Slot ws4;
++};
++
++// key=value lines; '#' starts a comment at the start of a line or after
++// blanks (a colour value's own '#' follows the '=' directly).
++inline std::map<std::string, std::string> ParseConf(std::string_view text) {
++  std::map<std::string, std::string> out;
++  auto is_blank = [](char c) {
++    return c == ' ' || c == '\t' || c == '\r';
++  };
++  while (!text.empty()) {
++    const size_t nl = text.find('\n');
++    std::string_view line = text.substr(0, nl);
++    text = nl == std::string_view::npos ? std::string_view()
++                                        : text.substr(nl + 1);
++    // Cut a comment: '#' first on the line, or after a blank.
++    for (size_t i = 0; i < line.size(); ++i) {
++      if (line[i] == '#' && (i == 0 || is_blank(line[i - 1]))) {
++        line = line.substr(0, i);
++        break;
++      }
++    }
++    while (!line.empty() && is_blank(line.front())) {
++      line.remove_prefix(1);
++    }
++    while (!line.empty() && is_blank(line.back())) {
++      line.remove_suffix(1);
++    }
++    const size_t eq = line.find('=');
++    if (eq == std::string_view::npos || eq == 0) {
++      continue;
++    }
++    std::string_view key = line.substr(0, eq);
++    std::string_view value = line.substr(eq + 1);
++    while (!key.empty() && is_blank(key.back())) {
++      key.remove_suffix(1);
++    }
++    while (!value.empty() && is_blank(value.front())) {
++      value.remove_prefix(1);
++    }
++    bool word = !key.empty();
++    for (char c : key) {
++      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                      (c >= '0' && c <= '9') || c == '_';
++      word = word && ok;
++    }
++    if (word) {
++      out[std::string(key)] = std::string(value);
++    }
++  }
++  return out;
++}
++
++// "#rrggbb" as a colour.
++inline std::optional<Rgb> ParseHex(std::string_view s) {
++  if (s.size() != 7 || s[0] != '#') {
++    return std::nullopt;
++  }
++  Rgb v = 0;
++  for (size_t i = 1; i < 7; ++i) {
++    const char c = s[i];
++    int d = 0;
++    if (c >= '0' && c <= '9') {
++      d = c - '0';
++    } else if (c >= 'a' && c <= 'f') {
++      d = c - 'a' + 10;
++    } else if (c >= 'A' && c <= 'F') {
++      d = c - 'A' + 10;
++    } else {
++      return std::nullopt;
++    }
++    v = (v << 4) | static_cast<Rgb>(d);
++  }
++  return v;
++}
++
++// A palette file's text as a palette; nullopt when a slot the browser uses
++// lacks one of its four colours.
++inline std::optional<Palette> ParsePalette(std::string_view text) {
++  const std::map<std::string, std::string> conf = ParseConf(text);
++  Palette p;
++  auto slot = [&conf](const char* name, Slot& s) {
++    const std::string n(name);
++    const auto get = [&conf, &n](const char* part) -> std::optional<Rgb> {
++      const auto it = conf.find(n + "_" + part);
++      if (it == conf.end()) {
++        return std::nullopt;
++      }
++      return ParseHex(it->second);
++    };
++    const auto bg = get("bg");
++    const auto fg = get("fg");
++    const auto ts = get("ts");
++    const auto bs = get("bs");
++    if (!bg || !fg || !ts || !bs) {
++      return false;
++    }
++    s = Slot{*bg, *fg, *ts, *bs};
++    return true;
++  };
++  if (!slot("active", p.active) || !slot("window", p.window) ||
++      !slot("text", p.text) || !slot("select", p.select) ||
++      !slot("ws4", p.ws4)) {
++    return std::nullopt;
++  }
++  return p;
++}
++
++// A palette id as theme.conf and the GTK theme names carry it.
++inline bool IsPaletteId(std::string_view id) {
++  if (id.empty() || id.size() > 64) {
++    return false;
++  }
++  for (char c : id) {
++    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                    (c >= '0' && c <= '9') || c == '_' || c == '-';
++    if (!ok) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// ---------------------------------------------------------------------------
++// The browser's colours
++// ---------------------------------------------------------------------------
++
++struct ChromeColors {
++  // Web pages prefer a dark colour scheme.
++  bool dark = false;
++
++  // The tab strip (the window's frame behind the tabs), and the text and
++  // icons of the tabs that are not selected.
++  Rgb frame = 0;
++  Rgb frame_text = 0;
++  // A tab that is not selected, under the pointer.
++  Rgb tab_hover = 0;
++
++  // The toolbar, the selected tab joined to it, the bookmarks bar and the
++  // info bars; their text and icons.
++  Rgb toolbar = 0;
++  Rgb toolbar_text = 0;
++  Rgb toolbar_text_disabled = 0;
++  // Separators and outlines on the toolbar and the tab strip.
++  Rgb separator = 0;
++
++  // The address field, at rest and under the pointer.
++  Rgb field = 0;
++  Rgb field_hover = 0;
++  Rgb field_text = 0;
++  Rgb field_text_dim = 0;
++
++  // The address field's suggestion list (also the field while it has the
++  // keyboard focus).
++  Rgb popup = 0;
++  Rgb popup_text = 0;
++  Rgb popup_text_dim = 0;
++  Rgb popup_url = 0;
++  Rgb popup_hover = 0;
++  Rgb row_selected = 0;
++  Rgb row_selected_text = 0;
++  Rgb row_selected_text_dim = 0;
++  Rgb row_selected_url = 0;
++
++  // Selected text in fields.
++  Rgb text_selection = 0;
++  Rgb text_selection_text = 0;
++
++  // Dialogs, bubbles, the side panel.
++  Rgb surface = 0;
++  Rgb surface_text = 0;
++  Rgb surface_text_secondary = 0;
++  Rgb surface_text_disabled = 0;
++  Rgb link = 0;
++
++  // Menus.
++  Rgb menu = 0;
++  Rgb menu_text = 0;
++  Rgb menu_text_secondary = 0;
++  Rgb menu_text_disabled = 0;
++  Rgb menu_selected = 0;
++  Rgb menu_selected_text = 0;
++
++  // Progress and the loading throbber; the keyboard focus ring.
++  Rgb accent = 0;
++  Rgb focus_ring = 0;
++};
++
++// LikeOS Classic: the values of the LikeOS GTK theme and of luakit's Classic
++// theme (tab strip #eef2f9, window #f5f7fb, text #141a24, secondary text
++// #586174, selection #dce7fd, the LikeOS blue for progress, links and the
++// focus ring).
++inline ChromeColors ClassicColors() {
++  ChromeColors c;
++  constexpr Rgb kStrip = 0xeef2f9;
++  constexpr Rgb kWindow = 0xf5f7fb;
++  constexpr Rgb kText = 0x141a24;
++  constexpr Rgb kSecondary = 0x586174;
++  constexpr Rgb kSelection = 0xdce7fd;
++  constexpr Rgb kBlue = 0x2a5bd7;
++  constexpr Rgb kLink = 0x2251c4;
++  c.dark = false;
++  c.frame = kStrip;
++  c.frame_text = kSecondary;
++  c.tab_hover = 0xe1e7f1;
++  c.toolbar = kWhite;
++  c.toolbar_text = kText;
++  c.toolbar_text_disabled = Faded(kText, kWhite);
++  c.separator = 0xcdd4e0;
++  c.field = kWindow;
++  c.field_hover = kStrip;
++  c.field_text = kText;
++  c.field_text_dim = kSecondary;
++  c.popup = kWhite;
++  c.popup_text = kText;
++  c.popup_text_dim = kSecondary;
++  c.popup_url = kLink;
++  c.popup_hover = 0xeef3fd;
++  c.row_selected = kSelection;
++  c.row_selected_text = kText;
++  c.row_selected_text_dim = kSecondary;
++  c.row_selected_url = kLink;
++  c.text_selection = kSelection;
++  c.text_selection_text = kText;
++  c.surface = kWindow;
++  c.surface_text = kText;
++  c.surface_text_secondary = kSecondary;
++  c.surface_text_disabled = Faded(kText, kWindow);
++  c.link = kLink;
++  c.menu = kWhite;
++  c.menu_text = kText;
++  c.menu_text_secondary = kSecondary;
++  c.menu_text_disabled = Faded(kText, kWhite);
++  c.menu_selected = kSelection;
++  c.menu_selected_text = kText;
++  c.accent = kBlue;
++  c.focus_ring = kBlue;
++  return c;
++}
++
++// LikeOS CDE with the palette p, as luakit's cde_theme() derives it.
++inline ChromeColors CdeColors(const Palette& p) {
++  ChromeColors c;
++  const Rgb wbg = p.window.bg;
++  const Rgb tbg = p.text.bg;
++  const Rgb wfg = Ink({wbg}, p.window.fg);
++  const Rgb tfg = Ink({tbg}, p.text.fg);
++  const Rgb sbg = p.select.bg;
++  const Rgb sfg = Ink({sbg}, p.select.fg);
++  // Tabs as notebook tabs: the selected one in the window colour, the others
++  // a shade darker (less where the text would grow faint on it); Motif has
++  // no change under the pointer.
++  const Rgb tab = Face(Arm(wbg), wfg);
++  // A raised menu item, armed.
++  const Rgb armed = Face(Arm(wbg), wfg);
++
++  c.dark = IsDark(wbg);
++  c.frame = tab;
++  c.frame_text = wfg;
++  c.tab_hover = tab;
++  c.toolbar = wbg;
++  c.toolbar_text = wfg;
++  c.toolbar_text_disabled = Faded(wfg, wbg);
++  c.separator = p.window.bs;
++  // The address field as a Motif text field.
++  c.field = tbg;
++  c.field_hover = tbg;
++  c.field_text = tfg;
++  c.field_text_dim = Faded(tfg, tbg);
++  c.popup = tbg;
++  c.popup_text = tfg;
++  c.popup_text_dim = Faded(tfg, tbg);
++  c.popup_hover = tbg;
++  c.row_selected = sbg;
++  c.row_selected_text = Ink({sbg}, sfg);
++  c.row_selected_text_dim = Faded(c.row_selected_text, sbg);
++  c.popup_url = Tint({tbg}, {p.select.bs, p.active.bs, tfg});
++  c.row_selected_url = c.row_selected_text;
++  c.text_selection = sbg;
++  c.text_selection_text = sfg;
++  c.surface = wbg;
++  c.surface_text = wfg;
++  c.surface_text_secondary = wfg;
++  c.surface_text_disabled = Faded(wfg, wbg);
++  c.link = Tint({wbg}, {p.select.bs, p.active.bs, wfg});
++  c.menu = wbg;
++  c.menu_text = wfg;
++  c.menu_text_secondary = wfg;
++  c.menu_text_disabled = Faded(wfg, wbg);
++  c.menu_selected = armed;
++  c.menu_selected_text = wfg;
++  c.accent = Tint({wbg, tab}, {p.active.bg, sbg, wfg});
++  c.focus_ring =
++      Tint({wbg, tab, tbg}, {p.active.bg, p.select.bs, wfg}, kVisible);
++  return c;
++}
++
++// The Motif scroll bars of CDE: a sunken trough in the armed shade of the
++// window colour, a raised thumb and raised triangle arrows in the window
++// colour, with the window slot's light and dark shadows.  Where neither
++// shadow stands out from the trough at 3:1, the one that gets there sooner
++// is taken step by step towards white (the light one) or black (the dark
++// one), so the thumb's outline stays visible.
++struct ScrollbarColors {
++  Rgb face = 0;
++  Rgb trough = 0;
++  Rgb light = 0;
++  Rgb dark = 0;
++};
++
++inline ScrollbarColors CdeScrollbarColors(const Palette& p) {
++  ScrollbarColors s;
++  s.face = p.window.bg;
++  s.trough = Trough(p.window.bg);
++  s.light = p.window.ts;
++  s.dark = p.window.bs;
++  auto outline = [&s](Rgb light, Rgb dark) {
++    const double a = Contrast(light, s.trough);
++    const double b = Contrast(dark, s.trough);
++    return a > b ? a : b;
++  };
++  if (outline(s.light, s.dark) >= kVisible) {
++    return s;
++  }
++  for (int i = 1; i <= 20; ++i) {
++    const Rgb dark = Mix(p.window.bs, kBlack, i / 20.0);
++    if (Contrast(dark, s.trough) >= kVisible) {
++      s.dark = dark;
++      return s;
++    }
++    const Rgb light = Mix(p.window.ts, kWhite, i / 20.0);
++    if (Contrast(light, s.trough) >= kVisible) {
++      s.light = light;
++      return s;
++    }
++  }
++  s.dark = kBlack;
++  return s;
++}
++
++// The Motif scroll bars reach the painters (the browser's own and the web
++// pages') in the ordinary scroll bar colours:
++//   track                      the trough
++//   thumb (also hovered and pressed), corner, arrow   the face
++//   arrow, pressed             the trough (the pressed button's face)
++//   arrow, disabled            the face half way to the trough
++//   arrow button, hovered      the light shadow
++//   arrow button, pressed      the dark shadow
++//   arrow button, disabled     exactly this marker, as 0xAARRGGBB: an
++//                              almost transparent colour no theme uses,
++//                              saying that the others are Motif colours.
++inline constexpr uint32_t kMotifScrollbarMarker = 0x014c4f53;
++
++}  // namespace ui::likeos
++
++#endif  // UI_COLOR_LIKEOS_LIKEOS_PALETTE_H_
+--- /dev/null
++++ b/ui/color/likeos/likeos_theme.h
+@@ -0,0 +1,64 @@
++// The LikeOS desktop theme the browser follows, and the changes of the
++// interface font.
++//
++// The desktop's theme reaches the browser as the GTK theme name, which the
++// session's settings daemon (likeos-themed) publishes over XSETTINGS and
++// changes when /etc/likeos/theme.conf changes: "LikeOS" for LikeOS Classic,
++// "LikeOS-CDE-<palette>" for LikeOS CDE with that palette.  The GTK
++// integration reports every name here before it tells the browser that the
++// theme changed; the colour mixers then take the theme's colours from here.
++// Any other GTK theme is not a LikeOS one, and nothing is changed for it.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#ifndef UI_COLOR_LIKEOS_LIKEOS_THEME_H_
++#define UI_COLOR_LIKEOS_LIKEOS_THEME_H_
++
++#include <string>
++#include <string_view>
++
++#include "base/component_export.h"
++#include "ui/color/likeos/likeos_palette.h"
++
++namespace ui::likeos {
++
++struct DesktopTheme {
++  // LikeOS CDE (else LikeOS Classic).
++  bool cde = false;
++  // The CDE palette's id.
++  std::string palette_id;
++  ChromeColors chrome;
++  // The Motif scroll bars (CDE only).
++  ScrollbarColors scrollbar;
++};
++
++// The GTK theme name now in use.  Returns true when the LikeOS theme changed.
++COMPONENT_EXPORT(COLOR) bool SetGtkThemeName(std::string_view name);
++
++// The LikeOS theme in use; nullptr when the GTK theme is not a LikeOS one.
++COMPONENT_EXPORT(COLOR) const DesktopTheme* GetDesktopTheme();
++
++// LikeOS CDE is in use.
++COMPONENT_EXPORT(COLOR) bool IsCdeTheme();
++
++// The interface font changed from `old_family` at `old_size` pixels to
++// `new_family` at `new_size`.
++COMPONENT_EXPORT(COLOR)
++void NoteUiFontChange(const std::string& old_family,
++                      int old_size,
++                      const std::string& new_family,
++                      int new_size);
++
++// For a font a view took from an earlier interface font (`family` at `size`
++// pixels): the current interface font's family and the size with the same
++// difference to it.  Returns false when `family` was never the interface
++// font, or is the current one.
++COMPONENT_EXPORT(COLOR)
++bool MapUiFont(std::string_view family,
++               int size,
++               std::string* new_family,
++               int* new_size);
++
++}  // namespace ui::likeos
++
++#endif  // UI_COLOR_LIKEOS_LIKEOS_THEME_H_
+--- /dev/null
++++ b/ui/color/likeos/likeos_theme.cc
+@@ -0,0 +1,170 @@
++// The LikeOS desktop theme the browser follows (see likeos_theme.h).
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#include "ui/color/likeos/likeos_theme.h"
++
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/files/scoped_file.h"
++#include "base/logging.h"
++#include "base/posix/eintr_wrapper.h"
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++
++namespace ui::likeos {
++
++namespace {
++
++constexpr char kClassicName[] = "LikeOS";
++constexpr char kCdePrefix[] = "LikeOS-CDE-";
++constexpr char kPaletteDir[] = "/usr/share/likeos/themes/cde/palettes/";
++// A palette file is a few dozen short lines.
++constexpr size_t kMaxPaletteSize = 16 * 1024;
++
++struct State {
++  std::string gtk_theme_name;
++  std::optional<DesktopTheme> theme;
++};
++
++// Reads a palette file.  The GTK theme itself is read on this thread as well
++// when it changes; a palette is a few dozen short lines.
++std::optional<std::string> ReadPalette(std::string_view id) {
++  const std::string path = base::StrCat({kPaletteDir, id, ".conf"});
++  base::ScopedFD fd(HANDLE_EINTR(open(path.c_str(), O_RDONLY | O_CLOEXEC)));
++  if (!fd.is_valid()) {
++    return std::nullopt;
++  }
++  std::string text;
++  std::array<char, 4096> buffer;
++  while (true) {
++    const ssize_t n = HANDLE_EINTR(read(fd.get(), buffer.data(), buffer.size()));
++    if (n < 0) {
++      return std::nullopt;
++    }
++    if (n == 0) {
++      return text;
++    }
++    text.append(buffer.data(), static_cast<size_t>(n));
++    if (text.size() > kMaxPaletteSize) {
++      return std::nullopt;
++    }
++  }
++}
++
++State& GetState() {
++  static base::NoDestructor<State> state;
++  return *state;
++}
++
++std::optional<DesktopTheme> LoadTheme(std::string_view name) {
++  if (name == kClassicName) {
++    DesktopTheme theme;
++    theme.chrome = ClassicColors();
++    return theme;
++  }
++  if (!name.starts_with(kCdePrefix)) {
++    return std::nullopt;
++  }
++  const std::string_view id = name.substr(sizeof(kCdePrefix) - 1);
++  if (!IsPaletteId(id)) {
++    return std::nullopt;
++  }
++  const std::optional<std::string> text = ReadPalette(id);
++  if (!text) {
++    LOG(WARNING) << "LikeOS CDE palette " << id << " is not readable";
++    return std::nullopt;
++  }
++  const std::optional<Palette> palette = ParsePalette(*text);
++  if (!palette) {
++    LOG(WARNING) << "LikeOS CDE palette " << id << " is incomplete";
++    return std::nullopt;
++  }
++  DesktopTheme theme;
++  theme.cde = true;
++  theme.palette_id = std::string(id);
++  theme.chrome = CdeColors(*palette);
++  theme.scrollbar = CdeScrollbarColors(*palette);
++  return theme;
++}
++
++struct UiFont {
++  std::string family;
++  int size = 0;
++};
++
++// Every interface font so far, the current one last.
++std::vector<UiFont>& GetFontHistory() {
++  static base::NoDestructor<std::vector<UiFont>> history;
++  return *history;
++}
++
++}  // namespace
++
++bool SetGtkThemeName(std::string_view name) {
++  State& state = GetState();
++  if (state.gtk_theme_name == name) {
++    return false;
++  }
++  state.gtk_theme_name = std::string(name);
++  const bool had_theme = state.theme.has_value();
++  const std::string old_id = had_theme ? state.theme->palette_id : "";
++  const bool old_cde = had_theme && state.theme->cde;
++  state.theme = LoadTheme(name);
++  if (had_theme != state.theme.has_value()) {
++    return true;
++  }
++  return had_theme &&
++         (old_cde != state.theme->cde || old_id != state.theme->palette_id);
++}
++
++const DesktopTheme* GetDesktopTheme() {
++  const State& state = GetState();
++  return state.theme ? &*state.theme : nullptr;
++}
++
++bool IsCdeTheme() {
++  const DesktopTheme* theme = GetDesktopTheme();
++  return theme && theme->cde;
++}
++
++void NoteUiFontChange(const std::string& old_family,
++                      int old_size,
++                      const std::string& new_family,
++                      int new_size) {
++  std::vector<UiFont>& history = GetFontHistory();
++  if (history.empty()) {
++    history.push_back({old_family, old_size});
++  }
++  // Keep each family once, at its latest size.
++  std::erase_if(history,
++                [&new_family](const UiFont& f) { return f.family == new_family; });
++  history.push_back({new_family, new_size});
++}
++
++bool MapUiFont(std::string_view family,
++               int size,
++               std::string* new_family,
++               int* new_size) {
++  const std::vector<UiFont>& history = GetFontHistory();
++  if (history.size() < 2 || family == history.back().family) {
++    return false;
++  }
++  for (const UiFont& f : history) {
++    if (f.family == family) {
++      *new_family = history.back().family;
++      *new_size = std::max(1, size + history.back().size - f.size);
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace ui::likeos
+--- a/chrome/browser/ui/color/BUILD.gn
++++ b/chrome/browser/ui/color/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2019 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//components/compose/features.gni")
+ import("//ui/base/ui_features.gni")
+@@ -77,6 +79,13 @@
+     sources += [ "linux/native_chrome_color_mixer_linux.cc" ]
+   }
+ 
++  if (is_likeos) {
++    sources += [
++      "linux/likeos_color_mixer.cc",
++      "linux/likeos_color_mixer.h",
++    ]
++  }
++
+   if (is_mac) {
+     sources += [ "mac/native_chrome_color_mixer_mac.cc" ]
+   }
+--- a/chrome/browser/ui/color/chrome_color_mixers.cc
++++ b/chrome/browser/ui/color/chrome_color_mixers.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2021 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "chrome/browser/ui/color/chrome_color_mixers.h"
+ 
+@@ -9,6 +11,7 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/no_destructor.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/color/chrome_color_mixer.h"
+ #include "chrome/browser/ui/color/chrome_color_provider_utils.h"
+ #include "chrome/browser/ui/color/material_chrome_color_mixer.h"
+@@ -23,6 +26,10 @@
+ #include "chrome/browser/ui/color/tab_strip_color_mixer.h"
+ #include "ui/color/color_provider_utils.h"
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include "chrome/browser/ui/color/linux/likeos_color_mixer.h"
++#endif
++
+ namespace {
+ 
+ class ChromeColorProviderUtilsCallbacks
+@@ -66,6 +73,11 @@
+   // Must be the last one in order to override other mixer colors.
+   AddNativeChromeColorMixer(provider, key);
+ 
++#if BUILDFLAG(IS_LIKEOS)
++  // The LikeOS desktop theme's colours, over the native ones.
++  AddLikeOSColorMixer(provider, key);
++#endif
++
+   if (key.custom_theme) {
+     key.custom_theme->AddColorMixers(provider, key);
+   }
+--- /dev/null
++++ b/chrome/browser/ui/color/linux/likeos_color_mixer.h
+@@ -0,0 +1,21 @@
++// The colours of the LikeOS desktop themes in the browser.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#ifndef CHROME_BROWSER_UI_COLOR_LINUX_LIKEOS_COLOR_MIXER_H_
++#define CHROME_BROWSER_UI_COLOR_LINUX_LIKEOS_COLOR_MIXER_H_
++
++namespace ui {
++class ColorProvider;
++struct ColorProviderKey;
++}  // namespace ui
++
++// Adds the colours of the LikeOS theme in use (ui/color/likeos): the browser
++// window's, while it follows the GTK theme, and the Motif scroll bars of
++// LikeOS CDE, for the browser and its pages.  Adds nothing when the GTK theme
++// is not a LikeOS one.  Goes after the native mixer, so that its colours are
++// the ones used, and before a custom (extension) theme's.
++void AddLikeOSColorMixer(ui::ColorProvider* provider,
++                         const ui::ColorProviderKey& key);
++
++#endif  // CHROME_BROWSER_UI_COLOR_LINUX_LIKEOS_COLOR_MIXER_H_
+--- /dev/null
++++ b/chrome/browser/ui/color/linux/likeos_color_mixer.cc
+@@ -0,0 +1,222 @@
++// The colours of the LikeOS desktop themes in the browser (see
++// likeos_color_mixer.h and ui/color/likeos/likeos_palette.h).
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#include "chrome/browser/ui/color/linux/likeos_color_mixer.h"
++
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_mixer.h"
++#include "ui/color/color_provider.h"
++#include "ui/color/color_provider_key.h"
++#include "ui/color/color_recipe.h"
++#include "ui/color/likeos/likeos_palette.h"
++#include "ui/color/likeos/likeos_theme.h"
++#include "ui/color/system_theme.h"
++
++namespace {
++
++SkColor Sk(ui::likeos::Rgb rgb) {
++  return SkColorSetRGB(ui::likeos::Red(rgb), ui::likeos::Green(rgb),
++                       ui::likeos::Blue(rgb));
++}
++
++// The Motif scroll bars, encoded in the scroll bar colours as
++// ui::likeos::kMotifScrollbarMarker describes.
++void AddMotifScrollbars(ui::ColorMixer& mixer,
++                        const ui::likeos::ScrollbarColors& s) {
++  const SkColor face = Sk(s.face);
++  const SkColor trough = Sk(s.trough);
++  mixer[ui::kColorWebNativeControlScrollbarTrack] = {trough};
++  mixer[ui::kColorWebNativeControlScrollbarThumb] = {face};
++  mixer[ui::kColorWebNativeControlScrollbarThumbHovered] = {face};
++  mixer[ui::kColorWebNativeControlScrollbarThumbPressed] = {face};
++  mixer[ui::kColorWebNativeControlScrollbarCorner] = {face};
++  mixer[ui::kColorWebNativeControlScrollbarArrowForeground] = {face};
++  mixer[ui::kColorWebNativeControlScrollbarArrowForegroundHovered] = {face};
++  mixer[ui::kColorWebNativeControlScrollbarArrowForegroundPressed] = {trough};
++  mixer[ui::kColorWebNativeControlScrollbarArrowForegroundDisabled] = {
++      Sk(ui::likeos::Mix(s.face, s.trough, 0.5))};
++  mixer[ui::kColorWebNativeControlScrollbarArrowBackgroundHovered] = {
++      Sk(s.light)};
++  mixer[ui::kColorWebNativeControlScrollbarArrowBackgroundPressed] = {
++      Sk(s.dark)};
++  mixer[ui::kColorWebNativeControlScrollbarArrowBackgroundDisabled] = {
++      SkColor{ui::likeos::kMotifScrollbarMarker}};
++}
++
++void AddChromeColors(ui::ColorMixer& mixer, const ui::likeos::ChromeColors& c) {
++  // The tab strip and the tabs.
++  const SkColor frame = Sk(c.frame);
++  const SkColor frame_text = Sk(c.frame_text);
++  const SkColor tab_hover = Sk(c.tab_hover);
++  const SkColor toolbar = Sk(c.toolbar);
++  const SkColor toolbar_text = Sk(c.toolbar_text);
++  const SkColor separator = Sk(c.separator);
++  const SkColor accent = Sk(c.accent);
++  const SkColor focus_ring = Sk(c.focus_ring);
++  mixer[ui::kColorFrameActive] = {frame};
++  mixer[ui::kColorFrameInactive] = {frame};
++  mixer[kColorTabBackgroundInactiveFrameActive] = {frame};
++  mixer[kColorTabBackgroundInactiveFrameInactive] = {frame};
++  mixer[kColorTabBackgroundInactiveHoverFrameActive] = {tab_hover};
++  mixer[kColorTabBackgroundInactiveHoverFrameInactive] = {tab_hover};
++  mixer[kColorTabBackgroundActiveFrameActive] = {toolbar};
++  mixer[kColorTabBackgroundActiveFrameInactive] = {toolbar};
++  mixer[kColorTabBackgroundSelectedFrameActive] = {tab_hover};
++  mixer[kColorTabBackgroundSelectedFrameInactive] = {tab_hover};
++  mixer[kColorTabBackgroundSelectedHoverFrameActive] = {tab_hover};
++  mixer[kColorTabBackgroundSelectedHoverFrameInactive] = {tab_hover};
++  mixer[kColorTabForegroundInactiveFrameActive] = {frame_text};
++  mixer[kColorTabForegroundInactiveFrameInactive] = {frame_text};
++  mixer[kColorTabForegroundInactiveHoverFrameActive] = {frame_text};
++  mixer[kColorTabForegroundInactiveHoverFrameInactive] = {frame_text};
++  mixer[kColorTabForegroundActiveFrameActive] = {toolbar_text};
++  mixer[kColorTabForegroundActiveFrameInactive] = {toolbar_text};
++  mixer[kColorTabThrobber] = {accent};
++  mixer[kColorTabThrobberPreconnect] = {accent};
++  mixer[kColorTabFocusRingActive] = {focus_ring};
++  mixer[kColorTabFocusRingInactive] = {focus_ring};
++  mixer[kColorTabStrokeFrameActive] = {separator};
++  mixer[kColorTabStrokeFrameInactive] = {separator};
++  mixer[kColorTabDividerFrameActive] = {separator};
++  mixer[kColorTabDividerFrameInactive] = {separator};
++  mixer[kColorNewTabButtonForegroundFrameActive] = {frame_text};
++  mixer[kColorNewTabButtonForegroundFrameInactive] = {frame_text};
++  mixer[kColorNewTabButtonCRForegroundFrameActive] = {frame_text};
++  mixer[kColorNewTabButtonCRForegroundFrameInactive] = {frame_text};
++  mixer[kColorNewTabButtonCRBackgroundFrameActive] = {frame};
++  mixer[kColorNewTabButtonCRBackgroundFrameInactive] = {frame};
++  mixer[kColorNewTabButtonFocusRing] = {focus_ring};
++  mixer[kColorTabSearchButtonCRForegroundFrameActive] = {frame_text};
++  mixer[kColorTabSearchButtonCRForegroundFrameInactive] = {frame_text};
++
++  // The toolbar, the bookmarks bar, the info bars.
++  const SkColor toolbar_text_disabled = Sk(c.toolbar_text_disabled);
++  mixer[kColorToolbar] = {toolbar};
++  mixer[kColorToolbarText] = {toolbar_text};
++  mixer[kColorToolbarTextDisabled] = {toolbar_text_disabled};
++  mixer[kColorToolbarButtonIcon] = {toolbar_text};
++  mixer[kColorToolbarButtonIconHovered] = {toolbar_text};
++  mixer[kColorToolbarButtonIconPressed] = {toolbar_text};
++  mixer[kColorToolbarButtonIconInactive] = {toolbar_text_disabled};
++  mixer[kColorToolbarButtonIconDisabled] = {toolbar_text_disabled};
++  mixer[kColorToolbarSeparator] = {separator};
++  mixer[kColorToolbarContentAreaSeparator] = {separator};
++  mixer[kColorToolbarTopSeparatorFrameActive] = {separator};
++  mixer[kColorToolbarTopSeparatorFrameInactive] = {separator};
++  mixer[kColorBookmarkBarBackground] = {toolbar};
++  mixer[kColorBookmarkBarForeground] = {toolbar_text};
++  mixer[kColorBookmarkBarForegroundDisabled] = {toolbar_text_disabled};
++  mixer[kColorBookmarkBarSeparator] = {separator};
++  mixer[kColorBookmarkButtonIcon] = {toolbar_text};
++  mixer[kColorInfoBarBackground] = {toolbar};
++  mixer[kColorInfoBarForeground] = {toolbar_text};
++  mixer[kColorInfoBarContentAreaSeparator] = {separator};
++
++  // The address field and its suggestion list.
++  const SkColor field = Sk(c.field);
++  const SkColor field_text = Sk(c.field_text);
++  const SkColor popup = Sk(c.popup);
++  const SkColor popup_text_dim = Sk(c.popup_text_dim);
++  const SkColor row_selected = Sk(c.row_selected);
++  const SkColor row_selected_text = Sk(c.row_selected_text);
++  mixer[kColorLocationBarBackground] = {field};
++  mixer[kColorLocationBarBackgroundHovered] = {Sk(c.field_hover)};
++  mixer[kColorLocationBarBorder] = {separator};
++  mixer[kColorToolbarBackgroundSubtleEmphasis] = {field};
++  mixer[kColorToolbarBackgroundSubtleEmphasisHovered] = {Sk(c.field_hover)};
++  // The suggestions' text is the field's (the two are the same colour).
++  mixer[kColorOmniboxText] = {field_text};
++  mixer[kColorOmniboxTextDimmed] = {Sk(c.field_text_dim)};
++  mixer[kColorOmniboxSelectionBackground] = {Sk(c.text_selection)};
++  mixer[kColorOmniboxSelectionForeground] = {Sk(c.text_selection_text)};
++  mixer[kColorOmniboxResultsBackground] = {popup};
++  mixer[kColorOmniboxResultsBackgroundHovered] = {Sk(c.popup_hover)};
++  mixer[kColorOmniboxResultsBackgroundSelected] = {row_selected};
++  mixer[kColorOmniboxResultsTextSelected] = {row_selected_text};
++  mixer[kColorOmniboxResultsTextDimmed] = {popup_text_dim};
++  mixer[kColorOmniboxResultsTextDimmedSelected] = {
++      Sk(c.row_selected_text_dim)};
++  mixer[kColorOmniboxResultsTextSecondary] = {popup_text_dim};
++  mixer[kColorOmniboxResultsTextSecondarySelected] = {
++      Sk(c.row_selected_text_dim)};
++  mixer[kColorOmniboxResultsUrl] = {Sk(c.popup_url)};
++  mixer[kColorOmniboxResultsUrlSelected] = {Sk(c.row_selected_url)};
++  mixer[kColorOmniboxResultsIcon] = {popup_text_dim};
++  mixer[kColorOmniboxResultsIconSelected] = {row_selected_text};
++  mixer[kColorOmniboxResultsFocusIndicator] = {focus_ring};
++
++  // Dialogs, bubbles, the side panel, selected text, links, focus rings.
++  const SkColor surface = Sk(c.surface);
++  const SkColor surface_text = Sk(c.surface_text);
++  const SkColor link = Sk(c.link);
++  mixer[kColorSidePanelBackground] = {toolbar};
++  mixer[kColorSidePanelContentBackground] = {surface};
++  mixer[ui::kColorPrimaryBackground] = {surface};
++  mixer[ui::kColorPrimaryForeground] = {surface_text};
++  mixer[ui::kColorSecondaryForeground] = {Sk(c.surface_text_secondary)};
++  mixer[ui::kColorDisabledForeground] = {Sk(c.surface_text_disabled)};
++  mixer[ui::kColorDialogBackground] = {surface};
++  mixer[ui::kColorDialogForeground] = {surface_text};
++  mixer[ui::kColorBubbleBackground] = {surface};
++  mixer[ui::kColorTextSelectionBackground] = {Sk(c.text_selection)};
++  mixer[ui::kColorTextSelectionForeground] = {Sk(c.text_selection_text)};
++  mixer[ui::kColorTextfieldSelectionBackground] = {Sk(c.text_selection)};
++  mixer[ui::kColorTextfieldSelectionForeground] = {
++      Sk(c.text_selection_text)};
++  mixer[ui::kColorLinkForegroundDefault] = {link};
++  mixer[ui::kColorLinkForegroundPressedDefault] = {link};
++  mixer[ui::kColorFocusableBorderFocused] = {focus_ring};
++  mixer[ui::kColorSysStateFocusRing] = {focus_ring};
++  mixer[ui::kColorThrobber] = {accent};
++
++  // Menus.
++  const SkColor menu = Sk(c.menu);
++  const SkColor menu_text = Sk(c.menu_text);
++  const SkColor menu_selected = Sk(c.menu_selected);
++  const SkColor menu_selected_text = Sk(c.menu_selected_text);
++  mixer[ui::kColorMenuBackground] = {menu};
++  mixer[ui::kColorMenuItemForeground] = {menu_text};
++  mixer[ui::kColorMenuItemForegroundSecondary] = {
++      Sk(c.menu_text_secondary)};
++  mixer[ui::kColorMenuItemForegroundDisabled] = {Sk(c.menu_text_disabled)};
++  mixer[ui::kColorMenuItemForegroundHighlighted] = {menu_selected_text};
++  mixer[ui::kColorMenuItemForegroundSelected] = {menu_selected_text};
++  mixer[ui::kColorMenuItemBackgroundHighlighted] = {menu_selected};
++  mixer[ui::kColorMenuItemBackgroundSelected] = {menu_selected};
++  mixer[ui::kColorMenuSelectionBackground] = {menu_selected};
++  mixer[ui::kColorMenuSeparator] = {separator};
++}
++
++}  // namespace
++
++void AddLikeOSColorMixer(ui::ColorProvider* provider,
++                         const ui::ColorProviderKey& key) {
++  const ui::likeos::DesktopTheme* theme = ui::likeos::GetDesktopTheme();
++  if (!theme) {
++    return;
++  }
++  // The window's colours while the browser follows the desktop (its
++  // appearance setting is GTK); forced colours keep theirs.
++  const bool chrome = key.system_theme == ui::SystemTheme::kGtk &&
++                      key.forced_colors ==
++                          ui::ColorProviderKey::ForcedColors::kNone;
++  // The Motif scroll bars follow the desktop whatever the browser's
++  // appearance setting, but never under forced colours.
++  const bool motif =
++      theme->cde &&
++      key.forced_colors == ui::ColorProviderKey::ForcedColors::kNone;
++  if (!chrome && !motif) {
++    return;
++  }
++  ui::ColorMixer& mixer = provider->AddMixer();
++  if (chrome) {
++    AddChromeColors(mixer, theme->chrome);
++  }
++  if (motif) {
++    AddMotifScrollbars(mixer, theme->scrollbar);
++  }
++}
+--- a/ui/gtk/gtk_ui.cc
++++ b/ui/gtk/gtk_ui.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "ui/gtk/gtk_ui.h"
+ 
+@@ -100,10 +102,38 @@
+ #include "ui/gtk/x/gtk_ui_platform_x11.h"
+ #endif  // BUILDFLAG(SUPPORTS_OZONE_X11)
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include "base/no_destructor.h"
++#include "ui/base/resource/resource_bundle.h"
++#include "ui/color/likeos/likeos_theme.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/platform_font_skia.h"
++#endif
++
+ namespace gtk {
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_LIKEOS)
++// The LikeOS desktop theme follows the GTK theme name (see
++// ui/color/likeos/likeos_theme.h).
++void UpdateLikeOSTheme() {
++  ui::likeos::SetGtkThemeName(GetGtkSettingsStringProperty(
++      gtk_settings_get_default(), "gtk-theme-name"));
++}
++
++// The interface font the browser's fonts were made from.
++struct LikeOSUiFont {
++  std::string family;
++  int size = 0;
++};
++
++LikeOSUiFont& GetLikeOSUiFont() {
++  static base::NoDestructor<LikeOSUiFont> font;
++  return *font;
++}
++#endif  // BUILDFLAG(IS_LIKEOS)
++
+ // The unknown content type.
+ constexpr char kUnknownContentType[] = "application/octet-stream";
+ 
+@@ -267,6 +297,9 @@
+       base::BindRepeating(&GtkUi::AddGtkNativeColorMixer,
+                           base::Unretained(this)));
+   native_theme_ = NativeThemeGtk::instance();
++#if BUILDFLAG(IS_LIKEOS)
++  UpdateLikeOSTheme();
++#endif
+ 
+   using Action = ui::LinuxUi::WindowFrameAction;
+   using ActionSource = ui::LinuxUi::WindowFrameActionSource;
+@@ -287,6 +320,10 @@
+     connect(settings, signal.c_str(), &GtkUi::OnThemeChanged);
+   }
+   connect(settings, "notify::gtk-icon-theme-name", &GtkUi::OnThemeChanged);
++#if BUILDFLAG(IS_LIKEOS)
++  // The LikeOS desktop changes the interface font with its theme.
++  connect(settings, "notify::gtk-font-name", &GtkUi::OnThemeChanged);
++#endif
+   connect(settings, "notify::gtk-cursor-theme-name",
+           &GtkUi::OnCursorThemeNameChanged);
+   connect(settings, "notify::gtk-cursor-theme-size",
+@@ -378,6 +415,12 @@
+   std::string default_font_family;
+   default_font_render_params_ =
+       gfx::GetFontRenderParams(query, &default_font_family);
++#if BUILDFLAG(IS_LIKEOS)
++  LikeOSUiFont& ui_font = GetLikeOSUiFont();
++  if (ui_font.family.empty()) {
++    ui_font = {default_font_family, base::ClampRound<int>(size_pixels)};
++  }
++#endif
+   set_default_font_settings(FontSettings{
+       .family = std::move(default_font_family),
+       .size_pixels = base::ClampRound<int>(size_pixels),
+@@ -807,8 +850,34 @@
+ #endif
+ 
+ void GtkUi::OnThemeChanged(GtkSettings* settings, GtkParamSpec* param) {
++#if BUILDFLAG(IS_LIKEOS)
++  // Before anything asks for the theme's colours again.
++  UpdateLikeOSTheme();
++#endif
+   ClearStyleColorCache();
+   UpdateDeviceScaleFactor();
++#if BUILDFLAG(IS_LIKEOS)
++  // A new interface font: the default font, the default font list and the
++  // fonts derived from them are made again from it, and views that hold a
++  // font made from the old one take the new one when they are told that the
++  // theme changed (ui::likeos::MapUiFont).
++  {
++    const LikeOSUiFont old_font = GetLikeOSUiFont();
++    const FontSettings font = GetDefaultFontDescription();
++    if (!old_font.family.empty() && (font.family != old_font.family ||
++                                     font.size_pixels != old_font.size)) {
++      GetLikeOSUiFont() = {font.family, font.size_pixels};
++      ui::likeos::NoteUiFontChange(old_font.family, old_font.size, font.family,
++                                   font.size_pixels);
++      gfx::PlatformFontSkia::ReloadDefaultFont();
++      if (ui::ResourceBundle::HasSharedInstance()) {
++        ui::ResourceBundle::GetSharedInstance().ReloadFonts();
++      } else {
++        gfx::FontList::SetDefaultFontDescription(std::string());
++      }
++    }
++  }
++#endif
+   // Recompute values derived from the theme (e.g. `NativeThemeGtk`'s color
+   // scheme) now that the cached colors have been cleared.
+   os_settings_provider_->OnThemeChanged();

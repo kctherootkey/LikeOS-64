@@ -13,6 +13,7 @@
 #include <kernel/ke/uaccess.h>
 #include <kernel/mm/memory.h>
 #include <kernel/fs/file.h>
+#include <kernel/ke/syscalls.h>
 
 static int64_t sys_dup_from(uint64_t oldfd, int from);
 
@@ -65,6 +66,61 @@ void fds_unlock(task_t *task, uint64_t flags)
 		spin_unlock_irqrestore(&task->files->lock, flags & ~FDS_LOCKED);
 }
 
+/* Make sure descriptor `fd' has storage in `task's table: the chunk of slots
+ * it falls in, past the built-in ones, is allocated (outside the table lock
+ * -- the allocator must never run under it) and published once under it.
+ * 0, -ENOMEM, or -EBADF for a number past TASK_MAX_FDS. */
+int fd_ensure_slot(task_t *task, unsigned fd)
+{
+	unsigned ci;
+	struct fd_chunk *c;
+	uint64_t flags = 0;
+
+	if (fd < TASK_FDS_INLINE)
+		return 0;
+	if (fd >= TASK_MAX_FDS)
+		return -EBADF;
+	ci = (fd - TASK_FDS_INLINE) / TASK_FD_CHUNK;
+	fds_lock(task, &flags);
+	c = __atomic_load_n(&task_fd_ext(task)[ci], __ATOMIC_ACQUIRE);
+	fds_unlock(task, flags);
+	if (c)
+		return 0;
+	c = kcalloc(1, sizeof(*c));
+	if (!c)
+		return -ENOMEM;
+	fds_lock(task, &flags);
+	if (!task_fd_ext(task)[ci]) {
+		__atomic_store_n(&task_fd_ext(task)[ci], c, __ATOMIC_RELEASE);
+		c = NULL;
+	}
+	fds_unlock(task, flags);
+	if (c)
+		kfree(c); /* somebody else published one first */
+	return 0;
+}
+
+/* The chunks of a table that is going away: every entry still in one is
+ * released, then the chunk itself.  Nothing else can reach the table. */
+void fd_ext_release(struct fd_chunk **ext)
+{
+	for (unsigned ci = 0; ci < TASK_FD_CHUNKS; ci++) {
+		struct fd_chunk *c = ext[ci];
+
+		if (!c)
+			continue;
+		ext[ci] = NULL;
+		for (unsigned i = 0; i < TASK_FD_CHUNK; i++) {
+			vfs_file_t *e = c->fd[i];
+
+			c->fd[i] = NULL;
+			if (e)
+				fd_release_entry(e);
+		}
+		kfree_rcu(c, rcu);
+	}
+}
+
 /* Install `file` in the lowest free descriptor >= `from` and return it, or
  * -EMFILE (the caller still owns `file` then).  0/1/2 are eligible once the
  * process has closed them -- POSIX defines "lowest free descriptor" over the
@@ -78,40 +134,91 @@ void fds_unlock(task_t *task, uint64_t flags)
  * handed the same number to two threads of the same process opening
  * concurrently, and one of the two objects was simply lost.  The object is
  * always built BEFORE this call, so nothing sleeps under the lock and no
- * half-installed slot is ever visible to another thread. */
-int fd_install_from(task_t *task, vfs_file_t *file, int from)
+ * half-installed slot is ever visible to another thread.  `fdflags' is the
+ * new descriptor's flag byte (FD_CLOEXEC), set in the same step. */
+int fd_install_from_flags(task_t *task, vfs_file_t *file, int from,
+			  uint8_t fdflags)
 {
 	if (from < 0)
 		from = 0;
-	uint64_t flags = 0;
-	fds_lock(task, &flags);
-	struct vfs_file **fds = task_fds(task);
-	int ret = -EMFILE;
-	for (int i = from; i < TASK_MAX_FDS; i++) {
-		if (task_fd_slot_free(task, (unsigned)i)) {
-			fds[i] = file;
-			/* A freed slot keeps its old flag byte, so clear it
-			 * here rather than inheriting a stale FD_CLOEXEC --
-			 * and, for 0/1/2, rather than staying marked closed. */
-			task_set_fd_flags(task, (unsigned)i, 0);
-			ret = i;
-			break;
+	for (;;) {
+		unsigned limit = task_nofile_limit(task);
+		uint64_t flags = 0;
+		int ret = -EMFILE, need = -1;
+
+		fds_lock(task, &flags);
+		for (unsigned i = (unsigned)from; i < limit; i++) {
+			struct vfs_file **slot = task_fd_slot(task, i);
+
+			if (!slot) {
+				/* No storage this far up yet: made below,
+				 * outside the lock, then the scan goes on
+				 * from here. */
+				need = (int)i;
+				break;
+			}
+			if (task_fd_slot_free(task, i)) {
+				*slot = file;
+				/* A freed slot keeps its old flag byte, so set
+				 * it here rather than inheriting a stale
+				 * FD_CLOEXEC -- and, for 0/1/2, rather than
+				 * staying marked closed. */
+				task_set_fd_flags(task, i, fdflags);
+				ret = (int)i;
+				break;
+			}
 		}
+		fds_unlock(task, flags);
+		if (need >= 0) {
+			int rc = fd_ensure_slot(task, (unsigned)need);
+
+			if (rc < 0)
+				return rc == -ENOMEM ? -ENOMEM : -EMFILE;
+			from = need;
+			continue;
+		}
+		if (ret == -EMFILE) {
+			/* Said a few times per boot: a process at the limit
+			 * fails in ways that name nothing -- a descriptor
+			 * passed over a socket is dropped, a device handle
+			 * cannot be exported -- and the program that then
+			 * gives up rarely says why. */
+			static int said;
+			if (said < 8) {
+				said++;
+				kprintf("process %d (%s) has no free file descriptor: all %u in use\n",
+					(int)task->tgid, task->comm, limit);
+			}
+		}
+		return ret;
+	}
+}
+
+/* Take back a descriptor this call installed a moment ago, if it still
+ * holds `entry' (another thread may have closed it or put something else
+ * there since).  True when it was taken back: the caller's hold is
+ * then its own again, to release. */
+bool fd_uninstall(task_t *task, int fd, vfs_file_t *entry)
+{
+	uint64_t flags = 0;
+	vfs_file_t **slot;
+	bool taken = false;
+
+	fds_lock(task, &flags);
+	slot = task_fd_slot(task, (unsigned)fd);
+	if (slot && *slot == entry) {
+		*slot = NULL;
+		task_set_fd_flags(task, (unsigned)fd,
+				  fd < 3 ? FD_STDIO_CLOSED : 0);
+		taken = true;
 	}
 	fds_unlock(task, flags);
-	if (ret == -EMFILE) {
-		/* Said a few times per boot: a process at the limit fails in
-		 * ways that name nothing -- a descriptor passed over a socket
-		 * is dropped, a device handle cannot be exported -- and the
-		 * program that then gives up rarely says why. */
-		static int said;
-		if (said < 8) {
-			said++;
-			kprintf("process %d (%s) has no free file descriptor: all %d in use\n",
-				(int)task->tgid, task->comm, TASK_MAX_FDS);
-		}
-	}
-	return ret;
+	return taken;
+}
+
+int fd_install_from(task_t *task, vfs_file_t *file, int from)
+{
+	return fd_install_from_flags(task, file, from, 0);
 }
 
 int fd_install(task_t *task, vfs_file_t *file)
@@ -217,7 +324,7 @@ vfs_file_t *fd_dup_entry_at(task_t *cur, int fd)
 		return NULL;
 
 	fds_lock(cur, &flags);
-	entry = task_fds(cur)[fd];
+	entry = task_fd_get(cur, (unsigned)fd);
 	if (entry && !pipe_is_end(entry))
 		copy = fd_dup_entry(entry);
 	fds_unlock(cur, flags);
@@ -230,7 +337,7 @@ vfs_file_t *fd_dup_entry_at(task_t *cur, int fd)
 		return NULL;
 
 	fds_lock(cur, &flags);
-	int same = (task_fds(cur)[fd] == entry);
+	int same = (task_fd_get(cur, (unsigned)fd) == entry);
 	fds_unlock(cur, flags);
 	if (!same) {
 		fd_release_entry(copy);
@@ -323,7 +430,7 @@ vfs_file_t *fdget(task_t *task, int fd)
 		return NULL;
 
 	fds_lock(task, &flags);
-	entry = task_fds(task)[fd];
+	entry = task_fd_get(task, (unsigned)fd);
 	if (entry && !fdhold(entry))
 		entry = NULL;
 	fds_unlock(task, flags);
@@ -382,19 +489,52 @@ void fdput(vfs_file_t *entry)
  * `dst` is not reachable by anything else while this runs -- a child is not
  * scheduled until fork has finished with it -- so only `src` needs locking.
  */
-static void fd_table_copy(vfs_file_t **dtab, uint8_t *dflags, task_t *src)
+/* Set in a copy's flag byte while its slot holds a pipe end still to be
+ * duplicated (the second pass); never seen outside fd_table_copy(). */
+#define FD_COPY_PENDING 0x80
+
+static int fd_table_copy(vfs_file_t **dtab, uint8_t *dflags,
+			 struct fd_chunk **dext, task_t *src)
 {
-	uint64_t pending[TASK_MAX_FDS / 64];
 	uint64_t flags;
+	int tries = 0, missing;
 
-	mm_memset(pending, 0, sizeof(pending));
+	/* The copy's chunks, one for each the source has, made before the
+	 * source's table is locked.  A chunk the source grows meanwhile is
+	 * caught under the lock and sends this round again; one the
+	 * allocator cannot give leaves those descriptors out of the copy,
+	 * reported as -ENOMEM (fork goes on without them, as an
+	 * out-of-memory fork has always done for a pipe end). */
+	for (;;) {
+		missing = 0;
 
-	fds_lock(src, &flags);
-	for (int i = 0; i < TASK_MAX_FDS; i++) {
-		vfs_file_t *e = task_fds(src)[i];
+		for (unsigned ci = 0; ci < TASK_FD_CHUNKS; ci++)
+			if (!dext[ci] &&
+			    __atomic_load_n(&task_fd_ext(src)[ci],
+					    __ATOMIC_ACQUIRE))
+				dext[ci] = kcalloc(1, sizeof(struct fd_chunk));
+		fds_lock(src, &flags);
+		for (unsigned ci = 0; ci < TASK_FD_CHUNKS; ci++)
+			if (task_fd_ext(src)[ci] && !dext[ci])
+				missing = 1;
+		if (!missing || ++tries >= 3)
+			break;
+		fds_unlock(src, flags);
+	}
 
-		dflags[i] = task_get_fd_flags(src, (unsigned)i);
-		dtab[i] = NULL;
+	unsigned span = task_fd_span(src);
+
+	for (unsigned i = 0; i < span; i++) {
+		uint8_t *dfp;
+		vfs_file_t **dslot = fdt_slot(dtab, dext, i, &dfp);
+		vfs_file_t *e = task_fd_get(src, i);
+
+		if (!dslot)
+			continue; /* no chunk on either side, or none made */
+		if (!dfp)
+			dfp = &dflags[i];
+		*dfp = task_get_fd_flags(src, i) & ~FD_COPY_PENDING;
+		*dslot = NULL;
 		if (!e)
 			continue;
 		if (pipe_is_end(e)) {
@@ -402,32 +542,40 @@ static void fd_table_copy(vfs_file_t **dtab, uint8_t *dflags, task_t *src)
 				/* Stands in for the duplicate until the second
 				 * pass, and carries the hold that keeps it
 				 * alive until then. */
-				dtab[i] = e;
-				pending[i / 64] |= 1ULL << (i % 64);
+				*dslot = e;
+				*dfp |= FD_COPY_PENDING;
 			}
 			continue;
 		}
-		dtab[i] = fd_dup_entry(e);
+		*dslot = fd_dup_entry(e);
 	}
 	fds_unlock(src, flags);
 
-	for (int i = 0; i < TASK_MAX_FDS; i++) {
+	for (unsigned i = 0; i < span; i++) {
+		uint8_t *dfp;
+		vfs_file_t **dslot = fdt_slot(dtab, dext, i, &dfp);
 		pipe_end_t *held;
 
-		if (!(pending[i / 64] & (1ULL << (i % 64))))
+		if (!dslot)
 			continue;
-		held = (pipe_end_t *)dtab[i];
+		if (!dfp)
+			dfp = &dflags[i];
+		if (!(*dfp & FD_COPY_PENDING))
+			continue;
+		*dfp &= ~FD_COPY_PENDING;
+		held = (pipe_end_t *)*dslot;
 		/* A failed duplicate leaves the child without that descriptor,
 		 * which is what an out-of-memory fork has always done here --
 		 * never a slot naming somebody else's object. */
-		dtab[i] = (vfs_file_t *)pipe_dup_end(held);
+		*dslot = (vfs_file_t *)pipe_dup_end(held);
 		pipe_close_end(held);
 	}
+	return missing ? -ENOMEM : 0;
 }
 
 void fd_table_clone(task_t *dst, task_t *src)
 {
-	fd_table_copy(dst->fd_table, dst->fd_flags, src);
+	(void)fd_table_copy(dst->fd_table, dst->fd_flags, dst->fd_ext, src);
 }
 
 /* exec, after its other threads are gone: a descriptor table still shared is
@@ -451,7 +599,12 @@ int files_exec_unshare(task_t *cur, files_struct_t *spare)
 	nf = spare ? spare : files_struct_create();
 	if (!nf)
 		return -ENOMEM;
-	fd_table_copy(nf->fd_table, nf->fd_flags, cur);
+	/* A copy that could not take every descriptor is no copy: the
+	 * caller would lose descriptors it never closed. */
+	if (fd_table_copy(nf->fd_table, nf->fd_flags, nf->fd_ext, cur) != 0) {
+		files_struct_put(nf);
+		return -ENOMEM;
+	}
 	/* Under the old table's lock: see fds_lock(). */
 	spin_lock_irqsave(&old->lock, &flags);
 	__atomic_store_n(&cur->files, nf, __ATOMIC_RELEASE);
@@ -513,7 +666,8 @@ int64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
 	 * the save path for a closed fd, where the following F_DUPFD failed
 	 * with EBADF and aborted the whole redirection. */
 	if (cmd == F_GETFD || cmd == F_SETFD) {
-		if (!task_fds(cur)[fd] && !task_fd_is_console(cur, fd)) {
+		if (!task_fd_get(cur, (unsigned)fd) &&
+		    !task_fd_is_console(cur, fd)) {
 			ret = -EBADF;
 			goto out;
 		}
@@ -609,8 +763,10 @@ int64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
 			ret = -EBADF;
 			goto out;
 		}
-		int a_open = task_fds(cur)[fd] || task_fd_is_console(cur, fd);
-		int b_open = task_fds(cur)[arg] || task_fd_is_console(cur, arg);
+		vfs_file_t *ea = task_fd_get(cur, (unsigned)fd);
+		vfs_file_t *eb = task_fd_get(cur, (unsigned)arg);
+		int a_open = ea || task_fd_is_console(cur, fd);
+		int b_open = eb || task_fd_is_console(cur, arg);
 		if (!a_open || !b_open) {
 			ret = -EBADF;
 			goto out;
@@ -618,18 +774,19 @@ int64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
 		if (fd == arg)
 			ret = 1;
 		else
-			ret = (task_fds(cur)[fd] && task_fds(cur)[fd] == task_fds(cur)[arg]) ? 1 : 0;
+			ret = (ea && ea == eb) ? 1 : 0;
 		goto out;
 	}
 
 	if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
-		if ((int64_t)arg < 0 || arg >= TASK_MAX_FDS) {
+		if ((int64_t)arg < 0 || arg >= task_nofile_limit(cur)) {
 			ret = -EINVAL;
 			goto out;
 		}
 		/* Source must be open.  0/1/2 stay open as console markers
 		 * even when their fd_table slot is NULL. */
-		if (!task_fds(cur)[fd] && !task_fd_is_console(cur, fd)) {
+		if (!task_fd_get(cur, (unsigned)fd) &&
+		    !task_fd_is_console(cur, fd)) {
 			ret = -EBADF;
 			goto out;
 		}
@@ -751,6 +908,14 @@ int64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
 			ret = 0;
 			goto out;
 		}
+		if (cmd == F_GETPIPE_SZ) {
+			ret = (int64_t)end->pipe->size;
+			goto out;
+		}
+		if (cmd == F_SETPIPE_SZ) {
+			ret = pipe_resize(end->pipe, arg);
+			goto out;
+		}
 		ret = -EINVAL;
 		goto out;
 	}
@@ -760,9 +925,13 @@ int64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
 		goto out;
 	}
 	if (cmd == 4) { // F_SETFL
-		// POSIX: F_SETFL can change O_APPEND, O_NONBLOCK, O_ASYNC, O_DIRECT,
-		// O_NOATIME.  Access mode and creation flags are ignored.
-		const uint32_t SETTABLE = O_APPEND | O_NONBLOCK;
+		/* F_SETFL changes O_APPEND, O_NONBLOCK and O_DIRECT; the
+		 * access mode and the creation flags are ignored.  O_DIRECT
+		 * is the same flag open() accepts: kept in the file's flags,
+		 * where a filesystem that does direct I/O reads it and
+		 * F_GETFL reports it.  O_ASYNC (no SIGIO delivery here) and
+		 * O_NOATIME are not taken. */
+		const uint32_t SETTABLE = O_APPEND | O_NONBLOCK | O_DIRECT;
 		file->flags =
 			(file->flags & ~SETTABLE) | ((uint32_t)arg & SETTABLE);
 		ret = 0;
@@ -809,7 +978,7 @@ static int64_t sys_dup_from(uint64_t oldfd, int from)
 	if (task_fd_is_console(cur, oldfd))
 		return fd_install_from(cur, (vfs_file_t *)(oldfd + 1), from);
 
-	if (oldfd >= TASK_MAX_FDS || task_fds(cur)[oldfd] == NULL)
+	if (oldfd >= TASK_MAX_FDS || task_fd_get(cur, (unsigned)oldfd) == NULL)
 		return -EBADF;
 
 	/* Take the reference BEFORE claiming a slot, so the install step stays
@@ -838,7 +1007,7 @@ int64_t sys_dup2(uint64_t oldfd, uint64_t newfd)
 	task_t *cur = sched_current();
 	if (!cur)
 		return -EFAULT;
-	if (newfd >= TASK_MAX_FDS)
+	if (newfd >= task_nofile_limit(cur))
 		return -EBADF;
 	if (oldfd == newfd)
 		return newfd;
@@ -847,8 +1016,17 @@ int64_t sys_dup2(uint64_t oldfd, uint64_t newfd)
 	// valid file descriptor, the call fails and newfd is not closed".
 	// fds 0-2 count as valid even when they hold console markers.
 	if (!task_fd_is_console(cur, oldfd) &&
-	    (oldfd >= TASK_MAX_FDS || task_fds(cur)[oldfd] == NULL))
+	    (oldfd >= TASK_MAX_FDS || task_fd_get(cur, (unsigned)oldfd) == NULL))
 		return -EBADF;
+
+	/* Storage for newfd, past the built-in slots: made now, while
+	 * nothing has been changed yet. */
+	{
+		int rc = fd_ensure_slot(cur, (unsigned)newfd);
+
+		if (rc < 0)
+			return rc == -ENOMEM ? -ENOMEM : -EBADF;
+	}
 
 	/* Build the duplicate BEFORE closing newfd: a dup that cannot be made
 	 * (a pipe end that fails to allocate) must not have destroyed the
@@ -880,8 +1058,17 @@ int64_t sys_dup2(uint64_t oldfd, uint64_t newfd)
 	// window that had ever run a pipeline could not close.
 	uint64_t lflags = 0;
 	fds_lock(cur, &lflags);
-	vfs_file_t *old = task_fds(cur)[newfd];
-	task_fds(cur)[newfd] = copy;
+	vfs_file_t **nslot = task_fd_slot(cur, (unsigned)newfd);
+	if (!nslot) {
+		/* Only a table replaced since the storage was made could lose
+		 * it, and an unshare of this very thread is the only thing
+		 * that replaces it.  Nothing has changed. */
+		fds_unlock(cur, lflags);
+		fd_release_entry(copy);
+		return -EBADF;
+	}
+	vfs_file_t *old = *nslot;
+	*nslot = copy;
 	/* POSIX: the copy never inherits FD_CLOEXEC — dup2 always leaves the
 	 * flag clear on newfd.  Set only here, AFTER oldfd was validated, so a
 	 * failed dup2 (bad oldfd) leaves an open newfd's flags untouched.
@@ -909,4 +1096,60 @@ int64_t sys_dup3(uint64_t oldfd, uint64_t newfd, uint64_t flags)
 					  (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
 	}
 	return r;
+}
+
+#define CLOSE_RANGE_UNSHARE (1U << 1)
+#define CLOSE_RANGE_CLOEXEC (1U << 2)
+
+/* close_range(first, last, flags): every open descriptor in [first, last]
+ * closed, or with CLOSE_RANGE_CLOEXEC marked close-on-exec instead.  With
+ * CLOSE_RANGE_UNSHARE a table shared with other threads becomes the
+ * caller's own copy first (as unshare(CLONE_FILES)), so only the caller's
+ * descriptors are affected. */
+int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags)
+{
+	task_t *cur = sched_current();
+	unsigned span;
+
+	if (!cur)
+		return -EFAULT;
+	if (flags & ~(uint64_t)(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))
+		return -EINVAL;
+	if ((uint32_t)first > (uint32_t)last)
+		return -EINVAL;
+	first = (uint32_t)first;
+	last = (uint32_t)last;
+	if (flags & CLOSE_RANGE_UNSHARE) {
+		int rc = files_exec_unshare(cur, NULL);
+
+		if (rc < 0)
+			return rc;
+	}
+
+	span = task_fd_span(cur);
+	if (last >= span)
+		last = span - 1;
+	for (uint64_t fd = first; fd <= last; fd++) {
+		if (flags & CLOSE_RANGE_CLOEXEC) {
+			uint64_t lf = 0;
+
+			fds_lock(cur, &lf);
+			if (task_fd_get(cur, (unsigned)fd) ||
+			    task_fd_is_console(cur, fd))
+				task_set_fd_flags(
+					cur, (unsigned)fd,
+					task_get_fd_flags(cur, (unsigned)fd) |
+						FD_CLOEXEC);
+			fds_unlock(cur, lf);
+			continue;
+		}
+		if (!task_fd_get(cur, (unsigned)fd) &&
+		    !task_fd_is_console(cur, fd))
+			continue;
+		/* Each one as close() would, for its record locks and its
+		 * socket shutdown; one another thread closed first is simply
+		 * gone already. */
+		(void)sys_close(fd);
+	}
+	return 0;
 }

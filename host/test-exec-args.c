@@ -19,6 +19,24 @@
 #include "kernel/ke/script_loader.c"
 #include <kernel/ke/elf.h>
 
+/* The user copies ask the address space how much of a range the process may
+ * touch (PROT_NONE pages and holes end it).  Here "user memory" is host
+ * memory and all of it is accessible. */
+uint64_t mm_user_access_prefix(uint64_t addr, uint64_t len, int resolve)
+{
+	(void)addr;
+	(void)resolve;
+	return len;
+}
+
+/* Nor is any of it read-only. */
+bool mm_user_make_writable(uint64_t addr, uint64_t len)
+{
+	(void)addr;
+	(void)len;
+	return true;
+}
+
 void test_task_init(uint32_t uid, uint32_t gid);
 extern long test_kalloc_live;
 extern int test_quiet_klog;

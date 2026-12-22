@@ -2,6 +2,7 @@
 //
 // Copyright (C) 2026 The LikeOS Project
 
+#include <kernel/ke/vdso.h>
 #include <kernel/ke/hrtimer.h>
 #include <kernel/ke/timer.h>
 #include <kernel/ke/interrupt.h>
@@ -239,6 +240,7 @@ static void timer_enable_reliable_tsc_precise_time(void)
 	}
 
 	g_tsc_precise_available = 1;
+	timer_vvar_refresh();
 
 	kprintf("Timer: using reliable TSC for precise timekeeping\n");
 	timer_host_time_sync(1);
@@ -495,6 +497,7 @@ static void rtc_read_boot_time(void)
 	}
 
 	g_boot_epoch = datetime_to_epoch(full_year, month, day, hour, min, sec);
+	timer_vvar_refresh();
 	kprintf("RTC: %d-%02d-%02d %02d:%02d:%02d UTC (epoch=%lu)\n", full_year,
 		month, day, hour, min, sec, (unsigned long)g_boot_epoch);
 	(void)acpi_dev_bind_ids(g_rtc_ids, 0, "rtc_cmos");
@@ -680,15 +683,12 @@ uint64_t timer_get_precise_ns(void)
 	if (g_tsc_precise_available &&
 	    __atomic_load_n(&g_tsc_base_ready, __ATOMIC_ACQUIRE)) {
 		uint64_t tsc_hz = lapic_get_tsc_freq();
-		uint64_t delta = rdtsc() - g_tsc_base_cycles;
 
-		if (tsc_hz) {
-			uint64_t whole = delta / tsc_hz;
-			uint64_t rem = delta % tsc_hz;
-
-			return g_tsc_base_us * 1000ULL + whole * 1000000000ULL +
-			       rem * 1000000000ULL / tsc_hz;
-		}
+		/* The arithmetic the vDSO does with the same figures. */
+		if (tsc_hz)
+			return vdso_tsc_mono_ns(g_tsc_base_us,
+						g_tsc_base_cycles, tsc_hz,
+						rdtsc());
 	}
 	return timer_get_precise_us() * 1000ULL;
 }
@@ -713,6 +713,8 @@ uint64_t timer_get_precise_us(void)
 						 __ATOMIC_RELEASE);
 			}
 			spin_unlock_irqrestore(&g_tsc_base_lock, flags);
+			/* The vDSO can take over from here. */
+			timer_vvar_refresh();
 		}
 
 		uint64_t delta = rdtsc() - g_tsc_base_cycles;
@@ -748,7 +750,6 @@ uint64_t timer_get_precise_us(void)
  *
  * The three values are published under a sequence counter: a reader takes
  * a consistent snapshot without a lock, from any context. */
-#define RT_SLEW_PPM 500ULL
 #define RT_SYNC_INTERVAL_S 60ULL
 
 static volatile uint32_t g_rt_seq;
@@ -758,19 +759,11 @@ static uint64_t g_rt_slew_start_ns; /* monotonic, when the slew began */
 static int g_rt_synced;
 static spinlock_t g_rt_lock = SPINLOCK_INIT("realtime");
 
-/* How much of the pending slew is in effect at monotonic time `mono'. */
+/* How much of the pending slew is in effect at monotonic time `mono'
+ * (vdso_data.h: the vDSO computes it the same way). */
 static int64_t rt_slewed(int64_t slew, uint64_t start, uint64_t mono)
 {
-	uint64_t el, max, mag;
-
-	if (!slew)
-		return 0;
-	el = mono > start ? mono - start : 0;
-	max = el / 1000000ULL * RT_SLEW_PPM + (el % 1000000ULL) * RT_SLEW_PPM / 1000000ULL;
-	mag = slew < 0 ? (uint64_t)(-slew) : (uint64_t)slew;
-	if (max >= mag)
-		return slew;
-	return slew < 0 ? -(int64_t)max : (int64_t)max;
+	return vdso_rt_slewed(slew, start, mono);
 }
 
 /* CLOCK_REALTIME minus CLOCK_MONOTONIC, in ns, at monotonic time `mono'. */
@@ -788,8 +781,7 @@ uint64_t timer_realtime_offset_ns(uint64_t mono)
 		start = g_rt_slew_start_ns;
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 	} while ((seq & 1) || seq != __atomic_load_n(&g_rt_seq, __ATOMIC_ACQUIRE));
-	return (uint64_t)((int64_t)(boot * 1000000000ULL) + adj +
-			  rt_slewed(slew, start, mono));
+	return vdso_rt_offset_ns(boot, adj, slew, start, mono);
 }
 
 uint64_t timer_get_realtime_ns(void)
@@ -797,6 +789,41 @@ uint64_t timer_get_realtime_ns(void)
 	uint64_t mono = timer_get_precise_ns();
 
 	return mono + timer_realtime_offset_ns(mono);
+}
+
+/* The clock's parameters into the vvar page, for the vDSO.  Under
+ * g_rt_lock, which serialises the publications: each one reads what is
+ * current, so the last one written is the latest state. */
+static void timer_vvar_publish_locked(void)
+{
+	struct vdso_time t;
+	uint64_t hz = lapic_get_tsc_freq();
+	int ready = g_tsc_precise_available &&
+		    __atomic_load_n(&g_tsc_base_ready, __ATOMIC_ACQUIRE) && hz;
+	uint32_t freq = timer_get_frequency();
+
+	mm_memset(&t, 0, sizeof(t));
+	/* Without the TSC as the clock the time comes from a counter only
+	 * the kernel can read: every query takes the system call. */
+	t.fallback = ready ? 0 : 1;
+	t.tsc_hz = hz;
+	t.base_cycles = g_tsc_base_cycles;
+	t.base_us = g_tsc_base_us;
+	t.boot_epoch = g_boot_epoch;
+	t.rt_adj_ns = g_rt_adj_ns;
+	t.rt_slew_ns = g_rt_slew_ns;
+	t.rt_slew_start_ns = g_rt_slew_start_ns;
+	t.res_ns = freq ? 1000000000ULL / freq : 0;
+	vdso_publish_time(&t);
+}
+
+void timer_vvar_refresh(void)
+{
+	uint64_t fl;
+
+	spin_lock_irqsave(&g_rt_lock, &fl);
+	timer_vvar_publish_locked();
+	spin_unlock_irqrestore(&g_rt_lock, fl);
 }
 
 /* Write side: `fn' runs with the sequence odd and the lock held. */
@@ -810,6 +837,7 @@ static void rt_update(int64_t new_adj, int64_t new_slew, uint64_t start)
 	g_rt_slew_ns = new_slew;
 	g_rt_slew_start_ns = start;
 	__atomic_add_fetch(&g_rt_seq, 1, __ATOMIC_ACQ_REL);
+	timer_vvar_publish_locked();
 	spin_unlock_irqrestore(&g_rt_lock, fl);
 }
 
@@ -1025,6 +1053,7 @@ void timer_set_boot_epoch(uint64_t epoch)
 	if (epoch > 0) {
 		g_boot_epoch = epoch;
 		g_boot_epoch_from_uefi = 1;
+		timer_vvar_refresh();
 		kprintf("Timer: boot epoch from UEFI = %lu\n",
 			(unsigned long)epoch);
 	}

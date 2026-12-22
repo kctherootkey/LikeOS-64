@@ -1,0 +1,98 @@
+BUILDFLAG(IS_LIKEOS) and PA_BUILDFLAG(IS_LIKEOS), set from __LIKEOS__ next to IS_LINUX
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/build/build_config.h
++++ b/build/build_config.h
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ // This file doesn't belong to any GN target by design for faster build and
+ // less developer overhead.
+@@ -18,6 +20,10 @@
+ //    IS_AIX / IS_ANDROID / IS_ASMJS / IS_CHROMEOS / IS_FREEBSD / IS_FUCHSIA /
+ //    IS_IOS / IS_IOS_MACCATALYST / IS_IOS_TVOS / IS_LINUX / IS_MAC /
+ //    IS_NETBSD / IS_OPENBSD / IS_QNX / IS_SOLARIS / IS_WATCHOS / IS_WIN
++//  Operating System variant:
++//    IS_LIKEOS: LikeOS.  IS_LINUX is set as well: LikeOS builds take the
++//               IS_LINUX code paths, and IS_LIKEOS marks where its C library
++//               or kernel differs.
+ //  Operating System family:
+ //    IS_APPLE: IOS or MAC or IOS_MACCATALYST or IOS_TVOS or WATCHOS
+ //    IS_BSD: FREEBSD or NETBSD or OPENBSD
+@@ -94,6 +100,11 @@
+ // The OS_CHROMEOS macro is defined in GN.
+ #define OS_LINUX 1
+ #endif  // !defined(OS_CHROMEOS)
++// The LikeOS toolchain (//build/config/likeos:compiler) defines __LIKEOS__,
++// like every compiler that builds for LikeOS.
++#if defined(__LIKEOS__)
++#define OS_LIKEOS 1
++#endif
+ // Include features.h for glibc/uclibc macros.
+ #include <features.h>
+ #if defined(__GLIBC__) && !defined(__UCLIBC__)
+@@ -219,6 +230,12 @@
+ #define BUILDFLAG_INTERNAL_IS_LINUX() (0)
+ #endif
+ 
++#if defined(OS_LIKEOS)
++#define BUILDFLAG_INTERNAL_IS_LIKEOS() (1)
++#else
++#define BUILDFLAG_INTERNAL_IS_LIKEOS() (0)
++#endif
++
+ #if defined(OS_MAC)
+ #define BUILDFLAG_INTERNAL_IS_MAC() (1)
+ #else
+--- a/base/allocator/partition_allocator/src/partition_alloc/build_config.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/build_config.h
+@@ -1,6 +1,8 @@
+ // Copyright 2024 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #ifndef PARTITION_ALLOC_BUILD_CONFIG_H_
+ #define PARTITION_ALLOC_BUILD_CONFIG_H_
+@@ -20,6 +22,9 @@
+ //   IS_IOS / IS_AIX / IS_ASMJS / IS_FREEBSD / IS_FUCHSIA / IS_LINUX / IS_MAC /
+ //   IS_NETBSD / IS_OPENBSD / IS_QNX / IS_SOLARIS / IS_WIN
+ //
++// Operating system variant:
++//   IS_LIKEOS (together with IS_LINUX)
++//
+ // Operating system family:
+ //   IS_APPLE / IS_BSD / IS_POSIX
+ //
+@@ -80,6 +85,11 @@
+ // The IS_CHROMEOS PA_BUILDFLAG macro is defined in buildflags.h.
+ #define PA_IS_LINUX
+ #endif  // !PA_BUILDFLAG(IS_CHROMEOS)
++// LikeOS: IS_LINUX as well, plus IS_LIKEOS where its C library or kernel
++// differs (defined by the LikeOS toolchain, see //build/build_config.h).
++#if defined(__LIKEOS__)
++#define PA_IS_LIKEOS
++#endif
+ // Include features.h for glibc/uclibc macros.
+ #include <features.h>
+ #if defined(__GLIBC__) && !defined(__UCLIBC__)
+@@ -440,6 +450,13 @@
+ #endif
+ #undef PA_IS_LINUX
+ 
++#if defined(PA_IS_LIKEOS)
++#define PA_BUILDFLAG_INTERNAL_IS_LIKEOS() (1)
++#else
++#define PA_BUILDFLAG_INTERNAL_IS_LIKEOS() (0)
++#endif
++#undef PA_IS_LIKEOS
++
+ #if defined(PA_IS_MAC)
+ #define PA_BUILDFLAG_INTERNAL_IS_MAC() (1)
+ #else

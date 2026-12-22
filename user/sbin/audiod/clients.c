@@ -248,6 +248,7 @@ void clients_accept(void)
 
 static void client_free(struct client *c)
 {
+	capture_client_gone(c);
 	if (c->stream) {
 		c->stream->owner = NULL;
 		c->stream->done = 1;
@@ -833,7 +834,9 @@ static void handle_hello(struct client *c, const uint8_t *p)
 	r.format = sf_to_proto(srv.dev.fmt);
 	client_send(c, AUD_MSG_HELLO, &r, sizeof(r));
 	log_debug("client %u is \"%s\" (%s)", c->id, c->name,
-		  c->kind == AUD_CLIENT_STREAM ? "stream" : "control");
+		  c->kind == AUD_CLIENT_STREAM	  ? "stream" :
+		  c->kind == AUD_CLIENT_CAPTURE ? "capture" :
+						  "control");
 }
 
 static void handle_message(struct client *c, uint32_t type, const uint8_t *p,
@@ -855,7 +858,9 @@ static void handle_message(struct client *c, uint32_t type, const uint8_t *p,
 		client_close(c, "second HELLO");
 		return;
 	}
-	int want = c->kind == AUD_CLIENT_STREAM ? 1 : 2;
+	int want = c->kind == AUD_CLIENT_STREAM	 ? 1 :
+		   c->kind == AUD_CLIENT_CAPTURE ? 4 :
+						   2;
 	if (!(proto_kind_of(type) & want)) {
 		client_close(c, "request does not belong to this kind of "
 				"connection");
@@ -863,6 +868,8 @@ static void handle_message(struct client *c, uint32_t type, const uint8_t *p,
 	}
 	if (c->kind == AUD_CLIENT_STREAM)
 		stream_msg(c, type, p, len);
+	else if (c->kind == AUD_CLIENT_CAPTURE)
+		capture_msg(c, type, p, len);
 	else
 		control_handle(c, type, p, len);
 }

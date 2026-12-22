@@ -729,6 +729,8 @@ static net_device_t *udp_oif(net_socket_t *s, uint32_t daddr)
 {
 	if (s->bound_ifindex)
 		return ip_dev_by_index(s->bound_ifindex);
+	if (ipv4_is_multicast(daddr) && s->mcast_ifindex)
+		return ip_dev_by_index(s->mcast_ifindex);
 	if (ipv4_is_multicast(daddr) && s->mcast_if)
 		return ip_dev_by_addr(s->mcast_if);
 	return NULL;

@@ -184,6 +184,12 @@ static int sigframe_place(task_t *task, const struct k_sigaction *act,
 
 	if (frame_addr < 0x10000 || frame_addr >= 0x7FFFFFFFFFFF)
 		return -1;
+	/* A stack page the process itself may not touch (PROT_NONE) takes no
+	 * frame either; one not yet resident is faulted in by the write. */
+	if (task == sched_current() &&
+	    mm_user_access_prefix(frame_addr, sp - frame_addr, 0) !=
+		    sp - frame_addr)
+		return -1;
 	*frame_addr_out = frame_addr;
 	*fpu_addr_out = fpu_addr;
 	*on_altstack_out = on_alt;
@@ -1019,8 +1025,6 @@ int signal_send(task_t *task, int sig, siginfo_t *info)
 			 * sleep timeout) run under different locks and could
 			 * otherwise claim + enqueue the same task twice. */
 			if (sched_claim_wake(task, TASK_BLOCKED)) {
-				task->wait_channel = NULL;
-				task->wakeup_tick = 0;
 				sched_enqueue_ready(task);
 			}
 		}
@@ -1544,6 +1548,18 @@ int signal_restore_frame(task_t *task)
 		return -1;
 	}
 
+	/* Frame and register image must be memory the process can read
+	 * itself: a PROT_NONE page under them is a bad frame. */
+	{
+		uint64_t fpu_end = sigframe_fpu_addr(frame_addr) +
+				   g_fpu_state_size;
+
+		if (task == sched_current() &&
+		    mm_user_access_prefix(frame_addr, fpu_end - frame_addr, 0) !=
+			    fpu_end - frame_addr)
+			return -1;
+	}
+
 	task->signals.signal_frame_depth--;
 
 	// Read the frame from user space
@@ -1883,6 +1899,8 @@ void signal_deliver(task_t *task)
 
 	/* User-defined handler: set up the signal frame. */
 	if (signal_setup_frame(task, signum, &info, &ka) < 0) {
+		report_userspace_bad_frame(task, signum,
+					   (uint64_t)info.si_addr, NULL);
 		/* Failed to set up the frame -- terminate with the signal.
 		 * The whole process, for the same reason as the fatal default
 		 * action above: a thread group whose leader is a zombie while
@@ -1927,6 +1945,9 @@ void signal_deliver_irq(task_t *task, interrupt_frame_t *frame)
 
 	// User-defined handler — modify the IRETQ frame
 	if (signal_setup_frame_irq(task, signum, &info, &ka, frame) < 0) {
+		report_userspace_bad_frame(task, signum,
+					   (uint64_t)info.si_addr,
+					   (uint64_t *)frame);
 		/* The whole process: see signal_deliver(). */
 		task->term_sig = signum;
 		sched_kill_thread_group(task, 128 + signum);
@@ -2254,7 +2275,11 @@ ktimer_t timer_create_internal(task_t *task, clockid_t clockid,
 	kt->in_use = 1;
 	kt->timerid = g_next_timerid++;
 	kt->clockid = clockid;
-	kt->owner_pid = task->id;
+	/* The thread the signal goes to: the creator, or the thread
+	 * SIGEV_THREAD_ID names (checked to be of the same process). */
+	kt->owner_pid = (sevp && sevp->sigev_notify == SIGEV_THREAD_ID) ?
+				sevp->sigev_tid :
+				(int)task->id;
 	kt->owner_tgid = task->tgid ? task->tgid : task->id;
 	kt->overrun = 0;
 	kt->next_tick = 0;
@@ -2388,7 +2413,9 @@ void signal_check_posix_timers(uint64_t current_tick)
 		if (current_tick >= kt->next_tick) {
 			// Timer expired
 			task_t *owner = sched_find_task_by_id(kt->owner_pid);
-			if (owner && kt->sevp.sigev_notify == SIGEV_SIGNAL) {
+			if (owner && (kt->sevp.sigev_notify == SIGEV_SIGNAL ||
+				      kt->sevp.sigev_notify ==
+					      SIGEV_THREAD_ID)) {
 				siginfo_t info;
 				mm_memset(&info, 0, sizeof(info));
 				info.si_signo = kt->sevp.sigev_signo;
@@ -2543,8 +2570,10 @@ int64_t sys_rt_sigaction(uint64_t sig, uint64_t act_ptr,
 	if (sig <= 0 || sig >= NSIG) {
 		return -EINVAL;
 	}
-	if (sig_kernel_only(sig)) {
-		return -EINVAL; // Can't change SIGKILL/SIGSTOP
+	/* SIGKILL/SIGSTOP cannot be changed, but reading their (default)
+	 * action is valid: only a new action for them is refused. */
+	if (act_ptr && sig_kernel_only(sig)) {
+		return -EINVAL;
 	}
 
 	task_t *cur = sched_current();

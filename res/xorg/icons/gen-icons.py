@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 # LikeOS -- generate the LikeOS icon theme (res/xorg/icons/LikeOS).
 #
-# Copyright (C) 2026 The LikeOS Project
-#
 # LikeOS has no SVG loader: gdk-pixbuf on the target carries no librsvg (it
 # would bring a Rust toolchain with it), so every icon the system draws must
 # already be a PNG.  This script rasterizes the theme's SVG artwork on the
@@ -43,6 +41,8 @@
 #
 # Host requirements: Python 3 with PyGObject (GdkPixbuf 2.0, whose SVG loader
 # is librsvg) and Pillow.  Nothing here runs on LikeOS itself.
+#
+# Copyright (C) 2026 The LikeOS Project
 
 import argparse
 import hashlib
@@ -318,6 +318,10 @@ APPS = {
 			  ['claws-mail', 'mail-client', 'email']),
 	'web-browser': (A('apps/web-browser'),
 			['internet-web-browser', 'luakit', 'browser']),
+	# Chromium, the second browser: its own picture, so the two browsers
+	# are told apart in the menus and on the taskbar.
+	'likeos-chromium': (A('apps/likeos-chromium'),
+			    ['chromium', 'chromium-browser']),
 	'internet-chat': (A('apps/internet-chat'),
 			  ['io.github.Hexchat', 'hexchat', 'irc-chat']),
 	'multimedia-player': (A('apps/multimedia-player'),

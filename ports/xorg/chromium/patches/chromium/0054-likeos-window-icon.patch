@@ -1,0 +1,198 @@
+LikeOS: the browser window's icon is the one of the LikeOS desktop theme (Classic or CDE), following a theme change
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/chrome/browser/ui/views/chrome_views_delegate_linux.cc
++++ b/chrome/browser/ui/views/chrome_views_delegate_linux.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2017 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "chrome/browser/ui/views/chrome_views_delegate.h"
+ 
+@@ -18,6 +20,23 @@
+ #include "ui/ozone/public/ozone_platform.h"
+ #include "ui/views/widget/widget_delegate.h"
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <array>
++#include <optional>
++#include <string>
++
++#include "base/containers/span.h"
++#include "base/files/scoped_file.h"
++#include "base/no_destructor.h"
++#include "base/posix/eintr_wrapper.h"
++#include "ui/color/likeos/likeos_theme.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/image/image_skia.h"
++#endif
++
+ namespace {
+ 
+ // Returns true if the window manager forcefully draws a title bar over
+@@ -60,6 +79,67 @@
+ }
+ #endif  // BUILDFLAG(IS_LINUX)
+ 
++#if BUILDFLAG(IS_LIKEOS)
++// The browser's icon as the LikeOS desktop draws it: the one of the icon
++// theme that goes with the desktop theme (LikeOS Classic or LikeOS CDE), so
++// the window carries the same icon as the desktop, the menus and the
++// taskbar's launcher.  128 pixels; the window manager scales it down.
++constexpr char kLikeOSClassicIcon[] =
++    "/usr/share/icons/LikeOS/128x128/apps/chromium.png";
++constexpr char kLikeOSCdeIcon[] =
++    "/usr/share/icons/LikeOS-CDE/128x128/apps/chromium.png";
++constexpr size_t kLikeOSMaxIconSize = 1024 * 1024;
++
++std::optional<std::string> ReadLikeOSIcon(const char* path) {
++  base::ScopedFD fd(HANDLE_EINTR(open(path, O_RDONLY | O_CLOEXEC)));
++  if (!fd.is_valid()) {
++    return std::nullopt;
++  }
++  std::string data;
++  std::array<char, 16384> buffer;
++  while (true) {
++    const ssize_t n = HANDLE_EINTR(read(fd.get(), buffer.data(), buffer.size()));
++    if (n < 0) {
++      return std::nullopt;
++    }
++    if (n == 0) {
++      return data;
++    }
++    data.append(buffer.data(), static_cast<size_t>(n));
++    if (data.size() > kLikeOSMaxIconSize) {
++      return std::nullopt;
++    }
++  }
++}
++
++// The icon of the current desktop theme, read once per theme; nullptr when
++// the GTK theme is not a LikeOS one or the file cannot be read (the
++// browser's own icon is used then).
++gfx::ImageSkia* GetLikeOSWindowIcon() {
++  struct Icon {
++    bool loaded = false;
++    gfx::ImageSkia image;
++  };
++  static base::NoDestructor<std::array<Icon, 2>> icons;
++
++  if (!ui::likeos::GetDesktopTheme()) {
++    return nullptr;
++  }
++  const bool cde = ui::likeos::IsCdeTheme();
++  Icon& icon = (*icons)[cde ? 1 : 0];
++  if (!icon.loaded) {
++    icon.loaded = true;
++    const std::optional<std::string> png =
++        ReadLikeOSIcon(cde ? kLikeOSCdeIcon : kLikeOSClassicIcon);
++    if (png) {
++      icon.image = gfx::Image::CreateFrom1xPNGBytes(base::as_byte_span(*png))
++                       .AsImageSkia();
++    }
++  }
++  return icon.image.isNull() ? nullptr : &icon.image;
++}
++#endif  // BUILDFLAG(IS_LIKEOS)
++
+ NativeWidgetType GetNativeWidgetTypeForInitParams(
+     const views::Widget::InitParams& params) {
+   // If this is a security surface, always use a toplevel window,
+@@ -104,6 +184,11 @@
+ 
+ #if BUILDFLAG(IS_LINUX)
+ gfx::ImageSkia* ChromeViewsDelegate::GetDefaultWindowIcon() const {
++#if BUILDFLAG(IS_LIKEOS)
++  if (gfx::ImageSkia* icon = GetLikeOSWindowIcon()) {
++    return icon;
++  }
++#endif
+   ui::ResourceBundle& rb = ui::ResourceBundle::GetSharedInstance();
+   return rb.GetImageSkiaNamed(GetWindowIconResourceId());
+ }
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ 
+@@ -372,6 +374,11 @@
+ #include "ui/views/window/dialog_delegate.h"
+ #include "ui/views/window/hit_test_utils.h"
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include "ui/gfx/image/image_skia.h"
++#include "ui/views/views_delegate.h"
++#endif
++
+ #if BUILDFLAG(IS_CHROMEOS)
+ #include "ash/constants/ash_switches.h"
+ #include "ash/public/cpp/accelerators.h"
+@@ -4072,6 +4079,16 @@
+         WindowMetadataController::From(browser_.get())->GetCurrentPageIcon());
+   }
+ 
++#if BUILDFLAG(IS_LIKEOS)
++  // The icon of the LikeOS desktop theme (ChromeViewsDelegate), given here
++  // as well so that a change of theme reaches open windows (OnThemeChanged).
++  if (views::ViewsDelegate* delegate = views::ViewsDelegate::GetInstance()) {
++    if (const gfx::ImageSkia* icon = delegate->GetDefaultWindowIcon()) {
++      return ui::ImageModel::FromImageSkia(*icon);
++    }
++  }
++#endif
++
+   return ui::ImageModel();
+ }
+ 
+@@ -5320,6 +5337,12 @@
+   }
+ 
+   FrameColorsChanged();
++#if BUILDFLAG(IS_LIKEOS)
++  // The LikeOS desktop theme may have changed, and its icon with it.
++  if (GetWidget()) {
++    GetWidget()->UpdateWindowIcon();
++  }
++#endif
+ }
+ 
+ bool BrowserView::GetDropFormats(
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/features.gni")
+ import("//build/config/ozone.gni")
+@@ -1259,6 +1261,14 @@
+       "//ui/linux:linux_ui",
+       "//ui/ozone",
+     ]
++
++    # The window icon of the LikeOS desktop theme.
++    if (is_likeos) {
++      deps += [
++        "//ui/color",
++        "//ui/gfx",
++      ]
++    }
+   }
+   if (is_mac) {
+     sources += [ "chrome_views_delegate_mac.cc" ]

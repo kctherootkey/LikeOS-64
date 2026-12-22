@@ -58,9 +58,9 @@ int64_t sys_sched_setaffinity(uint64_t pid, uint64_t cpusetsize,
 	 * under a spinlock with interrupts off can fault on a demand-paged page
 	 * and then wait, with interrupts disabled, for a completion that cannot
 	 * be delivered on this CPU. */
-	smap_disable();
-	uint64_t mask = *(uint64_t *)mask_ptr;
-	smap_enable();
+	uint64_t mask;
+	if (copy_from_user(&mask, (const void *)mask_ptr, sizeof(mask)))
+		return -EFAULT;
 
 	// Validate: at least one CPU must be set
 	if (mask == 0) {
@@ -187,9 +187,8 @@ int64_t sys_sched_getaffinity(uint64_t pid, uint64_t cpusetsize,
 			mask = 1; // At least CPU 0
 	}
 
-	smap_disable();
-	*(uint64_t *)mask_ptr = mask;
-	smap_enable();
+	if (copy_to_user((void *)mask_ptr, &mask, sizeof(mask)))
+		return -EFAULT;
 
 	return sizeof(uint64_t);
 }
@@ -297,9 +296,8 @@ int64_t sys_sched_getparam(uint64_t pid, uint64_t param_ptr)
 
 	struct sched_param param = { .sched_priority = 0 };
 
-	smap_disable();
-	*(struct sched_param *)param_ptr = param;
-	smap_enable();
+	if (copy_to_user((void *)param_ptr, &param, sizeof(param)))
+		return -EFAULT;
 
 	return 0;
 }
@@ -357,9 +355,8 @@ int64_t sys_sched_rr_get_interval(uint64_t pid, uint64_t tp_ptr)
 	// Return time slice (at 100Hz, 2 ticks = 20ms)
 	struct k_timespec ts = { .tv_sec = 0, .tv_nsec = 20000000 }; // 20ms
 
-	smap_disable();
-	*(struct k_timespec *)tp_ptr = ts;
-	smap_enable();
+	if (copy_to_user((void *)tp_ptr, &ts, sizeof(ts)))
+		return -EFAULT;
 
 	return 0;
 }

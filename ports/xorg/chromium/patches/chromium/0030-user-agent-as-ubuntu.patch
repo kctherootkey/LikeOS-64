@@ -1,0 +1,60 @@
+User agent: present LikeOS as "X11; Ubuntu; LikeOS; Linux x86_64", as luakit does (navigator.platform stays "Linux x86_64")
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2021 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "components/embedder_support/user_agent_utils.h"
+ 
+@@ -300,6 +302,12 @@
+   return "Windows NT 10.0; Win64; x64";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "Fuchsia";
++#elif BUILDFLAG(IS_LIKEOS)
++  // LikeOS presents itself the way the same browser does on Ubuntu, a
++  // platform every server knows, with "LikeOS" as one more token ahead of the
++  // kernel name; luakit sends the same platform.  BuildOSCpuInfo() gives the
++  // same tokens for the full user agent.
++  return "X11; Ubuntu; LikeOS; Linux x86_64";
+ #elif BUILDFLAG(IS_LINUX)
+   return "X11; Linux x86_64";
+ #elif BUILDFLAG(IS_IOS)
+@@ -801,6 +809,11 @@
+ #elif BUILDFLAG(IS_IOS)
+                       "CPU %s OS %s like Mac OS X", cpu_type.c_str(),
+                       os_version.c_str()
++#elif BUILDFLAG(IS_LIKEOS)
++                      // The tokens of GetUnifiedPlatform(): uname's system
++                      // name would read "LikeOS", which servers do not know.
++                      "Ubuntu; LikeOS; Linux %s",
++                      cpu_type.c_str()  // e.g. x86_64
+ #elif BUILDFLAG(IS_POSIX)
+                       "%s %s",
+                       unixinfo.sysname,  // e.g. Linux
+--- a/components/embedder_support/user_agent_utils_unittest.cc
++++ b/components/embedder_support/user_agent_utils_unittest.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2021 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "components/embedder_support/user_agent_utils.h"
+ 
+@@ -157,6 +159,8 @@
+         "X11; CrOS x86_64 14541.0.0";
+ #elif BUILDFLAG(IS_FUCHSIA)
+         "Fuchsia";
++#elif BUILDFLAG(IS_LIKEOS)
++        "X11; Ubuntu; LikeOS; Linux x86_64";
+ #elif BUILDFLAG(IS_LINUX)
+         "X11; Linux x86_64";
+ #elif BUILDFLAG(IS_MAC)

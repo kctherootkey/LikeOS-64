@@ -24,10 +24,14 @@ struct vfs_superblock; /* forward — see vfs_sb.h                    */
 // Configuration
 // ============================================================================
 
-// Hash table size — must be power of 2.
-// 4096 buckets allows efficient lookup for large file sets.
+/* Hash table size -- a power of 2.  This many at boot; pagecache_init sizes
+ * the table to the machine's memory (a bucket per 16 pages of RAM, up to
+ * PC_HASH_BUCKETS_MAX), so the chains stay short however much is cached. */
 #define PC_HASH_BUCKETS 4096
-#define PC_HASH_MASK (PC_HASH_BUCKETS - 1)
+#define PC_HASH_BUCKETS_MAX (1UL << 20)
+
+/* Buckets of the per-file index (see struct pc_file). */
+#define PC_FILE_BUCKETS 16384
 
 // Memory pressure thresholds (in free pages).
 // Below LOW_WATERMARK: aggressive eviction, block new allocations.
@@ -120,6 +124,12 @@ typedef struct pc_page {
 	// Dirty list (doubly-linked, only if PC_PAGE_DIRTY is set)
 	struct pc_page *dirty_prev;
 	struct pc_page *dirty_next;
+
+	/* The file's own list of its cached pages (while in the hash), so
+	 * that dropping a file's pages visits those pages only. */
+	struct pc_page *f_prev;
+	struct pc_page *f_next;
+	struct pc_file *file;
 } pc_page_t;
 
 /* Per-file read-ahead state (one per open file, or per positioned read).
@@ -341,6 +351,11 @@ int pagecache_writeback_if_due(void);
  * back and later allocations fail.  Call from the write path, which can block. */
 /* `sb' is the writer's filesystem: only its pages are stored here. */
 int pagecache_balance_dirty(struct vfs_superblock *sb);
+
+/* Wait for the writeback transfers running on `sb' with no filesystem lock
+ * held (vfs_sb_ops_t.wb_unlocked) to finish.  The caller holds the lock the
+ * mapping takes, so no new one starts meanwhile. */
+void pagecache_wait_wb_transfers(struct vfs_superblock *sb);
 
 /* Store at most `max_pages` dirty pages and return, whether or not more
  * remain.  For callers that must not be held up by the size of the backlog. */

@@ -29,9 +29,15 @@ long devfs_read(vfs_file_t *f, void *buf, long bytes);
 long devfs_write(vfs_file_t *f, const void *buf, long bytes);
 int devfs_ioctl(vfs_file_t *f, unsigned long req, void *argp, task_t *cur);
 int devfs_fstat(vfs_file_t *f, struct kstat *st);
+/* Set st_dev (devfs's) and st_ino of a /dev name the syscall layer reports
+ * itself (a console descriptor, a /dev/fd/N link): from st_mode and st_rdev
+ * for a device, else from `path'.  The numbers devfs_stat() gives. */
+void devfs_stat_ids(struct kstat *st, const char *path);
 /* /dev path an open devfs handle was opened under; -1 if not a devfs handle. */
 int devfs_fpath(vfs_file_t *f, char *out, size_t cap);
 int devfs_is_devfile(vfs_file_t *f);
+/* An anonymous file (eventfd, timerfd, signalfd, inotify, DRM objects). */
+int devfs_file_is_anon(vfs_file_t *f);
 int devfs_file_is_blk(vfs_file_t *f); // a block-device node (kernel/fs/device.h)
 int devfs_is_fb0(vfs_file_t *f);
 /* /dev/zero: a mapping of it is zero-filled anonymous memory. */
@@ -40,6 +46,15 @@ int devfs_is_zero(vfs_file_t *f);
 struct shm_object *devfs_shm_object(vfs_file_t *f);
 /* memfd seals: add==0 reads into *out, add!=0 ORs seals in. */
 int devfs_shm_seals(vfs_file_t *f, int add, unsigned seals, unsigned *out);
+/* A handle on a shared memory object itself, for one no name reaches any
+ * more (a System V segment after IPC_RMID).  Consumes the caller's reference
+ * on `obj', on failure too. */
+int devfs_shm_handle(struct shm_object *obj, int flags, vfs_file_t **out);
+/* A new open of the object the open devfs file `f' refers to, with `flags'
+ * (open()'s), as opening /proc/<pid>/fd/<n> makes one: its own open file
+ * description, the access checked against the object.  For shared memory
+ * objects (memfd, /dev/shm); ST_NXIO for any other file.  An ST_* status. */
+int devfs_reopen(vfs_file_t *f, int flags, vfs_file_t **out);
 struct evdev_client;
 /* The event queue (client) of a /dev/input/eventN handle, or NULL. */
 struct evdev_client *devfs_evdev_client(vfs_file_t *f);

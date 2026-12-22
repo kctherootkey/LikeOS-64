@@ -272,6 +272,12 @@ void test_thread_done(void)
 	tls_task = NULL;
 }
 
+/* The kernel's wait-channel table: these wakes search by channel without it. */
+void sched_wc_link(task_t *t)
+{
+	(void)t;
+}
+
 void sched_wake_channel(void *channel)
 {
 	if (!channel)

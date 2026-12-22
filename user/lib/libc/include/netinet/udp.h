@@ -28,6 +28,9 @@ struct udphdr {
 /* Collect the data of several sends into one datagram, sent when the
  * option is cleared again. */
 #define UDP_CORK 1
+/* Segmentation and receive offload; not implemented (ENOPROTOOPT). */
+#define UDP_SEGMENT 103
+#define UDP_GRO     104
 
 #ifdef __cplusplus
 }

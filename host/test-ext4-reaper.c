@@ -192,7 +192,11 @@ int main(int argc, char **argv)
 	test_task_set_id(ID_A);
 	t->in_exit_path = true;
 	g_armed = 1;
-	if (write_file("/a-file", 12L * 1024 * 1024, 1) != ST_OK)
+	/* Larger than a block group at every block size tested (8 MB at
+	 * 1 KB, 32 MB at 2 KB), so the allocation reads the next group's
+	 * bitmap from the device in the middle of the operation -- where A
+	 * sleeps on the disk with changes in its running transaction. */
+	if (write_file("/a-file", 36L * 1024 * 1024, 1) != ST_OK)
 		h_printf("note: task A's write failed\n");
 	g_armed = 0;
 	/* A parks: finished.  The reaper's next pass over it. */

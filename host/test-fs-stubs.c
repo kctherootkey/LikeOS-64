@@ -287,6 +287,15 @@ uint64_t mm_buffercache_bytes(void)
 	return test_buffercache_bytes;
 }
 
+/* A 1 GiB machine: the page cache sizes its hash table from this, so
+ * the tests run on a table allocated at start as on a real machine. */
+void mm_get_memory_stats(memory_stats_t *stats)
+{
+	*stats = (memory_stats_t){ 0 };
+	stats->total_pages = (1UL << 30) / 4096;
+	stats->total_memory = 1UL << 30;
+}
+
 /* In-memory file data (tmpfs), counted as the kernel counts it. */
 int64_t test_shmem_pages;
 
@@ -765,6 +774,12 @@ void sched_yield_in_kernel(void)
 		test_fatal("livelock: endless yield loop (waiting for "
 			   "something no other task will do)",
 			   "sched_yield_in_kernel");
+}
+
+/* The kernel's wait-channel table: these wakes search by channel without it. */
+void sched_wc_link(task_t *t)
+{
+	(void)t;
 }
 
 void sched_wake_channel(void *channel)

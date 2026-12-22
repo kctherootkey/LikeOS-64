@@ -1,0 +1,483 @@
+Rust std, std_detect and unwind for target_env likeos
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/unwind/Cargo.toml
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/unwind/Cargo.toml
+@@ -1,3 +1,5 @@
++# Copyright (C) 2026 The LikeOS Project
++
+ [package]
+ name = "unwind"
+ version = "0.0.0"
+@@ -32,4 +34,8 @@
+ 
+ [lints.rust.unexpected_cfgs]
+ level = "warn"
+-check-cfg = ['cfg(target_arch, values("loongarch32"))']
++check-cfg = [
++    'cfg(target_arch, values("loongarch32"))',
++    # The LikeOS target (x86_64-unknown-linux-likeos) is a custom target spec.
++    'cfg(target_env, values("likeos"))',
++]
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/unwind/src/lib.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/unwind/src/lib.rs
+@@ -1,3 +1,5 @@
++// Copyright (C) 2026 The LikeOS Project
++
+ #![no_std]
+ #![unstable(feature = "panic_unwind", issue = "32837")]
+ #![feature(link_cfg)]
+@@ -185,6 +187,11 @@
+ #[link(name = "unwind", cfg(not(target_feature = "crt-static")))]
+ unsafe extern "C" {}
+ 
++// LikeOS has no shared unwinder: the static one from the compiler runtime is linked.
++#[cfg(all(target_os = "linux", target_env = "likeos"))]
++#[link(name = "gcc_eh", kind = "static", modifiers = "-bundle")]
++unsafe extern "C" {}
++
+ #[cfg(target_os = "redox")]
+ #[link(name = "gcc_eh", kind = "static", modifiers = "-bundle", cfg(target_feature = "crt-static"))]
+ #[link(name = "gcc_s", cfg(not(target_feature = "crt-static")))]
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std_detect/Cargo.toml
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std_detect/Cargo.toml
+@@ -1,3 +1,5 @@
++# Copyright (C) 2026 The LikeOS Project
++
+ [package]
+ name = "std_detect"
+ version = "0.1.5"
+@@ -28,3 +30,8 @@
+ [lints.cargo]
+ # libc is definitely used in code but the lint doesn't realize that (unclear why)
+ unused_dependencies = "allow"
++
++[lints.rust.unexpected_cfgs]
++level = "warn"
++# The LikeOS target (x86_64-unknown-linux-likeos) is a custom target spec.
++check-cfg = ['cfg(target_env, values("likeos"))']
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std_detect/src/detect/os/linux/auxvec.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std_detect/src/detect/os/linux/auxvec.rs
+@@ -1,4 +1,6 @@
+ //! Parses ELF auxiliary vectors.
++//
++// Copyright (C) 2026 The LikeOS Project
+ #![allow(dead_code)]
+ 
+ pub(crate) const AT_NULL: usize = 0;
+@@ -125,7 +127,12 @@
+         any(
+             all(
+                 target_os = "linux",
+-                any(target_env = "gnu", target_env = "musl", target_env = "ohos"),
++                any(
++                    target_env = "gnu",
++                    target_env = "musl",
++                    target_env = "ohos",
++                    target_env = "likeos"
++                ),
+             ),
+             target_os = "android",
+         ) => {
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/Cargo.toml
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/Cargo.toml
+@@ -1,3 +1,5 @@
++# Copyright (C) 2026 The LikeOS Project
++
+ cargo-features = ["public-dependency"]
+ 
+ [package]
+@@ -163,6 +165,8 @@
+     # Internal features aren't marked known config by default, we use these to
+     # gate tests.
+     'cfg(target_has_reliable_f16)',
++    # The LikeOS target (x86_64-unknown-linux-likeos) is a custom target spec.
++    'cfg(target_env, values("likeos"))',
+     'cfg(target_has_reliable_f16_math)',
+     'cfg(target_has_reliable_f128)',
+     'cfg(target_has_reliable_f128_math)',
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/os/linux/raw.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/os/linux/raw.rs
+@@ -1,4 +1,6 @@
+ //! Linux-specific raw type definitions.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #![stable(feature = "raw_ext", since = "1.1.0")]
+ #![deprecated(
+@@ -310,9 +312,12 @@
+     }
+ }
+ 
+-#[cfg(any(target_arch = "x86_64", target_arch = "powerpc64",
+-    // `wasm32-wali-linux-musl` uses ABI similar to x86_64
+-    target_arch = "wasm32"))]
++#[cfg(all(
++    any(target_arch = "x86_64", target_arch = "powerpc64",
++        // `wasm32-wali-linux-musl` uses ABI similar to x86_64
++        target_arch = "wasm32"),
++    not(target_env = "likeos")
++))]
+ mod arch {
+     use crate::os::raw::{c_int, c_long};
+ 
+@@ -371,3 +376,60 @@
+         pub __unused: [c_long; 3],
+     }
+ }
++
++// The LikeOS `struct stat`: 32-bit mode and link count, no padding words.
++#[cfg(all(target_arch = "x86_64", target_env = "likeos"))]
++mod arch {
++    use crate::os::raw::c_long;
++
++    #[stable(feature = "raw_ext", since = "1.1.0")]
++    pub type blkcnt_t = u64;
++    #[stable(feature = "raw_ext", since = "1.1.0")]
++    pub type blksize_t = u64;
++    #[stable(feature = "raw_ext", since = "1.1.0")]
++    pub type ino_t = u64;
++    #[stable(feature = "raw_ext", since = "1.1.0")]
++    pub type nlink_t = u64;
++    #[stable(feature = "raw_ext", since = "1.1.0")]
++    pub type off_t = u64;
++    #[stable(feature = "raw_ext", since = "1.1.0")]
++    pub type time_t = i64;
++
++    #[repr(C)]
++    #[derive(Clone)]
++    #[stable(feature = "raw_ext", since = "1.1.0")]
++    pub struct stat {
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_dev: u64,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_ino: u64,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_mode: u32,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_nlink: u32,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_uid: u32,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_gid: u32,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_rdev: u64,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_size: i64,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_blksize: i64,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_blocks: i64,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_atime: i64,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_atime_nsec: c_long,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_mtime: i64,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_mtime_nsec: c_long,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_ctime: i64,
++        #[stable(feature = "raw_ext", since = "1.1.0")]
++        pub st_ctime_nsec: c_long,
++    }
++}
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/pal/unix/stack_overflow/handler_signal.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/pal/unix/stack_overflow/handler_signal.rs
+@@ -1,3 +1,5 @@
++// Copyright (C) 2026 The LikeOS Project
++
+ use libc::{
+     MAP_ANON, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, SA_ONSTACK,
+     SA_SIGINFO, SIG_DFL, SIGBUS, SIGSEGV, SS_DISABLE, sigaction, sigaltstack, sighandler_t,
+@@ -624,7 +626,7 @@
+         let stackaddr = stackptr.addr();
+         ret = if cfg!(any(target_os = "freebsd", target_os = "netbsd", target_os = "hurd")) {
+             Some(stackaddr - guardsize..stackaddr)
+-        } else if cfg!(all(target_os = "linux", target_env = "musl")) {
++        } else if cfg!(all(target_os = "linux", any(target_env = "musl", target_env = "likeos"))) {
+             Some(stackaddr - guardsize..stackaddr)
+         } else if cfg!(all(target_os = "linux", any(target_env = "gnu", target_env = "uclibc"))) {
+             // glibc used to include the guard area within the stack, as noted in the BUGS
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/fs/unix/dir.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/fs/unix/dir.rs
+@@ -1,8 +1,10 @@
++// Copyright (C) 2026 The LikeOS Project
++
+ use libc::{c_int, mkdirat, renameat, unlinkat};
+ 
+ cfg_select! {
+     not(any(
+-        all(target_os = "linux", not(target_env = "musl")),
++        all(target_os = "linux", not(any(target_env = "musl", target_env = "likeos"))),
+         target_os = "l4re",
+         target_os = "hurd",
+     )) => {
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/fs/unix.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/fs/unix.rs
+@@ -1,3 +1,5 @@
++// Copyright (C) 2026 The LikeOS Project
++
+ #![allow(nonstandard_style)]
+ #![allow(unsafe_op_in_unsafe_fn)]
+ 
+@@ -7,7 +9,7 @@
+ // Import the file operations under consistent names.
+ cfg_select! {
+     not(any(
+-        all(target_os = "linux", not(target_env = "musl")),
++        all(target_os = "linux", not(any(target_env = "musl", target_env = "likeos"))),
+         target_os = "android",
+         target_os = "hurd",
+         target_os = "l4re",
+@@ -885,13 +887,13 @@
+                     }
+                     _ => {
+                         #[cfg(not(any(
+-                            all(target_os = "linux", not(target_env = "musl")),
++                            all(target_os = "linux", not(any(target_env = "musl", target_env = "likeos"))),
+                             target_os = "hurd",
+                             target_os = "l4re",
+                         )))]
+                         use libc::readdir as readdir64;
+                         #[cfg(any(
+-                            all(target_os = "linux", not(target_env = "musl")),
++                            all(target_os = "linux", not(any(target_env = "musl", target_env = "likeos"))),
+                             target_os = "hurd",
+                             target_os = "l4re"
+                         ))]
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/process/unix/unix.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/process/unix/unix.rs
+@@ -1,3 +1,5 @@
++// Copyright (C) 2026 The LikeOS Project
++
+ #[cfg(target_os = "vxworks")]
+ use libc::RTP_ID as pid_t;
+ #[cfg(not(target_os = "vxworks"))]
+@@ -428,6 +430,7 @@
+         target_os = "illumos",
+         all(target_os = "linux", target_env = "gnu"),
+         all(target_os = "linux", target_env = "musl"),
++        all(target_os = "linux", target_env = "likeos"),
+         target_os = "nto",
+         target_os = "qnx",
+         target_vendor = "apple",
+@@ -448,6 +451,7 @@
+         target_os = "illumos",
+         all(target_os = "linux", target_env = "gnu"),
+         all(target_os = "linux", target_env = "musl"),
++        all(target_os = "linux", target_env = "likeos"),
+         target_os = "nto",
+         target_os = "qnx",
+         target_vendor = "apple",
+@@ -612,7 +616,10 @@
+         /// Some platforms can set a new working directory for a spawned process in the
+         /// `posix_spawn` path. This function looks up the function pointer for adding
+         /// such an action to a `posix_spawn_file_actions_t` struct.
+-        #[cfg(not(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin")))]
++        #[cfg(not(any(
++            all(target_os = "linux", any(target_env = "musl", target_env = "likeos")),
++            target_os = "cygwin"
++        )))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             use crate::sys::weak::weak;
+ 
+@@ -648,7 +655,10 @@
+         /// of the symbol at compile time or know about it upfront.
+         ///
+         /// Cygwin doesn't support weak symbol, so just link it.
+-        #[cfg(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin"))]
++        #[cfg(any(
++            all(target_os = "linux", any(target_env = "musl", target_env = "likeos")),
++            target_os = "cygwin"
++        ))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             // Our minimum required musl supports this function, so we can just use it.
+             Some(libc::posix_spawn_file_actions_addchdir_np)
+@@ -764,7 +774,7 @@
+ 
+             if self.get_setsid() {
+                 cfg_select! {
+-                    all(target_os = "linux", target_env = "gnu") => {
++                    all(target_os = "linux", any(target_env = "gnu", target_env = "likeos")) => {
+                         flags |= libc::POSIX_SPAWN_SETSID as i32;
+                     }
+                     _ => {
+@@ -857,7 +867,14 @@
+         unsafe {
+             let child_pid = libc::getpid();
+             // pidfd_open sets CLOEXEC by default
++            #[cfg(not(target_env = "likeos"))]
+             let pidfd = libc::syscall(libc::SYS_pidfd_open, child_pid, 0);
++            // LikeOS has no process file descriptors: the parent gets none.
++            #[cfg(target_env = "likeos")]
++            let pidfd: libc::c_long = {
++                let _ = child_pid;
++                -1
++            };
+ 
+             let fds: [c_int; 1] = [pidfd as RawFd];
+ 
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/process/unix/pidfd.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/process/unix/pidfd.rs
+@@ -1,3 +1,5 @@
++// Copyright (C) 2026 The LikeOS Project
++
+ use super::ExitStatus;
+ use crate::io;
+ use crate::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+@@ -10,11 +12,29 @@
+ #[derive(Debug)]
+ pub struct PidFd(FileDesc);
+ 
++/// LikeOS has no process file descriptors: opening or signalling through one
++/// fails like an unimplemented call, so none is ever created and the callers
++/// keep to their pid-based paths.
++#[cfg(target_env = "likeos")]
++fn unsupported<T>() -> io::Result<T> {
++    Err(io::Error::from_raw_os_error(libc::ENOSYS))
++}
++
+ impl PidFd {
+     pub fn kill(&self) -> io::Result<()> {
+         self.send_signal(libc::SIGKILL)
+     }
+ 
++    #[cfg(target_env = "likeos")]
++    pub fn current_process() -> io::Result<PidFd> {
++        unsupported()
++    }
++
++    #[cfg(target_env = "likeos")]
++    pub fn pid(&self) -> io::Result<u32> {
++        unsupported()
++    }
++
+     #[cfg(any(test, target_env = "gnu", target_env = "musl"))]
+     pub fn current_process() -> io::Result<PidFd> {
+         let pid = crate::process::id();
+@@ -82,6 +102,12 @@
+         }
+     }
+ 
++    #[cfg(target_env = "likeos")]
++    pub fn send_signal(&self, _signal: i32) -> io::Result<()> {
++        unsupported()
++    }
++
++    #[cfg(not(target_env = "likeos"))]
+     pub fn send_signal(&self, signal: i32) -> io::Result<()> {
+         cvt(unsafe {
+             libc::syscall(
+@@ -95,6 +121,12 @@
+         .map(drop)
+     }
+ 
++    #[cfg(target_env = "likeos")]
++    pub fn send_process_group_signal(&self, _signal: i32) -> io::Result<()> {
++        unsupported()
++    }
++
++    #[cfg(not(target_env = "likeos"))]
+     pub fn send_process_group_signal(&self, signal: i32) -> io::Result<()> {
+         // since kernel 6.9
+         // https://lore.kernel.org/all/20240210-chihuahua-hinzog-3945b6abd44a@brauner/
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/fd/unix.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/fd/unix.rs
+@@ -1,3 +1,5 @@
++// Copyright (C) 2026 The LikeOS Project
++
+ #![unstable(reason = "not public", issue = "none", feature = "fd")]
+ 
+ #[cfg(test)]
+@@ -40,7 +42,7 @@
+             -1
+         }
+     }
+-    any(all(target_os = "linux", not(target_env = "musl")), target_os = "android", target_os = "hurd") =>
++    any(all(target_os = "linux", not(any(target_env = "musl", target_env = "likeos"))), target_os = "android", target_os = "hurd") =>
+     {
+         // Prefer explicit pread64 for 64-bit offset independently of libc
+         // #[cfg(gnu_file_offset_bits64)].
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/args/unix.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/args/unix.rs
+@@ -2,6 +2,8 @@
+ //!
+ //! On some platforms these are stored during runtime startup,
+ //! and on some they are retrieved from the system on demand.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #![allow(dead_code)] // runtime init functions not used during testing
+ 
+@@ -116,9 +118,12 @@
+ 
+     /// glibc passes argc, argv, and envp to functions in .init_array, as a non-standard extension.
+     /// This allows `std::env::args` to work even in a `cdylib`, as it does on macOS and Windows.
+-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
++    /// The LikeOS C library does the same.
++    #[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "likeos")))]
+     #[used]
+-    #[unsafe(link_section = ".init_array.00099")]
++    #[cfg_attr(not(target_env = "likeos"), unsafe(link_section = ".init_array.00099"))]
++    // LikeOS executables collect only the plain section (no priority-sorted ones).
++    #[cfg_attr(target_env = "likeos", unsafe(link_section = ".init_array"))]
+     static ARGV_INIT_ARRAY: extern "C" fn(
+         crate::os::raw::c_int,
+         *const *const u8,
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/io/error/unix.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/io/error/unix.rs
+@@ -1,3 +1,5 @@
++// Copyright (C) 2026 The LikeOS Project
++
+ use crate::ffi::c_int;
+ #[cfg(not(target_os = "teeos"))]
+ use crate::ffi::{CStr, c_char};
+@@ -208,7 +210,8 @@
+                     target_os = "cygwin",
+                     target_env = "uclibc",
+                 ),
+-                not(target_env = "ohos")
++                // The LikeOS strerror_r is the XSI one under its own name.
++                not(any(target_env = "ohos", target_env = "likeos"))
+             ),
+             link_name = "__xpg_strerror_r"
+         )]
+--- a/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/linux.rs
++++ b/third_party/rust-toolchain/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/linux.rs
+@@ -41,6 +41,8 @@
+ //! * optimizations only apply to std types. If a user adds a custom wrapper type, e.g. to report
+ //!   progress, they can hit a performance cliff.
+ //! * complexity
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "hurd")))]
+ use libc::sendfile as sendfile64;
+@@ -826,9 +828,24 @@
+         ) -> libc::ssize_t;
+     );
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(all(target_os = "linux", not(target_env = "likeos")))]
+     use libc::splice;
+ 
++    // LikeOS has no splice(2): the call fails like an unimplemented one and the copy takes the
++    // fallback path.
++    #[cfg(target_env = "likeos")]
++    unsafe fn splice(
++        _srcfd: libc::c_int,
++        _src_offset: *mut libc::loff_t,
++        _dstfd: libc::c_int,
++        _dst_offset: *mut libc::loff_t,
++        _len: libc::size_t,
++        _flags: libc::c_uint,
++    ) -> libc::ssize_t {
++        crate::sys::io::set_errno(ENOSYS);
++        -1
++    }
++
+     match mode {
+         SpliceMode::Sendfile if !HAS_SENDFILE.load(Ordering::Relaxed) => {
+             return CopyResult::Fallback(0);

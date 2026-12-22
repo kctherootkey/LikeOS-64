@@ -34,7 +34,22 @@ struct rlimit {
 #define RLIMIT_MEMLOCK  8
 #define RLIMIT_AS       9
 #define RLIMIT_LOCKS    10
+#define RLIMIT_SIGPENDING 11
+#define RLIMIT_MSGQUEUE 12
+#define RLIMIT_NICE     13
+#define RLIMIT_RTPRIO   14
+#define RLIMIT_RTTIME   15
 #define RLIMIT_NLIMITS  16
+#define RLIM_NLIMITS    RLIMIT_NLIMITS
+
+/* The kernel's own form of a limit (SYS_PRLIMIT64).  rlim_t is 64 bits
+ * already, so struct rlimit is the same thing under another name. */
+typedef unsigned long long rlim64_t;
+struct rlimit64 {
+    rlim64_t rlim_cur;
+    rlim64_t rlim_max;
+};
+#define RLIM64_INFINITY (~(rlim64_t)0)
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,6 +65,13 @@ int setpriority(int which, id_t who, int prio);
 int getrusage(int who, struct rusage* usage);
 int getrlimit(int resource, struct rlimit* rlim);
 int setrlimit(int resource, const struct rlimit* rlim);
+int getrlimit64(int resource, struct rlimit64* rlim);
+int setrlimit64(int resource, const struct rlimit64* rlim);
+/* Read and/or set a limit of process `pid' (0: the caller). */
+int prlimit(pid_t pid, int resource, const struct rlimit* new_limit,
+            struct rlimit* old_limit);
+int prlimit64(pid_t pid, int resource, const struct rlimit64* new_limit,
+              struct rlimit64* old_limit);
 
 #ifdef __cplusplus
 }

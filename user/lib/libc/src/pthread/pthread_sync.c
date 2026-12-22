@@ -510,7 +510,8 @@ int pthread_barrier_wait(pthread_barrier_t *barrier)
 		return EINVAL;
 
 	unsigned int gen = barrier->generation;
-	unsigned int new_count = __atomic_add(&barrier->count, 1) + 1;
+	unsigned int new_count =
+		(unsigned int)__atomic_add((volatile int *)&barrier->count, 1) + 1;
 
 	if (new_count == barrier->threshold) {
 		// We're the last thread - release all others

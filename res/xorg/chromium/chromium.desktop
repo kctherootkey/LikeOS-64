@@ -1,0 +1,36 @@
+[Desktop Entry]
+# Desktop entry for the Chromium web browser (/usr/bin/chromium, the launcher
+# res/xorg/chromium/chromium.sh).  Installed as
+# /usr/share/applications/chromium.desktop by ports/xorg/gtk3/stage.sh, and
+# only when the browser itself is staged.
+#
+# The MimeType line makes Chromium one of the programs that can open web
+# pages and http(s) links: it is offered under "Open With", and the user can
+# make it the default there, or with Chromium's own "Make default" button
+# (through xdg-settings).  The system's default stays luakit until then
+# (res/xorg/applications/mimeapps.list).  The file name is the one the
+# launcher gives Chromium in CHROME_DESKTOP.
+#
+# Copyright (C) 2026 The LikeOS Project
+Type=Application
+Version=1.0
+Name=Chromium Web Browser
+GenericName=Web Browser
+Comment=Browse the web with Chromium
+Exec=chromium %U
+Icon=chromium
+Terminal=false
+StartupNotify=true
+StartupWMClass=chromium
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+Keywords=web;browser;internet;chromium;
+Actions=new-window;new-private-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=chromium
+
+[Desktop Action new-private-window]
+Name=New Incognito Window
+Exec=chromium --incognito

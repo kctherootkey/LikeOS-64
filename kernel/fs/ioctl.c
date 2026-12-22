@@ -37,6 +37,8 @@ int64_t sys_ioctl(uint64_t fd, uint64_t req, uint64_t argp)
 static int64_t ioctl_held(task_t *cur, vfs_file_t *file, uint64_t fd,
 			  uint64_t req, uint64_t argp)
 {
+	if (file && !fd_is_special(file) && file_is_path_only(file))
+		return -EBADF;
 
 	// Socket fd markers - route to network ioctl handler
 	if (file && IS_SOCKET_FD(file)) {
@@ -63,6 +65,8 @@ static int64_t ioctl_held(task_t *cur, vfs_file_t *file, uint64_t fd,
 		case SIOCSIFHWADDR:
 		case SIOCGIFTXQLEN:
 		case SIOCSIFTXQLEN:
+		case SIOCGIWNAME: /* struct iwreq: the same 32 bytes */
+		case SIOCETHTOOL: /* the command record is copied by the handler */
 			arg_len = sizeof(struct ifreq);
 			break;
 		case 0x5421: /* FIONBIO */
@@ -90,7 +94,7 @@ static int64_t ioctl_held(task_t *cur, vfs_file_t *file, uint64_t fd,
 		if (arg_len > 0) {
 			if (!argp)
 				return -EFAULT;
-			if (!validate_user_ptr(argp, arg_len))
+			if (!user_access_ok(argp, arg_len))
 				return -EFAULT;
 		}
 		/* SIOCGIFCONF writes through the buffer pointer INSIDE the
@@ -104,8 +108,8 @@ static int64_t ioctl_held(task_t *cur, vfs_file_t *file, uint64_t fd,
 			if (copy_from_user(&kifc, (void *)argp, sizeof(kifc)))
 				return -EFAULT;
 			if (kifc.ifc_buf && kifc.ifc_len > 0 &&
-			    !validate_user_ptr((uint64_t)kifc.ifc_buf,
-					       (size_t)kifc.ifc_len))
+			    !user_access_ok((uint64_t)kifc.ifc_buf,
+					    (size_t)kifc.ifc_len))
 				return -EFAULT;
 			smap_disable();
 			int64_t r = sock_ioctl_net(idx, (unsigned long)req,
@@ -194,13 +198,41 @@ static int64_t ioctl_held(task_t *cur, vfs_file_t *file, uint64_t fd,
 				return -EFAULT;
 			return 0;
 		}
+		/* A stream or SEQPACKET socket: its unread bytes (SIOCINQ).
+		 * A SyncSocket's reader (Chromium's audio) asks this before
+		 * every receive and takes an error for "nothing there". */
+		if (!us->dgram && req == 0x541B) {
+			int v = 0;
+			int r = unix_stream_inq(us, &v);
+
+			if (r < 0)
+				return r;
+			if (!argp || !validate_user_ptr(argp, sizeof(int)) ||
+			    copy_to_user((void *)argp, &v, sizeof(v)))
+				return -EFAULT;
+			return 0;
+		}
 		/* Not a terminal: what tcgetattr()/isatty() expect to see. */
 		return -ENOTTY;
 	}
 	if (IS_EPOLL_FD(file))
 		return -ENOTTY;
-	if (pipe_is_end(file))
+	if (pipe_is_end(file)) {
+		/* FIONBIO: fcntl(F_SETFL, O_NONBLOCK) by ioctl, on this end. */
+		if (req == 0x5421 /* FIONBIO */) {
+			pipe_end_t *end = (pipe_end_t *)file;
+			int on = 0;
+
+			if (!argp || !validate_user_ptr(argp, sizeof(int)))
+				return -EFAULT;
+			if (copy_from_user(&on, (void *)argp, sizeof(on)) != 0)
+				return -EFAULT;
+			end->flags = on ? (end->flags | O_NONBLOCK) :
+					  (end->flags & ~(uint32_t)O_NONBLOCK);
+			return 0;
+		}
 		return -ENOTTY;
+	}
 
 	/* A file of a filesystem with requests of its own (ext4's resize). */
 	if (file->ops && file->ops->ioctl)

@@ -815,6 +815,12 @@ void sched_yield_in_kernel(void)
 	hs_yield(g_inst);
 }
 
+/* The kernel's wait-channel table: these wakes search by channel without it. */
+void sched_wc_link(task_t *t)
+{
+	(void)t;
+}
+
 void sched_wake_channel(void *channel)
 {
 	task_t *t = test_task;
@@ -1145,11 +1151,12 @@ int copy_to_user(void *user_dst, const void *kernel_src, size_t len)
 	return 0;
 }
 
-void mm_prefault_user_range(uint64_t addr, uint64_t len, int write)
+uint64_t mm_prefault_user_range(uint64_t addr, uint64_t len, int write)
 {
+	/* Host buffers are always reachable: the whole range may be used. */
 	(void)addr;
-	(void)len;
 	(void)write;
+	return len;
 }
 
 /* ------------------------------------------------------------------ */

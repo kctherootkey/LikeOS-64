@@ -136,6 +136,11 @@ void exception_handler(uint64_t *regs);
 struct task;
 void report_userspace_self_signal(struct task *sender, int signum,
 				  const char *signame);
+/* Crash report for a process ended by a signal whose handler's frame did
+ * not fit on its stack.  `regs': the exception frame, or NULL (system call
+ * return path). */
+void report_userspace_bad_frame(struct task *t, int signum,
+				uint64_t fault_addr, uint64_t *regs);
 void kernel_oops(const char *reason, uint64_t *regs);
 __attribute__((noreturn, format(printf, 1, 2))) void panic(const char *fmt,
 							   ...);

@@ -406,6 +406,11 @@ int hrtimer_cancel(hrtimer_t *t)
 	return was;
 }
 
+int hrtimer_cancel_sync(hrtimer_t *t)
+{
+	return hrtimer_cancel(t);
+}
+
 int hrtimer_sleep_until(uint64_t abs_ns, uint64_t *remaining_ns)
 {
 	uint64_t now = h_now_ns();

@@ -206,10 +206,13 @@ struct hostent {
 #define h_addr h_addr_list[0]
 
 /* Error codes */
+#define NETDB_INTERNAL  -1  /* see errno */
+#define NETDB_SUCCESS   0
 #define HOST_NOT_FOUND  1
 #define TRY_AGAIN       2
 #define NO_RECOVERY     3
 #define NO_DATA         4
+#define NO_ADDRESS      NO_DATA
 
 /* RFC 3493 getaddrinfo. */
 struct addrinfo {
@@ -235,9 +238,11 @@ struct addrinfo {
 #define EAI_NONAME      -2
 #define EAI_AGAIN       -3
 #define EAI_FAIL        -4
+#define EAI_NODATA      -5  /* the name has no address of the asked family */
 #define EAI_FAMILY      -6
 #define EAI_SOCKTYPE    -7
 #define EAI_SERVICE     -8
+#define EAI_ADDRFAMILY  -9  /* the host has no address in that family */
 #define EAI_MEMORY      -10
 #define EAI_SYSTEM      -11
 #define EAI_OVERFLOW    -12
@@ -259,6 +264,11 @@ int         getnameinfo(const struct sockaddr *sa, socklen_t salen,
                         char *serv, socklen_t servlen, int flags);
 
 struct hostent *gethostbyname(const char *name);
+/* gethostbyname() for one address family: AF_INET resolves as
+ * gethostbyname() does; AF_INET6 finds nothing (the network stack is IPv4
+ * only: h_errno NO_DATA); any other family is EAFNOSUPPORT (h_errno
+ * NETDB_INTERNAL). */
+struct hostent *gethostbyname2(const char *name, int af);
 struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type);
 
 struct servent {

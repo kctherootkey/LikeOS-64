@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <wchar.h>
 
 /* Days per month (non-leap, then leap) */
 static const int _mon_days[2][12] = {
@@ -82,6 +83,8 @@ struct tm *gmtime_r(const time_t *timep, struct tm *result)
 	result->tm_mon = mon;
 	result->tm_mday = days + 1;
 	result->tm_isdst = 0;
+	result->tm_gmtoff = 0;
+	result->tm_zone = "GMT";
 
 	return result;
 }
@@ -451,6 +454,8 @@ struct tm *localtime_r(const time_t *timep, struct tm *result)
 	local = t + (dst ? g_tz_dst_east : g_tz_std_east);
 	gmtime_r(&local, result);
 	result->tm_isdst = dst;
+	result->tm_gmtoff = dst ? g_tz_dst_east : g_tz_std_east;
+	result->tm_zone = dst ? g_tz_dst : g_tz_std;
 	return result;
 }
 
@@ -494,6 +499,8 @@ time_t mktime(struct tm *tm)
 	tm->tm_wday = check.tm_wday;
 	tm->tm_yday = check.tm_yday;
 	tm->tm_isdst = dst;
+	tm->tm_gmtoff = dst ? g_tz_dst_east : g_tz_std_east;
+	tm->tm_zone = dst ? g_tz_dst : g_tz_std;
 
 	return res;
 }
@@ -511,6 +518,8 @@ time_t timegm(struct tm *tm)
 	tm->tm_wday = check.tm_wday;
 	tm->tm_yday = check.tm_yday;
 	tm->tm_isdst = 0;
+	tm->tm_gmtoff = 0;
+	tm->tm_zone = "GMT";
 	return t;
 }
 
@@ -775,14 +784,10 @@ size_t strftime(char *s, size_t max, const char *format, const struct tm *tm)
 			pos += n;
 			break;
 		case 'z': {
-			/* The zone the broken-down time is in, which its own
-			 * tm_isdst says; there is no tm_gmtoff to read. */
+			/* The offset the broken-down time carries itself. */
 			char zb[8];
-			long off;
+			long off = tm->tm_gmtoff;
 			long a;
-			tz_ensure();
-			off = (tm->tm_isdst > 0 && g_tz_has_dst) ? g_tz_dst_east :
-								  g_tz_std_east;
 			a = off < 0 ? -off : off;
 			zb[0] = off < 0 ? '-' : '+';
 			zb[1] = (char)('0' + (a / 36000) % 10);
@@ -794,13 +799,19 @@ size_t strftime(char *s, size_t max, const char *format, const struct tm *tm)
 			pos += n;
 			break;
 		}
-		case 'Z':
-			tz_ensure();
-			n = _fmt_str(s + pos, max - pos,
-				     (tm->tm_isdst > 0 && g_tz_has_dst) ? g_tz_dst :
-									  g_tz_std);
+		case 'Z': {
+			/* tm_zone; a struct filled in by hand has none, and then
+			 * the current zone's name for its tm_isdst stands in. */
+			const char *zn = tm->tm_zone;
+			if (!zn || !*zn) {
+				tz_ensure();
+				zn = (tm->tm_isdst > 0 && g_tz_has_dst) ? g_tz_dst :
+									  g_tz_std;
+			}
+			n = _fmt_str(s + pos, max - pos, zn);
 			pos += n;
 			break;
+		}
 		default:
 			/* Unknown specifier: output as-is */
 			if (pos + 1 < max) {
@@ -1292,7 +1303,7 @@ char *strptime(const char *s, const char *format, struct tm *tm)
 		}
 
 		case 'z': {
-			/* Four forms, as the reference accepts them:
+			/* Four forms:
 			 *   Z          UTC
 			 *   +hh        hours only
 			 *   +hhmm      hours and minutes
@@ -1301,53 +1312,41 @@ char *strptime(const char *s, const char *format, struct tm *tm)
 			 * The colon form is not optional to support: it is what
 			 * appears in ISO 8601 timestamps, so a browser parsing
 			 * a date like "2026-07-31T10:20:30+01:30" needs it.
-			 * Omitting it did not fail loudly -- the offset simply
-			 * stopped after "+01", leaving ":30" to be mismatched
-			 * by whatever came next in the format.
-			 *
-			 * The value is parsed and discarded: this struct tm has
-			 * no tm_gmtoff to record it in, and there is no zone
-			 * database to convert with.  Consuming exactly the
-			 * right characters is what the rest of the format
-			 * depends on. */
+			 * The offset goes into tm_gmtoff; nothing else changes,
+			 * there being no zone database to convert with. */
+			long off = 0;
+			int neg = 0;
 			if (*s == 'Z') {
 				s++;
 			} else if (*s == '+' || *s == '-') {
-				int nd = 0;
+				int h, m = 0;
+				neg = *s == '-';
 				s++;
-				while (nd < 2 && *s >= '0' && *s <= '9') {
-					s++;
-					nd++;
-				}
-				if (nd != 2)
+				if (!(s[0] >= '0' && s[0] <= '9' && s[1] >= '0' &&
+				      s[1] <= '9'))
 					return NULL;
+				h = (s[0] - '0') * 10 + (s[1] - '0');
+				s += 2;
 				if (*s == ':') {
 					/* +hh:mm -- the minutes are required
 					 * once the colon is there. */
-					const char *c = s + 1;
-					int md = 0;
-					while (md < 2 && *c >= '0' &&
-					       *c <= '9') {
-						c++;
-						md++;
-					}
-					if (md != 2)
+					if (!(s[1] >= '0' && s[1] <= '9' &&
+					      s[2] >= '0' && s[2] <= '9'))
 						return NULL;
-					s = c;
+					m = (s[1] - '0') * 10 + (s[2] - '0');
+					s += 3;
 				} else if (*s >= '0' && *s <= '9') {
 					/* +hhmm */
-					int md = 0;
-					while (md < 2 && *s >= '0' &&
-					       *s <= '9') {
-						s++;
-						md++;
-					}
-					if (md != 2)
+					if (!(s[1] >= '0' && s[1] <= '9'))
 						return NULL;
+					m = (s[0] - '0') * 10 + (s[1] - '0');
+					s += 2;
 				}
+				off = h * 3600L + m * 60L;
 			} else {
 				return NULL;
 			}
+			tm->tm_gmtoff = neg ? -off : off;
 			break;
 		}
 
@@ -1459,3 +1458,148 @@ char *strptime(const char *s, const char *format, struct tm *tm)
 
 	return (char *)s;
 }
+
+/* ===================================================================
+ * The nine-field struct tm
+ *
+ * Programs built before tm_gmtoff and tm_zone existed call these names with
+ * a 36-byte struct tm.  Each one works on a full struct of its own and
+ * copies only the first nine fields in and out, so nothing past the
+ * caller's struct is read or written.  <time.h> binds new code to the
+ * __tmz_ names that the functions above define.
+ * =================================================================== */
+
+/* A native build of this file for host tests leaves the old names out. */
+#ifndef LIKEOS_TIME_NO_TM9
+
+struct tm9 {
+	int f[9];
+};
+
+static void tm9_in(struct tm *full, const struct tm9 *old)
+{
+	memset(full, 0, sizeof(*full));
+	memcpy(full, old, sizeof(*old));
+	/* What %z and %Z printed before: the current zone, picked by
+	 * tm_isdst. */
+	tz_ensure();
+	if (full->tm_isdst > 0 && g_tz_has_dst) {
+		full->tm_gmtoff = g_tz_dst_east;
+		full->tm_zone = g_tz_dst;
+	} else {
+		full->tm_gmtoff = g_tz_std_east;
+		full->tm_zone = g_tz_std;
+	}
+}
+
+static void tm9_out(struct tm9 *old, const struct tm *full)
+{
+	memcpy(old, full, sizeof(*old));
+}
+
+struct tm9 *tm9_gmtime_r(const time_t *, struct tm9 *) __asm__("gmtime_r");
+struct tm9 *tm9_localtime_r(const time_t *, struct tm9 *)
+	__asm__("localtime_r");
+time_t tm9_mktime(struct tm9 *) __asm__("mktime");
+time_t tm9_timegm(struct tm9 *) __asm__("timegm");
+size_t tm9_strftime(char *, size_t, const char *, const struct tm9 *)
+	__asm__("strftime");
+size_t tm9_strftime_l(char *, size_t, const char *, const struct tm9 *,
+		      locale_t) __asm__("strftime_l");
+char *tm9_strptime(const char *, const char *, struct tm9 *)
+	__asm__("strptime");
+size_t tm9_wcsftime(wchar_t *, size_t, const wchar_t *, const struct tm9 *)
+	__asm__("wcsftime");
+size_t tm9_wcsftime_l(wchar_t *, size_t, const wchar_t *, const struct tm9 *,
+		      locale_t) __asm__("wcsftime_l");
+
+struct tm9 *tm9_gmtime_r(const time_t *t, struct tm9 *r)
+{
+	struct tm full;
+
+	if (!gmtime_r(t, &full))
+		return NULL;
+	tm9_out(r, &full);
+	return r;
+}
+
+struct tm9 *tm9_localtime_r(const time_t *t, struct tm9 *r)
+{
+	struct tm full;
+
+	if (!localtime_r(t, &full))
+		return NULL;
+	tm9_out(r, &full);
+	return r;
+}
+
+time_t tm9_mktime(struct tm9 *old)
+{
+	struct tm full;
+	time_t r;
+
+	tm9_in(&full, old);
+	r = mktime(&full);
+	tm9_out(old, &full);
+	return r;
+}
+
+time_t tm9_timegm(struct tm9 *old)
+{
+	struct tm full;
+	time_t r;
+
+	tm9_in(&full, old);
+	r = timegm(&full);
+	tm9_out(old, &full);
+	return r;
+}
+
+size_t tm9_strftime(char *s, size_t max, const char *f, const struct tm9 *old)
+{
+	struct tm full;
+
+	tm9_in(&full, old);
+	return strftime(s, max, f, &full);
+}
+
+size_t tm9_strftime_l(char *s, size_t max, const char *f,
+		      const struct tm9 *old, locale_t l)
+{
+	struct tm full;
+
+	tm9_in(&full, old);
+	return strftime_l(s, max, f, &full, l);
+}
+
+char *tm9_strptime(const char *s, const char *f, struct tm9 *old)
+{
+	struct tm full;
+	char *r;
+
+	tm9_in(&full, old);
+	r = strptime(s, f, &full);
+	if (r)
+		tm9_out(old, &full);
+	return r;
+}
+
+size_t tm9_wcsftime(wchar_t *s, size_t n, const wchar_t *f,
+		    const struct tm9 *old)
+{
+	struct tm full;
+
+	tm9_in(&full, old);
+	return wcsftime(s, n, f, &full);
+}
+
+size_t tm9_wcsftime_l(wchar_t *s, size_t n, const wchar_t *f,
+		      const struct tm9 *old, locale_t l)
+{
+	struct tm full;
+
+	tm9_in(&full, old);
+	return wcsftime_l(s, n, f, &full, l);
+}
+
+#endif /* LIKEOS_TIME_NO_TM9 */

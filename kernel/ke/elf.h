@@ -325,6 +325,7 @@ typedef struct {
 #define AT_HWCAP2 26 // Extension of AT_HWCAP
 #define AT_RANDOM 25 // Address of 16 random bytes
 #define AT_EXECFN 31 // Filename of program
+#define AT_SYSINFO_EHDR 33 // Base of the vDSO image
 
 // Auxiliary vector entry
 typedef struct {
@@ -375,6 +376,8 @@ typedef struct {
 	 * vfs reference per file-backed region) and then closes backing[].
 	 * The fault handler zero-fills / pages-in on first touch. */
 #define ELF_MAX_LAZY_REGIONS 16
+/* The largest program or interpreter file exec accepts (elf_loader.c). */
+#define ELF_MAX_FILE_SIZE (4ULL << 30)
 	struct {
 		uint64_t start;
 		uint64_t length;

@@ -492,7 +492,6 @@ static void fence_poll_wake(hrtimer_t *t)
 	task_t *task = t->arg;
 
 	if (sched_claim_wake(task, TASK_BLOCKED)) {
-		task->wait_channel = NULL;
 		sched_enqueue_ready(task);
 	}
 }
@@ -672,7 +671,7 @@ static int fence_wait_do(struct drm_fence *f, uint64_t timeout_ns, int intr)
 							__ATOMIC_ACQUIRE)) {
 				local_irq_restore(fl);
 				if (highres)
-					hrtimer_cancel(&poll_timer);
+					hrtimer_cancel_sync(&poll_timer);
 				cur->wakeup_tick = 0;
 				cur->wait_channel = NULL;
 				wq_remove(&f->wq, &we);
@@ -682,7 +681,7 @@ static int fence_wait_do(struct drm_fence *f, uint64_t timeout_ns, int intr)
 		local_irq_restore(fl);
 		sched_schedule();
 		if (highres)
-			hrtimer_cancel(&poll_timer);
+			hrtimer_cancel_sync(&poll_timer);
 		/* Disarm: this deadline belongs to this poll and to nothing
 		 * after it.  Left set, it is claimed on the next tick of
 		 * whatever this task waits on next -- see the note above
@@ -1034,7 +1033,7 @@ int drm_fence_wait_any_timeout(struct drm_fence **fences, uint32_t count,
 							__ATOMIC_ACQUIRE)) {
 				local_irq_restore(fl);
 				if (highres)
-					hrtimer_cancel(&poll_timer);
+					hrtimer_cancel_sync(&poll_timer);
 				cur->wakeup_tick = 0;
 				cur->wait_channel = NULL;
 				for (uint32_t i = 0; i < count; i++)
@@ -1045,7 +1044,7 @@ int drm_fence_wait_any_timeout(struct drm_fence **fences, uint32_t count,
 		local_irq_restore(fl);
 		sched_schedule();
 		if (highres)
-			hrtimer_cancel(&poll_timer);
+			hrtimer_cancel_sync(&poll_timer);
 		/* see fence_wait_do(): this deadline belongs to this poll */
 		cur->wakeup_tick = 0;
 		cur->wait_channel = NULL;

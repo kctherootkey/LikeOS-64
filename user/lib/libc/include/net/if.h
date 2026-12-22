@@ -12,6 +12,7 @@ extern "C" {
 #include <stdint.h>
 
 #define IFNAMSIZ 16
+#define IF_NAMESIZE IFNAMSIZ
 
 // Interface flags
 #define IFF_UP          0x0001
@@ -52,6 +53,10 @@ struct ifreq {
         int    ifr_metric;
         int    ifr_mtu;
         int    ifr_qlen;
+        char   ifr_slave[IFNAMSIZ];
+        char   ifr_newname[IFNAMSIZ];
+        void  *ifr_data;   /* SIOCETHTOOL and the like: the request record
+                            * (any type, so C++ assigns it without a cast) */
     };
 };
 

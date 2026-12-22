@@ -12,9 +12,10 @@
 // else, so every entry is taken to mean what the hardware documentation
 // says it means (i915_execlists_process_csb), and none is set aside.
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from Intel's code: MIT
 // Portions Copyright (C) 2014-2024 Intel Corporation
+//
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/video/gpu/i915/i915_drv.h>
 #include <kernel/dev/video/gpu/i915/i915_reg.h>
@@ -134,7 +135,7 @@ void i915_execlists_submit(struct i915_engine *e)
 		i915_guc_submit(e);
 		return;
 	}
-	if (e->port_busy || !e->queue)
+	if (e->port_busy || e->resetting || !e->queue)
 		return;
 	struct i915_request *rq = e->queue;
 	struct i915_gem_context *ctx = rq->ctx;
@@ -176,12 +177,10 @@ void i915_execlists_submit(struct i915_engine *e)
 		e->resident[1] = e->resident[0];
 		e->resident[0] = ctx;
 		i915_context_get(ctx);
-		if (gone) {
-			if (e->nstale < (int)(sizeof(e->stale) / sizeof(e->stale[0])))
-				e->stale[e->nstale++] = gone;
-			else
-				i915_context_put(gone);
-		}
+		/* never the last reference dropped here: this runs under
+		 * the engine's lock, and from the interrupt handler */
+		if (gone)
+			i915_engine_ctx_release_locked(e, gone);
 	}
 	e->port_busy = 1;
 	uint64_t desc = i915_lrc_descriptor(i915, lrc, e);
@@ -280,6 +279,11 @@ static int csb_process(struct i915_engine *e)
 	int left = 0;
 
 	spin_lock_irqsave(&e->lock, &fl);
+	if (e->resetting) {
+		/* the buffer is being set up again (i915_engine_reset) */
+		spin_unlock_irqrestore(&e->lock, fl);
+		return 0;
+	}
 	int write = (int)(i915_hwsp_read(e, csb_write_index(e)) & 0xff);
 	if (write >= e->csb_entries)
 		write = e->csb_entries - 1;
@@ -411,6 +415,12 @@ void i915_execlists_report(struct i915_engine *e)
 #define GT_WORKER_NAP_MS 100
 /* How soon the worker looks again while the engines have work. */
 #define GT_WORKER_POLL_NS 4000000ULL
+/* How long one request may stay at the head of an engine while the engine
+ * keeps moving.  A batch without an end -- a loop, or a run of no-ops through
+ * memory it was never meant to read -- moves the active head for ever, and
+ * one context runs at a time, so every other client waits behind it.  No
+ * frame, and no decoded picture, takes anywhere near this long. */
+#define HANG_HEAD_NS 8000000000ULL
 
 static void hangcheck_fire(hrtimer_t *t)
 {
@@ -466,16 +476,44 @@ static void gt_worker_pass(struct i915_device *i915)
 			e->watch_retired = e->last_retired;
 			e->watch_irqs = e->user_irqs;
 		}
-		if (!e->inflight) {
+		uint32_t headno = 0;
+		int working, stuck = 0;
+		{
+			/* Work the engine has, or work it is not given
+			 * because the port never came free. */
+			uint64_t fl;
+			spin_lock_irqsave(&e->lock, &fl);
+			working = e->inflight != NULL ||
+				  (!i915->guc.submission && e->port_busy && e->queue);
+			if (e->inflight)
+				headno = e->inflight->seqno;
+			spin_unlock_irqrestore(&e->lock, fl);
+		}
+		if (!working) {
 			e->hang_strikes = 0;
+			e->hang_head_ns = 0;
 			continue;
 		}
 		if (!judge)
 			continue;
+		if (!e->hang_head_ns || headno != e->hang_head) {
+			e->hang_head = headno;
+			e->hang_head_ns = now;
+		} else {
+			/* the GuC sees to a context that does not yield itself */
+			stuck = !i915->guc.submission && now - e->hang_head_ns >= HANG_HEAD_NS;
+		}
 		/* Progress is the sequence number or the active head moving. */
 		uint32_t seqno = i915_hwsp_read(e, I915_HWS_SEQNO_INDEX);
 		uint32_t acthd = i915_is_legacy(i915) ? i915_legacy_engine_acthd(e) :
 							i915_read32(i915, RING_ACTHD(e->mmio_base));
+		if (stuck) {
+			e->hang_strikes = 0;
+			e->hang_head_ns = 0;
+			i915_execlists_report(e);
+			i915_engine_reset(e, "one request does not end");
+			continue;
+		}
 		if (seqno != e->hang_seqno || acthd != e->hang_acthd) {
 			e->hang_seqno = seqno;
 			e->hang_acthd = acthd;

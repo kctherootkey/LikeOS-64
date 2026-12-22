@@ -2243,30 +2243,6 @@ int dprintf(int fd, const char *format, ...)
 	return ret;
 }
 
-/* ------------------------------------------------------------------ */
-/* sscanf / vsscanf - minimal implementation                           */
-/* Supports: %d, %i, %u, %x, %X, %o, %s, %c, %n, %ld, %li, %lu,    */
-/*           %lx, %hd, %hi, %hu, %hx, %hX, %[, width modifiers,     */
-/*           and the * (suppress) flag.                                */
-/* ------------------------------------------------------------------ */
-
-static int _is_space(int c)
-{
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
-	       c == '\v';
-}
-
-static int _hex_val(int c)
-{
-	if (c >= '0' && c <= '9')
-		return c - '0';
-	if (c >= 'a' && c <= 'f')
-		return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F')
-		return c - 'A' + 10;
-	return -1;
-}
-
 /* vsscanf() and sscanf() now live in vfscanf.c, sharing the one scanf
  * engine with the stream forms.  The separate implementation that used
  * to be here had no float conversions, so sscanf("1.5", "%g", &f)

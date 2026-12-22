@@ -191,6 +191,17 @@ typedef struct vfs_sb_ops {
 	 * driver's own metadata flush. */
 	int (*alloc_blocks)(vfs_superblock_t *sb, unsigned long chain_id,
 			    unsigned long first_block, unsigned long count);
+
+	/* OPTIONAL, with lock_map() and without alloc_blocks(): writeback
+	 * maps its pages under lock_map() and writes them with NO filesystem
+	 * lock held, as reads do.  A page is taken for writeback (locked),
+	 * so it is not stored twice; what the driver must fence is the
+	 * blocks: a block freed while a transfer to it may be in flight must
+	 * not be handed out again before pagecache_wait_wb_transfers(sb)
+	 * returns, and a commit that promises data before the metadata
+	 * referring to it waits the same way.  Transfers in flight are
+	 * counted in vfs_superblock.pc_wb_xfer. */
+	int wb_unlocked;
 } vfs_sb_ops_t;
 
 /* vfs_sb_ops_t.alloc_blocks(): nothing in the range awaits allocation. */
@@ -207,6 +218,9 @@ struct vfs_superblock {
 	 * Both start at zero with the zeroed filesystem structure. */
 	volatile int pc_dying;
 	volatile int pc_wb_active;
+	/* Writeback transfers running with no filesystem lock held
+	 * (vfs_sb_ops_t.wb_unlocked). */
+	volatile int pc_wb_xfer;
 };
 
 /* Globally-registered root superblock.  Installed by the FS mount path

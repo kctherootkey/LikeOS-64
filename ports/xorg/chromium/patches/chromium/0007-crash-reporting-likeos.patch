@@ -1,0 +1,526 @@
+Crashpad is not built on LikeOS (the OS records crashes itself): no-op crash_reporter API, crash key stubs, no chrome_crashpad_handler, no crash report database users; V8 installs its own WebAssembly trap handler
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/components/crash/core/common/BUILD.gn
++++ b/components/crash/core/common/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2015 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/buildflag_header.gni")
+ import("//build/config/cronet/config.gni")
+@@ -8,7 +10,8 @@
+ 
+ declare_args() {
+   # If set to true, this will stub out and disable the entire crash key system.
+-  use_crash_key_stubs = is_fuchsia
++  # LikeOS records crashes itself; Crashpad is not built there.
++  use_crash_key_stubs = is_fuchsia || is_likeos
+ }
+ 
+ group("common") {
+--- a/components/crash/core/app/BUILD.gn
++++ b/components/crash/core/app/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ # TODO(crbug.com/40188745): Complete crash reporting integration on Fuchsia.
+ assert(!is_fuchsia)
+@@ -102,10 +104,17 @@
+     "crash_export_thunks.h",
+     "crash_switches.cc",
+     "crash_switches.h",
+-    "crashpad.cc",
+     "crashpad.h",
+   ]
+ 
++  if (is_likeos) {
++    # LikeOS records crashes itself: no Crashpad client or handler.  The
++    # crash_reporter functions stay, with nothing behind them.
++    sources += [ "crash_reporting_likeos.cc" ]
++  } else {
++    sources += [ "crashpad.cc" ]
++  }
++
+   if (is_castos) {
+     sources += [
+       "breakpad_linux.cc",
+@@ -125,13 +134,17 @@
+     "//components/crash/core/common:crash_key",
+     "//components/crash/core/common:shared_memory_user_stream",
+     "//content/public/common:content_descriptors",
+-    "//third_party/crashpad/crashpad/client",
+-    "//third_party/crashpad/crashpad/handler:common",
+-    "//third_party/crashpad/crashpad/minidump",
+-    "//third_party/crashpad/crashpad/util",
+   ]
++  if (!is_likeos) {
++    deps += [
++      "//third_party/crashpad/crashpad/client",
++      "//third_party/crashpad/crashpad/handler:common",
++      "//third_party/crashpad/crashpad/minidump",
++      "//third_party/crashpad/crashpad/util",
++    ]
++  }
+ 
+-  if (is_linux || is_chromeos) {
++  if ((is_linux || is_chromeos) && !is_likeos) {
+     sources += [ "crashpad_linux.cc" ]
+     data_deps = [ ":chrome_crashpad_handler" ]
+   }
+@@ -152,7 +165,8 @@
+     libs = [ "log" ]
+   }
+ 
+-  if (is_win || is_linux || is_chromeos || is_android || is_mac) {
++  if ((is_win || is_linux || is_chromeos || is_android || is_mac) &&
++      !is_likeos) {
+     deps += [ ":shared_memory_user_stream_args" ]
+   }
+ 
+--- /dev/null
++++ b/components/crash/core/app/crash_reporting_likeos.cc
+@@ -0,0 +1,96 @@
++// The crash_reporter functions on LikeOS.
++//
++// LikeOS records crashes itself (the kernel's crash report, the C library's
++// abort report), so Chromium starts no crash handler there: there is no
++// Crashpad client, no report database and nothing to upload.  These are the
++// functions crashpad.h declares for this platform, each doing what it does
++// when no handler is running.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#include <signal.h>
++#include <stdint.h>
++#include <sys/types.h>
++#include <time.h>
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/check.h"
++#include "base/containers/span.h"
++#include "base/files/file_path.h"
++#include "base/logging.h"
++#include "base/time/time.h"
++#include "build/build_config.h"
++#include "components/crash/core/app/crashpad.h"
++
++static_assert(BUILDFLAG(IS_LIKEOS), "This file is for LikeOS only");
++
++namespace crash_reporter {
++
++bool InitializeCrashpad(bool initial_client, const std::string& process_type) {
++  // The browser process is always the initial client, as with a handler.
++  DCHECK(!initial_client || process_type.empty());
++  return false;
++}
++
++void DestroyCrashpadClient() {}
++
++void SetUploadConsent(bool consent) {}
++
++void GetReports(std::vector<Report>* reports) {
++  GetReportsImpl(reports);
++}
++
++void RequestSingleCrashUpload(const std::string& local_id) {
++  RequestSingleCrashUploadImpl(local_id);
++}
++
++void DumpWithoutCrashing() {}
++
++void CrashWithoutDumping(const std::string& message) {
++  LOG(FATAL) << message;
++}
++
++std::optional<base::FilePath> GetCrashpadDatabasePath() {
++  return std::nullopt;
++}
++
++void ClearReportsBetween(const base::Time& begin, const base::Time& end) {
++  ClearReportsBetweenImpl(begin.ToTimeT(), end.ToTimeT());
++}
++
++bool WriteUserStreamData(uint32_t user_stream_type,
++                         base::span<const uint8_t> data) {
++  return WriteUserStreamDataImpl(user_stream_type, data);
++}
++
++void GetReportsImpl(std::vector<Report>* reports) {
++  reports->clear();
++}
++
++void RequestSingleCrashUploadImpl(const std::string& local_id) {}
++
++base::FilePath::StringType::const_pointer GetCrashpadDatabasePathImpl() {
++  return nullptr;
++}
++
++void ClearReportsBetweenImpl(time_t begin, time_t end) {}
++
++bool WriteUserStreamDataImpl(uint32_t user_stream_type,
++                             base::span<const uint8_t> data) {
++  return false;
++}
++
++void SetFirstChanceExceptionHandler(bool (*handler)(int, siginfo_t*, void*)) {
++  // No handler process forwards signals to a first-chance handler.  Code
++  // that relies on one (WebAssembly trap handling in the renderer) installs
++  // its own signal handler on LikeOS instead.
++}
++
++bool GetHandlerSocket(int* sock, pid_t* pid) {
++  return false;
++}
++
++}  // namespace crash_reporter
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/chrome_build.gni")
+ import("//build/config/chromeos/args.gni")
+@@ -334,7 +336,10 @@
+         "//chrome/common:buildflags",
+       ]
+ 
+-      data_deps += [ "//components/crash/core/app:chrome_crashpad_handler" ]
++      # LikeOS records crashes itself and runs no crash handler.
++      if (!is_likeos) {
++        data_deps += [ "//components/crash/core/app:chrome_crashpad_handler" ]
++      }
+ 
+       ldflags = []
+ 
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/cast.gni")
+ import("//build/config/ozone.gni")
+@@ -801,7 +803,8 @@
+     if (is_win) {
+       data_deps +=
+           [ "//third_party/crashpad/crashpad/handler:crashpad_handler" ]
+-    } else if (is_linux || is_chromeos) {
++    } else if ((is_linux || is_chromeos) && !is_likeos) {
++      # (LikeOS records crashes itself and runs no crash handler.)
+       data_deps += [ "//components/crash/core/app:chrome_crashpad_handler" ]
+     }
+ 
+--- a/headless/BUILD.gn
++++ b/headless/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2015 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/c++/c++.gni")
+ import("//build/config/chrome_build.gni")
+@@ -498,7 +500,8 @@
+     deps += [ "//components/os_crypt/browser:dpapi_key_provider" ]
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  # LikeOS records crashes itself and runs no crash handler.
++  if ((is_linux || is_chromeos) && !is_likeos) {
+     data_deps += [ "//components/crash/core/app:chrome_crashpad_handler" ]
+   }
+ 
+--- a/content/public/renderer/content_renderer_client.cc
++++ b/content/public/renderer/content_renderer_client.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "content/public/renderer/content_renderer_client.h"
+ 
+@@ -34,6 +36,10 @@
+       // process, we ask V8 to install its own signal handler to deal with
+       // WebAssembly traps.
+       true
++#elif BUILDFLAG(IS_LIKEOS)
++      // LikeOS runs no Crashpad signal handler that could pass WebAssembly
++      // traps on, so V8 installs its own.
++      true
+ #else
+       // The trap handler is set as the first chance handler for Crashpad's
+       // signal handler.
+--- a/chrome/browser/enterprise/connectors/reporting/BUILD.gn
++++ b/chrome/browser/enterprise/connectors/reporting/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2026 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//components/enterprise/buildflags/buildflags.gni")
+ import("//components/safe_browsing/buildflags.gni")
+@@ -54,9 +56,13 @@
+     "//components/device_signals/core/browser",
+     "//components/enterprise",
+     "//components/policy/core/common",
+-    "//third_party/crashpad/crashpad/client",
+   ]
+ 
++  # LikeOS keeps no crash report database (crash_reporting_context.cc).
++  if (!is_likeos) {
++    deps += [ "//third_party/crashpad/crashpad/client" ]
++  }
++
+   if (enterprise_cloud_content_analysis && enable_extensions_core) {
+     public_deps += [
+       "//extensions/browser",
+--- a/chrome/browser/enterprise/connectors/reporting/crash_reporting_context.h
++++ b/chrome/browser/enterprise/connectors/reporting/crash_reporting_context.h
+@@ -1,6 +1,8 @@
+ // Copyright 2023 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #ifndef CHROME_BROWSER_ENTERPRISE_CONNECTORS_REPORTING_CRASH_REPORTING_CONTEXT_H_
+ #define CHROME_BROWSER_ENTERPRISE_CONNECTORS_REPORTING_CRASH_REPORTING_CONTEXT_H_
+@@ -11,7 +13,7 @@
+ #include "chrome/browser/enterprise/connectors/reporting/browser_crash_event_router.h"
+ #include "components/enterprise/browser/controller/chrome_browser_cloud_management_controller.h"
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+ #include "third_party/crashpad/crashpad/client/crash_report_database.h"
+ #endif
+ 
+@@ -30,7 +32,7 @@
+   CrashReportingContext operator=(CrashReportingContext&&) = delete;
+   ~CrashReportingContext() override;
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+   static CrashReportingContext* GetInstance();
+ 
+   void AddProfile(BrowserCrashEventRouter* router, Profile* profile);
+@@ -54,7 +56,7 @@
+ #endif
+ };
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+ 
+ // Utility function to parse reports from a crash database that were
+ // created past a given timestamp. Included in header for testing.
+--- a/chrome/browser/enterprise/connectors/reporting/crash_reporting_context.cc
++++ b/chrome/browser/enterprise/connectors/reporting/crash_reporting_context.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2023 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "chrome/browser/enterprise/connectors/reporting/crash_reporting_context.h"
+ 
+@@ -30,7 +32,8 @@
+ 
+ namespace enterprise_connectors {
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
++// LikeOS keeps no crash report database: no browser crash events.
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+ 
+ namespace {
+ 
+@@ -263,7 +266,7 @@
+   }
+ }
+ 
+-#endif  // !BUILDFLAG(IS_CHROMEOS)
++#endif  // !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+ 
+ CrashReportingContext::~CrashReportingContext() = default;
+ 
+--- a/chrome/browser/enterprise/connectors/reporting/browser_crash_event_router.cc
++++ b/chrome/browser/enterprise/connectors/reporting/browser_crash_event_router.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2022 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "chrome/browser/enterprise/connectors/reporting/browser_crash_event_router.h"
+ 
+@@ -13,7 +15,7 @@
+ 
+ BrowserCrashEventRouter::BrowserCrashEventRouter(
+     content::BrowserContext* context) {
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+   CrashReportingContext* crash_reporting_context =
+       CrashReportingContext::GetInstance();
+   Profile* profile = Profile::FromBrowserContext(context);
+@@ -23,7 +25,7 @@
+ }
+ 
+ BrowserCrashEventRouter::~BrowserCrashEventRouter() {
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+   CrashReportingContext* crash_reporting_context =
+       CrashReportingContext::GetInstance();
+   crash_reporting_context->RemoveProfile(this);
+--- a/chrome/browser/enterprise/connectors/reporting/crash_reporting_context_unittest.cc
++++ b/chrome/browser/enterprise/connectors/reporting/crash_reporting_context_unittest.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2023 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ #include "chrome/browser/enterprise/connectors/reporting/crash_reporting_context.h"
+ 
+ #include "base/command_line.h"
+@@ -42,7 +44,8 @@
+ 
+ namespace enterprise_connectors {
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
++// LikeOS keeps no crash report database.
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+ 
+ namespace {
+ 
+@@ -199,6 +202,6 @@
+ 
+ #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING) && !BUILDFLAG(IS_ANDROID)
+ 
+-#endif  // !BUILDFLAG(IS_CHROMEOS)
++#endif  // !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+ 
+ }  // namespace enterprise_connectors
+--- a/chrome/browser/enterprise/connectors/reporting/crash_reporting_context_browsertest.cc
++++ b/chrome/browser/enterprise/connectors/reporting/crash_reporting_context_browsertest.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2023 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "chrome/browser/enterprise/connectors/reporting/crash_reporting_context.h"
+ 
+@@ -18,7 +20,8 @@
+ 
+ namespace enterprise_connectors {
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
++// LikeOS keeps no crash report database.
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+ 
+ using CrashReportingContextTest = InProcessBrowserTest;
+ 
+@@ -48,6 +51,6 @@
+   crash_reporting_context->OnCloudReportingLaunched(nullptr);
+ }
+ 
+-#endif  // !BUILDFLAG(IS_CHROMEOS)
++#endif  // !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_LIKEOS)
+ 
+ }  // namespace enterprise_connectors
+--- a/chrome/browser/metrics/BUILD.gn
++++ b/chrome/browser/metrics/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2017 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//components/metrics/generate_expired_histograms_array.gni")
+ import("//extensions/buildflags/buildflags.gni")
+@@ -227,7 +229,8 @@
+     ]
+   }
+ 
+-  if (is_win || is_android || is_linux) {
++  # LikeOS runs no crash handler to hand the system profile to.
++  if (is_win || is_android || (is_linux && !is_likeos)) {
+     public += [ "chrome_metrics_service_crash_reporter.h" ]
+   }
+ 
+@@ -523,7 +526,7 @@
+     deps += [ "//chrome/browser/default_browser:startup_metrics" ]
+   }
+ 
+-  if (is_win || is_android || is_linux) {
++  if (is_win || is_android || (is_linux && !is_likeos)) {
+     sources += [ "chrome_metrics_service_crash_reporter.cc" ]
+   }
+ 
+--- a/chrome/browser/metrics/chrome_metrics_service_client.cc
++++ b/chrome/browser/metrics/chrome_metrics_service_client.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2014 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "chrome/browser/metrics/chrome_metrics_service_client.h"
+ 
+@@ -218,7 +220,8 @@
+ #include "components/metrics/motherboard_metrics_provider.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
++#if (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)) && \
++    !BUILDFLAG(IS_LIKEOS)
+ #include "chrome/browser/metrics/chrome_metrics_service_crash_reporter.h"
+ #endif
+ 
+@@ -245,7 +248,8 @@
+ // Needs to be kept in sync with the writer in
+ // third_party/crashpad/crashpad/handler/handler_main.cc.
+ const char kCrashpadHistogramAllocatorName[] = "CrashpadMetrics";
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
++#if (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)) && \
++    !BUILDFLAG(IS_LIKEOS)
+ ChromeMetricsServiceCrashReporter& GetCrashReporter() {
+   static base::NoDestructor<ChromeMetricsServiceCrashReporter> crash_reporter;
+   return *crash_reporter;
+@@ -707,7 +711,8 @@
+   // TODO(crbug.com/514425492): The old SystemProfile to crashpad sharing
+   // flow is deprecated and will be removed once
+   // `kSharedMemorySystemProfileMinidump` is fully launched.
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
++#if (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)) && \
++    !BUILDFLAG(IS_LIKEOS)
+   GetCrashReporter().OnEnvironmentUpdate(*environment);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
+ }

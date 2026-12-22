@@ -221,6 +221,102 @@ _dl_runtime_resolve:
 
     .size _dl_runtime_resolve, .-_dl_runtime_resolve
 
+/* ====================================================================
+ * TLS descriptor functions (see "TLS descriptors" in rtld.c)
+ *
+ * Called as `call *(%rax)' with %rax = the descriptor {function, argument};
+ * return the variable's offset from the thread pointer in %rax.  Every other
+ * register -- vector and x87 state included -- must come back unchanged, and
+ * the flags may not: that is the whole contract the compiler relies on.
+ * ==================================================================== */
+
+    .align 16
+    .globl  _dl_tlsdesc_return
+    .hidden _dl_tlsdesc_return
+    .type   _dl_tlsdesc_return, @function
+_dl_tlsdesc_return:
+    /* Static slice: the argument is the offset. */
+    movq    8(%rax), %rax
+    ret
+    .size _dl_tlsdesc_return, .-_dl_tlsdesc_return
+
+    .align 16
+    .globl  _dl_tlsdesc_undefweak
+    .hidden _dl_tlsdesc_undefweak
+    .type   _dl_tlsdesc_undefweak, @function
+_dl_tlsdesc_undefweak:
+    /* Undefined weak: tp + result must equal the addend. */
+    movq    8(%rax), %rax
+    subq    %fs:0, %rax
+    ret
+    .size _dl_tlsdesc_undefweak, .-_dl_tlsdesc_undefweak
+
+/* Dynamic: the argument points at {module id, offset}.  Fast path when this
+ * thread's DTV is current and already has the module's block:
+ *   dtv = *(tp - rtld_g_tls_reserved);  dtv->gen == rtld_g_tls_gen;
+ *   module < dtv->cap;  ptr = dtv->slot[module].ptr != 0
+ * (struct rtld_dtv: gen at 0, cap at 8, slot[m].ptr at 24 + 16*m).
+ * Otherwise the C slow path, with every caller-saved register preserved:
+ * the general ones by push, the vector/x87 state by fxsave -- the C code is
+ * built without AVX, so the upper halves of the vector registers are never
+ * touched and fxsave covers all it can change. */
+    .align 16
+    .globl  _dl_tlsdesc_dynamic
+    .hidden _dl_tlsdesc_dynamic
+    .type   _dl_tlsdesc_dynamic, @function
+_dl_tlsdesc_dynamic:
+    movq    8(%rax), %rax              /* rax = &{module, offset} */
+    pushq   %rdi
+    pushq   %rsi
+    pushq   %rdx
+    movq    %fs:0, %rdi                /* tp */
+    movq    %rdi, %rsi
+    subq    rtld_g_tls_reserved(%rip), %rsi
+    movq    (%rsi), %rsi               /* dtv */
+    movq    (%rsi), %rdx               /* dtv->gen */
+    cmpq    rtld_g_tls_gen(%rip), %rdx
+    jne     .Ltlsdesc_slow
+    movq    (%rax), %rdx               /* module */
+    cmpq    8(%rsi), %rdx              /* < dtv->cap ? */
+    jae     .Ltlsdesc_slow
+    shlq    $4, %rdx
+    movq    24(%rsi,%rdx), %rdx        /* slot[module].ptr */
+    testq   %rdx, %rdx
+    jz      .Ltlsdesc_slow
+    addq    8(%rax), %rdx              /* + offset */
+    subq    %rdi, %rdx                 /* - tp */
+    movq    %rdx, %rax
+    popq    %rdx
+    popq    %rsi
+    popq    %rdi
+    ret
+.Ltlsdesc_slow:
+    pushq   %rcx
+    pushq   %r8
+    pushq   %r9
+    pushq   %r10
+    pushq   %r11
+    pushq   %rbp
+    movq    %rsp, %rbp
+    subq    $512, %rsp
+    andq    $-64, %rsp                 /* fxsave wants 16; call wants 16 */
+    fxsave64 (%rsp)
+    movq    %rax, %rdi
+    call    rtld_tlsdesc_slow          /* rax = offset from tp */
+    fxrstor64 (%rsp)
+    movq    %rbp, %rsp
+    popq    %rbp
+    popq    %r11
+    popq    %r10
+    popq    %r9
+    popq    %r8
+    popq    %rcx
+    popq    %rdx
+    popq    %rsi
+    popq    %rdi
+    ret
+    .size _dl_tlsdesc_dynamic, .-_dl_tlsdesc_dynamic
+
 /* ---- Bootstrap TLS block: used by _start before rtld_init_tls() ----
  * Must be at least 0x30 bytes: offset 0 = self-pointer, 0x28 = canary. */
     .section .bss

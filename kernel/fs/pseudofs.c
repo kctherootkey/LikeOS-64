@@ -648,7 +648,7 @@ static int pfs_fill_stat(struct pfs_node *n, struct kstat *st)
 	st->st_ino = n->ino;
 	st->st_uid = n->uid;
 	st->st_gid = n->gid;
-	st->st_nlink = 1;
+	st->st_nlink = n->nlink ? n->nlink(n) : 1;
 	st->st_blksize = 4096;
 	st->st_atime = now;
 	st->st_mtime = now;
@@ -718,8 +718,48 @@ static struct pfs_node *pfs_create_child(struct pfs *fs, const char *rel)
 	return n;
 }
 
-static int pfs_open_common(struct pfs *fs, const char *path, int flags,
-			   vfs_file_t **out)
+/* The final component of `path' -- as the VFS handed it to mount `m' -- is
+ * a link out of this file system: /proc/<pid>/exe into the program's file
+ * system, /proc/<pid>/cwd, a descriptor's file under /proc/<pid>/fd.  Offered
+ * to the VFS (vfs_link_hop), which follows it wherever it leads, as it does
+ * for every other file system's links.  1: taken, and the operation returns
+ * ST_LINK to be run again there; 0: not one, or not taken (followed here as
+ * before -- which for such a link means it is answered as the link itself).
+ *
+ * Only absolute targets outside this file system: a link inside it is
+ * followed here, and a relative one names something relative to a directory
+ * this lookup may have reached through other links. */
+static int pfs_hop_out(vfs_mount_t *m, struct pfs *fs, const char *path,
+		       const char *rel)
+{
+	struct pfs_node *n;
+	int r = 0;
+
+	if (!m)
+		return 0;
+	n = pfs_lookup(fs, rel);
+	if (n && n->type == PFS_LINK) {
+		const char *t = pfs_link(n);
+		unsigned long end = 0, start;
+
+		if (t[0] == '/' && !pfs_rel(fs, t)) {
+			while (path[end])
+				end++;
+			while (end > 0 && path[end - 1] == '/')
+				end--;
+			start = end;
+			while (start > 0 && path[start - 1] != '/')
+				start--;
+			r = end > start &&
+			    vfs_link_hop(m, path, start, end, t);
+		}
+	}
+	pfs_node_put(n);
+	return r;
+}
+
+static int pfs_open_common(vfs_mount_t *m, struct pfs *fs, const char *path,
+			   int flags, vfs_file_t **out)
 {
 	const char *rel = pfs_rel(fs, path);
 
@@ -727,12 +767,28 @@ static int pfs_open_common(struct pfs *fs, const char *path, int flags,
 		return ST_NOT_FOUND;
 	if ((flags & (O_CREAT | O_TRUNC)) && !(flags & (O_WRONLY | O_RDWR)))
 		return ST_PERM;
+	if (!(flags & O_NOFOLLOW) && pfs_hop_out(m, fs, path, rel))
+		return ST_LINK;
 	struct pfs_node *n = (flags & O_NOFOLLOW) ? pfs_lookup(fs, rel) :
 						    pfs_lookup_follow(fs, rel);
 	if (!n && (flags & O_CREAT))
 		n = pfs_create_child(fs, rel);
 	if (!n)
 		return ST_NOT_FOUND;
+	/* Still a link after following: its target is nowhere a path
+	 * reaches.  Opened as a file, it was an empty one in place of what
+	 * the link names -- and a caller reopening a descriptor's object
+	 * through /proc/self/fd/<n> went on with that empty file as the
+	 * object (shared memory read back as zeroes).  The node's own
+	 * opener reaches the object, if it has one; any other such link
+	 * names nothing, as a dangling link does. */
+	if (n->type == PFS_LINK && !(flags & O_NOFOLLOW)) {
+		int r = n->open_target ? n->open_target(n, flags, out) :
+					 ST_NOT_FOUND;
+
+		pfs_node_put(n);
+		return r;
+	}
 	/* Only a file with a store callback opens for writing (O_TRUNC on
 	 * it is harmless: there is nothing to truncate). */
 	if ((flags & (O_WRONLY | O_RDWR)) && (n->type != PFS_FILE || !n->store)) {
@@ -762,13 +818,15 @@ static int pfs_open_common(struct pfs *fs, const char *path, int flags,
 	return ST_OK;
 }
 
-static int pfs_stat_common(struct pfs *fs, const char *path, struct kstat *st,
-			   int follow)
+static int pfs_stat_common(vfs_mount_t *m, struct pfs *fs, const char *path,
+			   struct kstat *st, int follow)
 {
 	const char *rel = pfs_rel(fs, path);
 
 	if (!rel)
 		return ST_NOT_FOUND;
+	if (follow && pfs_hop_out(m, fs, path, rel))
+		return ST_LINK;
 	/* stat() follows a final link, lstat() does not (pfs_lookup_follow
 	 * keeps links it cannot resolve here as links). */
 	struct pfs_node *n = follow ? pfs_lookup_follow(fs, rel) :
@@ -1086,17 +1144,17 @@ static int pfs_fstat(vfs_file_t *f, struct kstat *st)
  * absolute, as each instance's own lookups expect. */
 static int pfs_vop_open(vfs_mount_t *m, const char *p, int fl, vfs_file_t **o)
 {
-	return pfs_open_common((struct pfs *)m->fs_data, p, fl, o);
+	return pfs_open_common(m, (struct pfs *)m->fs_data, p, fl, o);
 }
 
 static int pfs_vop_stat(vfs_mount_t *m, const char *p, struct kstat *st)
 {
-	return pfs_stat_common((struct pfs *)m->fs_data, p, st, 1);
+	return pfs_stat_common(m, (struct pfs *)m->fs_data, p, st, 1);
 }
 
 static int pfs_vop_lstat(vfs_mount_t *m, const char *p, struct kstat *st)
 {
-	return pfs_stat_common((struct pfs *)m->fs_data, p, st, 0);
+	return pfs_stat_common(m, (struct pfs *)m->fs_data, p, st, 0);
 }
 
 static int pfs_vop_readlink(vfs_mount_t *m, const char *p, char *b,
@@ -1153,13 +1211,25 @@ static int pfs_vop_unlink(vfs_mount_t *m, const char *p)
 static int pfs_vop_chdir(vfs_mount_t *m, const char *p)
 {
 	struct kstat st;
-	int r = pfs_stat_common((struct pfs *)m->fs_data, p, &st, 1);
+	int r = pfs_stat_common(m, (struct pfs *)m->fs_data, p, &st, 1);
 
 	if (r != ST_OK)
 		return r;
 	return S_ISDIR(st.st_mode) ? ST_OK : ST_NOT_FOUND;
 }
 
+/* statfs(): no blocks, no free space -- the files are generated. */
+static int pfs_vop_statfs(vfs_mount_t *m, struct vfs_statfs *out)
+{
+	struct pfs *fs = (struct pfs *)m->fs_data;
+
+	mm_memset(out, 0, sizeof(*out));
+	out->f_type = fs ? fs->magic : 0;
+	out->f_bsize = PAGE_SIZE;
+	out->f_frsize = PAGE_SIZE;
+	out->f_namelen = VFS_NAME_MAX;
+	return ST_OK;
+}
 
 void pfs_init(struct pfs *fs, const char *mount)
 {
@@ -1182,6 +1252,7 @@ void pfs_init(struct pfs *fs, const char *mount)
 	fs->ops.readlink = pfs_vop_readlink;
 	fs->ops.chdir = pfs_vop_chdir;
 	fs->ops.unlink = pfs_vop_unlink;
+	fs->ops.statfs = pfs_vop_statfs;
 	(void)pfs_of_ops;
 	(void)g_pfs_current_open;
 }

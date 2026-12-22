@@ -184,6 +184,12 @@ int control_handle(struct client *c, uint32_t type, const uint8_t *p,
 	case AUD_MSG_LIST_STREAMS:
 		list_streams(c);
 		return 0;
+	case AUD_MSG_GET_CAPTURE_INFO: {
+		struct aud_capture_info ci;
+		capture_fill_info(&ci);
+		client_send(c, AUD_MSG_GET_CAPTURE_INFO, &ci, sizeof(ci));
+		return 0;
+	}
 	case AUD_MSG_GET_MASTER_VOLUME: {
 		struct aud_volume v;
 		memset(&v, 0, sizeof(v));

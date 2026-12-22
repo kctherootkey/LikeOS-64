@@ -74,6 +74,16 @@ static int hw_to_sf(uint32_t hw)
 	return SF_NONE;
 }
 
+uint32_t dev_fmt_to_hw(int sf)
+{
+	return sf_to_hw(sf);
+}
+
+int dev_fmt_from_hw(uint32_t hw)
+{
+	return hw_to_sf(hw);
+}
+
 /* Preference when the configuration says "auto": 16 bit first (what every
  * codec does natively and what the plan asks for), then the deeper
  * formats, then the odd ones. */
@@ -101,6 +111,16 @@ static void mixer_path_for(int card, char *buf, size_t cap)
 		snprintf(buf, cap, "/dev/mixer");
 	else
 		snprintf(buf, cap, "/dev/mixer%d", card);
+}
+
+void dev_copy_name(char *dst, size_t cap, const char *src, size_t srccap)
+{
+	copy_str(dst, cap, src, srccap);
+}
+
+void dev_mixer_path(int card, char *buf, size_t cap)
+{
+	mixer_path_for(card, buf, cap);
 }
 
 /* ioctl on the control node, falling back to the PCM node */

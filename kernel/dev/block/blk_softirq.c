@@ -509,8 +509,6 @@ static void bsq_wakeup_thread(struct blk_sirq_cpu *c)
 
 	if (t && t->wait_channel == (void *)c &&
 	    sched_claim_wake(t, TASK_BLOCKED)) {
-		t->wait_channel = NULL;
-		t->wakeup_tick = 0;
 		sched_enqueue_ready(t);
 	}
 }

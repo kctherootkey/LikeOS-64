@@ -88,6 +88,11 @@ extern "C" {
 #define OPEN_MAX    4096
 #define ARG_MAX     131072
 
+/* The smallest stack pthread_attr_setstacksize() accepts. */
+#ifndef PTHREAD_STACK_MIN
+#define PTHREAD_STACK_MIN 16384
+#endif
+
 /* POSIX minimum-value constants.  These are NOT this system's limits -- the
  * real ones are above and larger -- they are the floor POSIX guarantees on
  * every conforming system, and portable code sizes conservative buffers with
@@ -104,6 +109,36 @@ extern "C" {
 #define HOST_NAME_MAX 64
 #define SYMLOOP_MAX 40
 #define IOV_MAX     1024
+
+/* The default nice value: setpriority()/nice() move around it, from
+ * -NZERO to NZERO - 1. */
+#define NZERO 20
+
+/* Further runtime limits, as sysconf() reports them. */
+#define LOGIN_NAME_MAX  256
+#define TTY_NAME_MAX    32
+#define TZNAME_MAX      15      /* the longest zone abbreviation TZ keeps */
+#define DELAYTIMER_MAX  2147483647
+#define RTSIG_MAX       32      /* SIGRTMIN .. SIGRTMAX */
+#define SIGQUEUE_MAX    32      /* signals queued per thread */
+#define TIMER_MAX       32      /* POSIX timers, system-wide */
+#ifndef MQ_PRIO_MAX
+#define MQ_PRIO_MAX     32768
+#endif
+#define PTHREAD_DESTRUCTOR_ITERATIONS 4
+#define CHARCLASS_NAME_MAX 14
+#define COLL_WEIGHTS_MAX 255
+#define EXPR_NEST_MAX   32
+#define BC_BASE_MAX     99
+#define BC_DIM_MAX      2048
+#define BC_SCALE_MAX    99
+#define BC_STRING_MAX   1000
+#ifndef RE_DUP_MAX
+#define RE_DUP_MAX      0x7fff  /* as <regex.h> */
+#endif
+#define _POSIX_TZNAME_MAX 6
+#define _POSIX_LOGIN_NAME_MAX 9
+#define _POSIX_TTY_NAME_MAX 9
 #define _POSIX_PATH_MAX  256
 #define _POSIX_NAME_MAX  14
 

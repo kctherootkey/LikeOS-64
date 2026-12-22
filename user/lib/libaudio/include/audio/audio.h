@@ -1,11 +1,14 @@
 // libaudio - the LikeOS audio client library.
 //
-// Programs play sound through the system audio service (audiod) with this
-// library; they never open /dev/audioN themselves.  Two halves:
+// Programs play and record sound through the system audio service (audiod)
+// with this library; they never open /dev/audioN themselves.  Three parts:
 //
 //   * streams:  la_open() a stream in any common format, la_write() frames
 //               (blocking or not), la_drain(), la_close().  audiod converts,
 //               resamples and mixes it with everything else that plays.
+//   * capture:  la_capture_open() a recording stream in any common format,
+//               la_capture_start(), la_capture_read() frames with the time
+//               they were recorded, la_capture_close().
 //   * control:  volume, mute, outputs (speaker/headphone/HDMI), the list of
 //               playing streams, system event sounds, change notifications.
 //
@@ -27,11 +30,12 @@ extern "C" {
 #endif
 
 #define LA_VERSION_MAJOR 1
-#define LA_VERSION_MINOR 0
+#define LA_VERSION_MINOR 1 /* 1.1: capture, la_latency_ts */
 
 /* Formats and roles are the protocol's (AUD_FMT_*, AUD_ROLE_*). */
 typedef struct la_stream la_stream;
 typedef struct la_ctl la_ctl;
+typedef struct la_capture la_capture;
 
 typedef struct la_format {
 	uint32_t format; /* AUD_FMT_* */
@@ -87,6 +91,11 @@ int la_set_volume(la_stream *s, uint32_t left, uint32_t right);
 int la_set_mute(la_stream *s, int mute);
 /* Time until a frame written now is heard, and frames already heard. */
 int la_latency(la_stream *s, uint64_t *latency_us, uint64_t *played_frames);
+/* The same, plus the CLOCK_MONOTONIC time (ns) at which the service took
+ * the measurement and the underruns of the stream so far.  Any pointer
+ * may be NULL.  (Since 1.1.) */
+int la_latency_ts(la_stream *s, uint64_t *latency_us, uint64_t *played_frames,
+		  uint64_t *timestamp_ns, uint32_t *underruns);
 /* The descriptor to poll() for POLLOUT (room to write) when non-blocking;
  * call la_process() when it becomes readable to handle server messages. */
 int la_fd(la_stream *s);
@@ -95,6 +104,46 @@ uint32_t la_stream_id(la_stream *s);
 uint32_t la_frame_bytes(const la_format *fmt);
 void la_close(la_stream *s);
 
+/* ---- capture (since 1.1) ------------------------------------------------- */
+
+typedef struct la_capture_options {
+	uint32_t buffer_ms; /* held here and in the service for a reader that
+			     * falls behind before data is dropped; 0 = 200 */
+	uint32_t flags; /* LA_OPT_NONBLOCK */
+	const char *app_name; /* NULL = program name */
+	const char *stream_name; /* NULL = app_name */
+} la_capture_options;
+
+/* Connect to audiod and open a recording stream (stopped).  NULL and *err
+ * on failure: -ENOTSUP when the service has no capture support. */
+la_capture *la_capture_open(const la_format *fmt,
+			    const la_capture_options *opt, int *err);
+/* Start / stop recording.  la_capture_start() fails with -ENODEV when the
+ * machine has no capture device.  Stopping drops what was not read. */
+int la_capture_start(la_capture *c);
+int la_capture_stop(la_capture *c);
+/* Take up to `bytes' of recorded frames (whole frames only).  Blocks until
+ * at least one frame is there unless the stream is non-blocking (-EAGAIN).
+ * *timestamp_ns (may be NULL) receives the CLOCK_MONOTONIC time at which
+ * the first returned frame was recorded. */
+ssize_t la_capture_read(la_capture *c, void *buf, size_t bytes,
+			uint64_t *timestamp_ns);
+/* Bytes that can be read now without blocking. */
+ssize_t la_capture_available(la_capture *c);
+/* poll() it for POLLIN, then call la_capture_process(). */
+int la_capture_fd(la_capture *c);
+int la_capture_process(la_capture *c);
+/* Frames lost so far (dropped by the service or here because the reader
+ * fell behind, or overrun in the device), and how many times it happened. */
+uint64_t la_capture_lost_frames(la_capture *c);
+uint32_t la_capture_overruns(la_capture *c);
+/* Frames recorded since the stream was opened, up to the next one
+ * la_capture_read() returns (lost ones included). */
+uint64_t la_capture_position(la_capture *c);
+uint32_t la_capture_id(la_capture *c);
+const char *la_capture_errmsg(la_capture *c);
+void la_capture_close(la_capture *c);
+
 /* ---- control ------------------------------------------------------------- */
 
 la_ctl *la_ctl_open(const char *app_name, int *err);
@@ -102,6 +151,10 @@ void la_ctl_close(la_ctl *c);
 int la_ctl_fd(la_ctl *c);
 
 int la_get_server_info(la_ctl *c, struct aud_server_info *info);
+/* The capture device: info->present is 0 when there is none.  A service
+ * without capture support ends the control connection on this request, and
+ * -ENOTSUP is returned; the handle is unusable after that.  (Since 1.1.) */
+int la_get_capture_info(la_ctl *c, struct aud_capture_info *info);
 int la_get_volume(la_ctl *c, uint32_t *left, uint32_t *right);
 int la_set_volume_master(la_ctl *c, uint32_t left, uint32_t right);
 int la_get_mute(la_ctl *c, int *mute);

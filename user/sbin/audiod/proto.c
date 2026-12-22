@@ -28,7 +28,8 @@
 
 #define K_STREAM 1
 #define K_CONTROL 2
-#define K_ANY 3
+#define K_CAPTURE 4
+#define K_ANY (K_STREAM | K_CONTROL | K_CAPTURE)
 
 struct type_desc {
 	uint32_t type;
@@ -76,6 +77,12 @@ static const struct type_desc types[] = {
 	FIXED(AUD_MSG_GET_CARDS, "GET_CARDS", 0, K_CONTROL),
 	FIXED(AUD_MSG_SET_CARD, "SET_CARD", sizeof(struct aud_stream_ref),
 	      K_CONTROL),
+	FIXED(AUD_MSG_CAPTURE_OPEN, "CAPTURE_OPEN",
+	      sizeof(struct aud_capture_open), K_CAPTURE),
+	FIXED(AUD_MSG_CAPTURE_START, "CAPTURE_START", 0, K_CAPTURE),
+	FIXED(AUD_MSG_CAPTURE_STOP, "CAPTURE_STOP", 0, K_CAPTURE),
+	FIXED(AUD_MSG_GET_CAPTURE_INFO, "GET_CAPTURE_INFO", 0,
+	      K_CONTROL | K_CAPTURE),
 };
 
 /* server -> client types, for log messages only */
@@ -85,7 +92,7 @@ static const struct {
 } reply_names[] = {
 	{ AUD_MSG_ERROR, "ERROR" },	    { AUD_MSG_OK, "OK" },
 	{ AUD_MSG_REQUEST, "REQUEST" },	    { AUD_MSG_UNDERRUN, "UNDERRUN" },
-	{ AUD_MSG_NOTIFY, "NOTIFY" },
+	{ AUD_MSG_NOTIFY, "NOTIFY" },	    { AUD_MSG_CAPTURE_DATA, "CAPTURE_DATA" },
 };
 
 static const struct type_desc *find_type(uint32_t type)
@@ -244,7 +251,8 @@ int proto_check_hello(const struct aud_hello *h, char name[AUDIOD_NAME_MAX])
 		return -EBADMSG;
 	if (h->version != AUDIOD_PROTOCOL_VERSION)
 		return -EPROTONOSUPPORT;
-	if (h->kind != AUD_CLIENT_STREAM && h->kind != AUD_CLIENT_CONTROL)
+	if (h->kind != AUD_CLIENT_STREAM && h->kind != AUD_CLIENT_CONTROL &&
+	    h->kind != AUD_CLIENT_CAPTURE)
 		return -EINVAL;
 	return 0;
 }
@@ -281,6 +289,31 @@ int proto_check_stream_open(const struct aud_stream_open *o,
 	out->buffer_ms = o->buffer_ms;
 	out->volume = o->volume;
 	out->flags = o->flags;
+	return 0;
+}
+
+int proto_check_capture_open(const struct aud_capture_open *o,
+			     struct capture_req *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (proto_copy_name(out->name, o->name, sizeof(o->name)) < 0)
+		return -EBADMSG;
+	out->fmt = sf_from_proto(o->format);
+	if (out->fmt == SF_NONE)
+		return -EINVAL;
+	if (o->rate < PROTO_MIN_RATE || o->rate > PROTO_MAX_RATE)
+		return -EINVAL;
+	if (o->channels < 1 || o->channels > DSP_MAX_CH)
+		return -EINVAL;
+	if (o->buffer_ms > PROTO_MAX_CAPTURE_BUFFER_MS)
+		return -EINVAL;
+	if (o->flags != 0)
+		return -EINVAL;
+	out->aud_fmt = o->format;
+	out->rate = o->rate;
+	out->channels = o->channels;
+	out->buffer_ms = o->buffer_ms ? o->buffer_ms
+				      : PROTO_DEFAULT_CAPTURE_BUFFER_MS;
 	return 0;
 }
 

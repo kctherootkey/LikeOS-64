@@ -29,7 +29,7 @@ CFLAGS = -Wall -Wextra -Werror -O2 -nostdlib -fno-builtin -ffreestanding \
 LDFLAGS = -shared -nostdlib -Bsymbolic --hash-style=gnu -z relro \
           -soname libudev.so.1 -L$(LIBC_DIR) -lc
 
-SRC = src/udev.c src/input.c src/device.c src/monitor.c src/enumerate.c
+SRC = src/udev.c src/input.c src/device.c src/sysdev.c src/monitor.c src/enumerate.c
 OBJ = $(SRC:.c=.o)
 HDRS = include/libudev.h src/ludev.h
 

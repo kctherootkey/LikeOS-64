@@ -80,6 +80,11 @@ int memcmp(const void *s1, const void *s2, size_t n)
 	return result;
 }
 
+/* bcmp() only promises zero for equal blocks and non-zero otherwise, which
+ * memcmp() gives. */
+int bcmp(const void *s1, const void *s2, size_t n)
+	__attribute__((alias("memcmp")));
+
 void *memchr(const void *s, int c, size_t n)
 {
 	const unsigned char *p = s;
@@ -511,6 +516,98 @@ char *strerror(int errnum)
 		return "Owner died";
 	case 131:
 		return "State not recoverable";
+	case 44:
+		return "Channel number out of range";
+	case 45:
+		return "Level 2 not synchronized";
+	case 46:
+		return "Level 3 halted";
+	case 47:
+		return "Level 3 reset";
+	case 48:
+		return "Link number out of range";
+	case 49:
+		return "Protocol driver not attached";
+	case 50:
+		return "No CSI structure available";
+	case 51:
+		return "Level 2 halted";
+	case 53:
+		return "Invalid request descriptor";
+	case 54:
+		return "Exchange full";
+	case 55:
+		return "No anode";
+	case 56:
+		return "Invalid request code";
+	case 59:
+		return "Bad font file format";
+	case 64:
+		return "Machine is not on the network";
+	case 65:
+		return "Package not installed";
+	case 66:
+		return "Object is remote";
+	case 68:
+		return "Advertise error";
+	case 69:
+		return "Srmount error";
+	case 70:
+		return "Communication error on send";
+	case 72:
+		return "Multihop attempted";
+	case 73:
+		return "RFS specific error";
+	case 76:
+		return "Name not unique on network";
+	case 77:
+		return "File descriptor in bad state";
+	case 78:
+		return "Remote address changed";
+	case 79:
+		return "Can not access a needed shared library";
+	case 80:
+		return "Accessing a corrupted shared library";
+	case 81:
+		return ".lib section in a.out corrupted";
+	case 82:
+		return "Attempting to link in too many shared libraries";
+	case 83:
+		return "Cannot exec a shared library directly";
+	case 85:
+		return "Interrupted system call should be restarted";
+	case 86:
+		return "Streams pipe error";
+	case 87:
+		return "Too many users";
+	case 96:
+		return "Protocol family not supported";
+	case 102:
+		return "Network dropped connection on reset";
+	case 108:
+		return "Cannot send after transport endpoint shutdown";
+	case 109:
+		return "Too many references: cannot splice";
+	case 112:
+		return "Host is down";
+	case 118:
+		return "Not a XENIX named type file";
+	case 119:
+		return "No XENIX semaphores available";
+	case 120:
+		return "Is a named type file";
+	case 122:
+		return "Disk quota exceeded";
+	case 127:
+		return "Key has expired";
+	case 128:
+		return "Key has been revoked";
+	case 129:
+		return "Key was rejected by service";
+	case 132:
+		return "Operation not possible due to RF-kill";
+	case 133:
+		return "Memory page has hardware error";
 	default: {
 		static char buf[32];
 		char *p = buf;
@@ -749,6 +846,11 @@ int strerror_r(int errnum, char *buf, size_t buflen)
 	memcpy(buf, s, len + 1);
 	return 0;
 }
+
+/* The name the XSI form of strerror_r() is linked under where two forms
+ * exist; this library has only that one. */
+int __xpg_strerror_r(int errnum, char *buf, size_t buflen)
+	__attribute__((alias("strerror_r")));
 
 /* memmem: the memory analogue of strstr().  Returns NULL when the needle is
  * not present; an empty needle matches at the start, as on other systems. */

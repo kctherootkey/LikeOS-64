@@ -289,5 +289,22 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 int64_t sys_write(uint64_t fd, uint64_t buf, uint64_t count);
 int64_t sys_writev(uint64_t fd, uint64_t iovp, uint64_t iovcnt);
 int64_t sys_yield(void);
+int64_t sys_pipe2(uint64_t pipefd_ptr, uint64_t flags);
+int64_t sys_prlimit64(uint64_t pid, uint64_t resource, uint64_t new_ptr,
+		      uint64_t old_ptr);
+int64_t sys_waitid(uint64_t idtype, uint64_t id, uint64_t info_ptr,
+		   uint64_t options, uint64_t rusage_ptr);
+int64_t sys_getcpu(uint64_t cpu_ptr, uint64_t node_ptr, uint64_t unused);
+int64_t sys_close_range(uint64_t first, uint64_t last, uint64_t flags);
+int64_t sys_unshare(uint64_t flags);
+int64_t sys_setns(uint64_t fd, uint64_t nstype);
+int64_t sys_copy_file_range(uint64_t fd_in, uint64_t off_in_ptr,
+			    uint64_t fd_out, uint64_t off_out_ptr,
+			    uint64_t len, uint64_t flags);
+int64_t sys_splice(uint64_t fd_in, uint64_t off_in_ptr, uint64_t fd_out,
+		   uint64_t off_out_ptr, uint64_t len, uint64_t flags);
+int64_t sys_tee(uint64_t fd_in, uint64_t fd_out, uint64_t len, uint64_t flags);
+int64_t sys_vmsplice(uint64_t fd, uint64_t iov_ptr, uint64_t nr_segs,
+		     uint64_t flags);
 
 #endif /* _KERNEL_KE_SYSCALLS_H */

@@ -42,6 +42,12 @@ extern "C" {
 #define CLONE_STOPPED        0x02000000
 #define CLONE_NEWUTS         0x04000000
 #define CLONE_NEWIPC         0x08000000
+#define CLONE_NEWCGROUP      0x02000000
+#define CLONE_NEWUSER        0x10000000
+#define CLONE_NEWPID         0x20000000
+#define CLONE_NEWNET         0x40000000
+#define CLONE_IO             0x80000000
+#define CLONE_NEWTIME        0x00000080   /* unshare() only */
 
 // CPU set for affinity (supports up to 64 CPUs)
 /* CPU_SETSIZE and cpu_set_t are in <bits/sched_param.h>: the thread
@@ -65,6 +71,56 @@ static __inline int __cpu_count(const cpu_set_t* set) {
     return count;
 }
 #define CPU_COUNT(set)      __cpu_count(set)
+
+/* Sets of any size, allocated with CPU_ALLOC() and used with the *_S forms,
+ * which take the set's size in bytes (CPU_ALLOC_SIZE()).  A cpu number past
+ * the end of the set is ignored by CPU_SET_S/CPU_CLR_S and reads as clear. */
+#define __CPU_NBITS (8 * sizeof(unsigned long))
+#define CPU_ALLOC_SIZE(count) \
+	((((size_t)(count) + __CPU_NBITS - 1) / __CPU_NBITS) * sizeof(unsigned long))
+#define CPU_ALLOC(count)    __sched_cpualloc(count)
+#define CPU_FREE(set)       __sched_cpufree(set)
+#define CPU_COUNT_S(setsize, set) __sched_cpucount(setsize, set)
+#define CPU_ZERO_S(setsize, set) \
+	do { \
+		size_t __i; \
+		for (__i = 0; __i < (setsize) / sizeof(unsigned long); __i++) \
+			(set)->bits[__i] = 0; \
+	} while (0)
+#define CPU_SET_S(cpu, setsize, set) \
+	do { \
+		size_t __c = (size_t)(cpu); \
+		if (__c / 8 < (setsize)) \
+			(set)->bits[__c / __CPU_NBITS] |= 1UL << (__c % __CPU_NBITS); \
+	} while (0)
+#define CPU_CLR_S(cpu, setsize, set) \
+	do { \
+		size_t __c = (size_t)(cpu); \
+		if (__c / 8 < (setsize)) \
+			(set)->bits[__c / __CPU_NBITS] &= ~(1UL << (__c % __CPU_NBITS)); \
+	} while (0)
+#define CPU_ISSET_S(cpu, setsize, set) \
+	((size_t)(cpu) / 8 < (setsize) && \
+	 ((set)->bits[(size_t)(cpu) / __CPU_NBITS] >> \
+	  ((size_t)(cpu) % __CPU_NBITS) & 1UL) != 0)
+#define CPU_EQUAL_S(setsize, a, b) (__sched_cpuequal(setsize, a, b))
+#define CPU_EQUAL(a, b)     CPU_EQUAL_S(sizeof(cpu_set_t), a, b)
+#define __CPU_OP_S(setsize, dst, a, b, op) \
+	do { \
+		size_t __i; \
+		for (__i = 0; __i < (setsize) / sizeof(unsigned long); __i++) \
+			(dst)->bits[__i] = (a)->bits[__i] op (b)->bits[__i]; \
+	} while (0)
+#define CPU_AND_S(setsize, dst, a, b) __CPU_OP_S(setsize, dst, a, b, &)
+#define CPU_OR_S(setsize, dst, a, b)  __CPU_OP_S(setsize, dst, a, b, |)
+#define CPU_XOR_S(setsize, dst, a, b) __CPU_OP_S(setsize, dst, a, b, ^)
+#define CPU_AND(dst, a, b)  CPU_AND_S(sizeof(cpu_set_t), dst, a, b)
+#define CPU_OR(dst, a, b)   CPU_OR_S(sizeof(cpu_set_t), dst, a, b)
+#define CPU_XOR(dst, a, b)  CPU_XOR_S(sizeof(cpu_set_t), dst, a, b)
+cpu_set_t *__sched_cpualloc(size_t count);
+void __sched_cpufree(cpu_set_t *set);
+int __sched_cpucount(size_t setsize, const cpu_set_t *set);
+int __sched_cpuequal(size_t setsize, const cpu_set_t *a, const cpu_set_t *b);
 
 // Scheduling parameters
 /* struct sched_param lives in <bits/sched_param.h>: the thread attribute
@@ -99,6 +155,16 @@ void exit_group(int status) __attribute__((noreturn));
 
 // Thread ID management
 int set_tid_address(int* tidptr);
+
+/* The processor the caller runs on (it may move at any time). */
+int sched_getcpu(void);
+int getcpu(unsigned int* cpu, unsigned int* node);
+
+/* Give the calling thread its own copy of what it shares: CLONE_FILES and
+ * CLONE_FS.  There are no namespaces: every CLONE_NEW* flag is EINVAL, and
+ * setns() fails with ENOSYS. */
+int unshare(int flags);
+int setns(int fd, int nstype);
 
 // Robust futex list
 int set_robust_list(void* head, size_t len);

@@ -781,6 +781,10 @@ static const vfs_sb_ops_t ext4_sb_ops = {
 	.unlock_io = ext4_sb_unlock_io,
 	.lock_map = ext4_sb_lock_map,
 	.unlock_map = ext4_sb_unlock_map,
+	/* Data blocks: a freed one is not handed out again before the
+	 * transfers are waited for (ext4_pf_release, ext4_free_run), and a
+	 * commit waits for them before its data barrier. */
+	.wb_unlocked = 1,
 	.reserved_meta_block = ext4_sb_reserved_meta_block,
 };
 

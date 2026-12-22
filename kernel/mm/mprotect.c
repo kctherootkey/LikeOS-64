@@ -8,6 +8,7 @@
 #include <kernel/mm/rwsem.h>
 #include <kernel/ke/smp.h>
 #include <kernel/fs/icache.h>
+#include <kernel/mm/reserve.h>
 
 static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
 {
@@ -54,14 +55,34 @@ static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
 		}
 	}
 
-	// Build page flags
-	uint64_t flags = PAGE_PRESENT | PAGE_USER;
-	if (prot & 0x2) { // PROT_WRITE
-		flags |= PAGE_WRITABLE;
+	/* Opening a reservation (kernel/mm/reserve.h): the anonymous
+	 * PROT_NONE parts of the range that become accessible meet the check
+	 * the mapping would have met at mmap() time had it been accessible
+	 * then.  Decided over the whole range before anything changes. */
+	{
+		task_t *mm = task_mm_owner(cur);
+		uint64_t end = addr + pages * PAGE_SIZE;
+		uint64_t opening = 0;
+
+		for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
+			mmap_region_t *r = &mm->mmap_regions[i];
+
+			if (!r->in_use)
+				continue;
+			opening += mm_reserve_opening(r->start, r->length,
+						      r->prot, r->flags,
+						      !r->file && !r->device,
+						      addr, end, prot);
+		}
+		if (mm_reserve_check_open(opening,
+					  mm_get_usable_pages() * PAGE_SIZE) < 0)
+			return -ENOMEM;
 	}
-	if (!(prot & 0x4)) { // !PROT_EXEC
-		flags |= PAGE_NO_EXECUTE;
-	}
+
+	/* The entry bits this protection gives a resident page.  PROT_NONE
+	 * clears the user bit: the page stays the process's (its contents
+	 * come back when it is opened again) but no user access reaches it. */
+	uint64_t flags = mm_prot_pte_flags(prot);
 
 	// Update page table entries
 	uint64_t *pml4 = cur->pml4;
@@ -187,12 +208,19 @@ static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
 		}
 	}
 
-	for (uint64_t i = 0; i < pages; i++) {
-		uint64_t vaddr = addr + i * PAGE_SIZE;
+	/* Every resident page of the range takes the new protection.  Pages
+	 * that are not resident get it from the region record when they are
+	 * faulted in.  Unpopulated page-table subtrees are stepped over, so a
+	 * reservation of a terabyte costs a handful of walks. */
+	uint64_t end_va = addr + pages * PAGE_SIZE;
+
+	for (uint64_t vaddr = mm_pt_next_table(pml4, addr, end_va);
+	     vaddr < end_va;
+	     vaddr = mm_pt_next_table(pml4, vaddr + PAGE_SIZE, end_va)) {
 		uint64_t page_flags = flags;
 
 		// Get current PTE
-		uint64_t phys = mm_get_physical_address(vaddr);
+		uint64_t phys = mm_get_physical_address_from_pml4(pml4, vaddr);
 		if (phys == 0) {
 			// Page not mapped
 			continue;
@@ -258,6 +286,25 @@ static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
 		}
 
 		// Remap with new protection
+		if (keep_dirty && !(page_flags & PAGE_DEVICE)) {
+			/* Exchanged, not stored: a write on another CPU may
+			 * set the dirty bit between the look above and the
+			 * rewrite, and that bit is the only record of the
+			 * store that the file still has to get. */
+			uint64_t *pte =
+				mm_get_page_table_from_pml4(pml4, vaddr, false);
+
+			if (pte) {
+				uint64_t ov = __atomic_exchange_n(
+					pte, (phys & ~0xFFFULL) | page_flags,
+					__ATOMIC_SEQ_CST);
+
+				if (ov & PAGE_DIRTY)
+					__atomic_fetch_or(pte, PAGE_DIRTY,
+							  __ATOMIC_SEQ_CST);
+				continue;
+			}
+		}
 		mm_map_page_in_address_space(pml4, vaddr, phys, page_flags);
 	}
 

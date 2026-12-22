@@ -39,16 +39,18 @@ void cfmakeraw(struct termios *termios_p)
 	termios_p->c_lflag = 0;
 }
 
+/* The queue selector (TCIFLUSH, TCOFLUSH, TCIOFLUSH) is the argument
+ * itself, not a pointer to one. */
 int tcflush(int fd, int q)
 {
-	(void)fd;
-	(void)q;
-	return 0;
+	return ioctl(fd, TCFLSH, (unsigned long)q);
 }
+
+/* Waits until the output written so far has gone: TCSBRK with a nonzero
+ * argument is the drain without a break. */
 int tcdrain(int fd)
 {
-	(void)fd;
-	return 0;
+	return ioctl(fd, TCSBRK, 1UL);
 }
 int tcflow(int fd, int a)
 {
@@ -56,11 +58,14 @@ int tcflow(int fd, int a)
 	(void)a;
 	return 0;
 }
+/* A break of the default length for a duration of 0 or less (TCSBRK 0);
+ * otherwise TCSBRKP, whose unit is a tenth of a second, from a duration in
+ * milliseconds. */
 int tcsendbreak(int fd, int d)
 {
-	(void)fd;
-	(void)d;
-	return 0;
+	if (d <= 0)
+		return ioctl(fd, TCSBRK, 0UL);
+	return ioctl(fd, TCSBRKP, (unsigned long)((d + 99) / 100));
 }
 pid_t tcgetsid(int fd)
 {
@@ -92,6 +97,14 @@ int cfsetospeed(struct termios *t, speed_t s)
 	(void)t;
 	(void)s;
 	return 0;
+}
+
+/* Both directions at once: as the two calls above. */
+int cfsetspeed(struct termios *t, speed_t s)
+{
+	if (cfsetispeed(t, s) != 0)
+		return -1;
+	return cfsetospeed(t, s);
 }
 
 /* getpass() - read a password from the terminal without echoing it.

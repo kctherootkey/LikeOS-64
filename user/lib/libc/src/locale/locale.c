@@ -19,6 +19,8 @@
 #include <langinfo.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include "../pthread/pthread_internal.h"
 
 #define LOCALE_NAME_MAX 64
 
@@ -265,23 +267,31 @@ char *nl_langinfo(nl_item item)
 
 /* ---- Per-thread locale objects (uselocale/newlocale) --------------------
  *
- * There is one locale, so a locale_t is a token rather than a description.
- * The interface is still provided because software uses it to make formatting
- * independent of the global locale -- which, here, it already is.           */
+ * There is one locale, so a locale_t is a token rather than a description,
+ * and every *_l function answers as its plain counterpart.  The interface is
+ * still complete -- newlocale validates its arguments, uselocale keeps each
+ * thread's choice and hands back the previous one -- because software uses
+ * it to make formatting independent of the global locale and checks what it
+ * gets back. */
 
 static struct __locale_struct the_locale = { 1 };
 
 locale_t newlocale(int mask, const char *locale, locale_t base)
 {
-	(void)mask;
-	(void)locale;
-	(void)base;
+	if ((mask & ~LC_ALL_MASK) || !locale) {
+		errno = EINVAL;
+		return (locale_t)0;
+	}
+	(void)base; /* the one locale, whatever it was built from */
 	return &the_locale;
 }
 
 locale_t duplocale(locale_t loc)
 {
-	(void)loc;
+	if (!loc) {
+		errno = EINVAL;
+		return (locale_t)0;
+	}
 	return &the_locale;
 }
 
@@ -290,8 +300,14 @@ void freelocale(locale_t loc)
 	(void)loc; /* never allocated, so never released */
 }
 
+/* The calling thread's locale: LC_GLOBAL_LOCALE until it picks one. */
 locale_t uselocale(locale_t loc)
 {
-	(void)loc;
-	return &the_locale;
+	struct __pthread *tcb = __pthread_self();
+	locale_t old = tcb && tcb->locale ? (locale_t)tcb->locale :
+					    LC_GLOBAL_LOCALE;
+
+	if (loc && tcb)
+		tcb->locale = loc == LC_GLOBAL_LOCALE ? (void *)0 : (void *)loc;
+	return old;
 }

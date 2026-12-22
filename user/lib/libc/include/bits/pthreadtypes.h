@@ -159,7 +159,12 @@ typedef struct {
 typedef unsigned int pthread_key_t;
 
 // Maximum number of TSD keys
-#define PTHREAD_KEYS_MAX 128
+#define PTHREAD_KEYS_MAX 1024
+
+/* The smallest stack a thread may be given (also in <limits.h>). */
+#ifndef PTHREAD_STACK_MIN
+#define PTHREAD_STACK_MIN 16384
+#endif
 
 // Once control
 typedef volatile int pthread_once_t;

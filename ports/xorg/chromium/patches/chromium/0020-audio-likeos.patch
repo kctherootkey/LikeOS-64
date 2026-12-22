@@ -1,0 +1,2339 @@
+LikeOS: audio output and capture through audiod (libaudio)
+
+Copyright (C) 2026 The LikeOS Project
+
+--- /dev/null
++++ b/media/audio/likeos/likeos_audio_core.h
+@@ -0,0 +1,269 @@
++// The LikeOS audio backend's engine: playback and capture streams over
++// libaudio (the client library of audiod, the LikeOS audio service).
++//
++// This is the part that decides when to render, how long until a frame is
++// heard, what to do when the service goes away and when to try again.  It
++// is plain C over libaudio and the C library, with no dependency on the
++// rest of Chromium, so that the host harness (host/test-chromium-audio.sh)
++// runs exactly this code against a fake service.  The Chromium stream
++// classes (likeos_output.cc, likeos_input.cc) own one engine object each
++// and drive it from their own audio thread.
++//
++// C++ sees the engine objects as opaque handles; their layout (which
++// holds plain pointers) is visible to C only.
++//
++// Threading: an engine object is used by one thread at a time.  The owner
++// joins its thread before it calls start/stop/open/free.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#ifndef MEDIA_AUDIO_LIKEOS_LIKEOS_AUDIO_CORE_H_
++#define MEDIA_AUDIO_LIKEOS_LIKEOS_AUDIO_CORE_H_
++
++#include <stdint.h>
++
++#include <audio/audio.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* ===========================================================================
++ * The interface for the Chromium stream classes (C and C++)
++ * ======================================================================== */
++
++struct lkac_out;
++struct lkac_in;
++
++/* CLOCK_MONOTONIC in nanoseconds: the clock audiod's timestamps use. */
++uint64_t lkac_now_ns(void);
++
++/* A wake-up pipe for an engine's thread: the read end goes to the step
++ * functions (which empty it), the write end to lkac_wake().  0 or -errno. */
++int lkac_wake_open(int* read_fd, int* write_fd);
++void lkac_wake(int write_fd);
++void lkac_wake_close(int read_fd, int write_fd);
++
++/* One line about a state change (service lost, back, refused). */
++typedef void (*lkac_log_fn)(void* ctx, const char* msg);
++
++/* ---- playback ------------------------------------------------------------ */
++
++/* Fill `frames' interleaved float frames.  `delay_ns' is the time from
++ * `delay_ts_ns' (CLOCK_MONOTONIC) until the first of them is heard;
++ * `glitches' / `glitch_ns' are underruns since the last call.  Returns the
++ * frames filled; the rest is played as silence. */
++typedef uint32_t (*lkac_render_fn)(void* ctx,
++                                   float* interleaved,
++                                   uint32_t frames,
++                                   int64_t delay_ns,
++                                   uint64_t delay_ts_ns,
++                                   uint32_t glitches,
++                                   uint64_t glitch_ns);
++
++struct lkac_out_params {
++  uint32_t rate;
++  uint32_t channels;
++  uint32_t quantum_frames; /* frames per render, 10 ms normally */
++  uint32_t buffer_ms;      /* server-side buffering asked for */
++  uint32_t role;           /* AUD_ROLE_*, 0 = AUD_ROLE_WEB */
++};
++
++/* NULL and *err on bad parameters or no memory.  The names may be NULL. */
++struct lkac_out* lkac_out_create(const struct lkac_out_params* p,
++                                 const char* app_name,
++                                 const char* stream_name,
++                                 lkac_render_fn render,
++                                 lkac_log_fn log,
++                                 void* ctx,
++                                 int* err);
++void lkac_out_free(struct lkac_out* o);
++/* Connect now, paused.  0 (also when the service is not running yet: the
++ * stream then plays silently and connects later), or -errno when the
++ * service refuses the stream. */
++int lkac_out_open(struct lkac_out* o);
++/* Begin playing (resume on the service). */
++void lkac_out_start(struct lkac_out* o);
++/* Stop: drop what is queued and pause on the service. */
++void lkac_out_stop(struct lkac_out* o);
++/* One step of the render loop: render and write what fits now, then wait
++ * at most `max_wait_ms' for room, for the clock, or for `wake_fd' (if >= 0)
++ * to become readable (it is emptied then).  1 when woken, else 0. */
++int lkac_out_step(struct lkac_out* o, int wake_fd, int max_wait_ms);
++
++/* ---- capture ------------------------------------------------------------- */
++
++/* `frames' interleaved float frames, the first recorded at `capture_ts_ns'
++ * (CLOCK_MONOTONIC, never going backwards); `glitches' / `glitch_ns' say
++ * what was lost since the last call. */
++typedef void (*lkac_capture_fn)(void* ctx,
++                                const float* interleaved,
++                                uint32_t frames,
++                                uint64_t capture_ts_ns,
++                                uint32_t glitches,
++                                uint64_t glitch_ns);
++
++struct lkac_in_params {
++  uint32_t rate;
++  uint32_t channels;
++  uint32_t quantum_frames; /* frames per delivery */
++  uint32_t buffer_ms;      /* 0 = libaudio's default */
++};
++
++struct lkac_in* lkac_in_create(const struct lkac_in_params* p,
++                               const char* app_name,
++                               const char* stream_name,
++                               lkac_capture_fn deliver,
++                               lkac_log_fn log,
++                               void* ctx,
++                               int* err);
++void lkac_in_free(struct lkac_in* i);
++/* Connect and open the recording stream (stopped).  0 or -errno. */
++int lkac_in_open(struct lkac_in* i);
++/* Start recording: -ENODEV when the machine has no capture device. */
++int lkac_in_start(struct lkac_in* i);
++void lkac_in_stop(struct lkac_in* i);
++/* As lkac_out_step, for capture: deliver every complete quantum. */
++int lkac_in_step(struct lkac_in* i, int wake_fd, int max_wait_ms);
++
++#ifndef __cplusplus
++/* ===========================================================================
++ * The engine's state, for the engine and the host harness (C only)
++ * ======================================================================== */
++
++/* Chromium's pointer-field check (raw_ptr) is about C++ objects; these are
++ * plain C structures, so their pointer fields carry its exclusion mark. */
++#if defined(__clang__)
++#define LKAC_PLAIN_PTR __attribute__((annotate("raw_ptr_exclusion")))
++#else
++#define LKAC_PLAIN_PTR
++#endif
++
++/* How the engine reaches the service.  The default opens libaudio streams
++ * on audiod's socket; the host harness hands in its own. */
++struct lkac_ops {
++  la_stream* (*open_stream)(void* ctx,
++                            const la_format* fmt,
++                            const la_stream_options* opt,
++                            int* err);
++  la_capture* (*open_capture)(void* ctx,
++                              const la_format* fmt,
++                              const la_capture_options* opt,
++                              int* err);
++  lkac_log_fn log; /* may be NULL */
++  LKAC_PLAIN_PTR void* ctx;
++};
++
++const struct lkac_ops* lkac_default_ops(void);
++
++/* Tunables (nanoseconds). */
++#define LKAC_LATENCY_REFRESH_NS (40ull * 1000000ull)
++#define LKAC_STALL_NS (4000ull * 1000000ull)
++#define LKAC_BACKOFF_MIN_NS (1000ull * 1000000ull)
++#define LKAC_BACKOFF_MAX_NS (30000ull * 1000000ull)
++#define LKAC_STABLE_NS (10000ull * 1000000ull)
++#define LKAC_INPUT_GAP_NS (500ull * 1000000ull)
++
++struct lkac_out {
++  struct lkac_out_params cfg;
++  char app[AUDIOD_NAME_MAX];
++  char name[AUDIOD_NAME_MAX];
++  struct lkac_ops ops;
++  lkac_render_fn render;
++  LKAC_PLAIN_PTR void* render_ctx;
++
++  LKAC_PLAIN_PTR la_stream* s;
++  int running;       /* between start and stop */
++  LKAC_PLAIN_PTR float* buf; /* one quantum, interleaved */
++  uint32_t quantum_bytes;
++  uint32_t pend_off; /* bytes of buf not yet taken by the service */
++  uint32_t pend_len;
++  uint32_t spins;    /* POLLOUT wake-ups without progress */
++
++  /* delay model: a latency sample and what was written since */
++  int have_sample;
++  int64_t sample_lat_ns;
++  uint64_t sample_ts_ns;
++  uint64_t frames_since_sample;
++  uint64_t next_refresh_ns;
++  uint32_t underruns_seen;
++  uint32_t glitches_pending;
++
++  /* without the service: rendering goes on by the clock, unheard */
++  int degraded;
++  uint64_t null_next_ns;
++  uint64_t next_reconnect_ns;
++  uint64_t backoff_ns;
++  uint64_t connected_since_ns;
++  uint64_t last_progress_ns;
++
++  /* statistics */
++  uint64_t frames_rendered;
++  uint64_t frames_written;
++  uint64_t frames_discarded;
++  uint64_t reconnects;
++  uint64_t losses;
++  uint64_t latency_queries;
++  int last_err;
++};
++
++struct lkac_in {
++  struct lkac_in_params cfg;
++  char app[AUDIOD_NAME_MAX];
++  char name[AUDIOD_NAME_MAX];
++  struct lkac_ops ops;
++  lkac_capture_fn deliver;
++  LKAC_PLAIN_PTR void* deliver_ctx;
++
++  LKAC_PLAIN_PTR la_capture* c;
++  int running;
++  LKAC_PLAIN_PTR float* buf; /* one quantum, interleaved */
++  uint32_t have; /* frames in buf */
++  uint64_t buf_ts_ns;
++  uint64_t lost_seen;
++  uint32_t glitches_pending;
++  uint64_t glitch_ns_pending;
++  uint64_t last_data_ns;
++  uint64_t last_ts_ns; /* capture time of the last delivery */
++
++  /* without data: silence by the clock, so the consumer keeps going */
++  int degraded; /* no connection */
++  int silent;   /* delivering silence on the clock */
++  uint64_t null_next_ns;
++  uint64_t next_reconnect_ns;
++  uint64_t backoff_ns;
++  uint64_t connected_since_ns;
++
++  uint64_t frames_delivered;
++  uint64_t frames_silence;
++  uint64_t reconnects;
++  uint64_t losses;
++  int last_err;
++};
++
++/* As the _create functions, with the service reached through `ops'. */
++int lkac_out_init(struct lkac_out* o,
++                  const struct lkac_out_params* p,
++                  const char* app_name,
++                  const char* stream_name,
++                  const struct lkac_ops* ops,
++                  lkac_render_fn render,
++                  void* ctx);
++void lkac_out_destroy(struct lkac_out* o);
++int lkac_in_init(struct lkac_in* i,
++                 const struct lkac_in_params* p,
++                 const char* app_name,
++                 const char* stream_name,
++                 const struct lkac_ops* ops,
++                 lkac_capture_fn deliver,
++                 void* ctx);
++void lkac_in_destroy(struct lkac_in* i);
++/* The delay model alone: time until a frame written at `now' is heard. */
++int64_t lkac_out_delay_ns(const struct lkac_out* o, uint64_t now);
++#endif /* !__cplusplus */
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* MEDIA_AUDIO_LIKEOS_LIKEOS_AUDIO_CORE_H_ */
+--- /dev/null
++++ b/media/audio/likeos/likeos_audio_core.c
+@@ -0,0 +1,952 @@
++// The LikeOS audio backend's engine: playback and capture streams over
++// libaudio.  See likeos_audio_core.h.
++//
++// Playback.  The stream is opened non-blocking, F32 interleaved, with a
++// small server-side buffer.  Each step renders whole quanta (10 ms) while
++// the service has credit for one, and hands them over; then it sleeps in
++// poll() on the stream's descriptor (credit arrives as a message) and the
++// owner's wake-up descriptor.  The delay passed to the renderer comes from
++// a latency sample (la_latency_ts: time until a frame written at the
++// sample is heard, and when the service took it), refreshed every 40 ms,
++// plus what was written since, minus the time that has passed since.
++//
++// When the service goes away (restart, crash, stall), the stream is closed
++// and rendering goes on by the clock without being heard, so the page's
++// media clock does not freeze; a new connection is tried after 1 s, then
++// after twice as long each time up to 30 s, and the wait starts over once
++// a connection has held for 10 s.
++//
++// Capture.  The recording stream is opened non-blocking, F32, at the rate
++// and channel count of the consumer (audiod converts).  Each step takes
++// what arrived and delivers it in quanta, each with the time its first
++// frame was recorded.  Frames the service or libaudio had to drop are
++// reported as glitches.  When nothing arrives for 500 ms (the service lost
++// its device, or the connection), silence is delivered by the clock until
++// data comes back, so the consumer never stalls.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++// This is C code (shared with a host harness), so it cannot use C++ safety
++// utilities like base::span.
++#ifdef UNSAFE_BUFFERS_BUILD
++#pragma allow_unsafe_buffers
++#endif
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include "media/audio/likeos/likeos_audio_core.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#define NS_PER_SEC 1000000000ull
++#define NS_PER_MS 1000000ull
++
++/* Quanta rendered or delivered in one step at most, so the owner's wake-up
++ * is never kept waiting long. */
++#define MAX_QUANTA_PER_STEP 8
++/* POLLOUT wake-ups without progress before a step stops asking for it. */
++#define MAX_POLL_SPINS 8
++/* Behind the clock by more than this without the service: skip ahead. */
++#define NULL_MAX_LAG_NS (200ull * NS_PER_MS)
++
++uint64_t lkac_now_ns(void) {
++  struct timespec ts;
++
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return (uint64_t)ts.tv_sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
++}
++
++static la_stream* default_open_stream(void* ctx,
++                                      const la_format* fmt,
++                                      const la_stream_options* opt,
++                                      int* err) {
++  (void)ctx;
++  return la_open(fmt, opt, err);
++}
++
++static la_capture* default_open_capture(void* ctx,
++                                        const la_format* fmt,
++                                        const la_capture_options* opt,
++                                        int* err) {
++  (void)ctx;
++  return la_capture_open(fmt, opt, err);
++}
++
++static const struct lkac_ops g_default_ops = {
++    default_open_stream, default_open_capture, NULL, NULL};
++
++const struct lkac_ops* lkac_default_ops(void) {
++  return &g_default_ops;
++}
++
++int lkac_wake_open(int* read_fd, int* write_fd) {
++  int p[2];
++
++  if (pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0)
++    return -errno;
++  *read_fd = p[0];
++  *write_fd = p[1];
++  return 0;
++}
++
++void lkac_wake(int write_fd) {
++  char b = 1;
++  ssize_t r;
++
++  /* A full pipe is already a wake-up. */
++  do {
++    r = write(write_fd, &b, 1);
++  } while (r < 0 && errno == EINTR);
++}
++
++void lkac_wake_close(int read_fd, int write_fd) {
++  if (read_fd >= 0)
++    close(read_fd);
++  if (write_fd >= 0)
++    close(write_fd);
++}
++
++static void wake_drain(int fd) {
++  char b[64];
++
++  while (read(fd, b, sizeof(b)) > 0) {
++  }
++}
++
++static void say(const struct lkac_ops* ops, const char* what, int err) {
++  char line[160];
++
++  if (!ops->log)
++    return;
++  if (err)
++    snprintf(line, sizeof(line), "%s: %s", what, la_strerror(err));
++  else
++    snprintf(line, sizeof(line), "%s", what);
++  ops->log(ops->ctx, line);
++}
++
++static void copy_name(char* dst, const char* src) {
++  size_t n = 0;
++
++  if (src) {
++    n = strlen(src);
++    if (n >= AUDIOD_NAME_MAX)
++      n = AUDIOD_NAME_MAX - 1;
++    memcpy(dst, src, n);
++  }
++  dst[n] = '\0';
++}
++
++static uint64_t frames_to_ns(uint64_t frames, uint32_t rate) {
++  if (rate == 0)
++    return 0;
++  return frames / rate * NS_PER_SEC + frames % rate * NS_PER_SEC / rate;
++}
++
++static int ms_until(uint64_t when, uint64_t now) {
++  uint64_t d;
++
++  if (when <= now)
++    return 0;
++  d = (when - now + NS_PER_MS - 1) / NS_PER_MS;
++  return d > 60000 ? 60000 : (int)d;
++}
++
++static int min_wait(int a, int b) {
++  if (a < 0)
++    return b;
++  if (b < 0)
++    return a;
++  return a < b ? a : b;
++}
++
++/* Errors that mean "try again later" rather than "the connection is gone". */
++static int is_retry(long r) {
++  return r == -EAGAIN || r == -EINTR;
++}
++
++/* Wait for the wake-up descriptor, the service descriptor, or the time.
++ * Returns 1 when the wake-up descriptor is readable.  *svc_events gets the
++ * revents of the service descriptor. */
++static int wait_fds(int wake_fd,
++                    int svc_fd,
++                    short svc_want,
++                    int timeout_ms,
++                    short* svc_events) {
++  struct pollfd p[2];
++  int n = 0, wi = -1, si = -1, r;
++
++  *svc_events = 0;
++  if (wake_fd >= 0) {
++    p[n].fd = wake_fd;
++    p[n].events = POLLIN;
++    p[n].revents = 0;
++    wi = n++;
++  }
++  if (svc_fd >= 0) {
++    p[n].fd = svc_fd;
++    p[n].events = svc_want;
++    p[n].revents = 0;
++    si = n++;
++  }
++  if (n == 0) {
++    if (timeout_ms > 0) {
++      struct timespec ts;
++      ts.tv_sec = timeout_ms / 1000;
++      ts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
++      nanosleep(&ts, NULL);
++    }
++    return 0;
++  }
++  r = poll(p, (nfds_t)n, timeout_ms);
++  if (r <= 0)
++    return 0;
++  if (si >= 0)
++    *svc_events = p[si].revents;
++  if (wi >= 0 && (p[wi].revents & (POLLIN | POLLHUP | POLLERR))) {
++    wake_drain(wake_fd);
++    return 1;
++  }
++  return 0;
++}
++
++static void backoff_fail(uint64_t* backoff, uint64_t* next, uint64_t now) {
++  *next = now + *backoff;
++  *backoff *= 2;
++  if (*backoff > LKAC_BACKOFF_MAX_NS)
++    *backoff = LKAC_BACKOFF_MAX_NS;
++}
++
++/* ===========================================================================
++ * Playback
++ * ======================================================================== */
++
++int lkac_out_init(struct lkac_out* o,
++                  const struct lkac_out_params* cfg,
++                  const char* app_name,
++                  const char* stream_name,
++                  const struct lkac_ops* ops,
++                  lkac_render_fn fn,
++                  void* ctx) {
++  memset(o, 0, sizeof(*o));
++  if (!cfg || !fn || cfg->rate < 4000 || cfg->rate > 384000 ||
++      cfg->channels < 1 || cfg->channels > 8 || cfg->quantum_frames == 0 ||
++      cfg->quantum_frames > cfg->rate) {
++    return -EINVAL;
++  }
++  o->cfg = *cfg;
++  copy_name(o->app, app_name);
++  copy_name(o->name, stream_name ? stream_name : app_name);
++  if (o->cfg.role == 0)
++    o->cfg.role = AUD_ROLE_WEB;
++  o->ops = ops ? *ops : g_default_ops;
++  o->render = fn;
++  o->render_ctx = ctx;
++  o->quantum_bytes =
++      cfg->quantum_frames * cfg->channels * (uint32_t)sizeof(float);
++  o->buf = calloc(1, o->quantum_bytes);
++  if (!o->buf)
++    return -ENOMEM;
++  o->backoff_ns = LKAC_BACKOFF_MIN_NS;
++  return 0;
++}
++
++void lkac_out_destroy(struct lkac_out* o) {
++  if (o->s)
++    la_close(o->s);
++  o->s = NULL;
++  free(o->buf);
++  o->buf = NULL;
++}
++
++struct lkac_out* lkac_out_create(const struct lkac_out_params* p,
++                                 const char* app_name,
++                                 const char* stream_name,
++                                 lkac_render_fn render,
++                                 lkac_log_fn log,
++                                 void* ctx,
++                                 int* err) {
++  struct lkac_ops ops = g_default_ops;
++  struct lkac_out* o = malloc(sizeof(*o));
++  int r;
++
++  if (!o) {
++    if (err)
++      *err = -ENOMEM;
++    return NULL;
++  }
++  ops.log = log;
++  ops.ctx = ctx;
++  r = lkac_out_init(o, p, app_name, stream_name, &ops, render, ctx);
++  if (r < 0) {
++    lkac_out_destroy(o);
++    free(o);
++    if (err)
++      *err = r;
++    return NULL;
++  }
++  return o;
++}
++
++void lkac_out_free(struct lkac_out* o) {
++  if (!o)
++    return;
++  lkac_out_destroy(o);
++  free(o);
++}
++
++static int out_connect(struct lkac_out* o) {
++  la_format f;
++  la_stream_options opt;
++  la_stream* s;
++  int err = 0;
++
++  f.format = AUD_FMT_F32_LE;
++  f.rate = o->cfg.rate;
++  f.channels = o->cfg.channels;
++  memset(&opt, 0, sizeof(opt));
++  opt.role = o->cfg.role;
++  opt.buffer_ms = o->cfg.buffer_ms;
++  opt.volume = 100;
++  opt.flags = LA_OPT_NONBLOCK | AUD_STREAM_START_PAUSED;
++  opt.app_name = o->app[0] ? o->app : NULL;
++  opt.stream_name = o->name[0] ? o->name : NULL;
++  s = o->ops.open_stream(o->ops.ctx, &f, &opt, &err);
++  if (!s)
++    return err ? err : -EIO;
++  o->s = s;
++  o->have_sample = 0;
++  o->underruns_seen = 0;
++  o->next_refresh_ns = 0;
++  o->pend_len = 0;
++  o->pend_off = 0;
++  o->spins = 0;
++  return 0;
++}
++
++/* The connection is gone (or unusable): play by the clock from now on and
++ * come back later. */
++static void out_lose(struct lkac_out* o, int err, const char* what,
++                     uint64_t now) {
++  if (o->s)
++    la_close(o->s);
++  o->s = NULL;
++  if (!o->degraded) {
++    o->degraded = 1;
++    o->null_next_ns = now;
++    o->losses++;
++    say(&o->ops, what, err);
++  }
++  o->last_err = err;
++  o->have_sample = 0;
++  o->pend_len = 0;
++  o->pend_off = 0;
++  backoff_fail(&o->backoff_ns, &o->next_reconnect_ns, now);
++}
++
++/* Errors the service can be expected to recover from by itself (it is not
++ * running yet, or restarting): the stream opens degraded and reconnects. */
++static int is_service_absent(int err) {
++  return err == -ENOENT || err == -ECONNREFUSED || err == -ECONNRESET ||
++         err == -EPIPE || err == -ETIMEDOUT || err == -EAGAIN ||
++         err == -ENOTCONN || err == -EIO;
++}
++
++int lkac_out_open(struct lkac_out* o) {
++  int r = out_connect(o);
++  uint64_t now = lkac_now_ns();
++
++  if (r == 0) {
++    o->connected_since_ns = now;
++    return 0;
++  }
++  o->last_err = r;
++  if (!is_service_absent(r))
++    return r;
++  /* Not there yet: keep going without it and look again soon. */
++  o->degraded = 1;
++  o->losses++;
++  o->null_next_ns = now;
++  o->next_reconnect_ns = now + o->backoff_ns;
++  say(&o->ops, "audio service not reachable, playing silently", r);
++  return 0;
++}
++
++void lkac_out_start(struct lkac_out* o) {
++  uint64_t now = lkac_now_ns();
++
++  o->running = 1;
++  o->null_next_ns = now;
++  o->last_progress_ns = now;
++  o->next_refresh_ns = 0;
++  o->have_sample = 0;
++  o->glitches_pending = 0;
++  o->spins = 0;
++  if (o->s) {
++    int r = la_resume(o->s);
++    if (r < 0)
++      out_lose(o, r, "audio service lost (resume)", now);
++  }
++}
++
++void lkac_out_stop(struct lkac_out* o) {
++  uint64_t now = lkac_now_ns();
++
++  o->running = 0;
++  o->pend_len = 0;
++  o->pend_off = 0;
++  o->have_sample = 0;
++  if (o->s) {
++    /* Pause first: a stream that runs dry while still playing counts an
++     * underrun; one that is flushed after the pause does not. */
++    int r = la_pause(o->s);
++    if (r == 0)
++      r = la_flush(o->s);
++    if (r < 0)
++      out_lose(o, r, "audio service lost (stop)", now);
++  }
++}
++
++int64_t lkac_out_delay_ns(const struct lkac_out* o, uint64_t now) {
++  int64_t d;
++  uint64_t since;
++
++  if (!o->have_sample)
++    return (int64_t)frames_to_ns(o->frames_since_sample, o->cfg.rate);
++  d = o->sample_lat_ns +
++      (int64_t)frames_to_ns(o->frames_since_sample, o->cfg.rate);
++  since = now > o->sample_ts_ns ? now - o->sample_ts_ns : 0;
++  d -= (int64_t)since;
++  return d < 0 ? 0 : d;
++}
++
++static void out_refresh(struct lkac_out* o, uint64_t now) {
++  uint64_t lat_us = 0, ts = 0;
++  uint32_t underruns = 0;
++  int r;
++
++  r = la_latency_ts(o->s, &lat_us, NULL, &ts, &underruns);
++  o->latency_queries++;
++  if (r < 0) {
++    if (!is_retry(r))
++      out_lose(o, r, "audio service lost (latency)", now);
++    return;
++  }
++  /* A service that predates timestamps sends 0: take our own clock. */
++  if (ts == 0 || ts > lkac_now_ns())
++    ts = lkac_now_ns();
++  o->sample_lat_ns = (int64_t)(lat_us * 1000u);
++  o->sample_ts_ns = ts;
++  o->frames_since_sample = 0;
++  o->have_sample = 1;
++  if (underruns > o->underruns_seen) {
++    o->glitches_pending += underruns - o->underruns_seen;
++    o->underruns_seen = underruns;
++  }
++  o->next_refresh_ns = now + LKAC_LATENCY_REFRESH_NS;
++}
++
++/* Render one quantum into o->buf; the delay is the model's at `now'. */
++static void out_render(struct lkac_out* o, int64_t delay_ns, uint64_t now) {
++  uint32_t got, glitches = o->glitches_pending;
++  uint64_t glitch_ns = 0;
++  size_t samples = (size_t)o->cfg.quantum_frames * o->cfg.channels;
++
++  if (glitches) {
++    /* The service only counts underruns; each one is at least a quantum
++     * of silence. */
++    glitch_ns = frames_to_ns(
++        (uint64_t)glitches * o->cfg.quantum_frames, o->cfg.rate);
++  }
++  o->glitches_pending = 0;
++  got = o->render(o->render_ctx, o->buf, o->cfg.quantum_frames, delay_ns,
++                  now, glitches, glitch_ns);
++  if (got > o->cfg.quantum_frames)
++    got = o->cfg.quantum_frames;
++  if (got < o->cfg.quantum_frames) {
++    memset(o->buf + (size_t)got * o->cfg.channels, 0,
++           (samples - (size_t)got * o->cfg.channels) * sizeof(float));
++  }
++  o->frames_rendered += o->cfg.quantum_frames;
++}
++
++/* Hand the rest of the current quantum to the service.  1 when all of it
++ * went, 0 when the service has no room, -1 when the stream was lost. */
++static int out_push(struct lkac_out* o, uint64_t now) {
++  while (o->pend_len) {
++    ssize_t w = la_write(o->s, (const uint8_t*)o->buf + o->pend_off,
++                         o->pend_len);
++    if (w < 0) {
++      if (is_retry(w))
++        return 0;
++      out_lose(o, (int)w, "audio service lost (write)", now);
++      return -1;
++    }
++    if (w == 0)
++      return 0;
++    o->pend_off += (uint32_t)w;
++    o->pend_len -= (uint32_t)w;
++    o->last_progress_ns = now;
++    o->spins = 0;
++  }
++  return 1;
++}
++
++static void out_try_reconnect(struct lkac_out* o, uint64_t now) {
++  int r;
++
++  if (now < o->next_reconnect_ns)
++    return;
++  r = out_connect(o);
++  if (r < 0) {
++    o->last_err = r;
++    backoff_fail(&o->backoff_ns, &o->next_reconnect_ns, now);
++    return;
++  }
++  if (o->running) {
++    r = la_resume(o->s);
++    if (r < 0) {
++      la_close(o->s);
++      o->s = NULL;
++      o->last_err = r;
++      backoff_fail(&o->backoff_ns, &o->next_reconnect_ns, now);
++      return;
++    }
++  }
++  o->degraded = 0;
++  o->reconnects++;
++  o->connected_since_ns = now;
++  o->last_progress_ns = now;
++  say(&o->ops, "audio service back", 0);
++}
++
++/* Without the service: render on the clock and throw it away. */
++static int out_null_steps(struct lkac_out* o, uint64_t now) {
++  uint64_t q_ns = frames_to_ns(o->cfg.quantum_frames, o->cfg.rate);
++  int n = 0;
++
++  if (now > o->null_next_ns + NULL_MAX_LAG_NS)
++    o->null_next_ns = now;
++  while (o->null_next_ns <= now && n < MAX_QUANTA_PER_STEP) {
++    out_render(o, 0, now);
++    o->frames_discarded += o->cfg.quantum_frames;
++    o->null_next_ns += q_ns;
++    n++;
++  }
++  return ms_until(o->null_next_ns, now);
++}
++
++int lkac_out_step(struct lkac_out* o, int wake_fd, int max_wait_ms) {
++  uint64_t now = lkac_now_ns();
++  int timeout = max_wait_ms;
++  short want = POLLIN, ev = 0;
++  int woke, n;
++
++  if (!o->running) {
++    /* Nothing to do but notice when the service goes away. */
++    woke = wait_fds(wake_fd, o->s ? la_fd(o->s) : -1, POLLIN, max_wait_ms,
++                    &ev);
++    if (o->s && (ev & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
++      int r = la_process(o->s);
++      if (r < 0 && !is_retry(r))
++        out_lose(o, r, "audio service lost", lkac_now_ns());
++    }
++    return woke;
++  }
++
++  if (o->degraded) {
++    out_try_reconnect(o, now);
++    if (o->degraded) {
++      timeout = min_wait(timeout, out_null_steps(o, now));
++      timeout = min_wait(timeout, ms_until(o->next_reconnect_ns, now));
++      return wait_fds(wake_fd, -1, 0, timeout, &ev);
++    }
++  }
++
++  if (o->backoff_ns != LKAC_BACKOFF_MIN_NS &&
++      now - o->connected_since_ns >= LKAC_STABLE_NS) {
++    o->backoff_ns = LKAC_BACKOFF_MIN_NS;
++  }
++
++  if (now >= o->next_refresh_ns)
++    out_refresh(o, now);
++
++  for (n = 0; o->s && n < MAX_QUANTA_PER_STEP; n++) {
++    ssize_t room;
++
++    if (o->pend_len) {
++      int r = out_push(o, now);
++      if (r <= 0)
++        break;
++      continue;
++    }
++    room = la_writable(o->s);
++    if (room < 0) {
++      if (!is_retry(room))
++        out_lose(o, (int)room, "audio service lost (credit)", now);
++      break;
++    }
++    if ((uint64_t)room < o->quantum_bytes)
++      break;
++    out_render(o, lkac_out_delay_ns(o, now), now);
++    o->pend_off = 0;
++    o->pend_len = o->quantum_bytes;
++    o->frames_since_sample += o->cfg.quantum_frames;
++    o->frames_written += o->cfg.quantum_frames;
++    if (out_push(o, now) < 0)
++      break;
++  }
++
++  if (!o->s) /* lost just now */
++    return wait_fds(wake_fd, -1, 0, 0, &ev);
++
++  if (now - o->last_progress_ns >= LKAC_STALL_NS) {
++    out_lose(o, -ETIMEDOUT, "audio service stalled", now);
++    return wait_fds(wake_fd, -1, 0, 0, &ev);
++  }
++
++  /* A DATA tail that did not fit into the socket needs POLLOUT; credit
++   * arrives as a message (POLLIN).  Stop asking for POLLOUT when it fires
++   * again and again without getting anything through. */
++  if (o->pend_len && o->spins < MAX_POLL_SPINS)
++    want |= POLLOUT;
++  timeout = min_wait(timeout, ms_until(o->next_refresh_ns, now));
++  woke = wait_fds(wake_fd, la_fd(o->s), want, timeout, &ev);
++  if ((want & POLLOUT) && (ev & POLLOUT) && !(ev & POLLIN))
++    o->spins++;
++  if (ev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
++    int r = la_process(o->s);
++    if (r < 0 && !is_retry(r))
++      out_lose(o, r, "audio service lost", lkac_now_ns());
++  }
++  return woke;
++}
++
++/* ===========================================================================
++ * Capture
++ * ======================================================================== */
++
++int lkac_in_init(struct lkac_in* i,
++                 const struct lkac_in_params* cfg,
++                 const char* app_name,
++                 const char* stream_name,
++                 const struct lkac_ops* ops,
++                 lkac_capture_fn fn,
++                 void* ctx) {
++  memset(i, 0, sizeof(*i));
++  if (!cfg || !fn || cfg->rate < 4000 || cfg->rate > 384000 ||
++      cfg->channels < 1 || cfg->channels > 8 || cfg->quantum_frames == 0 ||
++      cfg->quantum_frames > cfg->rate) {
++    return -EINVAL;
++  }
++  i->cfg = *cfg;
++  copy_name(i->app, app_name);
++  copy_name(i->name, stream_name ? stream_name : app_name);
++  i->ops = ops ? *ops : g_default_ops;
++  i->deliver = fn;
++  i->deliver_ctx = ctx;
++  i->buf = calloc((size_t)cfg->quantum_frames * cfg->channels, sizeof(float));
++  if (!i->buf)
++    return -ENOMEM;
++  i->backoff_ns = LKAC_BACKOFF_MIN_NS;
++  return 0;
++}
++
++void lkac_in_destroy(struct lkac_in* i) {
++  if (i->c)
++    la_capture_close(i->c);
++  i->c = NULL;
++  free(i->buf);
++  i->buf = NULL;
++}
++
++struct lkac_in* lkac_in_create(const struct lkac_in_params* p,
++                               const char* app_name,
++                               const char* stream_name,
++                               lkac_capture_fn deliver,
++                               lkac_log_fn log,
++                               void* ctx,
++                               int* err) {
++  struct lkac_ops ops = g_default_ops;
++  struct lkac_in* i = malloc(sizeof(*i));
++  int r;
++
++  if (!i) {
++    if (err)
++      *err = -ENOMEM;
++    return NULL;
++  }
++  ops.log = log;
++  ops.ctx = ctx;
++  r = lkac_in_init(i, p, app_name, stream_name, &ops, deliver, ctx);
++  if (r < 0) {
++    lkac_in_destroy(i);
++    free(i);
++    if (err)
++      *err = r;
++    return NULL;
++  }
++  return i;
++}
++
++void lkac_in_free(struct lkac_in* i) {
++  if (!i)
++    return;
++  lkac_in_destroy(i);
++  free(i);
++}
++
++static int in_connect(struct lkac_in* i) {
++  la_format f;
++  la_capture_options opt;
++  la_capture* c;
++  int err = 0;
++
++  f.format = AUD_FMT_F32_LE;
++  f.rate = i->cfg.rate;
++  f.channels = i->cfg.channels;
++  memset(&opt, 0, sizeof(opt));
++  opt.buffer_ms = i->cfg.buffer_ms;
++  opt.flags = LA_OPT_NONBLOCK;
++  opt.app_name = i->app[0] ? i->app : NULL;
++  opt.stream_name = i->name[0] ? i->name : NULL;
++  c = i->ops.open_capture(i->ops.ctx, &f, &opt, &err);
++  if (!c)
++    return err ? err : -EIO;
++  i->c = c;
++  i->lost_seen = la_capture_lost_frames(c);
++  i->have = 0;
++  return 0;
++}
++
++static void in_lose(struct lkac_in* i, int err, const char* what,
++                    uint64_t now) {
++  if (i->c)
++    la_capture_close(i->c);
++  i->c = NULL;
++  if (!i->degraded) {
++    i->degraded = 1;
++    i->losses++;
++    say(&i->ops, what, err);
++  }
++  i->last_err = err;
++  backoff_fail(&i->backoff_ns, &i->next_reconnect_ns, now);
++}
++
++int lkac_in_open(struct lkac_in* i) {
++  int r = in_connect(i);
++
++  if (r < 0)
++    i->last_err = r;
++  else
++    i->connected_since_ns = lkac_now_ns();
++  return r;
++}
++
++int lkac_in_start(struct lkac_in* i) {
++  uint64_t now = lkac_now_ns();
++  int r;
++
++  if (i->c) {
++    r = la_capture_start(i->c);
++    if (r < 0) {
++      i->last_err = r;
++      return r;
++    }
++    i->lost_seen = la_capture_lost_frames(i->c);
++  } else if (!i->degraded) {
++    return -ENOTCONN;
++  }
++  /* (Without a connection, lost after the open: silence until it is
++   * back.) */
++  i->running = 1;
++  i->have = 0;
++  i->glitches_pending = 0;
++  i->glitch_ns_pending = 0;
++  i->last_data_ns = now;
++  i->last_ts_ns = 0;
++  i->silent = 0;
++  return 0;
++}
++
++void lkac_in_stop(struct lkac_in* i) {
++  i->running = 0;
++  i->have = 0;
++  if (i->c) {
++    int r = la_capture_stop(i->c);
++    if (r < 0)
++      in_lose(i, r, "audio service lost (stop)", lkac_now_ns());
++  }
++}
++
++static void in_deliver(struct lkac_in* i, uint64_t ts, int silence) {
++  uint32_t glitches = i->glitches_pending;
++  uint64_t glitch_ns = i->glitch_ns_pending;
++
++  /* The consumer wants capture times that only go forward. */
++  if (i->last_ts_ns && ts <= i->last_ts_ns)
++    ts = i->last_ts_ns + 1000;
++  i->last_ts_ns = ts;
++  i->glitches_pending = 0;
++  i->glitch_ns_pending = 0;
++  i->deliver(i->deliver_ctx, i->buf, i->cfg.quantum_frames, ts, glitches,
++             glitch_ns);
++  if (silence)
++    i->frames_silence += i->cfg.quantum_frames;
++  else
++    i->frames_delivered += i->cfg.quantum_frames;
++}
++
++/* Take what arrived; deliver every complete quantum.  0, or -errno when
++ * the connection is gone. */
++static int in_pump(struct lkac_in* i, uint64_t now) {
++  size_t fb = (size_t)i->cfg.channels * sizeof(float);
++  int n = 0;
++
++  for (;;) {
++    uint64_t ts = 0, lost;
++    ssize_t r;
++
++    r = la_capture_read(i->c, (uint8_t*)i->buf + (size_t)i->have * fb,
++                        (size_t)(i->cfg.quantum_frames - i->have) * fb, &ts);
++    lost = la_capture_lost_frames(i->c);
++    if (lost > i->lost_seen) {
++      i->glitches_pending++;
++      i->glitch_ns_pending += frames_to_ns(lost - i->lost_seen, i->cfg.rate);
++      i->lost_seen = lost;
++    }
++    if (r < 0) {
++      if (is_retry(r))
++        return 0;
++      return (int)r;
++    }
++    if (r == 0)
++      return 0;
++    if (i->silent) {
++      /* Data again after silence filled in: the gap was a glitch. */
++      i->silent = 0;
++    }
++    if (i->have == 0)
++      i->buf_ts_ns = ts ? ts : now;
++    i->have += (uint32_t)((size_t)r / fb);
++    i->last_data_ns = now;
++    if (i->have == i->cfg.quantum_frames) {
++      in_deliver(i, i->buf_ts_ns, 0);
++      i->have = 0;
++      if (++n >= MAX_QUANTA_PER_STEP)
++        return 0;
++    }
++  }
++}
++
++/* No data for a while: deliver silence on the clock. */
++static int in_silence_steps(struct lkac_in* i, uint64_t now) {
++  uint64_t q_ns = frames_to_ns(i->cfg.quantum_frames, i->cfg.rate);
++  int n = 0;
++
++  if (!i->silent) {
++    i->silent = 1;
++    i->null_next_ns = now;
++    i->glitches_pending++;
++    i->glitch_ns_pending += now - i->last_data_ns;
++    i->have = 0;
++  }
++  if (now > i->null_next_ns + NULL_MAX_LAG_NS)
++    i->null_next_ns = now;
++  while (i->null_next_ns <= now && n < MAX_QUANTA_PER_STEP) {
++    memset(i->buf, 0,
++           (size_t)i->cfg.quantum_frames * i->cfg.channels * sizeof(float));
++    /* recorded "now", one quantum ago */
++    in_deliver(i, i->null_next_ns > q_ns ? i->null_next_ns - q_ns : 0, 1);
++    i->null_next_ns += q_ns;
++    n++;
++  }
++  return ms_until(i->null_next_ns, now);
++}
++
++static void in_try_reconnect(struct lkac_in* i, uint64_t now) {
++  int r;
++
++  if (now < i->next_reconnect_ns)
++    return;
++  r = in_connect(i);
++  if (r == 0 && i->running) {
++    r = la_capture_start(i->c);
++    if (r < 0) {
++      la_capture_close(i->c);
++      i->c = NULL;
++    }
++  }
++  if (r < 0) {
++    i->last_err = r;
++    backoff_fail(&i->backoff_ns, &i->next_reconnect_ns, now);
++    return;
++  }
++  i->degraded = 0;
++  i->reconnects++;
++  i->connected_since_ns = now;
++  i->lost_seen = la_capture_lost_frames(i->c);
++  say(&i->ops, "audio service back (capture)", 0);
++}
++
++int lkac_in_step(struct lkac_in* i, int wake_fd, int max_wait_ms) {
++  uint64_t now = lkac_now_ns();
++  int timeout = max_wait_ms;
++  short ev = 0;
++  int woke;
++
++  if (!i->running) {
++    woke = wait_fds(wake_fd, i->c ? la_capture_fd(i->c) : -1, POLLIN,
++                    max_wait_ms, &ev);
++    if (i->c && (ev & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
++      int r = la_capture_process(i->c);
++      if (r < 0 && !is_retry(r))
++        in_lose(i, r, "audio service lost (capture)", lkac_now_ns());
++    }
++    return woke;
++  }
++
++  if (i->degraded)
++    in_try_reconnect(i, now);
++
++  if (i->c) {
++    int r;
++
++    if (i->backoff_ns != LKAC_BACKOFF_MIN_NS &&
++        now - i->connected_since_ns >= LKAC_STABLE_NS) {
++      i->backoff_ns = LKAC_BACKOFF_MIN_NS;
++    }
++    r = in_pump(i, now);
++    if (r < 0) {
++      /* Note the loss but keep the clock: silence fills in from the
++       * moment data stopped. */
++      in_lose(i, r, "audio service lost (capture)", now);
++    }
++  }
++
++  if (now - i->last_data_ns >= LKAC_INPUT_GAP_NS)
++    timeout = min_wait(timeout, in_silence_steps(i, now));
++  else
++    timeout = min_wait(
++        timeout, ms_until(i->last_data_ns + LKAC_INPUT_GAP_NS, now));
++  if (i->degraded)
++    timeout = min_wait(timeout, ms_until(i->next_reconnect_ns, now));
++
++  woke = wait_fds(wake_fd, i->c ? la_capture_fd(i->c) : -1, POLLIN, timeout,
++                  &ev);
++  if (i->c && (ev & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
++    int r = la_capture_process(i->c);
++    if (r < 0 && !is_retry(r))
++      in_lose(i, r, "audio service lost (capture)", lkac_now_ns());
++  }
++  return woke;
++}
+--- /dev/null
++++ b/media/audio/likeos/audio_manager_likeos.h
+@@ -0,0 +1,70 @@
++// Audio for Chromium on LikeOS: playback and recording through audiod,
++// the LikeOS audio service, by way of its client library libaudio.  There
++// is one device each way, "default"; audiod picks the card, mixes, and
++// converts.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#ifndef MEDIA_AUDIO_LIKEOS_AUDIO_MANAGER_LIKEOS_H_
++#define MEDIA_AUDIO_LIKEOS_AUDIO_MANAGER_LIKEOS_H_
++
++#include <memory>
++#include <string>
++#include <string_view>
++
++#include "media/audio/audio_manager_base.h"
++#include "media/base/media_export.h"
++
++namespace media {
++
++class MEDIA_EXPORT AudioManagerLikeOS : public AudioManagerBase {
++ public:
++  AudioManagerLikeOS(std::unique_ptr<AudioThread> audio_thread,
++                     AudioLogFactory* audio_log_factory);
++
++  AudioManagerLikeOS(const AudioManagerLikeOS&) = delete;
++  AudioManagerLikeOS& operator=(const AudioManagerLikeOS&) = delete;
++
++  ~AudioManagerLikeOS() override;
++
++  // AudioManager:
++  bool HasAudioOutputDevices() override;
++  bool HasAudioInputDevices() override;
++  bool GetAudioInputDeviceNames(AudioDeviceNames* device_names) override;
++  bool GetAudioOutputDeviceNames(AudioDeviceNames* device_names) override;
++  AudioParameters GetInputStreamParameters(
++      const std::string& device_id) override;
++  const std::string_view GetName() override;
++
++  // AudioManagerBase:
++  AudioOutputStream* MakeLinearOutputStream(
++      const AudioParameters& params,
++      const LogCallback& log_callback) override;
++  AudioOutputStream* MakeLowLatencyOutputStream(
++      const AudioParameters& params,
++      const std::string& device_id,
++      const LogCallback& log_callback) override;
++  AudioInputStream* MakeLinearInputStream(
++      const AudioParameters& params,
++      const std::string& device_id,
++      const LogCallback& log_callback) override;
++  AudioInputStream* MakeLowLatencyInputStream(
++      const AudioParameters& params,
++      const std::string& device_id,
++      const LogCallback& log_callback) override;
++
++ protected:
++  AudioParameters GetPreferredOutputStreamParameters(
++      const std::string& output_device_id,
++      const AudioParameters& input_params) override;
++
++ private:
++  // The service's mixer format; false when the service cannot be asked.
++  bool QueryOutputFormat(int* rate, int* channels);
++  // Whether the machine has a capture device, and its format.
++  bool QueryInputFormat(int* rate, int* channels);
++};
++
++}  // namespace media
++
++#endif  // MEDIA_AUDIO_LIKEOS_AUDIO_MANAGER_LIKEOS_H_
+--- /dev/null
++++ b/media/audio/likeos/audio_manager_likeos.cc
+@@ -0,0 +1,193 @@
++// Audio for Chromium on LikeOS.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#include "media/audio/likeos/audio_manager_likeos.h"
++
++#include <audio/audio.h>
++#include <audio/protocol.h>
++
++#include <algorithm>
++#include <utility>
++
++#include "base/check_op.h"
++#include "media/audio/audio_device_description.h"
++#include "media/audio/likeos/likeos_input.h"
++#include "media/audio/likeos/likeos_output.h"
++#include "media/base/audio_parameters.h"
++#include "media/base/channel_layout.h"
++
++namespace media {
++
++namespace {
++
++// audiod allows 16 streams per user by default; more would be refused
++// there anyway.
++constexpr int kMaxOutputStreams = 16;
++
++constexpr int kDefaultSampleRate = 48000;
++constexpr int kDefaultChannels = 2;
++
++// 10 ms buffers: the service mixes in periods of a few times that.
++int BufferSizeFor(int rate) {
++  return std::max(rate / 100, 64);
++}
++
++int SaneRate(uint32_t rate) {
++  return rate >= 8000 && rate <= 384000 ? static_cast<int>(rate)
++                                        : kDefaultSampleRate;
++}
++
++}  // namespace
++
++AudioManagerLikeOS::AudioManagerLikeOS(
++    std::unique_ptr<AudioThread> audio_thread,
++    AudioLogFactory* audio_log_factory)
++    : AudioManagerBase(std::move(audio_thread), audio_log_factory) {
++  SetMaxOutputStreamsAllowed(kMaxOutputStreams);
++}
++
++AudioManagerLikeOS::~AudioManagerLikeOS() = default;
++
++bool AudioManagerLikeOS::QueryOutputFormat(int* rate, int* channels) {
++  int err = 0;
++  la_ctl* ctl = la_ctl_open(nullptr, &err);
++  if (!ctl) {
++    return false;
++  }
++  aud_server_info info = {};
++  const int r = la_get_server_info(ctl, &info);
++  la_ctl_close(ctl);
++  if (r < 0) {
++    return false;
++  }
++  *rate = SaneRate(info.rate);
++  *channels = info.channels >= 1 && info.channels <= 8
++                  ? static_cast<int>(info.channels)
++                  : kDefaultChannels;
++  return true;
++}
++
++bool AudioManagerLikeOS::QueryInputFormat(int* rate, int* channels) {
++  int err = 0;
++  la_ctl* ctl = la_ctl_open(nullptr, &err);
++  if (!ctl) {
++    return false;
++  }
++  aud_capture_info info = {};
++  // -ENOTSUP from a service without capture.
++  const int r = la_get_capture_info(ctl, &info);
++  la_ctl_close(ctl);
++  if (r < 0 || !info.present) {
++    return false;
++  }
++  *rate = SaneRate(info.rate);
++  // Mono and stereo only; the service mixes anything wider down.
++  *channels = info.channels == 1 ? 1 : 2;
++  return true;
++}
++
++bool AudioManagerLikeOS::HasAudioOutputDevices() {
++  // Streams play (silently, on the clock) while the service is away and
++  // reconnect when it is back, so there is always an output.
++  return true;
++}
++
++bool AudioManagerLikeOS::HasAudioInputDevices() {
++  int rate = 0;
++  int channels = 0;
++  return QueryInputFormat(&rate, &channels);
++}
++
++bool AudioManagerLikeOS::GetAudioInputDeviceNames(
++    AudioDeviceNames* device_names) {
++  DCHECK(device_names->empty());
++  if (HasAudioInputDevices()) {
++    device_names->push_back(AudioDeviceName::CreateDefault());
++  }
++  return true;
++}
++
++bool AudioManagerLikeOS::GetAudioOutputDeviceNames(
++    AudioDeviceNames* device_names) {
++  DCHECK(device_names->empty());
++  device_names->push_back(AudioDeviceName::CreateDefault());
++  return true;
++}
++
++AudioParameters AudioManagerLikeOS::GetInputStreamParameters(
++    const std::string& device_id) {
++  int rate = 0;
++  int channels = 0;
++  if (!QueryInputFormat(&rate, &channels)) {
++    return AudioParameters::UnavailableDeviceParams();
++  }
++  const int user_buffer_size = GetUserBufferSize();
++  return AudioParameters(
++      AudioParameters::AUDIO_PCM_LOW_LATENCY,
++      ChannelLayoutConfig::Guess(channels), rate,
++      user_buffer_size ? user_buffer_size : BufferSizeFor(rate));
++}
++
++const std::string_view AudioManagerLikeOS::GetName() {
++  return "LikeOS";
++}
++
++AudioOutputStream* AudioManagerLikeOS::MakeLinearOutputStream(
++    const AudioParameters& params,
++    const LogCallback& log_callback) {
++  DCHECK_EQ(AudioParameters::AUDIO_PCM_LINEAR, params.format());
++  return new LikeOSAudioOutputStream(params, this, log_callback);
++}
++
++AudioOutputStream* AudioManagerLikeOS::MakeLowLatencyOutputStream(
++    const AudioParameters& params,
++    const std::string& device_id,
++    const LogCallback& log_callback) {
++  DCHECK_EQ(AudioParameters::AUDIO_PCM_LOW_LATENCY, params.format());
++  return new LikeOSAudioOutputStream(params, this, log_callback);
++}
++
++AudioInputStream* AudioManagerLikeOS::MakeLinearInputStream(
++    const AudioParameters& params,
++    const std::string& device_id,
++    const LogCallback& log_callback) {
++  DCHECK_EQ(AudioParameters::AUDIO_PCM_LINEAR, params.format());
++  if (AudioDeviceDescription::IsLoopbackDevice(device_id)) {
++    // audiod records the microphone only; what is played cannot be
++    // captured, and the microphone must not stand in for it.
++    return nullptr;
++  }
++  return new LikeOSAudioInputStream(params, this, log_callback);
++}
++
++AudioInputStream* AudioManagerLikeOS::MakeLowLatencyInputStream(
++    const AudioParameters& params,
++    const std::string& device_id,
++    const LogCallback& log_callback) {
++  DCHECK_EQ(AudioParameters::AUDIO_PCM_LOW_LATENCY, params.format());
++  if (AudioDeviceDescription::IsLoopbackDevice(device_id)) {
++    // audiod records the microphone only; what is played cannot be
++    // captured, and the microphone must not stand in for it.
++    return nullptr;
++  }
++  return new LikeOSAudioInputStream(params, this, log_callback);
++}
++
++AudioParameters AudioManagerLikeOS::GetPreferredOutputStreamParameters(
++    const std::string& output_device_id,
++    const AudioParameters& input_params) {
++  int rate = kDefaultSampleRate;
++  int channels = kDefaultChannels;
++  // Rendering at the mixer's own rate and channel count leaves the service
++  // nothing to convert.
++  QueryOutputFormat(&rate, &channels);
++
++  const int user_buffer_size = GetUserBufferSize();
++  return AudioParameters(
++      AudioParameters::AUDIO_PCM_LOW_LATENCY,
++      ChannelLayoutConfig::Guess(channels), rate,
++      user_buffer_size ? user_buffer_size : BufferSizeFor(rate));
++}
++
++}  // namespace media
+--- /dev/null
++++ b/media/audio/likeos/likeos_output.h
+@@ -0,0 +1,110 @@
++// Playback stream over audiod, the LikeOS audio service.  The rendering
++// loop runs on a real-time thread of its own between Start() and Stop();
++// the engine in likeos_audio_core.c decides when to render, the delay, and
++// how to carry on while the service restarts.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#ifndef MEDIA_AUDIO_LIKEOS_LIKEOS_OUTPUT_H_
++#define MEDIA_AUDIO_LIKEOS_LIKEOS_OUTPUT_H_
++
++#include <stdint.h>
++
++#include <atomic>
++#include <memory>
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/sequence_checker.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/threading/simple_thread.h"
++#include "media/audio/audio_io.h"
++#include "media/audio/audio_manager.h"
++#include "media/base/audio_parameters.h"
++
++struct lkac_out;
++
++namespace media {
++
++class AudioBus;
++class AudioManagerBase;
++
++class LikeOSAudioOutputStream : public AudioOutputStream,
++                                public base::DelegateSimpleThread::Delegate {
++ public:
++  LikeOSAudioOutputStream(const AudioParameters& params,
++                          AudioManagerBase* manager,
++                          AudioManager::LogCallback log_callback);
++
++  LikeOSAudioOutputStream(const LikeOSAudioOutputStream&) = delete;
++  LikeOSAudioOutputStream& operator=(const LikeOSAudioOutputStream&) = delete;
++
++  ~LikeOSAudioOutputStream() override;
++
++  // AudioOutputStream:
++  bool Open() override;
++  void Close() override;
++  void Flush() override;
++  void Start(AudioSourceCallback* callback) override;
++  void Stop() override;
++  void SetVolume(double volume) override;
++  void GetVolume(double* volume) override;
++
++ private:
++  // base::DelegateSimpleThread::Delegate: the rendering loop.
++  void Run() override;
++
++  static uint32_t RenderThunk(void* ctx,
++                              float* interleaved,
++                              uint32_t frames,
++                              int64_t delay_ns,
++                              uint64_t delay_ts_ns,
++                              uint32_t glitches,
++                              uint64_t glitch_ns);
++  static void LogThunk(void* ctx, const char* msg);
++  uint32_t Render(float* interleaved,
++                  uint32_t frames,
++                  int64_t delay_ns,
++                  uint64_t delay_ts_ns,
++                  uint32_t glitches,
++                  uint64_t glitch_ns);
++  // On the thread the stream was made on (the audio manager's).
++  void SendLogMessage(const std::string& message);
++
++  struct EngineDeleter {
++    void operator()(lkac_out* engine) const;
++  };
++
++  const AudioParameters params_;
++  const raw_ptr<AudioManagerBase> manager_;
++  const AudioManager::LogCallback log_callback_;
++
++  std::unique_ptr<lkac_out, EngineDeleter> engine_;
++  int wake_read_fd_ = -1;
++  int wake_write_fd_ = -1;
++
++  // Used by the rendering thread only while it runs.
++  std::unique_ptr<AudioBus> bus_;
++  raw_ptr<AudioSourceCallback> source_callback_ = nullptr;
++
++  std::atomic<float> volume_{1.0f};
++  std::atomic<bool> stop_requested_{false};
++  std::unique_ptr<base::DelegateSimpleThread> thread_;
++
++  // The engine also reports from its own thread (service lost or back);
++  // the log callback belongs to the thread the stream was made on, so
++  // such lines are posted there.  `weak_this_` is made on that thread
++  // and only copied on the engine's; posted lines are dropped once the
++  // stream is gone.
++  const scoped_refptr<base::SingleThreadTaskRunner> task_runner_;
++  base::WeakPtr<LikeOSAudioOutputStream> weak_this_;
++
++  SEQUENCE_CHECKER(sequence_checker_);
++  base::WeakPtrFactory<LikeOSAudioOutputStream> weak_factory_{this};
++};
++
++}  // namespace media
++
++#endif  // MEDIA_AUDIO_LIKEOS_LIKEOS_OUTPUT_H_
+--- /dev/null
++++ b/media/audio/likeos/likeos_output.cc
+@@ -0,0 +1,260 @@
++// Playback stream over audiod, the LikeOS audio service.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#include "media/audio/likeos/likeos_output.h"
++
++#include <algorithm>
++#include <string>
++
++#include "base/check.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/logging.h"
++#include "base/strings/stringprintf.h"
++#include "base/time/time.h"
++#include "media/audio/audio_manager_base.h"
++#include "media/audio/likeos/likeos_audio_core.h"
++#include "media/base/audio_bus.h"
++#include "media/base/audio_glitch_info.h"
++#include "media/base/audio_sample_types.h"
++
++namespace media {
++
++namespace {
++
++// Server-side buffering asked for: four 10 ms quanta.  audiod's mixer adds
++// its own device buffer on top.
++constexpr uint32_t kBufferMs = 40;
++
++// Longest sleep of the rendering loop; the engine wakes up sooner when
++// there is room, a latency refresh is due, or Stop() pokes it.
++constexpr int kMaxWaitMs = 100;
++
++std::string StreamName() {
++  const std::string& app = AudioManager::GetGlobalAppName();
++  return app.empty() ? std::string("Chromium") : app;
++}
++
++}  // namespace
++
++void LikeOSAudioOutputStream::EngineDeleter::operator()(
++    lkac_out* engine) const {
++  lkac_out_free(engine);
++}
++
++LikeOSAudioOutputStream::LikeOSAudioOutputStream(
++    const AudioParameters& params,
++    AudioManagerBase* manager,
++    AudioManager::LogCallback log_callback)
++    : params_(params),
++      manager_(manager),
++      log_callback_(std::move(log_callback)),
++      task_runner_(manager->GetTaskRunner()) {
++  CHECK(params_.IsValid());
++  weak_this_ = weak_factory_.GetWeakPtr();
++  bus_ = AudioBus::Create(params_);
++  SendLogMessage(base::StringPrintf("ctor({params=[%s]})",
++                                    params_.AsHumanReadableString().c_str()));
++}
++
++LikeOSAudioOutputStream::~LikeOSAudioOutputStream() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  DCHECK(!thread_);
++  DCHECK(!engine_);
++}
++
++bool LikeOSAudioOutputStream::Open() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  DCHECK(!engine_);
++
++  lkac_out_params p = {};
++  p.rate = static_cast<uint32_t>(params_.sample_rate());
++  p.channels = static_cast<uint32_t>(params_.channels());
++  p.quantum_frames = static_cast<uint32_t>(params_.frames_per_buffer());
++  p.buffer_ms = kBufferMs;
++  p.role = AUD_ROLE_WEB;
++
++  const std::string name = StreamName();
++  int err = 0;
++  lkac_out* engine = lkac_out_create(&p, name.c_str(), name.c_str(),
++                                     &RenderThunk, &LogThunk, this, &err);
++  if (!engine) {
++    LOG(ERROR) << "LikeOS audio output: cannot open a stream: "
++               << la_strerror(err);
++    SendLogMessage(
++        base::StringPrintf("Open => (ERROR: %s)", la_strerror(err)));
++    return false;
++  }
++  engine_.reset(engine);
++
++  err = lkac_out_open(engine_.get());
++  if (err == 0) {
++    err = lkac_wake_open(&wake_read_fd_, &wake_write_fd_);
++  }
++  if (err < 0) {
++    LOG(ERROR) << "LikeOS audio output: cannot open a stream: "
++               << la_strerror(err);
++    SendLogMessage(
++        base::StringPrintf("Open => (ERROR: %s)", la_strerror(err)));
++    engine_.reset();
++    return false;
++  }
++  return true;
++}
++
++void LikeOSAudioOutputStream::Close() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  Stop();
++  engine_.reset();
++  lkac_wake_close(wake_read_fd_, wake_write_fd_);
++  wake_read_fd_ = -1;
++  wake_write_fd_ = -1;
++  // Deletes `this`.
++  manager_->ReleaseOutputStream(this);
++}
++
++void LikeOSAudioOutputStream::Flush() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  // Only called while stopped, and stopping already dropped what was
++  // queued in the service.
++}
++
++void LikeOSAudioOutputStream::Start(AudioSourceCallback* callback) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  CHECK(callback);
++  if (!engine_ || thread_) {
++    return;
++  }
++  source_callback_ = callback;
++  stop_requested_.store(false);
++  lkac_out_start(engine_.get());
++
++  thread_ = std::make_unique<base::DelegateSimpleThread>(
++      this, "LikeOSAudioOutput",
++      base::SimpleThread::Options(base::ThreadType::kRealtimeAudio));
++  thread_->Start();
++  if (!thread_->HasBeenStarted()) {
++    thread_.reset();
++    lkac_out_stop(engine_.get());
++    source_callback_ = nullptr;
++    SendLogMessage("Start => (ERROR: no rendering thread)");
++    callback->OnError(AudioSourceCallback::ErrorType::kUnknown);
++  }
++}
++
++void LikeOSAudioOutputStream::Stop() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!thread_) {
++    return;
++  }
++  stop_requested_.store(true);
++  lkac_wake(wake_write_fd_);
++  thread_->Join();
++  thread_.reset();
++  lkac_out_stop(engine_.get());
++  source_callback_ = nullptr;
++}
++
++void LikeOSAudioOutputStream::SetVolume(double volume) {
++  volume_.store(static_cast<float>(std::clamp(volume, 0.0, 1.0)));
++}
++
++void LikeOSAudioOutputStream::GetVolume(double* volume) {
++  *volume = volume_.load();
++}
++
++void LikeOSAudioOutputStream::Run() {
++  while (!stop_requested_.load()) {
++    lkac_out_step(engine_.get(), wake_read_fd_, kMaxWaitMs);
++  }
++}
++
++// static
++uint32_t LikeOSAudioOutputStream::RenderThunk(void* ctx,
++                                              float* interleaved,
++                                              uint32_t frames,
++                                              int64_t delay_ns,
++                                              uint64_t delay_ts_ns,
++                                              uint32_t glitches,
++                                              uint64_t glitch_ns) {
++  return static_cast<LikeOSAudioOutputStream*>(ctx)->Render(
++      interleaved, frames, delay_ns, delay_ts_ns, glitches, glitch_ns);
++}
++
++// static
++void LikeOSAudioOutputStream::LogThunk(void* ctx, const char* msg) {
++  // ERROR, not WARNING: a stream that cannot reach the audio service plays
++  // silence, and this line is the only sign of it on the terminal.
++  LOG(ERROR) << "LikeOS audio output: " << msg;
++  auto* self = static_cast<LikeOSAudioOutputStream*>(ctx);
++  if (self->task_runner_->BelongsToCurrentThread()) {
++    self->SendLogMessage(msg);
++    return;
++  }
++  // From the engine's thread.
++  self->task_runner_->PostTask(
++      FROM_HERE, base::BindOnce(&LikeOSAudioOutputStream::SendLogMessage,
++                                self->weak_this_, std::string(msg)));
++}
++
++uint32_t LikeOSAudioOutputStream::Render(float* interleaved,
++                                         uint32_t frames,
++                                         int64_t delay_ns,
++                                         uint64_t delay_ts_ns,
++                                         uint32_t glitches,
++                                         uint64_t glitch_ns) {
++  // The engine renders exactly one buffer of `params_` at a time.
++  CHECK_EQ(static_cast<int>(frames), bus_->frames());
++
++  // SAFETY: the engine hands over its quantum buffer, which holds `frames`
++  // interleaved frames of `channels` floats each.
++  base::span<float> dest = UNSAFE_BUFFERS(
++      base::span<float>(interleaved, static_cast<size_t>(frames) *
++                                         static_cast<size_t>(bus_->channels())));
++
++  if (!source_callback_) {
++    std::ranges::fill(dest, 0.0f);
++    return frames;
++  }
++
++  // The engine's timestamps are CLOCK_MONOTONIC, as is base::TimeTicks
++  // here; go through the age so that no assumption about the latter's
++  // origin is needed.
++  const uint64_t now_ns = lkac_now_ns();
++  const base::TimeTicks delay_timestamp =
++      base::TimeTicks::Now() -
++      base::Nanoseconds(now_ns > delay_ts_ns ? now_ns - delay_ts_ns : 0);
++  const base::TimeDelta delay =
++      AudioOutputStream::BoundedDelay(base::Nanoseconds(delay_ns));
++
++  AudioGlitchInfo glitch_info;
++  glitch_info.count = glitches;
++  glitch_info.duration =
++      std::min(base::Nanoseconds(glitch_ns), base::Seconds(1));
++
++  const int filled = source_callback_->OnMoreData(delay, delay_timestamp,
++                                                  glitch_info, bus_.get());
++  const int start = std::clamp(filled, 0, bus_->frames());
++  if (start < bus_->frames()) {
++    bus_->ZeroFramesPartial(start, bus_->frames() - start);
++  }
++  const float volume = volume_.load();
++  if (volume != 1.0f) {
++    bus_->Scale(volume);
++  }
++  bus_->ToInterleaved<Float32SampleTypeTraits>(dest);
++  return frames;
++}
++
++void LikeOSAudioOutputStream::SendLogMessage(const std::string& message) {
++  DCHECK(task_runner_->BelongsToCurrentThread());
++  if (log_callback_.is_null()) {
++    return;
++  }
++  log_callback_.Run("LikeOSAOS::" + message);
++}
++
++}  // namespace media
+--- /dev/null
++++ b/media/audio/likeos/likeos_input.h
+@@ -0,0 +1,115 @@
++// Recording stream over audiod, the LikeOS audio service (getUserMedia).
++// The capture loop runs on a real-time thread of its own between Start()
++// and Stop(); the engine in likeos_audio_core.c turns what arrives into
++// buffers of `params` with capture times, and fills in silence while the
++// service has no data.  There is no input volume control: GetMaxVolume()
++// is 0, so automatic gain control stays in software.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#ifndef MEDIA_AUDIO_LIKEOS_LIKEOS_INPUT_H_
++#define MEDIA_AUDIO_LIKEOS_LIKEOS_INPUT_H_
++
++#include <stdint.h>
++
++#include <atomic>
++#include <memory>
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/sequence_checker.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/threading/simple_thread.h"
++#include "base/time/time.h"
++#include "media/audio/audio_io.h"
++#include "media/audio/audio_manager.h"
++#include "media/base/audio_parameters.h"
++
++struct lkac_in;
++
++namespace media {
++
++class AudioBus;
++class AudioManagerBase;
++
++class LikeOSAudioInputStream : public AudioInputStream,
++                               public base::DelegateSimpleThread::Delegate {
++ public:
++  LikeOSAudioInputStream(const AudioParameters& params,
++                         AudioManagerBase* manager,
++                         AudioManager::LogCallback log_callback);
++
++  LikeOSAudioInputStream(const LikeOSAudioInputStream&) = delete;
++  LikeOSAudioInputStream& operator=(const LikeOSAudioInputStream&) = delete;
++
++  ~LikeOSAudioInputStream() override;
++
++  // AudioInputStream:
++  OpenOutcome Open() override;
++  void Start(AudioInputCallback* callback) override;
++  void Stop() override;
++  void Close() override;
++  double GetMaxVolume() override;
++  void SetVolume(double volume) override;
++  double GetVolume() override;
++  bool SetAutomaticGainControl(bool enabled) override;
++  bool GetAutomaticGainControl() override;
++  bool IsMuted() override;
++  void SetOutputDeviceForAec(const std::string& output_device_id) override;
++
++ private:
++  // base::DelegateSimpleThread::Delegate: the capture loop.
++  void Run() override;
++
++  static void DeliverThunk(void* ctx,
++                           const float* interleaved,
++                           uint32_t frames,
++                           uint64_t capture_ts_ns,
++                           uint32_t glitches,
++                           uint64_t glitch_ns);
++  static void LogThunk(void* ctx, const char* msg);
++  void Deliver(const float* interleaved,
++               uint32_t frames,
++               uint64_t capture_ts_ns,
++               uint32_t glitches,
++               uint64_t glitch_ns);
++  // On the thread the stream was made on (the audio manager's).
++  void SendLogMessage(const std::string& message);
++
++  struct EngineDeleter {
++    void operator()(lkac_in* engine) const;
++  };
++
++  const AudioParameters params_;
++  const raw_ptr<AudioManagerBase> manager_;
++  const AudioManager::LogCallback log_callback_;
++
++  std::unique_ptr<lkac_in, EngineDeleter> engine_;
++  int wake_read_fd_ = -1;
++  int wake_write_fd_ = -1;
++
++  // Used by the capture thread only while it runs.
++  std::unique_ptr<AudioBus> bus_;
++  raw_ptr<AudioInputCallback> callback_ = nullptr;
++  base::TimeTicks last_capture_time_;
++
++  std::atomic<bool> stop_requested_{false};
++  std::unique_ptr<base::DelegateSimpleThread> thread_;
++
++  // The engine also reports from its own thread (service lost or back);
++  // the log callback belongs to the thread the stream was made on, so
++  // such lines are posted there.  `weak_this_` is made on that thread
++  // and only copied on the engine's; posted lines are dropped once the
++  // stream is gone.
++  const scoped_refptr<base::SingleThreadTaskRunner> task_runner_;
++  base::WeakPtr<LikeOSAudioInputStream> weak_this_;
++
++  SEQUENCE_CHECKER(sequence_checker_);
++  base::WeakPtrFactory<LikeOSAudioInputStream> weak_factory_{this};
++};
++
++}  // namespace media
++
++#endif  // MEDIA_AUDIO_LIKEOS_LIKEOS_INPUT_H_
+--- /dev/null
++++ b/media/audio/likeos/likeos_input.cc
+@@ -0,0 +1,262 @@
++// Recording stream over audiod, the LikeOS audio service.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#include "media/audio/likeos/likeos_input.h"
++
++#include <errno.h>
++
++#include <algorithm>
++
++#include "base/check.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/logging.h"
++#include "base/strings/stringprintf.h"
++#include "media/audio/audio_manager_base.h"
++#include "media/audio/likeos/likeos_audio_core.h"
++#include "media/base/audio_bus.h"
++#include "media/base/audio_glitch_info.h"
++#include "media/base/audio_sample_types.h"
++
++namespace media {
++
++namespace {
++
++// Longest sleep of the capture loop; the engine wakes up sooner when data
++// arrives, silence is due, or Stop() pokes it.
++constexpr int kMaxWaitMs = 100;
++
++std::string StreamName() {
++  const std::string& app = AudioManager::GetGlobalAppName();
++  return app.empty() ? std::string("Chromium") : app;
++}
++
++}  // namespace
++
++void LikeOSAudioInputStream::EngineDeleter::operator()(lkac_in* engine) const {
++  lkac_in_free(engine);
++}
++
++LikeOSAudioInputStream::LikeOSAudioInputStream(
++    const AudioParameters& params,
++    AudioManagerBase* manager,
++    AudioManager::LogCallback log_callback)
++    : params_(params),
++      manager_(manager),
++      log_callback_(std::move(log_callback)),
++      task_runner_(manager->GetTaskRunner()) {
++  CHECK(params_.IsValid());
++  weak_this_ = weak_factory_.GetWeakPtr();
++  bus_ = AudioBus::Create(params_);
++  SendLogMessage(base::StringPrintf("ctor({params=[%s]})",
++                                    params_.AsHumanReadableString().c_str()));
++}
++
++LikeOSAudioInputStream::~LikeOSAudioInputStream() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  DCHECK(!thread_);
++  DCHECK(!engine_);
++}
++
++AudioInputStream::OpenOutcome LikeOSAudioInputStream::Open() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (engine_) {
++    return OpenOutcome::kAlreadyOpen;
++  }
++
++  lkac_in_params p = {};
++  p.rate = static_cast<uint32_t>(params_.sample_rate());
++  p.channels = static_cast<uint32_t>(params_.channels());
++  p.quantum_frames = static_cast<uint32_t>(params_.frames_per_buffer());
++  p.buffer_ms = 0;
++
++  const std::string name = StreamName();
++  int err = 0;
++  lkac_in* engine = lkac_in_create(&p, name.c_str(), name.c_str(),
++                                   &DeliverThunk, &LogThunk, this, &err);
++  if (!engine) {
++    SendLogMessage(
++        base::StringPrintf("Open => (ERROR: %s)", la_strerror(err)));
++    return OpenOutcome::kFailed;
++  }
++  engine_.reset(engine);
++
++  err = lkac_in_open(engine_.get());
++  if (err == 0) {
++    err = lkac_wake_open(&wake_read_fd_, &wake_write_fd_);
++  }
++  if (err < 0) {
++    SendLogMessage(
++        base::StringPrintf("Open => (ERROR: %s)", la_strerror(err)));
++    engine_.reset();
++    if (err == -EACCES || err == -EPERM) {
++      return OpenOutcome::kFailedSystemPermissions;
++    }
++    return OpenOutcome::kFailed;
++  }
++  return OpenOutcome::kSuccess;
++}
++
++void LikeOSAudioInputStream::Start(AudioInputCallback* callback) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  CHECK(callback);
++  if (!engine_ || thread_) {
++    return;
++  }
++
++  const int err = lkac_in_start(engine_.get());
++  if (err < 0) {
++    SendLogMessage(
++        base::StringPrintf("Start => (ERROR: %s)", la_strerror(err)));
++    callback->OnError(AudioInputCallback::Error::kStartupFailed);
++    return;
++  }
++
++  callback_ = callback;
++  last_capture_time_ = base::TimeTicks();
++  stop_requested_.store(false);
++  thread_ = std::make_unique<base::DelegateSimpleThread>(
++      this, "LikeOSAudioInput",
++      base::SimpleThread::Options(base::ThreadType::kRealtimeAudio));
++  thread_->Start();
++  if (!thread_->HasBeenStarted()) {
++    thread_.reset();
++    lkac_in_stop(engine_.get());
++    callback_ = nullptr;
++    SendLogMessage("Start => (ERROR: no capture thread)");
++    callback->OnError(AudioInputCallback::Error::kStartupFailed);
++  }
++}
++
++void LikeOSAudioInputStream::Stop() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!thread_) {
++    return;
++  }
++  stop_requested_.store(true);
++  lkac_wake(wake_write_fd_);
++  thread_->Join();
++  thread_.reset();
++  lkac_in_stop(engine_.get());
++  callback_ = nullptr;
++}
++
++void LikeOSAudioInputStream::Close() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  Stop();
++  engine_.reset();
++  lkac_wake_close(wake_read_fd_, wake_write_fd_);
++  wake_read_fd_ = -1;
++  wake_write_fd_ = -1;
++  // Deletes `this`.
++  manager_->ReleaseInputStream(this);
++}
++
++double LikeOSAudioInputStream::GetMaxVolume() {
++  // No input volume control through audiod.
++  return 0.0;
++}
++
++void LikeOSAudioInputStream::SetVolume(double volume) {}
++
++double LikeOSAudioInputStream::GetVolume() {
++  return 0.0;
++}
++
++bool LikeOSAudioInputStream::SetAutomaticGainControl(bool enabled) {
++  return false;
++}
++
++bool LikeOSAudioInputStream::GetAutomaticGainControl() {
++  return false;
++}
++
++bool LikeOSAudioInputStream::IsMuted() {
++  return false;
++}
++
++void LikeOSAudioInputStream::SetOutputDeviceForAec(
++    const std::string& output_device_id) {
++  // There is only the default output; nothing to choose.
++}
++
++void LikeOSAudioInputStream::Run() {
++  while (!stop_requested_.load()) {
++    lkac_in_step(engine_.get(), wake_read_fd_, kMaxWaitMs);
++  }
++}
++
++// static
++void LikeOSAudioInputStream::DeliverThunk(void* ctx,
++                                          const float* interleaved,
++                                          uint32_t frames,
++                                          uint64_t capture_ts_ns,
++                                          uint32_t glitches,
++                                          uint64_t glitch_ns) {
++  static_cast<LikeOSAudioInputStream*>(ctx)->Deliver(
++      interleaved, frames, capture_ts_ns, glitches, glitch_ns);
++}
++
++// static
++void LikeOSAudioInputStream::LogThunk(void* ctx, const char* msg) {
++  LOG(WARNING) << "LikeOS audio input: " << msg;
++  auto* self = static_cast<LikeOSAudioInputStream*>(ctx);
++  if (self->task_runner_->BelongsToCurrentThread()) {
++    self->SendLogMessage(msg);
++    return;
++  }
++  // From the engine's thread.
++  self->task_runner_->PostTask(
++      FROM_HERE, base::BindOnce(&LikeOSAudioInputStream::SendLogMessage,
++                                self->weak_this_, std::string(msg)));
++}
++
++void LikeOSAudioInputStream::Deliver(const float* interleaved,
++                                     uint32_t frames,
++                                     uint64_t capture_ts_ns,
++                                     uint32_t glitches,
++                                     uint64_t glitch_ns) {
++  // The engine delivers exactly one buffer of `params_` at a time.
++  CHECK_EQ(static_cast<int>(frames), bus_->frames());
++  if (!callback_) {
++    return;
++  }
++
++  // SAFETY: the engine hands over its quantum buffer, which holds `frames`
++  // interleaved frames of `channels` floats each.
++  const base::span<const float> source = UNSAFE_BUFFERS(base::span<const float>(
++      interleaved,
++      static_cast<size_t>(frames) * static_cast<size_t>(bus_->channels())));
++  bus_->FromInterleaved<Float32SampleTypeTraits>(source);
++
++  // The engine's times are CLOCK_MONOTONIC; go through the age so that no
++  // assumption about the origin of base::TimeTicks is needed.
++  const uint64_t now_ns = lkac_now_ns();
++  base::TimeTicks capture_time =
++      base::TimeTicks::Now() -
++      base::Nanoseconds(now_ns > capture_ts_ns ? now_ns - capture_ts_ns : 0);
++  // Capture times must only go forward.
++  if (!last_capture_time_.is_null() && capture_time <= last_capture_time_) {
++    capture_time = last_capture_time_ + base::Microseconds(1);
++  }
++  last_capture_time_ = capture_time;
++
++  AudioGlitchInfo glitch_info;
++  glitch_info.count = glitches;
++  glitch_info.duration =
++      std::min(base::Nanoseconds(glitch_ns), base::Seconds(1));
++  callback_->OnData(bus_.get(), capture_time, 0.0, glitch_info);
++}
++
++void LikeOSAudioInputStream::SendLogMessage(const std::string& message) {
++  DCHECK(task_runner_->BelongsToCurrentThread());
++  if (log_callback_.is_null()) {
++    return;
++  }
++  log_callback_.Run("LikeOSAIS::" + message);
++}
++
++}  // namespace media
+--- a/media/audio/BUILD.gn
++++ b/media/audio/BUILD.gn
+@@ -1,8 +1,11 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/linux/pkg_config.gni")
++import("//build/toolchain/toolchain.gni")
+ import("//media/media_options.gni")
+ import("//testing/libfuzzer/fuzzer_test.gni")
+ import("//tools/generate_stubs/rules.gni")
+@@ -296,6 +299,21 @@
+     sources += [ "linux/audio_manager_linux.cc" ]
+   }
+ 
++  # LikeOS: playback and capture through audiod (libaudio).
++  if (is_likeos_toolchain) {
++    libs += [ "audio" ]
++    sources += [
++      "likeos/audio_manager_likeos.cc",
++      "likeos/audio_manager_likeos.h",
++      "likeos/likeos_audio_core.c",
++      "likeos/likeos_audio_core.h",
++      "likeos/likeos_input.cc",
++      "likeos/likeos_input.h",
++      "likeos/likeos_output.cc",
++      "likeos/likeos_output.h",
++    ]
++  }
++
+   if (use_alsa) {
+     libs += [ "asound" ]
+     sources += [
+--- a/media/audio/linux/audio_manager_linux.cc
++++ b/media/audio/linux/audio_manager_linux.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include <memory>
+ 
+@@ -19,6 +21,10 @@
+ #include "media/audio/cras/audio_manager_cras.h"
+ #endif
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include "media/audio/likeos/audio_manager_likeos.h"
++#endif
++
+ #if defined(USE_PULSEAUDIO)
+ #include "media/audio/pulse/audio_manager_pulse.h"
+ #include "media/audio/pulse/pulse_util.h"
+@@ -43,6 +49,12 @@
+   }
+ #endif  // BUILDFLAG(USE_CRAS)
+ 
++#if BUILDFLAG(IS_LIKEOS)
++  // LikeOS: audiod, the system audio service.
++  return std::make_unique<AudioManagerLikeOS>(std::move(audio_thread),
++                                              audio_log_factory);
++#else
++
+ #if defined(USE_PULSEAUDIO)
+   pa_threaded_mainloop* pa_mainloop = nullptr;
+   pa_context* pa_context = nullptr;
+@@ -61,6 +73,8 @@
+   return std::make_unique<FakeAudioManager>(std::move(audio_thread),
+                                             audio_log_factory);
+ #endif
++
++#endif  // BUILDFLAG(IS_LIKEOS)
+ }
+ 
+ }  // namespace media

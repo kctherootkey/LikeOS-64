@@ -79,6 +79,10 @@ typedef struct task {
 
 task_t *sched_current(void);
 int sched_claim_wake(task_t *t, task_state_t from);
+static inline void task_set_blocked(task_t *t)
+{
+	__atomic_store_n(&t->state, TASK_BLOCKED, __ATOMIC_SEQ_CST);
+}
 void sched_enqueue_ready(task_t *t);
 void sched_schedule(void);
 

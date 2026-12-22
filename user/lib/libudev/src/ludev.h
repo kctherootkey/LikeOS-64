@@ -31,6 +31,7 @@ struct ludev_paths {
 	const char *dev_input;          // "/dev/input"
 	const char *devevents;          // "/dev/devevents"
 	const char *sys;                // "/sys"
+	const char *dev;                // "/dev" (the /dev/disk links)
 };
 
 extern struct ludev_paths ludev_paths;
@@ -38,6 +39,7 @@ extern struct ludev_paths ludev_paths;
 #ifdef LUDEV_TESTING
 void ludev_test_set_paths(const char *proc_input_devices, const char *dev_input,
 			  const char *devevents, const char *sys);
+void ludev_test_set_dev(const char *dev);
 // Host tests have no character devices: when set, a /dev/input entry of any
 // file type counts as a device node, numbered from its eventN name.
 extern bool ludev_test_any_node_type;
@@ -204,6 +206,7 @@ struct udev_device {
 	struct ludev_list sysattrs;  // cache of values read so far
 	struct ludev_list sysattr_names;
 	bool sysattr_names_done;
+	struct ludev_list devlinks;  // name = "/dev/disk/by-.../..."
 	struct udev_device *parent;  // a reference held by this device
 	bool parent_done;
 	// What an input-kind device was made from, for its parent and sysattrs.
@@ -232,6 +235,11 @@ struct udev_device *ludev_device_new_event_removed(struct udev *udev, int event,
 						   const char *syspath,
 						   dev_t devnum);
 struct udev_device *ludev_device_new_sysfs(struct udev *udev, const char *syspath);
+// A /sys device that is gone (a monitor "remove" of a disk, USB or PCI
+// device): only its names and numbers.  devtype, devnode may be NULL.
+struct udev_device *ludev_device_new_removed(struct udev *udev, const char *syspath,
+					     const char *subsystem, const char *devtype,
+					     const char *devnode, dev_t devnum);
 
 // "/sys" + sysfs + "/eventN" into buf.  false when it does not fit.
 bool ludev_event_syspath(const struct ludev_input *in, char *buf, size_t size);
@@ -243,5 +251,33 @@ int ludev_parse_event_name(const char *s);
 // Small helpers.
 char *ludev_strdup_bounded(const char *s);
 int ludev_read_file(const char *path, char **out, size_t *len, size_t max);
+// An attribute file of a /sys directory (`rel' relative to it), trailing
+// blanks removed.  0, or a negative errno (-EISDIR for a directory).
+int ludev_read_sys_value(const char *syspath, const char *rel, char **out);
+
+// ---------------------------------------------------------------------------
+// /sys paths and the devices described by /sys alone (sysdev.c)
+// ---------------------------------------------------------------------------
+// The file system path of a /sys path (the same on the system; a host test
+// moves the root), with `rel' appended when not NULL.
+bool ludev_sys_fs_path(const char *syspath, const char *rel, char *buf, size_t size);
+// The canonical form of a /sys path: every symbolic link along it
+// resolved (a link to "/sys/..." stays below the /sys root), no "." or
+// ".." left.  0, or a negative errno (-ENOENT for a missing component,
+// -ELOOP, -EXDEV for a link that leaves /sys).
+int ludev_sys_canonical(const char *syspath, char *out, size_t size);
+// The subsystem a canonical path has by its place, for a directory without
+// a "subsystem" link: /sys/bus/<bus>/devices/<name> -> <bus>,
+// /sys/class/<class>/<name> -> <class>, /sys/block/... -> "block".
+bool ludev_sys_place_subsystem(const char *canon, char *buf, size_t size);
+// Whether a canonical path is /sys/bus/<bus>/devices/<name>.
+bool ludev_sys_is_bus_device(const char *canon);
+// The identity properties of a sysfs-kind device whose subsystem says
+// what it is (a USB device, a disk or partition).  0 or -ENOMEM.
+int ludev_sysdev_enrich(struct udev_device *d);
+// Identity string forms (see sysdev.c).
+void ludev_safe_string(const char *src, char *dst, size_t size);
+void ludev_encode_string(const char *src, char *dst, size_t size);
+void ludev_unescape(const char *src, char *dst, size_t size);
 
 #endif /* LIKEOS_LIBUDEV_INTERNAL_H */

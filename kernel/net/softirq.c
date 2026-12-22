@@ -53,8 +53,6 @@ static inline void softirq_wake_local(uint32_t cpu)
 
 	if (t && t->wait_channel == (void *)&ksoftirqd_task[cpu] &&
 	    sched_claim_wake(t, TASK_BLOCKED)) {
-		t->wait_channel = NULL;
-		t->wakeup_tick = 0;
 		sched_enqueue_ready(t);
 	}
 }
@@ -285,7 +283,7 @@ static void ksoftirqd_main(void *arg)
 				continue;
 			}
 			/* A waker won the claim: we are READY and it enqueues
-			 * us (it already cleared wait_channel).  Do NOT write
+			 * us.  Do NOT write
 			 * RUNNING over the claim (that refused the waker's
 			 * enqueue and spammed "BUG: enqueue RUNNING"), and do
 			 * NOT wait for on_rq — a third CPU's transient

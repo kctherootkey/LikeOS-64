@@ -320,6 +320,14 @@ static void process_format_char(char spec, const char *filename,
 	}
 }
 
+/* The filesystem id as one number: __val[0] in the low half, __val[1] in
+ * the high half (the 8 bytes read as one 64-bit value). */
+static unsigned long fsid_ul(const struct statfs *vfs)
+{
+	return (unsigned long)(unsigned int)vfs->f_fsid.__val[0] |
+	       (unsigned long)(unsigned int)vfs->f_fsid.__val[1] << 32;
+}
+
 static void process_fs_format_char(char spec, const char *filename,
 				   struct statfs *vfs)
 {
@@ -340,7 +348,7 @@ static void process_fs_format_char(char spec, const char *filename,
 		printf("%lu", (unsigned long)vfs->f_bfree);
 		break;
 	case 'i':
-		printf("%lx", (unsigned long)vfs->f_fsid);
+		printf("%lx", fsid_ul(vfs));
 		break;
 	case 'l':
 		printf("%lu", (unsigned long)vfs->f_namelen);
@@ -528,7 +536,7 @@ static void print_default_fs(const char *filename, struct statfs *vfs)
 {
 	printf("  File: \"%s\"\n", filename);
 	printf("    ID: %-16lx Namelen: %-8lu Type: %s\n",
-	       (unsigned long)vfs->f_fsid, (unsigned long)vfs->f_namelen,
+	       fsid_ul(vfs), (unsigned long)vfs->f_namelen,
 	       fstype_name(vfs->f_type));
 	printf("Block size: %-11lu Fundamental block size: %lu\n",
 	       (unsigned long)vfs->f_bsize, (unsigned long)vfs->f_frsize);
@@ -554,7 +562,7 @@ static void print_terse_file(const char *filename, struct stat *st)
 static void print_terse_fs(const char *filename, struct statfs *vfs)
 {
 	printf("%s %lx %lu %lu %lu %lu %lu %lu %lu %lu %lu %s\n", filename,
-	       (unsigned long)vfs->f_fsid, (unsigned long)vfs->f_namelen,
+	       fsid_ul(vfs), (unsigned long)vfs->f_namelen,
 	       (unsigned long)vfs->f_type, (unsigned long)vfs->f_bsize,
 	       (unsigned long)vfs->f_frsize, (unsigned long)vfs->f_blocks,
 	       (unsigned long)vfs->f_bfree, (unsigned long)vfs->f_bavail,

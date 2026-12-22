@@ -1,0 +1,445 @@
+GN: the LikeOS toolchain (clang for x86_64-unknown-linux, LikeOS sysroot, C library, start files, runtime linker, in-tree libunwind) as the default toolchain when is_likeos is set; host tools keep the host toolchain; LikeOS programs link with lld (mold takes no full linker script)
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/build/config/BUILDCONFIG.gn
++++ b/build/config/BUILDCONFIG.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2013 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ # =============================================================================
+ # WHAT IS THIS FILE?
+@@ -258,13 +260,19 @@
+ 
+ _default_toolchain = ""
+ 
++# Declares is_likeos, which selects the LikeOS toolchain below.
++import("//build/config/likeos.gni")
+ if (target_os == "android") {
+   # Targeting android on Mac is best-effort and not guaranteed to work.
+   assert(host_os == "linux", "Android builds are only supported on Linux.")
+   _default_toolchain = "//build/toolchain/android:android_clang_$target_cpu"
+ } else if (target_os == "chromeos" || target_os == "linux") {
+   # See comments in build/toolchain/cros/BUILD.gn about board compiles.
+-  if (is_clang) {
++  if (is_likeos) {
++    # Code for LikeOS builds in its own toolchain; host_toolchain stays the
++    # build machine's (see is_likeos_toolchain in toolchain.gni).
++    _default_toolchain = "//build/toolchain/likeos:likeos_$target_cpu"
++  } else if (is_clang) {
+     _default_toolchain = "//build/toolchain/linux:clang_$target_cpu"
+   } else {
+     _default_toolchain = "//build/toolchain/linux:$target_cpu"
+@@ -425,6 +433,11 @@
+       [ "//build/config/android:default_orderfile_instrumentation" ]
+ }
+ 
++if (is_likeos) {
++  # Applies only in the LikeOS toolchains; empty in the host toolchains.
++  default_compiler_configs += [ "//build/config/likeos:compiler" ]
++}
++
+ if (is_clang) {
+   default_compiler_configs += [
+     "//build/config/clang:extra_warnings",
+@@ -480,6 +493,9 @@
+   # branch target identification (BTI) on Arm systems.
+   _linker_configs += [ "//build/config/android:lld_branch_target_hardening" ]
+ }
++if (is_likeos) {
++  _linker_configs += [ "//build/config/likeos:linker" ]
++}
+ 
+ # Executable defaults.
+ default_executable_configs = default_compiler_configs + _linker_configs + [
+@@ -501,6 +517,10 @@
+       [ "//build/config/fuchsia:rustc_no_pie_warning" ]
+ }
+ 
++if (is_likeos) {
++  default_executable_configs += [ "//build/config/likeos:executable_config" ]
++}
++
+ set_defaults("executable") {
+   configs = default_executable_configs
+ }
+@@ -529,6 +549,11 @@
+       [ "//build/config/fuchsia:rustc_no_pie_warning" ]
+ }
+ 
++if (is_likeos) {
++  default_shared_library_configs +=
++      [ "//build/config/likeos:shared_library_config" ]
++}
++
+ set_defaults("shared_library") {
+   configs = default_shared_library_configs
+ }
+--- a/build/toolchain/toolchain.gni
++++ b/build/toolchain/toolchain.gni
+@@ -1,10 +1,13 @@
+ # Copyright 2015 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ # Toolchain-related configuration that may be needed outside the context of the
+ # toolchain() rules themselves.
+ 
++import("//build/config/likeos.gni")
+ import("//build/toolchain/sysroot.gni")
+ 
+ declare_args() {
+@@ -113,6 +116,14 @@
+     (current_toolchain != host_toolchain ||
+      default_toolchain == host_toolchain) && current_os == target_os
+ 
++# True in the toolchains that build code to run on LikeOS: the ones defined in
++# //build/toolchain/likeos (the default toolchain when is_likeos is set, and
++# its variants).  Tools that run on the build machine use host_toolchain and
++# see false here.  This is the GN counterpart of BUILDFLAG(IS_LIKEOS).
++is_likeos_toolchain =
++    is_likeos && !toolchain_for_rust_host_build_tools &&
++    get_label_info(current_toolchain, "dir") == "//build/toolchain/likeos"
++
+ # A toolchain for building tools that run on the host machine and need to use
+ # the system allocator. This toolchain does not use PartitionAlloc-Everywhere by
+ # design. We use a name with `_host` injected into it to avoid colliding with
+--- /dev/null
++++ b/build/toolchain/likeos/BUILD.gn
+@@ -0,0 +1,33 @@
++# Toolchains for LikeOS.
++#
++# BUILDCONFIG.gn makes likeos_x64 the default toolchain when is_likeos is set.
++# It is the bundled clang and lld (third_party/llvm-build), like the clang
++# toolchains in //build/toolchain/linux, and differs from them only through
++# configs keyed on is_likeos_toolchain (every toolchain in this directory):
++#   //build/config/compiler_cpu_abi.gn   --target=x86_64-unknown-linux
++#   //build/config/sysroot.gni           --sysroot=<likeos_sysroot>
++#   //build/config/likeos:compiler       __LIKEOS__, the C library's headers
++#   //build/config/likeos:linker         libc.so, ld-likeos.so, crti/crtn,
++#                                        compiler-rt's crtbegin/crtend
++#   //build/config/likeos:executable_config   crt1.o, the program layout and
++#                                             /lib/ld-likeos.so
++#   //build/config/unwind.gni            the in-tree libunwind
++# libc++ and libc++abi are the in-tree ones (use_custom_libcxx), and
++# compiler-rt's builtins replace libgcc (//build/config/clang:compiler_builtins).
++#
++# The host toolchain stays the build machine's (//build/toolchain/linux with
++# the Debian sysroot): build tools run there, not on LikeOS.
++#
++# Copyright (C) 2026 The LikeOS Project
++
++import("//build/config/likeos.gni")
++import("//build/toolchain/gcc_toolchain.gni")
++
++assert(is_likeos, "The LikeOS toolchains need is_likeos = true")
++
++clang_toolchain("likeos_x64") {
++  toolchain_args = {
++    current_cpu = "x64"
++    current_os = "linux"
++  }
++}
+--- /dev/null
++++ b/build/config/likeos/BUILD.gn
+@@ -0,0 +1,138 @@
++# Compiler and linker settings for code that runs on LikeOS.
++#
++# BUILDCONFIG.gn adds these configs to every target when is_likeos is set.
++# They carry settings only in the LikeOS toolchains (is_likeos_toolchain) and
++# are empty in the host toolchains, which build for the build machine.
++#
++# The C library is LikeOS's own: not glibc, and __GLIBC__ is not defined.
++# __linux__ stays defined (the triple's OS is linux), so Chromium takes its
++# IS_LINUX paths; BUILDFLAG(IS_LIKEOS) marks the places that differ.
++#
++# Copyright (C) 2026 The LikeOS Project
++
++import("//build/config/clang/clang.gni")
++import("//build/config/likeos.gni")
++import("//build/config/sysroot.gni")
++import("//build/toolchain/toolchain.gni")
++
++if (is_likeos_toolchain) {
++  # compiler-rt's start and end files.  crtbegin defines __dso_handle, which
++  # every C++ static destructor registration names, and runs this object's
++  # registered destructors on unload (__cxa_finalize); crtend closes the frame
++  # table crtbegin opens.  They do not depend on the C library, so the
++  # x86_64-unknown-linux-gnu build of them fits.
++  _clang_rt_dir =
++      "$clang_base_path/lib/clang/$clang_version/lib/x86_64-unknown-linux-gnu"
++  _crtbegin = rebase_path("$_clang_rt_dir/clang_rt.crtbegin.o", root_build_dir)
++
++  # A "libs" entry with a path is rebased by GN itself.
++  _crtend = "$_clang_rt_dir/clang_rt.crtend.o"
++}
++
++# Everything compiled for LikeOS.
++config("compiler") {
++  if (is_likeos_toolchain) {
++    # What every compiler building for LikeOS defines; build_config.h derives
++    # BUILDFLAG(IS_LIKEOS) from it, and the C library's headers test it.
++    defines = [ "__LIKEOS__" ]
++
++    # The system headers in the order every LikeOS program is built with:
++    # the ports' sysroot, then the C library, then the compiler's own.  The
++    # C library has no place in the sysroot, so it is named explicitly; its
++    # <stddef.h>, <stdint.h>, <limits.h> and <stdarg.h> are the ones its
++    # other headers are written against.  These come after libc++'s headers
++    # (cflags_cc of //build/config/c++:runtime_library, an earlier config),
++    # whose wrappers #include_next them, and before clang's resource
++    # directory, which every -isystem directory precedes.
++    _system_includes = [
++      "-isystem",
++      rebase_path("$sysroot/usr/include", root_build_dir),
++      "-isystem",
++      rebase_path("$likeos_libc_dir/include", root_build_dir),
++    ]
++    asmflags = _system_includes
++    cflags_c = _system_includes
++    cflags_cc = _system_includes
++    cflags_objc = _system_includes
++    cflags_objcc = _system_includes
++  }
++}
++
++# Every link for LikeOS: executables, shared libraries, loadable modules.
++config("linker") {
++  if (is_likeos_toolchain) {
++    # Nothing from the compiler driver's defaults: no build-machine start
++    # files and no libgcc.  The start files and libraries below replace them;
++    # compiler-rt's builtins come from //build/config/clang:compiler_builtins
++    # and the unwinder from the in-tree libunwind (//build/config/unwind.gni).
++    ldflags = [
++      "-nostdlib",
++
++      # With -nostdlib the driver adds no runtime libraries, so the unwinder
++      # choice //build/config/compiler:runtime_library passes
++      # (--unwindlib=none) is never consulted; without this it is an
++      # "unused argument" error.
++      "-Wno-unused-command-line-argument",
++
++      # Relative relocations in the compact DT_RELR form, which ld-likeos.so
++      # applies: smaller binaries and less start-up work.
++      "-Wl,--pack-dyn-relocs=relr",
++
++      # The runtime linker, which provides the dl* family and __tls_get_addr
++      # (libc.so has no DT_NEEDED on it).  It has no lib*.so name, so it is
++      # named by file; rustc takes no "-l:" in "libs", hence a flag.  Where
++      # a shared library stands on the command line does not matter to lld.
++      "-l:ld-likeos.so",
++    ]
++
++    lib_dirs = [
++      likeos_libc_dir,
++      likeos_rtld_dir,
++    ]
++
++    # The C library.  crtend and crtn close what crtbegin and crti open;
++    # "libs" come after every object.
++    libs = [
++      "c",
++      _crtend,
++      "$likeos_libc_dir/crtn.o",
++    ]
++  }
++}
++
++# LikeOS programs.
++config("executable_config") {
++  if (is_likeos_toolchain) {
++    ldflags = [
++      # Start files ahead of the program's objects: crt1.o enters main()
++      # through the C library (environment, constructors, exit), crti.o
++      # opens .init/.fini.
++      rebase_path("$likeos_libc_dir/crt1.o", root_build_dir),
++      rebase_path("$likeos_libc_dir/crti.o", root_build_dir),
++      _crtbegin,
++
++      # The program layout: it exports __init_array_start/__init_array_end
++      # for the C library's constructor runner.  The linker's own symbols of
++      # those names are hidden, and with them no constructor would run.
++      "-Wl,-T," + rebase_path(likeos_program_linker_script, root_build_dir),
++
++      # One read-only segment for headers, code and constant data, as every
++      # other LikeOS program has.  The program layout does not page-align
++      # its sections, so with a separate read-only segment the code would
++      # share its first and last page with read-only data, and whichever
++      # mapping wins that page leaves code there that cannot execute.
++      "-Wl,--no-rosegment",
++      "-Wl,--dynamic-linker=$likeos_dynamic_linker",
++    ]
++  }
++}
++
++# LikeOS shared libraries and loadable modules.
++config("shared_library_config") {
++  if (is_likeos_toolchain) {
++    ldflags = [
++      rebase_path("$likeos_libc_dir/crti.o", root_build_dir),
++      _crtbegin,
++    ]
++  }
++}
+--- a/build/config/sysroot.gni
++++ b/build/config/sysroot.gni
+@@ -1,11 +1,14 @@
+ # Copyright 2013 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ # This header file defines the "sysroot" variable which is the absolute path
+ # of the sysroot. If no sysroot applies, the variable will be an empty string.
+ 
+ import("//build/toolchain/sysroot.gni")
++import("//build/toolchain/toolchain.gni")
+ 
+ declare_args() {
+   # The path of the sysroot that is applied when compiling using the target
+@@ -21,8 +24,13 @@
+ }
+ 
+ if (sysroot == "") {
+-  if (current_os == target_os && current_cpu == target_cpu &&
+-      target_sysroot != "") {
++  if (is_likeos_toolchain) {
++    # The LikeOS ports' sysroot; the C library's own headers are added by
++    # //build/config/likeos:compiler.
++    sysroot = likeos_sysroot_dir
++    assert(path_exists(sysroot), "Missing LikeOS sysroot ($sysroot)")
++  } else if (current_os == target_os && current_cpu == target_cpu &&
++             target_sysroot != "") {
+     sysroot = target_sysroot
+   } else if (is_android) {
+     import("//build/config/android/config.gni")
+--- a/build/config/compiler_cpu_abi.gn
++++ b/build/config/compiler_cpu_abi.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2026 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/chromeos/args.gni")
+ import("//build/toolchain/toolchain.gni")
+@@ -48,7 +50,13 @@
+ if ((is_posix && !is_apple) || is_fuchsia) {
+   # simplicity we always explicitly set the architecture.
+   if (current_cpu == "x64") {
+-    if (is_clang && !is_android && !is_fuchsia && !is_chromeos_device) {
++    if (is_likeos_toolchain) {
++      # No environment in the triple: the LikeOS C library is not glibc, and
++      # with "-gnu" clang assumes glibc's library (it turns memcmp() == 0 into
++      # bcmp calls, for one).  The Rust target uses the same LLVM triple.
++      cpu_abi_cflags += [ "--target=x86_64-unknown-linux" ]
++      cpu_abi_ldflags += [ "--target=x86_64-unknown-linux" ]
++    } else if (is_clang && !is_android && !is_fuchsia && !is_chromeos_device) {
+       cpu_abi_cflags += [ "--target=x86_64-unknown-linux-gnu" ]
+       cpu_abi_ldflags += [ "--target=x86_64-unknown-linux-gnu" ]
+     } else {
+--- a/build/config/clang/clang.gni
++++ b/build/config/clang/clang.gni
+@@ -1,6 +1,8 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/cast.gni")
+ import("//build/config/cronet/config.gni")
+@@ -25,6 +27,12 @@
+   using_tested_sysroot =
+       use_sysroot && (current_os != target_os || current_cpu != target_cpu ||
+                       target_sysroot == "")
++
++  # The LikeOS sysroot and C library are not the ones the module maps were
++  # written for.
++  if (is_likeos_toolchain) {
++    using_tested_sysroot = false
++  }
+ }
+ 
+ default_clang_base_path = "//third_party/llvm-build/Release+Asserts"
+--- a/build/config/unwind.gni
++++ b/build/config/unwind.gni
+@@ -1,7 +1,14 @@
++# LikeOS selects the in-tree unwinder for its toolchains: the system has no
++# shared unwinder library, and Rust's std is built without its own link
++# directives, so the program has to bring one.
++#
++# Copyright (C) 2026 The LikeOS Project
++
++import("//build/toolchain/toolchain.gni")
+ import("//build_overrides/build.gni")
+ 
+ declare_args() {
+   # Use in-tree libunwind (buildtools/third_party/libunwind) instead of whatever
+   # system library provides unwind symbols (e.g. libgcc).
+-  use_custom_libunwind = is_fuchsia || is_android
++  use_custom_libunwind = is_fuchsia || is_android || is_likeos_toolchain
+ }
+--- a/v8/gni/snapshot_toolchain.gni
++++ b/v8/gni/snapshot_toolchain.gni
+@@ -24,8 +24,11 @@
+ # THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/v8_target_cpu.gni")
++import("//build/toolchain/toolchain.gni")
+ 
+ declare_args() {
+   # The v8 snapshot needs to be built by code that is compiled with a
+@@ -46,7 +49,11 @@
+ # https://crbug.com/625353.
+ 
+ if (v8_snapshot_toolchain == "") {
+-  if (current_os == host_os && current_cpu == host_cpu) {
++  if (is_likeos_toolchain) {
++    # Same OS family and CPU as the build machine, but LikeOS programs do not
++    # run there: mksnapshot is a host tool.
++    v8_snapshot_toolchain = host_toolchain
++  } else if (current_os == host_os && current_cpu == host_cpu) {
+     # This is not a cross-compile, so build the snapshot with the current
+     # toolchain.
+     v8_snapshot_toolchain = current_toolchain
+--- a/third_party/llvm-build/Release+Asserts/cr_build_revision
++++ b/third_party/llvm-build/Release+Asserts/cr_build_revision
+@@ -1 +1 @@
+-
++llvmorg-24-init-17044-gc3223914-1
+--- a/build/config/compiler/compiler.gni
++++ b/build/config/compiler/compiler.gni
+@@ -1,6 +1,8 @@
+ # Copyright 2015 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/c++/c++.gni")
+ import("//build/config/cast.gni")
+@@ -55,7 +57,10 @@
+         !is_official_build &&
+         # Exclude Cronet because it crashes on dlopen(), see crbug.com/525305888
+         !is_cronet_build &&
+-        (current_os == "android" || current_os == "linux") &&
++        # LikeOS programs are laid out by a full linker script
++        # (//build/config/likeos:executable_config), which mold does not
++        # take; they link with lld.
++        !is_likeos && (current_os == "android" || current_os == "linux") &&
+         (current_cpu == "x64" || current_cpu == "arm64" ||
+          current_cpu == "x86" || current_cpu == "arm")
+   }

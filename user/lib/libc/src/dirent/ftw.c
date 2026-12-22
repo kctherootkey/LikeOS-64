@@ -48,7 +48,6 @@ static int walk(char *path, size_t len, size_t cap, dev_t start_dev,
 {
 	struct stat st;
 	struct FTW ftwbuf;
-	int type;
 	int have_st = 1;
 
 	/* Locate the basename inside the CURRENT path string. */

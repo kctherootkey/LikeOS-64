@@ -1,0 +1,22 @@
+Ask for libxml2 only when the whole of at-spi2-core is built.
+
+meson.build looks libxml2 up unconditionally, but the only thing that uses
+it is the test suite under tests/, which is not built with -Datk_only=true.
+The port builds ATK on its own from this release long before libxml2 is in
+the sysroot (see the atk line in packages.list), so the unconditional lookup
+would stop that build for a library it never links.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/meson.build	2026-12-18 20:00:53.899819765 +0100
++++ b/meson.build	2026-12-18 20:00:53.944761509 +0100
+@@ -151,7 +151,8 @@
+   endif
+ endif
+ gmodule_dep = dependency('gmodule-2.0', version: gmodule_req_version)
+-libxml_dep = dependency('libxml-2.0', version: libxml_req_version)
++libxml_dep = dependency('libxml-2.0', version: libxml_req_version,
++                        required: not get_option('atk_only'))
+ 
+ x11_deps = []
+ x11_dep = dependency('x11', required: get_option('x11'))

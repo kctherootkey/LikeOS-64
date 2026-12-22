@@ -30,25 +30,41 @@ static void unix_report_dropped_fd(task_t *cur, int no_room_to_report)
 		no_room_to_report ? "control buffer too small" : "no free descriptor");
 }
 
-/* The descriptors that came with a datagram, into the receiver's table and
+/* Descriptors received with one message, into the receiver's table and
  * one SCM_RIGHTS control message: as many as the control buffer can
- * report, the rest released and MSG_CTRUNC said (as the record path below
- * does).  The entries are the caller's to hand over or release. */
-static int unix_dgram_put_rights(struct msghdr *kmsg, void **entries, int n)
+ * report, the rest released and MSG_CTRUNC said.  Installed close-on-exec
+ * under MSG_CMSG_CLOEXEC, in the same locked store as each install.  The
+ * entries are the caller's to hand over or release; every one is consumed
+ * here, whatever the result. */
+static int unix_put_rights(struct msghdr *kmsg, void **entries, int n,
+			   int rflags)
 {
 	task_t *cur = sched_current();
-	int newfds[UNIX_PENDING_FDS];
-	int nfds = 0, space_fds = 0;
+	uint8_t fdflags = (rflags & MSG_CMSG_CLOEXEC) ? FD_CLOEXEC : 0;
+	unsigned char *cbuf = NULL;
+	struct cmsghdr *c = NULL;
+	int nfds = 0, space_fds = 0, r = 0;
 
 	kmsg->msg_controllen = kmsg->msg_control ? kmsg->msg_controllen : 0;
-	while (kmsg->msg_control && space_fds < UNIX_PENDING_FDS &&
+	while (kmsg->msg_control && space_fds < n &&
 	       CMSG_SPACE(sizeof(int) * (size_t)(space_fds + 1)) <=
 		       kmsg->msg_controllen)
 		space_fds++;
+	if (space_fds) {
+		/* Built in kernel memory: a message may carry SCM_MAX_FD
+		 * descriptors, too many for the stack. */
+		cbuf = (unsigned char *)kcalloc(
+			1, CMSG_SPACE(sizeof(int) * (size_t)space_fds));
+		if (!cbuf)
+			space_fds = 0; /* none can be reported: all dropped */
+		else
+			c = (struct cmsghdr *)cbuf;
+	}
 	for (int i = 0; i < n; i++) {
 		int nf = (nfds < space_fds && cur) ?
-				 fd_install_from(cur, (vfs_file_t *)entries[i],
-						 0) :
+				 fd_install_from_flags(
+					 cur, (vfs_file_t *)entries[i], 0,
+					 fdflags) :
 				 -1;
 
 		if (nf < 0) {
@@ -57,30 +73,53 @@ static int unix_dgram_put_rights(struct msghdr *kmsg, void **entries, int n)
 			unix_report_dropped_fd(cur, nfds >= space_fds);
 			continue;
 		}
-		newfds[nfds++] = nf;
+		((int *)CMSG_DATA(c))[nfds++] = nf;
 	}
 	if (!nfds) {
 		kmsg->msg_controllen = 0;
+		kfree(cbuf);
 		return 0;
 	}
 	{
-		unsigned char cbuf[CMSG_SPACE(sizeof(int) * UNIX_PENDING_FDS)];
-		struct cmsghdr *c = (struct cmsghdr *)cbuf;
 		size_t clen = CMSG_SPACE(sizeof(int) * (size_t)nfds);
 
-		mm_memset(cbuf, 0, sizeof(cbuf));
 		c->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfds);
 		c->cmsg_level = SOL_SOCKET;
 		c->cmsg_type = SCM_RIGHTS;
-		for (int i = 0; i < nfds; i++)
-			((int *)CMSG_DATA(c))[i] = newfds[i];
 		if (copy_to_user(kmsg->msg_control, cbuf, clen))
-			return -EFAULT;
-		kmsg->msg_controllen = clen;
+			r = -EFAULT;
+		else
+			kmsg->msg_controllen = clen;
 	}
-	return 0;
+	kfree(cbuf);
+	return r;
 }
 
+/* The sender's credentials, as an SCM_CREDENTIALS control message after the
+ * control data already placed (msg_controllen of it, from unix_put_rights or
+ * 0).  `cap' is the size of the caller's control buffer; no room for the
+ * message is MSG_CTRUNC.  0 or -EFAULT. */
+static int unix_put_creds(struct msghdr *kmsg, size_t cap,
+			  const struct ucred *c)
+{
+	unsigned char cbuf[CMSG_SPACE(sizeof(struct ucred))] = { 0 };
+	struct cmsghdr *h = (struct cmsghdr *)cbuf;
+	size_t used = kmsg->msg_control ? kmsg->msg_controllen : 0;
+
+	if (!kmsg->msg_control || used + sizeof(cbuf) > cap) {
+		kmsg->msg_flags |= MSG_CTRUNC;
+		return 0;
+	}
+	h->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+	h->cmsg_level = SOL_SOCKET;
+	h->cmsg_type = SCM_CREDENTIALS;
+	*(struct ucred *)CMSG_DATA(h) = *c;
+	if (copy_to_user((unsigned char *)kmsg->msg_control + used, cbuf,
+			 sizeof(cbuf)))
+		return -EFAULT;
+	kmsg->msg_controllen = used + sizeof(cbuf);
+	return 0;
+}
 
 // Helper: extract socket index from a process fd (via fd_table marker)
 /* Hand an accepted peer address back to userspace.
@@ -232,7 +271,7 @@ static unix_socket_t *unix_sock_from_fd(uint64_t fd)
 		return NULL;
 
 	fds_lock(cur, &lflags);
-	entry = task_fds(cur)[fd];
+	entry = task_fd_get(cur, (unsigned)fd);
 	if (!entry || !unix_sock_is(entry)) {
 		fds_unlock(cur, lflags);
 		return NULL;
@@ -254,9 +293,35 @@ static unix_socket_t *unix_sock_from_fd(uint64_t fd)
 // kept out of syscall_handler_inner to avoid bloating the kernel stack.
 // ---------------------------------------------------------------------------
 
+/* Bytes of control data one sendmsg may carry: room for SCM_MAX_FD
+ * descriptors and the credentials beside them. */
+#define UNIX_CTRL_MAX 4096
+
+static int unix_do_sendmsg_ents(unix_socket_t *ufd, struct msghdr *kmsg,
+				int flags, void **seq_entries);
+
+/* The descriptors a message carries are collected into kernel memory, not
+ * the stack: SCM_MAX_FD of them is more than a syscall frame should hold. */
 __attribute__((noinline)) static int unix_do_sendmsg(unix_socket_t *ufd,
 						     struct msghdr *kmsg,
 						     int flags)
+{
+	void **ents = NULL;
+	int r;
+
+	if (kmsg->msg_control &&
+	    kmsg->msg_controllen >= sizeof(struct cmsghdr)) {
+		ents = (void **)kalloc(sizeof(void *) * SCM_MAX_FD);
+		if (!ents)
+			return -ENOBUFS;
+	}
+	r = unix_do_sendmsg_ents(ufd, kmsg, flags, ents);
+	kfree(ents);
+	return r;
+}
+
+static int unix_do_sendmsg_ents(unix_socket_t *ufd, struct msghdr *kmsg,
+				int flags, void **seq_entries)
 {
 	unix_socket_t *us = ufd;
 	if (!us)
@@ -287,22 +352,27 @@ __attribute__((noinline)) static int unix_do_sendmsg(unix_socket_t *ufd,
 	 * The imsg framing tmux uses is unaffected: the receiver pops the
 	 * next pending fd when it parses each imsg header, and the fd is
 	 * queued at the offset of that header's first byte. */
-	void *seq_entries[UNIX_PENDING_FDS];
 	int seq_nent = 0;
 	int is_seqpacket = (us->type == SOCK_SEQPACKET);
 	if (kmsg->msg_control &&
 	    kmsg->msg_controllen >= sizeof(struct cmsghdr)) {
 		size_t clen = kmsg->msg_controllen;
-		if (clen > 256)
-			clen = 256;
-		unsigned char cbuf[256];
+		int too_many = 0;
+		if (clen > UNIX_CTRL_MAX)
+			clen = UNIX_CTRL_MAX;
 		if (!validate_user_ptr((uint64_t)kmsg->msg_control, clen))
 			return -EFAULT;
-		copy_from_user(cbuf, kmsg->msg_control, clen);
-		size_t off = 0;
 		task_t *cur = sched_current();
 		if (!cur)
 			return -EFAULT;
+		unsigned char *cbuf = (unsigned char *)kalloc(clen);
+		if (!cbuf)
+			return -ENOBUFS;
+		if (copy_from_user(cbuf, kmsg->msg_control, clen)) {
+			kfree(cbuf);
+			return -EFAULT;
+		}
+		size_t off = 0;
 		while (off + sizeof(struct cmsghdr) <= clen) {
 			struct cmsghdr *cmsg = (struct cmsghdr *)(cbuf + off);
 			if (cmsg->cmsg_len < sizeof(struct cmsghdr))
@@ -363,19 +433,25 @@ __attribute__((noinline)) static int unix_do_sendmsg(unix_socket_t *ufd,
 							continue;
 					}
 					/* Both socket types: collected here,
-					 * queued with the bytes.  Past the
-					 * ring's capacity a descriptor cannot
-					 * be delivered at all; releasing it is
-					 * the honest outcome, not a silent
-					 * keep. */
-					if (seq_nent < UNIX_PENDING_FDS)
+					 * queued with the bytes.  More than
+					 * one message may carry is refused
+					 * whole (EINVAL below). */
+					if (seq_nent < SCM_MAX_FD) {
 						seq_entries[seq_nent++] = entry;
-					else
+					} else {
 						fd_release_entry(
 							(vfs_file_t *)entry);
+						too_many = 1;
+					}
 				}
 			}
 			off += CMSG_ALIGN(cmsg->cmsg_len);
+		}
+		kfree(cbuf);
+		if (too_many) {
+			for (int i = 0; i < seq_nent; i++)
+				fd_release_entry((vfs_file_t *)seq_entries[i]);
+			return -EINVAL;
 		}
 	}
 
@@ -439,9 +515,10 @@ dg_out:
 		if (seq_nent) {
 			int r = is_seqpacket ?
 					unix_send_record_msg(ufd, NULL, 0,
+							     flags,
 							     seq_entries,
 							     seq_nent) :
-					unix_send_fds(ufd, NULL, 0, 0,
+					unix_send_fds(ufd, NULL, 0, flags,
 						      seq_entries, seq_nent);
 			if (r < 0) {
 				for (int i = 0; i < seq_nent; i++)
@@ -457,11 +534,14 @@ dg_out:
 	if (kiovcnt > 256)
 		kiovcnt = 256;
 	struct iovec iov[256];
-	if (!validate_user_ptr((uint64_t)kmsg->msg_iov,
-			       sizeof(struct iovec) * (size_t)kiovcnt))
+	if (copy_from_user(iov, kmsg->msg_iov,
+			   sizeof(struct iovec) * (size_t)kiovcnt)) {
+		/* Nothing was queued: the descriptors taken are still
+		 * ours to drop. */
+		for (int i = 0; i < seq_nent; i++)
+			fd_release_entry((vfs_file_t *)seq_entries[i]);
 		return -EFAULT;
-	copy_from_user(iov, kmsg->msg_iov,
-		       sizeof(struct iovec) * (size_t)kiovcnt);
+	}
 
 	/* Send each iovec in turn, stopping at the first short write, exactly as
 	 * sys_writev does.  A stream socket has no message boundaries, so this
@@ -501,7 +581,7 @@ dg_out:
 				r = -EFAULT;
 				goto seq_done;
 			}
-			r = unix_send_record_msg(ufd, base, rtotal,
+			r = unix_send_record_msg(ufd, base, rtotal, flags,
 						 seq_entries, seq_nent);
 			goto seq_done;
 		}
@@ -516,19 +596,17 @@ dg_out:
 				size_t want = iov[i].iov_len;
 				if (!want)
 					continue;
-				if (!validate_user_ptr(
-					    (uint64_t)iov[i].iov_base, want)) {
+				if (copy_from_user(flat + o, iov[i].iov_base,
+						   want)) {
 					kfree(flat);
 					r = -EFAULT;
 					goto seq_done;
 				}
-				copy_from_user(flat + o, iov[i].iov_base,
-					       want);
 				o += want;
 			}
 			/* The record layer bounces through kernel memory
 			 * itself; a kernel pointer just makes that trivial. */
-			r = unix_send_record_msg(ufd, flat, rtotal,
+			r = unix_send_record_msg(ufd, flat, rtotal, flags,
 						 seq_entries, seq_nent);
 			kfree(flat);
 		}
@@ -571,9 +649,9 @@ seq_done:
 			return sent_total ? (int)sent_total : -EFAULT;
 		}
 		int r = fds_pending ?
-				unix_send_fds(ufd, iov[i].iov_base, want, 0,
+				unix_send_fds(ufd, iov[i].iov_base, want, flags,
 					      seq_entries, seq_nent) :
-				unix_send(ufd, iov[i].iov_base, want, 0);
+				unix_send(ufd, iov[i].iov_base, want, flags);
 		if (r < 0) {
 			/* Nothing placed by this call, so nothing queued. */
 			if (fds_pending)
@@ -589,7 +667,8 @@ seq_done:
 	}
 	if (fds_pending) {
 		/* Every iovec was empty: the zero-byte case. */
-		int r = unix_send_fds(ufd, NULL, 0, 0, seq_entries, seq_nent);
+		int r = unix_send_fds(ufd, NULL, 0, flags, seq_entries,
+				      seq_nent);
 		if (r < 0) {
 			for (int k = 0; k < seq_nent; k++)
 				fd_release_entry((vfs_file_t *)seq_entries[k]);
@@ -599,6 +678,52 @@ seq_done:
 	return (int)sent_total;
 }
 
+/* Take off `us''s queue the descriptors due with bytes read from offset
+ * `start_br' on -- queued at or before it; with `first' the head is taken
+ * whatever its offset -- and hand them to unix_put_rights().  0 or
+ * -EFAULT. */
+static int unix_take_rights(unix_socket_t *us, struct msghdr *kmsg,
+			    uint64_t start_br, int first, int rflags)
+{
+	void **ents = (void **)kalloc(sizeof(void *) * UNIX_PENDING_FDS);
+	uint64_t fd_off;
+	int n = 0, taken = 0, r;
+
+	for (;;) {
+		void *entry = NULL;
+
+		if (!(first && taken == 0) &&
+		    (unix_peek_fd_offset(us, &fd_off) != 0 ||
+		     fd_off > start_br))
+			break;
+		if (unix_pop_fd(us, &entry) != 0 || !entry)
+			break;
+		taken++;
+		if (!ents || n >= UNIX_PENDING_FDS) {
+			/* Nowhere to keep it for the caller: gone. */
+			fd_release_entry((vfs_file_t *)entry);
+			kmsg->msg_flags |= MSG_CTRUNC;
+			continue;
+		}
+		ents[n++] = entry;
+	}
+	/* Queue slots were just freed.  A sender can be parked on exactly
+	 * that: it waits when the pending-fd queue is full, and the wake it
+	 * gets from the read fires BEFORE the descriptors are popped -- it
+	 * re-checks, still sees a full queue, and parks again.  Without a
+	 * second wake here it sleeps forever once the ring runs dry. */
+	if (taken)
+		unix_fd_space_wake(us);
+	if (n) {
+		r = unix_put_rights(kmsg, ents, n, rflags);
+	} else {
+		kmsg->msg_controllen = 0; /* nothing to report */
+		r = 0;
+	}
+	kfree(ents);
+	return r;
+}
+
 __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 						     struct msghdr *kmsg,
 						     int flags)
@@ -606,6 +731,10 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 	unix_socket_t *us = ufd;
 	if (!us)
 		return -EBADF;
+	/* The caller's control buffer size, before the descriptors below
+	 * overwrite msg_controllen with what they used. */
+	size_t ctl_cap = kmsg->msg_control ? kmsg->msg_controllen : 0;
+	struct ucred cr;
 
 	if (us->dgram) {
 		/* One datagram, its sender's name and its descriptors. */
@@ -633,6 +762,7 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 		if (r < 0) {
 			for (int i = 0; i < rx.nfds; i++)
 				fd_release_entry((vfs_file_t *)rx.fds[i]);
+			unix_dgram_rx_free(&rx);
 			return r;
 		}
 		kmsg->msg_flags = rx.msg_flags;
@@ -645,13 +775,21 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 				for (int i = 0; i < rx.nfds; i++)
 					fd_release_entry(
 						(vfs_file_t *)rx.fds[i]);
+				unix_dgram_rx_free(&rx);
 				return -EFAULT;
 			}
 			kmsg->msg_namelen = rx.fromlen;
 		} else {
 			kmsg->msg_namelen = 0;
 		}
-		if (unix_dgram_put_rights(kmsg, rx.fds, rx.nfds) < 0)
+		{
+			int pr = unix_put_rights(kmsg, rx.fds, rx.nfds, flags);
+
+			unix_dgram_rx_free(&rx);
+			if (pr < 0)
+				return -EFAULT;
+		}
+		if (us->passcred && unix_put_creds(kmsg, ctl_cap, &rx.cred) < 0)
 			return -EFAULT;
 		return r;
 	}
@@ -662,11 +800,9 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 	if (riovcnt > 256)
 		riovcnt = 256;
 	struct iovec iov[256];
-	if (!validate_user_ptr((uint64_t)kmsg->msg_iov,
-			       sizeof(struct iovec) * (size_t)riovcnt))
+	if (copy_from_user(iov, kmsg->msg_iov,
+			   sizeof(struct iovec) * (size_t)riovcnt))
 		return -EFAULT;
-	copy_from_user(iov, kmsg->msg_iov,
-		       sizeof(struct iovec) * (size_t)riovcnt);
 	size_t total = 0;
 	for (int i = 0; i < riovcnt; i++)
 		total += iov[i].iov_len;
@@ -687,17 +823,24 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 					       iov[0].iov_len))
 				return -EFAULT;
 			n = unix_recv(ufd, iov[0].iov_base, iov[0].iov_len,
-				      0);
+				      flags & MSG_DONTWAIT);
 		} else {
 			/* A record cannot exceed the ring, so neither need
 			 * the flattening buffer, whatever the iovecs add up
 			 * to. */
 			if (total > 65536)
 				total = 65536;
+			/* Every buffer the record can land in must be one the
+			 * copy-out below reaches, before the record is taken. */
+			for (int i = 0; i < riovcnt; i++)
+				if (iov[i].iov_len &&
+				    !user_access_ok((uint64_t)iov[i].iov_base,
+						    iov[i].iov_len))
+					return -EFAULT;
 			uint8_t *flat = (uint8_t *)kalloc(total);
 			if (!flat)
 				return -ENOMEM;
-			n = unix_recv(ufd, flat, total, 0);
+			n = unix_recv(ufd, flat, total, flags & MSG_DONTWAIT);
 			size_t o = 0;
 			for (int i = 0; i < riovcnt && (int)o < n; i++) {
 				size_t want = iov[i].iov_len;
@@ -721,74 +864,16 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 			return n;
 		}
 
-		/* Collect this record's descriptors into one SCM_RIGHTS
-		 * control message. */
-		int newfds[UNIX_PENDING_FDS];
-		int nfds = 0;
-		uint64_t fd_off;
-		task_t *cur = sched_current();
-		/* How many descriptors the caller's control buffer can even
-		 * report.  One past that is not installed-and-unreported (a
-		 * silent descriptor leak into the process); it is dropped and
-		 * released, and the truncation is declared. */
-		int space_fds = 0;
-		if (kmsg->msg_control) {
-			while (space_fds < UNIX_PENDING_FDS &&
-			       CMSG_SPACE(sizeof(int) *
-					  (size_t)(space_fds + 1)) <=
-				       kmsg->msg_controllen)
-				space_fds++;
-		}
-		while (unix_peek_fd_offset(us, &fd_off) == 0 &&
-		       fd_off <= start_br) {
-			void *entry = NULL;
-			if (unix_pop_fd(us, &entry) != 0 || !entry)
-				break;
-			int nf = -1;
-			if (nfds < space_fds && cur)
-				nf = fd_install_from(cur, entry, 0);
-			if (nf < 0) {
-				fd_release_entry((vfs_file_t *)entry);
-				kmsg->msg_flags |= MSG_CTRUNC;
-				unix_report_dropped_fd(cur, nfds >= space_fds);
-				continue;
-			}
-			newfds[nfds++] = nf;
-		}
-		/* Descriptor slots were just freed.  A sender can be parked on
-		 * exactly that: unix_send_record waits when the pending-fd
-		 * queue is full, and the wake it gets from the record read
-		 * fires BEFORE this loop pops the fds -- it re-checks, still
-		 * sees a full queue, and parks again.  Without a second wake
-		 * here it sleeps forever once the ring runs dry (no further
-		 * reads, because the sender is the one who would fill it):
-		 * observed as a page loading to ~80% and stopping, with every
-		 * later message on the connection queued behind the parked
-		 * send. */
-		if (nfds)
-			unix_fd_space_wake(us);
-		if (nfds && kmsg->msg_control &&
-		    kmsg->msg_controllen >=
-			    CMSG_SPACE(sizeof(int) * (size_t)nfds)) {
-			unsigned char cbuf[CMSG_SPACE(sizeof(int) *
-						      UNIX_PENDING_FDS)];
-			struct cmsghdr *c = (struct cmsghdr *)cbuf;
-			c->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfds);
-			c->cmsg_level = SOL_SOCKET;
-			c->cmsg_type = SCM_RIGHTS;
-			for (int i = 0; i < nfds; i++)
-				((int *)CMSG_DATA(c))[i] = newfds[i];
-			size_t clen = CMSG_SPACE(sizeof(int) * (size_t)nfds);
-			if (!validate_user_ptr((uint64_t)kmsg->msg_control,
-					       clen))
-				return -EFAULT;
-			copy_to_user(kmsg->msg_control, cbuf, clen);
-			kmsg->msg_controllen = clen;
-		} else {
-			if (nfds)
-				kmsg->msg_flags |= MSG_CTRUNC;
-			kmsg->msg_controllen = 0;
-		}
+		/* This record's descriptors, into one SCM_RIGHTS control
+		 * message: every one queued at or before the record's start.
+		 * Those the control buffer cannot report are released and
+		 * MSG_CTRUNC said, never installed unreported. */
+		if (unix_take_rights(us, kmsg, start_br, 0, flags) < 0)
+			return -EFAULT;
+		/* And who sent the record, under SO_PASSCRED. */
+		if (unix_cred_at(us, start_br, &cr) &&
+		    unix_put_creds(kmsg, ctl_cap, &cr) < 0)
+			return -EFAULT;
 		return n;
 	}
 
@@ -837,7 +922,7 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 			     us->pending_fd_head != us->pending_fd_tail &&
 			     nxt != us->pending_fd_tail;
 			     nxt = (nxt + 1) % UNIX_PENDING_FDS) {
-				uint64_t nxt_off = us->pending_fd_off[nxt];
+				uint64_t nxt_off = us->fdq->off[nxt];
 
 				if (nxt_off <= br)
 					continue;
@@ -848,6 +933,17 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 			}
 			spin_unlock_irqrestore(&us->lock, irq_flags);
 		}
+	}
+
+	/* Under SO_PASSCRED one read never mixes two senders' bytes: it stops
+	 * where the sender changes, as it stops for a later frame's
+	 * descriptors above. */
+	{
+		uint64_t cred_off;
+
+		if (unix_cred_next(us, start_br, &cred_off) &&
+		    total > (size_t)(cred_off - start_br))
+			total = (size_t)(cred_off - start_br);
 	}
 
 	/* Receive straight into the caller's iovecs.  unix_recv copies to user
@@ -876,7 +972,7 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 		if (!validate_user_ptr((uint64_t)iov[i].iov_base, want))
 			return off ? (int)off : -EFAULT;
 		int n = unix_recv(ufd, iov[i].iov_base, want,
-				  off ? MSG_DONTWAIT : 0);
+				  off ? MSG_DONTWAIT : flags & MSG_DONTWAIT);
 		if (n < 0) {
 			if (off)
 				break; /* keep what was already delivered */
@@ -947,76 +1043,17 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 	kmsg->msg_flags = 0;
 	if (deliver_fd_now && kmsg->msg_control &&
 	    kmsg->msg_controllen >= CMSG_SPACE(sizeof(int))) {
-		task_t *cur = sched_current();
-		int newfds[UNIX_PENDING_FDS];
-		int nfds = 0;
-		/* How many the caller's control buffer can actually report.
-		 * One past that is not installed-and-unreported -- that would
-		 * be a descriptor leaked into the process with no way to find
-		 * it -- it is released, and the truncation declared. */
-		int space_fds = 0;
-
-		while (space_fds < UNIX_PENDING_FDS &&
-		       CMSG_SPACE(sizeof(int) * (size_t)(space_fds + 1)) <=
-			       kmsg->msg_controllen)
-			space_fds++;
-
-		for (;;) {
-			void *entry = NULL;
-			int nf;
-
-			/* The head must belong to the bytes just delivered.
-			 * The first one is known to (deliver_fd_now); each
-			 * further one is asked about in its own right. */
-			if (nfds > 0 &&
-			    (unix_peek_fd_offset(us, &fd_off) != 0 ||
-			     fd_off > start_br))
-				break;
-			if (unix_pop_fd(us, &entry) != 0 || !entry)
-				break;
-			nf = (nfds < space_fds && cur) ?
-				     fd_install_from(cur, entry, 0) :
-				     -1;
-			if (nf < 0) {
-				/* No slot, or no room to report it: give the
-				 * reference back exactly as the sender's
-				 * fd_dup_entry_at() took it. */
-				fd_release_entry((vfs_file_t *)entry);
-				kmsg->msg_flags |= MSG_CTRUNC;
-				unix_report_dropped_fd(cur, nfds >= space_fds);
-				if (nfds >= space_fds)
-					break;
-				continue;
-			}
-			newfds[nfds++] = nf;
-		}
-		/* Queue slots were just freed; a sender parked on a full
-		 * pending-fd queue has to be told.  Same reason the record
-		 * path wakes here -- see the note there. */
-		if (nfds)
-			unix_fd_space_wake(us);
-		if (nfds) {
-			unsigned char cbuf[CMSG_SPACE(sizeof(int) *
-						      UNIX_PENDING_FDS)];
-			struct cmsghdr *c = (struct cmsghdr *)cbuf;
-			size_t clen = CMSG_SPACE(sizeof(int) * (size_t)nfds);
-
-			c->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfds);
-			c->cmsg_level = SOL_SOCKET;
-			c->cmsg_type = SCM_RIGHTS;
-			for (int i = 0; i < nfds; i++)
-				((int *)CMSG_DATA(c))[i] = newfds[i];
-			if (!validate_user_ptr((uint64_t)kmsg->msg_control,
-					       clen))
-				return -EFAULT;
-			copy_to_user(kmsg->msg_control, cbuf, clen);
-			kmsg->msg_controllen = clen;
-		} else {
-			kmsg->msg_controllen = 0;
-		}
+		/* The head is known to belong to the bytes just delivered
+		 * (deliver_fd_now); each further one is asked about in its
+		 * own right. */
+		if (unix_take_rights(us, kmsg, start_br, 1, flags) < 0)
+			return -EFAULT;
 	} else {
 		kmsg->msg_controllen = 0;
 	}
+	if (got > 0 && unix_cred_at(us, start_br, &cr) &&
+	    unix_put_creds(kmsg, ctl_cap, &cr) < 0)
+		return -EFAULT;
 	return got;
 }
 
@@ -1338,6 +1375,7 @@ int64_t sys_recvfrom(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_
 			r = unix_dgram_recv(ufd, &iov, 1, (int)a4, &rx);
 			for (int i = 0; i < rx.nfds; i++)
 				fd_release_entry((vfs_file_t *)rx.fds[i]);
+			unix_dgram_rx_free(&rx);
 			if (r < 0 || !a5 || !a6)
 				return r;
 			if (given > rx.fromlen)
@@ -1685,30 +1723,24 @@ int64_t sys_socketpair(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 		 * close-on-exec from whatever previously used those
 		 * slots and vanish across the next exec. */
 		int pfd[2];
-		pfd[0] = fd_install(cur, (vfs_file_t *)usv[0]);
+		uint8_t pflags = ((int)a2 & SOCK_CLOEXEC) ? FD_CLOEXEC : 0;
+		pfd[0] = fd_install_from_flags(cur, (vfs_file_t *)usv[0], 0,
+					       pflags);
 		if (pfd[0] < 0) {
 			unix_close(usv[0]);
 			unix_close(usv[1]);
 			return pfd[0];
 		}
-		pfd[1] = fd_install(cur, (vfs_file_t *)usv[1]);
+		pfd[1] = fd_install_from_flags(cur, (vfs_file_t *)usv[1], 0,
+					       pflags);
 		if (pfd[1] < 0) {
 			/* Undo the first install under the table lock: the
-		 * slot is shared with every other thread here. */
-		uint64_t fdflags = 0;
-
-		fds_lock(cur, &fdflags);
-		task_fds(cur)[pfd[0]] = NULL;
-		fds_unlock(cur, fdflags);
-			unix_close(usv[0]);
+			 * slot is shared with every other thread here, and
+			 * one of them may have closed it already. */
+			if (fd_uninstall(cur, pfd[0], (vfs_file_t *)usv[0]))
+				unix_close(usv[0]);
 			unix_close(usv[1]);
 			return pfd[1];
-		}
-		if ((int)a2 & SOCK_CLOEXEC) {
-			task_set_fd_flags(cur, (unsigned)pfd[0],
-					  FD_CLOEXEC);
-			task_set_fd_flags(cur, (unsigned)pfd[1],
-					  FD_CLOEXEC);
 		}
 		if ((int)a2 & SOCK_NONBLOCK) {
 			usv[0]->nonblock = 1;
@@ -1732,28 +1764,22 @@ int64_t sys_socketpair(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 	 * slots are claimed atomically and their stale FD_CLOEXEC is
 	 * cleared. */
 	int ufd[2];
-	ufd[0] = fd_install(cur, MAKE_SOCKET_FD(sv[0]));
+	uint8_t uflags = ((int)a2 & SOCK_CLOEXEC) ? FD_CLOEXEC : 0;
+	ufd[0] = fd_install_from_flags(cur, MAKE_SOCKET_FD(sv[0]), 0, uflags);
 	if (ufd[0] < 0) {
 		sock_close(sv[0]);
 		sock_close(sv[1]);
 		return ufd[0];
 	}
-	ufd[1] = fd_install(cur, MAKE_SOCKET_FD(sv[1]));
+	ufd[1] = fd_install_from_flags(cur, MAKE_SOCKET_FD(sv[1]), 0, uflags);
 	if (ufd[1] < 0) {
-		/* Undo the first install under the table lock: the
-	 * slot is shared with every other thread here. */
-	uint64_t fdflags = 0;
-
-	fds_lock(cur, &fdflags);
-	task_fds(cur)[ufd[0]] = NULL;
-	fds_unlock(cur, fdflags);
-		sock_close(sv[0]);
+		/* Undo the first install under the table lock: the slot is
+		 * shared with every other thread here, and one of them may
+		 * have closed it already. */
+		if (fd_uninstall(cur, ufd[0], MAKE_SOCKET_FD(sv[0])))
+			sock_close(sv[0]);
 		sock_close(sv[1]);
 		return ufd[1];
-	}
-	if ((int)a2 & SOCK_CLOEXEC) {
-		task_set_fd_flags(cur, (unsigned)ufd[0], FD_CLOEXEC);
-		task_set_fd_flags(cur, (unsigned)ufd[1], FD_CLOEXEC);
 	}
 	copy_to_user((void *)a4, ufd, 2 * sizeof(int));
 	return 0;
@@ -1841,12 +1867,15 @@ static int msghdr_prepare(struct msghdr *kmsg, struct iovec **kiov_out)
 	*kiov_out = NULL;
 	if (kmsg->msg_iovlen < 0 || kmsg->msg_iovlen > MSG_MAXIOV)
 		return -EMSGSIZE;
+	/* Every buffer whole, and memory the process could reach itself (no
+	 * PROT_NONE page, no hole): the socket layers copy without asking
+	 * again. */
 	if (kmsg->msg_name && kmsg->msg_namelen &&
-	    !validate_user_ptr((uint64_t)kmsg->msg_name, kmsg->msg_namelen))
+	    !user_access_ok((uint64_t)kmsg->msg_name, kmsg->msg_namelen))
 		return -EFAULT;
 	if (kmsg->msg_control && kmsg->msg_controllen &&
-	    !validate_user_ptr((uint64_t)kmsg->msg_control,
-			       kmsg->msg_controllen))
+	    !user_access_ok((uint64_t)kmsg->msg_control,
+			    kmsg->msg_controllen))
 		return -EFAULT;
 	if (kmsg->msg_iovlen == 0) {
 		kmsg->msg_iov = NULL;
@@ -1862,8 +1891,8 @@ static int msghdr_prepare(struct msghdr *kmsg, struct iovec **kiov_out)
 	}
 	for (int i = 0; i < kmsg->msg_iovlen; i++)
 		if (kiov[i].iov_len &&
-		    !validate_user_ptr((uint64_t)kiov[i].iov_base,
-				       kiov[i].iov_len)) {
+		    !user_access_ok((uint64_t)kiov[i].iov_base,
+				    kiov[i].iov_len)) {
 			kfree(kiov);
 			return -EFAULT;
 		}
@@ -2122,26 +2151,31 @@ int64_t sys_dns_resolve(uint64_t a1, uint64_t a2)
 	if (user_range_room(a1) < lim)
 		lim = (size_t)user_range_room(a1);
 	khost[0] = '\0';
-	smap_disable();
 	while (off < lim) {
 		uintptr_t addr = a1 + off;
-		// Check that the page containing this byte is mapped
-		if (!mm_is_page_mapped(addr))
+		// Check that the page containing this byte is one the process
+		// can read (faulted in if need be; not PROT_NONE, not a hole)
+		if (mm_user_access_prefix(addr, 1, 1) != 1)
 			break;
 		// Copy up to end of this page (or remaining buffer)
 		size_t page_end = (addr | 0xFFF) + 1;
 		size_t chunk = page_end - addr;
 		if (off + chunk > lim)
 			chunk = lim - off;
+		int done = 0;
+		smap_disable();
 		for (size_t j = 0; j < chunk; j++) {
 			khost[off] = ((const char *)a1)[off];
-			if (khost[off] == '\0')
-				goto dns_str_done;
+			if (khost[off] == '\0') {
+				done = 1;
+				break;
+			}
 			off++;
 		}
+		smap_enable();
+		if (done)
+			break;
 	}
-dns_str_done:
-	smap_enable();
 	khost[off] = '\0';
 	if (off == 0)
 		return -EFAULT;

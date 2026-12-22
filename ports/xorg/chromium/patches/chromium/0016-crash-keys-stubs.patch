@@ -1,0 +1,26 @@
+chrome: no string annotations to forward with stub crash keys
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/chrome/common/crash_keys.cc
++++ b/chrome/common/crash_keys.cc
+@@ -127,6 +127,11 @@
+ }
+ 
+ void AppendStringAnnotationsCommandLineSwitch(base::CommandLine* command_line) {
++#if !BUILDFLAG(USE_CRASHPAD_ANNOTATION)
++  // Crash keys are stubs without crash reporting (LikeOS): they keep no
++  // value, so there is nothing to hand on to the child processes.
++  return;
++#else
+   std::string string_annotations;
+   for (const auto& crash_key : GetCommandLineStringAnnotations()) {
+     if (!string_annotations.empty()) {
+@@ -139,6 +144,7 @@
+     return;
+   }
+   command_line->AppendSwitchASCII(kStringAnnotationsSwitch, string_annotations);
++#endif  // !BUILDFLAG(USE_CRASHPAD_ANNOTATION)
+ }
+ 
+ void SetCrashKeysFromCommandLine(const base::CommandLine& command_line) {

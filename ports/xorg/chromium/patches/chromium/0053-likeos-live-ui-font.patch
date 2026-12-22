@@ -1,0 +1,226 @@
+LikeOS: views take the new interface font when the desktop changes it
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/ui/views/BUILD.gn
++++ b/ui/views/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/buildflag_header.gni")
+ import("//build/config/features.gni")
+@@ -729,6 +731,10 @@
+     ]
+   }
+ 
++  if (is_likeos) {
++    sources += [ "likeos_ui_font.h" ]
++  }
++
+   if (is_chromeos) {
+     public += [ "controls/views_text_services_context_menu_chromeos.h" ]
+     sources += [
+--- /dev/null
++++ b/ui/views/likeos_ui_font.h
+@@ -0,0 +1,36 @@
++// Views that hold a font made from the interface font take the new interface
++// font when the LikeOS desktop changes it (see ui/color/likeos/likeos_theme.h).
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#ifndef UI_VIEWS_LIKEOS_UI_FONT_H_
++#define UI_VIEWS_LIKEOS_UI_FONT_H_
++
++#include <optional>
++#include <string>
++
++#include "ui/color/likeos/likeos_theme.h"
++#include "ui/gfx/font.h"
++#include "ui/gfx/font_list.h"
++
++namespace views {
++
++// `font_list` in the current interface font, keeping its size difference to
++// the interface font, its style and its weight; nullopt when it was not made
++// from an earlier interface font.
++inline std::optional<gfx::FontList> MapLikeOSUiFont(
++    const gfx::FontList& font_list) {
++  const gfx::Font& font = font_list.GetPrimaryFont();
++  std::string family;
++  int size = 0;
++  if (!ui::likeos::MapUiFont(font.GetFontName(), font.GetFontSize(), &family,
++                             &size)) {
++    return std::nullopt;
++  }
++  return gfx::FontList({family}, font_list.GetFontStyle(), size,
++                       font_list.GetFontWeight());
++}
++
++}  // namespace views
++
++#endif  // UI_VIEWS_LIKEOS_UI_FONT_H_
+--- a/ui/views/controls/label.cc
++++ b/ui/views/controls/label.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "ui/views/controls/label.h"
+ 
+@@ -46,6 +48,10 @@
+ #include "ui/views/style/typography_provider.h"
+ #include "ui/views/views_features.h"
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include "ui/views/likeos_ui_font.h"
++#endif
++
+ namespace {
+ 
+ // An enum giving different RenderText properties unique keys for the
+@@ -1031,6 +1037,11 @@
+ void Label::OnThemeChanged() {
+   View::OnThemeChanged();
+   UpdateColorsFromTheme();
++#if BUILDFLAG(IS_LIKEOS)
++  if (std::optional<gfx::FontList> font = MapLikeOSUiFont(font_list())) {
++    SetFontList(*font);
++  }
++#endif
+ }
+ 
+ ui::Cursor Label::GetCursor(const ui::MouseEvent& event) {
+--- a/ui/views/controls/textfield/textfield.cc
++++ b/ui/views/controls/textfield/textfield.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "ui/views/controls/textfield/textfield.h"
+ 
+@@ -115,6 +117,10 @@
+ #include "ui/views/touchui/touch_selection_controller_impl.h"
+ #endif
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include "ui/views/likeos_ui_font.h"
++#endif
++
+ namespace views {
+ namespace {
+ 
+@@ -1292,6 +1298,17 @@
+       GetSelectionBackgroundColor());
+   cursor_view_->layer()->AsSolidColor()->SetColor(
+       SkColor4f::FromColor(GetTextColor()));
++#if BUILDFLAG(IS_LIKEOS)
++  if (std::optional<gfx::FontList> font = MapLikeOSUiFont(GetFontList())) {
++    SetFontList(*font);
++  }
++  if (placeholder_font_list_) {
++    if (std::optional<gfx::FontList> font =
++            MapLikeOSUiFont(*placeholder_font_list_)) {
++      placeholder_font_list_ = *font;
++    }
++  }
++#endif
+ }
+ 
+ ////////////////////////////////////////////////////////////////////////////////
+--- a/ui/views/controls/button/label_button.cc
++++ b/ui/views/controls/button/label_button.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "ui/views/controls/button/label_button.h"
+ 
+@@ -50,6 +52,10 @@
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/window/dialog_delegate.h"
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include "ui/views/likeos_ui_font.h"
++#endif
++
+ namespace views {
+ 
+ namespace {
+@@ -637,6 +643,18 @@
+ void LabelButton::OnThemeChanged() {
+   Button::OnThemeChanged();
+   ResetColorsFromNativeTheme();
++#if BUILDFLAG(IS_LIKEOS)
++  // The label takes the new interface font itself; these are the fonts it
++  // is given when the button becomes the default one or stops being it.
++  if (std::optional<gfx::FontList> font =
++          MapLikeOSUiFont(cached_normal_font_list_)) {
++    cached_normal_font_list_ = *font;
++  }
++  if (std::optional<gfx::FontList> font =
++          MapLikeOSUiFont(cached_default_button_font_list_)) {
++    cached_default_button_font_list_ = *font;
++  }
++#endif
+ 
+   if (UsingPlatformHighContrastInkDrop(this)) {
+     if (!subpixel_before_hc_.has_value()) {
+--- a/ui/views/controls/menu/menu_config.cc
++++ b/ui/views/controls/menu/menu_config.cc
+@@ -1,11 +1,14 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "ui/views/controls/menu/menu_config.h"
+ 
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/no_destructor.h"
++#include "build/build_config.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/views/controls/menu/menu_controller.h"
+ #include "ui/views/controls/menu/menu_item_view.h"
+@@ -17,6 +20,10 @@
+ #include "ui/ozone/public/ozone_platform.h"
+ #endif
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include "ui/views/likeos_ui_font.h"
++#endif
++
+ namespace views {
+ 
+ MenuConfig::MenuConfig() {
+@@ -98,6 +105,17 @@
+ // static
+ const MenuConfig& MenuConfig::instance() {
+   static base::NoDestructor<MenuConfig> instance;
++#if BUILDFLAG(IS_LIKEOS)
++  // Menus opened after a change of the interface font take the new one.
++  if (std::optional<gfx::FontList> font =
++          MapLikeOSUiFont(instance->font_list)) {
++    instance->font_list = *font;
++  }
++  if (std::optional<gfx::FontList> font =
++          MapLikeOSUiFont(instance->context_menu_font_list)) {
++    instance->context_menu_font_list = *font;
++  }
++#endif
+   return *instance;
+ }
+ 

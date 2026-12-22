@@ -14,6 +14,10 @@ extern "C" {
 #endif
 
 int strcasecmp(const char *s1, const char *s2);
+/* strcasecmp/strncasecmp in a given locale; there is one locale here. */
+#include <bits/locale_t.h>
+int strcasecmp_l(const char *s1, const char *s2, locale_t loc);
+int strncasecmp_l(const char *s1, const char *s2, size_t n, locale_t loc);
 int strncasecmp(const char *s1, const char *s2, size_t n);
 
 /* Least significant set bit, numbered from 1; 0 if no bits are set. */
@@ -57,6 +61,13 @@ static __inline char *index(const char *s, int c)
     }
     return (c == '\0') ? (char *)s : (char *)0;
 }
+#endif
+
+/* bcmp(): zero if the two blocks are equal, non-zero otherwise.  A real
+ * function, not an inline: compilers turn `memcmp(a, b, n) == 0' into a call
+ * to it, so it has to exist as a symbol in the C library. */
+#ifndef bcmp
+int bcmp(const void *s1, const void *s2, size_t n);
 #endif
 
 #ifndef rindex

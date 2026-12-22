@@ -39,6 +39,8 @@ bool pipe_is_end(const void *ptr)
 	return end->magic == PIPE_MAGIC;
 }
 
+static uint64_t g_pipe_next_ino;
+
 pipe_t *pipe_create(size_t size)
 {
 	might_sleep();
@@ -68,6 +70,7 @@ pipe_t *pipe_create(size_t size)
 	pipe->readers = 0;
 	pipe->writers = 0;
 	spinlock_init(&pipe->lock, "pipe");
+	pipe->ino = __atomic_add_fetch(&g_pipe_next_ino, 1, __ATOMIC_RELAXED);
 
 	return pipe;
 }
@@ -209,8 +212,70 @@ void pipe_close_end(pipe_end_t *end)
 	kfree(end);
 }
 
+/* The most an unprivileged F_SETPIPE_SZ may ask for, and the most anyone
+ * may. */
+#define PIPE_MAX_USER_SIZE (1024u * 1024u)
+#define PIPE_MAX_SIZE (4u * 1024u * 1024u)
+
+int64_t pipe_resize(pipe_t *pipe, uint64_t want)
+{
+	task_t *cur = sched_current();
+	uint64_t n = PAGE_SIZE;
+	uint8_t *nbuf, *old;
+	uint64_t flags;
+
+	if (want > PIPE_MAX_SIZE)
+		return -EINVAL;
+	while (n < want)
+		n <<= 1;
+	if (n > PIPE_MAX_USER_SIZE && (!cur || cur->cred.euid != 0))
+		return -EPERM;
+	nbuf = (uint8_t *)kalloc((size_t)n);
+	if (!nbuf)
+		return -ENOMEM;
+
+	spin_lock_irqsave(&pipe->lock, &flags);
+	if (n == pipe->size) {
+		spin_unlock_irqrestore(&pipe->lock, flags);
+		kfree(nbuf);
+		return (int64_t)n;
+	}
+	if (pipe->used > n || pipe->rd_busy || pipe->wr_busy) {
+		spin_unlock_irqrestore(&pipe->lock, flags);
+		kfree(nbuf);
+		return -EBUSY;
+	}
+	/* The data held moves to the start of the new buffer. */
+	{
+		size_t first = pipe->size - pipe->read_pos;
+
+		if (first > pipe->used)
+			first = pipe->used;
+		mm_memcpy(nbuf, pipe->buffer + pipe->read_pos, first);
+		if (pipe->used > first)
+			mm_memcpy(nbuf + first, pipe->buffer,
+				  pipe->used - first);
+	}
+	old = pipe->buffer;
+	pipe->buffer = nbuf;
+	pipe->size = (size_t)n;
+	pipe->read_pos = 0;
+	pipe->write_pos = pipe->used % pipe->size;
+	spin_unlock_irqrestore(&pipe->lock, flags);
+	kfree(old);
+
+	/* More room: writers waiting for space can go on. */
+	sched_wake_channel(pipe);
+	poll_notify_wq(&pipe->poll_wq);
+	return (int64_t)n;
+}
+
 // SYS_PIPE - create a pipe
-int64_t sys_pipe(uint64_t pipefd_ptr)
+/* pipe() and pipe2(): a pipe and its two descriptors, `fdflags' (FD_CLOEXEC)
+ * set on both as they are installed and `endflags' (O_NONBLOCK) on both
+ * ends.  Undone completely when any step fails. */
+static int64_t pipe_make(uint64_t pipefd_ptr, uint8_t fdflags,
+			 uint32_t endflags)
 {
 	task_t *cur = sched_current();
 	if (!cur)
@@ -249,36 +314,57 @@ int64_t sys_pipe(uint64_t pipefd_ptr)
 		pipe_close_end(read_end);
 		return -ENOMEM;
 	}
+	read_end->flags |= endflags;
+	write_end->flags |= endflags;
 
 	/* Installing the read end also reserves its slot, so the write end
-	 * cannot land on the same number. */
-	int fd_read = fd_install(cur, (vfs_file_t *)read_end);
+	 * cannot land on the same number.  The flag byte is set in the same
+	 * locked store, so no exec in another thread sees either descriptor
+	 * without its FD_CLOEXEC. */
+	int fd_read =
+		fd_install_from_flags(cur, (vfs_file_t *)read_end, 0, fdflags);
 	if (fd_read < 0) {
 		pipe_close_end(read_end);
 		pipe_close_end(write_end);
 		return fd_read;
 	}
 
-	int fd_write = fd_install(cur, (vfs_file_t *)write_end);
+	int fd_write =
+		fd_install_from_flags(cur, (vfs_file_t *)write_end, 0, fdflags);
 	if (fd_write < 0) {
 		/* Undo the first install under the table lock: the slot is
 		 * shared with every other thread of this process. */
-		uint64_t fdflags = 0;
-
-		fds_lock(cur, &fdflags);
-		task_fds(cur)[fd_read] = NULL;
-		fds_unlock(cur, fdflags);
-		pipe_close_end(read_end);
+		if (fd_uninstall(cur, fd_read, (vfs_file_t *)read_end))
+			pipe_close_end(read_end);
 		pipe_close_end(write_end);
 		return fd_write;
 	}
 
-	// SMAP-aware write to user array
-	int *user_pipefd = (int *)pipefd_ptr;
-	smap_disable();
-	user_pipefd[0] = fd_read;
-	user_pipefd[1] = fd_write;
-	smap_enable();
+	int kfds[2] = { fd_read, fd_write };
+
+	if (copy_to_user((void *)pipefd_ptr, kfds, sizeof(kfds)) != 0) {
+		/* Nobody was told the numbers: take both back. */
+		if (fd_uninstall(cur, fd_read, (vfs_file_t *)read_end))
+			pipe_close_end(read_end);
+		if (fd_uninstall(cur, fd_write, (vfs_file_t *)write_end))
+			pipe_close_end(write_end);
+		return -EFAULT;
+	}
 
 	return 0;
+}
+
+int64_t sys_pipe(uint64_t pipefd_ptr)
+{
+	return pipe_make(pipefd_ptr, 0, 0);
+}
+
+/* pipe2(): O_CLOEXEC and O_NONBLOCK; anything else, packet mode
+ * (O_DIRECT) included, is EINVAL. */
+int64_t sys_pipe2(uint64_t pipefd_ptr, uint64_t flags)
+{
+	if (flags & ~(uint64_t)(O_CLOEXEC | O_NONBLOCK))
+		return -EINVAL;
+	return pipe_make(pipefd_ptr, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0,
+			 (uint32_t)(flags & O_NONBLOCK));
 }

@@ -113,6 +113,10 @@ void task_paths_fork(struct task *child, struct task *parent, int share);
  * resolves paths any more): the shared one is dropped, its own paths too.
  * The executable path stays until the task_t goes.  Idempotent. */
 void task_fs_exit(struct task *t);
+/* unshare(CLONE_FS): `t' (the caller) leaves a shared context with its own
+ * copy of the working directory, root and umask.  Nothing to do for a task
+ * that has its own already.  Allocates nothing. */
+void task_fs_unshare(struct task *t);
 /* The task_t is going away: drop everything left.  Idempotent. */
 void task_paths_release(struct task *t);
 

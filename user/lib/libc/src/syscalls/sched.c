@@ -269,6 +269,48 @@ int __futex_wait_until(volatile int *uaddr, int val,
 	return futex_wait(uaddr, val, &rel);
 }
 
+/* __futex_wait_until in the shared form, for a word that may live in memory
+ * another process maps (a semaphore from sem_open).  In a process's own
+ * memory the kernel keys it exactly as the private form does. */
+int __futex_wait_until_shared(volatile int *uaddr, int val,
+			      const struct timespec *abstime)
+{
+	struct timespec now, rel;
+
+	if (!abstime)
+		return futex_wait_shared(uaddr, val, NULL);
+
+	if (abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000L) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	clock_gettime(CLOCK_REALTIME, &now);
+	rel.tv_sec = abstime->tv_sec - now.tv_sec;
+	rel.tv_nsec = abstime->tv_nsec - now.tv_nsec;
+	if (rel.tv_nsec < 0) {
+		rel.tv_nsec += 1000000000L;
+		rel.tv_sec--;
+	}
+	if (rel.tv_sec < 0) {
+		errno = ETIMEDOUT;
+		return -1;
+	}
+
+	return futex_wait_shared(uaddr, val, &rel);
+}
+
+/* The wake that pairs with the shared waits above. */
+int futex_wake_shared(volatile int *uaddr, int count)
+{
+	long ret = syscall3(SYS_FUTEX, (long)uaddr, FUTEX_WAKE, count);
+	if (ret < 0) {
+		errno = -ret;
+		return -1;
+	}
+	return (int)ret;
+}
+
 int futex_wake(volatile int *uaddr, int count)
 {
 	long ret = syscall3(SYS_FUTEX, (long)uaddr,

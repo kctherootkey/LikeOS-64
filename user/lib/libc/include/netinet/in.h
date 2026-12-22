@@ -18,6 +18,29 @@ extern "C" {
 #define IPPROTO_TCP     6
 #define IPPROTO_UDP     17
 #define IPPROTO_RAW     255
+/* Protocols this system does not implement, by their assigned numbers;
+ * socket(2) refuses them. */
+#define IPPROTO_IGMP    2
+#define IPPROTO_IPIP    4
+#define IPPROTO_EGP     8
+#define IPPROTO_PUP     12
+#define IPPROTO_IDP     22
+#define IPPROTO_TP      29
+#define IPPROTO_DCCP    33
+#define IPPROTO_RSVP    46
+#define IPPROTO_GRE     47
+#define IPPROTO_ESP     50
+#define IPPROTO_AH      51
+#define IPPROTO_MTP     92
+#define IPPROTO_BEETPH  94
+#define IPPROTO_ENCAP   98
+#define IPPROTO_PIM     103
+#define IPPROTO_COMP    108
+#define IPPROTO_SCTP    132
+#define IPPROTO_UDPLITE 136
+#define IPPROTO_MPLS    137
+#define IPPROTO_ETHERNET 143
+#define IPPROTO_MPTCP   262
 
 // Special addresses
 #define INADDR_ANY       ((uint32_t)0x00000000)
@@ -74,6 +97,13 @@ extern "C" {
 #define IP_RECVTOS             13
 #define IP_MTU                 14
 #define IP_MULTICAST_ALL       49
+/* Options for transparent proxying and early binding; not implemented,
+ * setsockopt() fails with ENOPROTOOPT. */
+#define IP_FREEBIND            15
+#define IP_TRANSPARENT         19
+#define IP_ORIGDSTADDR         20
+#define IP_RECVORIGDSTADDR     IP_ORIGDSTADDR
+#define IP_BIND_ADDRESS_NO_PORT 24
 
 /* IP_MTU_DISCOVER modes: path-MTU discovery per socket. */
 #define IP_PMTUDISC_DONT       0 /* never set DF */
@@ -102,10 +132,48 @@ struct ip_mreq {
     struct in_addr imr_interface;
 };
 
+/* The longer membership / IP_MULTICAST_IF argument: a non-zero interface
+ * index names the interface and wins over the address. */
+struct ip_mreqn {
+    struct in_addr imr_multiaddr;
+    struct in_addr imr_address;
+    int            imr_ifindex;
+};
+
+#define IP_DEFAULT_MULTICAST_TTL  1
+#define IP_DEFAULT_MULTICAST_LOOP 1
+
 struct in_pktinfo {
     int            ipi_ifindex;
     struct in_addr ipi_spec_dst;
     struct in_addr ipi_addr;
+};
+
+/*
+ * Protocol-independent multicast group options (RFC 3678).  The stack joins
+ * groups through IP_ADD_MEMBERSHIP / IP_DROP_MEMBERSHIP only: setsockopt()
+ * answers these with ENOPROTOOPT, which callers treat as "not offered".
+ */
+#define MCAST_JOIN_GROUP         42
+#define MCAST_BLOCK_SOURCE       43
+#define MCAST_UNBLOCK_SOURCE     44
+#define MCAST_LEAVE_GROUP        45
+#define MCAST_JOIN_SOURCE_GROUP  46
+#define MCAST_LEAVE_SOURCE_GROUP 47
+#define MCAST_MSFILTER           48
+
+#define MCAST_EXCLUDE            0
+#define MCAST_INCLUDE            1
+
+struct group_req {
+    uint32_t                gr_interface;
+    struct sockaddr_storage gr_group;
+};
+
+struct group_source_req {
+    uint32_t                gsr_interface;
+    struct sockaddr_storage gsr_group;
+    struct sockaddr_storage gsr_source;
 };
 
 /*
@@ -167,6 +235,10 @@ struct in_pktinfo {
 #define IPV6_DONTFRAG       62
 #define IPV6_RECVTCLASS     66
 #define IPV6_TCLASS         67
+#define IPV6_ORIGDSTADDR    74  /* not implemented */
+#define IPV6_RECVORIGDSTADDR IPV6_ORIGDSTADDR
+#define IPV6_TRANSPARENT    75  /* not implemented */
+#define IPV6_FREEBIND       78  /* not implemented */
 
 /* The multicast join/leave structure names RFC 3493 gives these options. */
 #define IPV6_ADD_MEMBERSHIP  IPV6_JOIN_GROUP

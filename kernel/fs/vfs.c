@@ -1108,10 +1108,11 @@ static int vfs_rofs(const vfs_mount_t *m)
 	return (m && (m->flags & VFS_MS_RDONLY)) ? ST_ROFS : ST_OK;
 }
 
-/* Report the mount's device number where the mount asks for it. */
+/* Every file reports the device number of the instance it is on, whatever
+ * the driver filled in. */
 static void vfs_fix_dev(const vfs_mount_t *m, struct kstat *st)
 {
-	if (m && m->dev_override)
+	if (m && m->dev)
 		st->st_dev = m->dev;
 }
 
@@ -1244,6 +1245,10 @@ static int vfs_open_common(const char *path, int flags, unsigned int cmode,
 			want |= MAY_WRITE;
 		if (flags & O_TRUNC)
 			want |= MAY_WRITE;
+		/* O_PATH asks for no access, only the name: the search
+		 * permission above is all it needs. */
+		if (flags & O_PATH)
+			want = 0;
 		int sr = vfs_raw_stat(path, &est);
 		if (sr == ST_LINK)
 			return ST_LINK; /* the walk goes on elsewhere */

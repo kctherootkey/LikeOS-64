@@ -17,7 +17,20 @@ extern "C" {
 #define TCP_KEEPIDLE    4
 #define TCP_KEEPINTVL   5
 #define TCP_KEEPCNT     6
+#define TCP_CORK        3       // hold back partial segments while set
+#define TCP_SYNCNT      7       // SYN retransmissions before giving up
+#define TCP_LINGER2     8       // orphaned FIN_WAIT2 lifetime, seconds
+#define TCP_DEFER_ACCEPT 9      // seconds to wait for data before accept()
+#define TCP_WINDOW_CLAMP 10     // bound on the advertised window
 #define TCP_INFO        11
+#define TCP_QUICKACK    12      // acknowledge at once instead of delaying
+#define TCP_USER_TIMEOUT 18     // ms unacknowledged data may stay queued
+#define TCP_NOTSENT_LOWAT 25    // poll writable below this many unsent bytes
+/* Options this system does not implement: ENOPROTOOPT. */
+#define TCP_REPAIR      19
+#define TCP_FASTOPEN    23
+#define TCP_ULP         31
+#define TCP_FASTOPEN_CONNECT 30
 #define TCP_CONGESTION  13      // char[TCP_CA_NAME_MAX]: "cubic", "reno"
 #define TCP_CA_NAME_MAX 16
 

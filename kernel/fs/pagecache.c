@@ -95,7 +95,37 @@ typedef struct pc_bucket {
 	spinlock_t lock;
 } pc_bucket_t;
 
-static pc_bucket_t pc_hash[PC_HASH_BUCKETS];
+/* The table: PC_HASH_BUCKETS static ones at boot, replaced at init by one
+ * sized to the machine's memory. */
+static pc_bucket_t pc_hash_boot[PC_HASH_BUCKETS];
+static pc_bucket_t *pc_hash = pc_hash_boot;
+static unsigned long pc_hash_n = PC_HASH_BUCKETS;
+static unsigned long pc_hash_mask = PC_HASH_BUCKETS - 1;
+
+/* The per-file index: every file with pages in the cache has a record, and
+ * the record lists those pages (pc_page_t.f_next).  Dropping a file's pages
+ * -- truncate, unlink, O_TRUNC -- walks that list instead of the whole
+ * cache, which on a machine with gigabytes cached was millions of pages per
+ * call, with the filesystem's metadata lock held by the caller.
+ *
+ * Lock order: pc_lru_lock -> a hash bucket's lock -> a file bucket's lock.
+ * A page is linked into its file's list when it enters the hash and
+ * unlinked when it leaves it, both under its hash bucket's lock, so a page
+ * on a list is always one the hash can find. */
+typedef struct pc_file {
+	struct pc_file *next; /* file bucket chain */
+	struct vfs_superblock *sb;
+	unsigned long cluster_id;
+	pc_page_t *pages; /* newest first */
+	unsigned long npages;
+} pc_file_t;
+
+typedef struct pc_fbucket {
+	pc_file_t *head;
+	spinlock_t lock;
+} pc_fbucket_t;
+
+static pc_fbucket_t pc_fhash[PC_FILE_BUCKETS];
 
 // Global LRU doubly-linked list (circular) with a sentinel node.
 // CLOCK hand points into this list.
@@ -136,14 +166,130 @@ static int pc_initialized;
 // Hash function
 // ============================================================================
 
+/* A full 64-bit mix: every bit of the input reaches the low bits the table
+ * uses.  The multiply-and-mask this replaces saw only the low bits of the
+ * file id, and an ext4 id keeps the inode number in bits 32-62 with zeros
+ * below: the bucket depended on the page index alone, so page 0 of every
+ * cached file shared one chain, tens of thousands long, walked by every
+ * lookup. */
+static inline unsigned long pc_mix(unsigned long x)
+{
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdUL;
+	x ^= x >> 33;
+	x *= 0xc4ceb9fe1a85ec53UL;
+	x ^= x >> 33;
+	return x;
+}
+
 static inline unsigned long pc_hash_key(unsigned long cluster_id,
 					unsigned long page_index)
 {
-	// FNV-1a inspired mix
-	unsigned long h = cluster_id * 2654435761UL;
-	h ^= page_index * 2246822519UL;
-	h ^= (h >> 16);
-	return h & PC_HASH_MASK;
+	return pc_mix(cluster_id ^ pc_mix(page_index + 0x9e3779b97f4a7c15UL)) &
+	       pc_hash_mask;
+}
+
+static inline unsigned long pc_fkey(struct vfs_superblock *sb,
+				    unsigned long cluster_id)
+{
+	return pc_mix(cluster_id ^ (unsigned long)sb) & (PC_FILE_BUCKETS - 1);
+}
+
+/* The record of a file (its file bucket's lock held), or NULL. */
+static pc_file_t *pc_file_find_locked(unsigned long fb,
+				      struct vfs_superblock *sb,
+				      unsigned long cluster_id)
+{
+	for (pc_file_t *f = pc_fhash[fb].head; f; f = f->next)
+		if (f->cluster_id == cluster_id && f->sb == sb)
+			return f;
+	return 0;
+}
+
+/* Has the file a record already? */
+static int pc_file_exists(struct vfs_superblock *sb, unsigned long cluster_id)
+{
+	unsigned long fb = pc_fkey(sb, cluster_id);
+	uint64_t flags;
+	int found;
+
+	spin_lock_irqsave(&pc_fhash[fb].lock, &flags);
+	found = pc_file_find_locked(fb, sb, cluster_id) != 0;
+	spin_unlock_irqrestore(&pc_fhash[fb].lock, flags);
+	return found;
+}
+
+/* Link a page that has just entered the hash into its file's list (its hash
+ * bucket's lock held).  A file with no record yet takes *spare (allocated by
+ * the caller beforehand; set to NULL when used).  0: no record and no spare
+ * -- the caller takes the page out of the hash again. */
+static int pc_file_link(pc_page_t *pg, pc_file_t **spare)
+{
+	unsigned long fb = pc_fkey(pg->sb, pg->cluster_id);
+	uint64_t flags;
+	pc_file_t *f;
+
+	spin_lock_irqsave(&pc_fhash[fb].lock, &flags);
+	f = pc_file_find_locked(fb, pg->sb, pg->cluster_id);
+	if (!f) {
+		if (!spare || !*spare) {
+			spin_unlock_irqrestore(&pc_fhash[fb].lock, flags);
+			return 0;
+		}
+		f = *spare;
+		*spare = 0;
+		f->sb = pg->sb;
+		f->cluster_id = pg->cluster_id;
+		f->pages = 0;
+		f->npages = 0;
+		f->next = pc_fhash[fb].head;
+		pc_fhash[fb].head = f;
+	}
+	pg->file = f;
+	pg->f_prev = 0;
+	pg->f_next = f->pages;
+	if (f->pages)
+		f->pages->f_prev = pg;
+	f->pages = pg;
+	f->npages++;
+	spin_unlock_irqrestore(&pc_fhash[fb].lock, flags);
+	return 1;
+}
+
+/* Unlink a page leaving the hash from its file's list (its hash bucket's
+ * lock held, or the page out of the hash already and unreachable).  Returns
+ * the file's record when that was its last page: taken out of the index,
+ * for the caller to free once it holds no spinlock. */
+static pc_file_t *pc_file_unlink(pc_page_t *pg)
+{
+	pc_file_t *f = pg->file;
+	pc_file_t *dead = 0;
+	uint64_t flags;
+
+	if (!f)
+		return 0;
+	unsigned long fb = pc_fkey(f->sb, f->cluster_id);
+
+	spin_lock_irqsave(&pc_fhash[fb].lock, &flags);
+	if (pg->f_prev)
+		pg->f_prev->f_next = pg->f_next;
+	else
+		f->pages = pg->f_next;
+	if (pg->f_next)
+		pg->f_next->f_prev = pg->f_prev;
+	pg->f_prev = pg->f_next = 0;
+	pg->file = 0;
+	if (--f->npages == 0) {
+		pc_file_t **pp = &pc_fhash[fb].head;
+
+		while (*pp && *pp != f)
+			pp = &(*pp)->next;
+		if (*pp)
+			*pp = f->next;
+		dead = f;
+	}
+	spin_unlock_irqrestore(&pc_fhash[fb].lock, flags);
+	return dead;
 }
 
 // ============================================================================
@@ -173,6 +319,10 @@ static inline void lru_remove(pc_page_t *page)
 	page->lru_prev = 0;
 	page->lru_next = 0;
 }
+
+static int pc_wb_split(vfs_superblock_t *sb);
+static int pc_writeback_batch_io(vfs_superblock_t *sb, pc_page_t **batch,
+				 int n);
 
 // ============================================================================
 // Dirty list helpers (caller must hold pc_dirty_lock)
@@ -433,10 +583,40 @@ void pagecache_init(void)
 	if (pc_initialized)
 		return;
 
-	// Initialize hash buckets
-	for (int i = 0; i < PC_HASH_BUCKETS; i++) {
+	/* The hash table, sized to the machine: a bucket per 16 pages of RAM
+	 * (rounded down to a power of two), so a cache filling most of memory
+	 * still has chains of a few pages.  The boot table when the memory for
+	 * a larger one cannot be had. */
+	{
+		memory_stats_t ms;
+		unsigned long want = PC_HASH_BUCKETS;
+
+		mm_get_memory_stats(&ms);
+		while (want < PC_HASH_BUCKETS_MAX &&
+		       want * 2 <= ms.total_pages / 16)
+			want *= 2;
+		while (want > PC_HASH_BUCKETS) {
+			pc_bucket_t *t = (pc_bucket_t *)kalloc(
+				want * sizeof(pc_bucket_t));
+
+			if (t) {
+				pc_hash = t;
+				break;
+			}
+			want /= 2;
+		}
+		if (pc_hash == pc_hash_boot)
+			want = PC_HASH_BUCKETS;
+		pc_hash_n = want;
+		pc_hash_mask = want - 1;
+	}
+	for (unsigned long i = 0; i < pc_hash_n; i++) {
 		pc_hash[i].head = 0;
 		pc_hash[i].lock = (spinlock_t)SPINLOCK_INIT("pc_bucket");
+	}
+	for (unsigned long i = 0; i < PC_FILE_BUCKETS; i++) {
+		pc_fhash[i].head = 0;
+		pc_fhash[i].lock = (spinlock_t)SPINLOCK_INIT("pc_file");
 	}
 
 	// Initialize LRU sentinel (circular: points to itself)
@@ -459,7 +639,7 @@ void pagecache_init(void)
 	pc_writeback_pending = 0;
 	pc_initialized = 1;
 
-	kprintf("pagecache: initialized (%d hash buckets)\n", PC_HASH_BUCKETS);
+	kprintf("pagecache: initialized (%lu hash buckets)\n", pc_hash_n);
 }
 
 // ============================================================================
@@ -531,6 +711,17 @@ static pc_page_t *pc_insert(pc_page_t *page, int hold)
 
 	unsigned long bucket = pc_hash_key(page->cluster_id, page->page_index);
 	uint64_t lru_flags, flags;
+	/* A record for the file, if it has none yet: allocated here, where
+	 * no spinlock is held. */
+	pc_file_t *spare = 0;
+
+	int tried = 0;
+
+	if (!pc_file_exists(page->sb, page->cluster_id)) {
+again:
+		tried = 1;
+		spare = (pc_file_t *)kalloc(sizeof(pc_file_t));
+	}
 	spin_lock_irqsave(&pc_lru_lock, &lru_flags);
 	spin_lock_irqsave(&pc_hash[bucket].lock, &flags);
 
@@ -546,11 +737,25 @@ static pc_page_t *pc_insert(pc_page_t *page, int hold)
 				pc_page_get(existing);
 			spin_unlock_irqrestore(&pc_hash[bucket].lock, flags);
 			spin_unlock_irqrestore(&pc_lru_lock, lru_flags);
+			if (spare)
+				kfree(spare);
 			return existing;
 		}
 		existing = existing->hash_next;
 	}
 
+	/* Into its file's list first: without a record (no memory for one)
+	 * it is not cached at all, as when the page itself could not be had. */
+	if (!pc_file_link(page, &spare)) {
+		spin_unlock_irqrestore(&pc_hash[bucket].lock, flags);
+		spin_unlock_irqrestore(&pc_lru_lock, lru_flags);
+		/* The record was there a moment ago, and went with the file's
+		 * last page: with one of our own, from the start -- the page
+		 * may have been cached meanwhile. */
+		if (!tried)
+			goto again;
+		return 0;
+	}
 	/* The cache's reference, and the caller's. */
 	refcount_set(&page->refs, hold ? 2 : 1);
 	// Insert at head of hash chain
@@ -559,6 +764,8 @@ static pc_page_t *pc_insert(pc_page_t *page, int hold)
 	lru_insert_head(page);
 	spin_unlock_irqrestore(&pc_hash[bucket].lock, flags);
 	spin_unlock_irqrestore(&pc_lru_lock, lru_flags);
+	if (spare)
+		kfree(spare);
 
 	__sync_fetch_and_add(&pc_stat_total_pages, 1);
 	return page;
@@ -609,14 +816,17 @@ pc_page_t *pagecache_install(struct vfs_superblock *sb,
 
 /* 1 when the page was in the bucket (and is not any more), 0 when it was not
  * there -- an invalidation took it out first. */
-static int hash_remove_locked(pc_page_t *page, unsigned long bucket)
+static int hash_remove_locked(pc_page_t *page, unsigned long bucket,
+			      pc_file_t **dead)
 {
 	lockdep_assert_held(&pc_hash[bucket].lock);
 	pc_page_t **pp = &pc_hash[bucket].head;
+	*dead = 0;
 	while (*pp) {
 		if (*pp == page) {
 			*pp = page->hash_next;
 			page->hash_next = 0;
+			*dead = pc_file_unlink(page);
 			return 1;
 		}
 		pp = &(*pp)->hash_next;
@@ -717,6 +927,20 @@ unsigned long pagecache_shrink(unsigned long nr_pages, int flush_dirty)
 			// ops.  Everything FS-specific (cluster math, FAT chain walk)
 			// lives behind block_to_lba() / next_block().
 			int flush_ok = 0;
+			if (pc_wb_split(sb) && vfs_sb_block_size(sb) == PAGE_SIZE) {
+				/* Mapped under the shared mapping lock and
+				 * written with no filesystem lock: reclaim runs
+				 * inside whatever task needed memory, which may
+				 * hold that filesystem's locks itself.  The
+				 * batch writer retires or releases the page. */
+				pc_page_t *one[1] = { pg };
+
+				(void)pc_writeback_batch_io(sb, one, 1);
+				__atomic_sub_fetch(&sb->pc_wb_active, 1,
+						   __ATOMIC_ACQ_REL);
+				spin_lock_irqsave(&pc_lru_lock, &lru_flags);
+				continue;
+			}
 			{
 				const block_device_t *bdev = vfs_sb_bdev(sb);
 				unsigned long bs = vfs_sb_block_size(sb);
@@ -839,19 +1063,29 @@ unsigned long pagecache_shrink(unsigned long nr_pages, int flush_dirty)
 		 * invalidated, which drops the cache's reference itself. */
 		unsigned long bucket =
 			pc_hash_key(pg->cluster_id, pg->page_index);
-		uint64_t bucket_flags;
-		int one = 1;
+		uint64_t bucket_flags, freeze_flags;
+		int one = 1, frozen;
 
 		spin_lock_irqsave(&pc_hash[bucket].lock, &bucket_flags);
-		if (!__atomic_compare_exchange_n(&pg->refs.counter, &one, 0, 0,
-						 __ATOMIC_ACQ_REL,
-						 __ATOMIC_ACQUIRE)) {
+		/* A page dirtied since the look above is on the dirty list,
+		 * where a flusher takes a reference under the dirty lock alone.
+		 * The freeze is made under that lock too, and only of a page
+		 * that is not on the list: one that is frozen cannot get there
+		 * any more. */
+		spin_lock_irqsave(&pc_dirty_lock, &freeze_flags);
+		frozen = !(pc_flags(pg) & (PC_PAGE_DIRTY | PC_PAGE_LOCKED)) &&
+			 __atomic_compare_exchange_n(&pg->refs.counter, &one, 0,
+						     0, __ATOMIC_ACQ_REL,
+						     __ATOMIC_ACQUIRE);
+		spin_unlock_irqrestore(&pc_dirty_lock, freeze_flags);
+		if (!frozen) {
 			spin_unlock_irqrestore(&pc_hash[bucket].lock,
 					       bucket_flags);
 			continue;
 		}
-		if ((pc_flags(pg) & (PC_PAGE_DIRTY | PC_PAGE_LOCKED)) ||
-		    !hash_remove_locked(pg, bucket)) {
+		pc_file_t *dead_file = 0;
+
+		if (!hash_remove_locked(pg, bucket, &dead_file)) {
 			refcount_set(&pg->refs, 1);
 			spin_unlock_irqrestore(&pc_hash[bucket].lock,
 					       bucket_flags);
@@ -860,6 +1094,8 @@ unsigned long pagecache_shrink(unsigned long nr_pages, int flush_dirty)
 		spin_unlock_irqrestore(&pc_hash[bucket].lock, bucket_flags);
 		lru_remove(pg);
 		spin_unlock_irqrestore(&pc_lru_lock, lru_flags);
+		if (dead_file)
+			kfree(dead_file);
 
 		// Remove from dirty list if present
 		uint64_t dirty_flags;
@@ -1370,6 +1606,12 @@ void pagecache_mark_dirty(pc_page_t *page)
 {
 	if (!page)
 		return;
+	/* The caller's data first, then the look: writeback clears the flag and
+	 * then reads the page, with no lock the writer holds, so either it sees
+	 * the data or this sees the flag gone.  Without the barrier the data
+	 * can still be on its way out of this processor when the flag is read,
+	 * and the page ends up clean with data that never reached the disk. */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	if (pc_flags(page) & PC_PAGE_DIRTY)
 		return; // already dirty
 
@@ -1404,6 +1646,7 @@ void pagecache_mark_dirty(pc_page_t *page)
 #define PC_WB_RUN_MAX 32 /* pages per command -- 128KB */
 static uint8_t *pc_wb_bounce;
 static unsigned long pc_wb_bounce_pages;
+static int pc_wb_bounce_busy; /* a batch is staging in it */
 
 static void pc_wb_bounce_init(void)
 {
@@ -1427,6 +1670,20 @@ static void pc_wb_retire(pc_page_t *p)
 	dirty_list_remove(p);
 	spin_unlock_irqrestore(&pc_dirty_lock, flags);
 	pc_wb_release(p);
+}
+
+/* A page cleaned for an unlocked transfer that failed: dirty again (unless
+ * a write made it so meanwhile, or its file let go of it). */
+static void pc_wb_redirty(pc_page_t *p)
+{
+	uint64_t flags;
+
+	spin_lock_irqsave(&pc_dirty_lock, &flags);
+	if (!(pc_flags(p) & (PC_PAGE_DIRTY | PC_PAGE_DEAD))) {
+		pc_set_flags(p, PC_PAGE_DIRTY);
+		dirty_list_add(p);
+	}
+	spin_unlock_irqrestore(&pc_dirty_lock, flags);
 }
 
 /* Delayed allocation for a sorted batch of one-block pages: each run of
@@ -1481,11 +1738,18 @@ static int pc_wb_delalloc_batch(vfs_superblock_t *sb, pc_page_t **batch, int n)
  * Returns the number of pages written.  Anything it could not place -- a page
  * with no block behind it -- is left dirty and unlocked for a later attempt.
  *
- * Must be called with the filesystem's I/O lock held: it walks the block
- * mapping, which the lock protects.
+ * Without `split' it must be called with the filesystem's I/O lock held: it
+ * walks the block mapping, which the lock protects, and the transfers run
+ * under it too.  With `split' (vfs_sb_ops_t.wb_unlocked) the caller holds no
+ * filesystem lock: the pages are mapped under the shared mapping lock, which
+ * is then dropped, and the transfers run with no filesystem lock held --
+ * counted in pc_wb_xfer, which the filesystem waits for before it hands a
+ * freed block out again.
  */
-static int pc_writeback_batch(vfs_superblock_t *sb, pc_page_t **batch, int n)
+static int pc_writeback_batch(vfs_superblock_t *sb, pc_page_t **batch, int n,
+			      int split)
 {
+	unsigned long plba[PC_WB_RUN_MAX];
 	unsigned long lbas[PC_WB_RUN_MAX];
 	pc_page_t *run[PC_WB_RUN_MAX];
 	const block_device_t *bdev = vfs_sb_bdev(sb);
@@ -1527,13 +1791,16 @@ static int pc_writeback_batch(vfs_superblock_t *sb, pc_page_t **batch, int n)
 	/* Late allocation first, so the loop below finds every page it may
 	 * store with a location -- and so a run of such pages is placed in
 	 * one piece. */
-	if (sb->ops->alloc_blocks)
+	if (!split && sb->ops->alloc_blocks)
 		n = pc_wb_delalloc_batch(sb, batch, n);
 
-	for (int i = 0; i <= n; i++) {
-		pc_page_t *p = (i < n) ? batch[i] : 0;
+	/* 1. Where each page goes, under the mapping lock.  A page with
+	 * nowhere to go is let go of here and dropped from the batch. */
+	if (split)
+		sb->ops->lock_map(sb);
+	for (int i = 0; i < n; i++) {
+		pc_page_t *p = batch[i];
 		unsigned long lba = 0;
-		int mergeable = 0;
 
 		/* A page that has been invalidated is not written back.
 		 *
@@ -1633,6 +1900,46 @@ static int pc_writeback_batch(vfs_superblock_t *sb, pc_page_t **batch, int n)
 			}
 		}
 
+		batch[i] = p;
+		plba[i] = lba;
+	}
+	if (split) {
+		/* Counted before the lock is dropped: a filesystem that frees
+		 * a block holds its metadata lock exclusively, and so sees
+		 * every transfer mapped before the free. */
+		__atomic_add_fetch(&sb->pc_wb_xfer, 1, __ATOMIC_SEQ_CST);
+		sb->ops->unlock_map(sb);
+
+		/* Clean BEFORE the transfer.  No filesystem lock keeps a
+		 * write() out of the page now, and a write landing during the
+		 * transfer must leave it dirty -- to be stored again -- not
+		 * be wiped out by a retire after it.  A failed transfer makes
+		 * the page dirty again (pc_wb_redirty). */
+		for (int i = 0; i < n; i++) {
+			uint64_t df;
+
+			if (!batch[i])
+				continue;
+			spin_lock_irqsave(&pc_dirty_lock, &df);
+			pc_clear_flags(batch[i], PC_PAGE_DIRTY);
+			dirty_list_remove(batch[i]);
+			spin_unlock_irqrestore(&pc_dirty_lock, df);
+		}
+	}
+
+	/* 2. The transfers, neighbours merged.  The staging buffer is shared:
+	 * a batch that finds it busy writes page by page. */
+	int bounce = pc_wb_bounce &&
+		     !__atomic_exchange_n(&pc_wb_bounce_busy, 1,
+					  __ATOMIC_ACQUIRE);
+
+	for (int i = 0; i <= n; i++) {
+		pc_page_t *p = (i < n) ? batch[i] : 0;
+		unsigned long lba = (i < n) ? plba[i] : 0;
+		int mergeable = 0;
+
+		if (i < n && !p)
+			continue;
 		if (p && nrun > 0 && nrun < PC_WB_RUN_MAX &&
 		    lba == lbas[nrun - 1] + spp)
 			mergeable = 1;
@@ -1641,7 +1948,7 @@ static int pc_writeback_batch(vfs_superblock_t *sb, pc_page_t **batch, int n)
 		if (nrun > 0 && (!p || !mergeable)) {
 			int ok;
 
-			if (pc_wb_bounce && nrun > 1) {
+			if (bounce && nrun > 1) {
 				for (int k = 0; k < nrun; k++)
 					mm_memcpy(pc_wb_bounce +
 							  (unsigned long)k *
@@ -1659,12 +1966,20 @@ static int pc_writeback_batch(vfs_superblock_t *sb, pc_page_t **batch, int n)
 			}
 
 			for (int k = 0; k < nrun; k++) {
-				if (ok) {
+				if (ok && split) {
+					/* cleaned before the transfer */
+					__sync_fetch_and_add(
+						&pc_stat_writebacks, 1);
+					pc_wb_release(run[k]);
+					wrote++;
+				} else if (ok) {
 					pc_wb_retire(run[k]);
 					wrote++;
 				} else {
 					/* Still dirty: it did not reach the
 					 * device, and forgetting that loses it. */
+					if (split)
+						pc_wb_redirty(run[k]);
 					pc_wb_release(run[k]);
 				}
 			}
@@ -1677,8 +1992,45 @@ static int pc_writeback_batch(vfs_superblock_t *sb, pc_page_t **batch, int n)
 			nrun++;
 		}
 	}
+	if (bounce)
+		__atomic_store_n(&pc_wb_bounce_busy, 0, __ATOMIC_RELEASE);
+	if (split)
+		__atomic_sub_fetch(&sb->pc_wb_xfer, 1, __ATOMIC_SEQ_CST);
 	VM_BUG_ON(nrun != 0);
 	return wrote;
+}
+
+/* Does writeback of this filesystem run its transfers unlocked? */
+static int pc_wb_split(vfs_superblock_t *sb)
+{
+	return sb->ops->wb_unlocked && sb->ops->lock_map &&
+	       sb->ops->unlock_map && !sb->ops->alloc_blocks;
+}
+
+/* pc_writeback_batch with the filesystem's locking: the I/O lock around the
+ * whole of it, or (wb_unlocked) the mapping lock around the mapping only. */
+static int pc_writeback_batch_io(vfs_superblock_t *sb, pc_page_t **batch,
+				 int n)
+{
+	int wrote;
+
+	if (pc_wb_split(sb))
+		return pc_writeback_batch(sb, batch, n, 1);
+	vfs_sb_lock_io(sb);
+	wrote = pc_writeback_batch(sb, batch, n, 0);
+	vfs_sb_unlock_io(sb);
+	return wrote;
+}
+
+/* Wait until no writeback transfer that runs without the filesystem's locks
+ * is in flight on `sb' (vfs_sb_ops_t.wb_unlocked).  The caller holds the
+ * filesystem lock that mapping takes, so no new one can start. */
+void pagecache_wait_wb_transfers(struct vfs_superblock *sb)
+{
+	if (!sb)
+		return;
+	while (__atomic_load_n(&sb->pc_wb_xfer, __ATOMIC_SEQ_CST) != 0)
+		sched_yield_in_kernel();
 }
 
 /*
@@ -1869,20 +2221,17 @@ int pagecache_flush_fileset(struct vfs_superblock *sb,
 		if (batch_count == 0)
 			break;
 
-		vfs_sb_lock_io(sb);
 		if (vfs_sb_block_size(sb) == PAGE_SIZE) {
-			wrote += pc_writeback_batch(sb, batch, batch_count);
+			wrote += pc_writeback_batch_io(sb, batch, batch_count);
 		} else {
 			/* Block sizes that do not match a page keep the
 			 * per-file path; this set walk is for the common one. */
 			for (int i = 0; i < batch_count; i++)
 				pc_wb_release(batch[i]);
-			vfs_sb_unlock_io(sb);
 			for (unsigned i = 0; i < nids; i++)
 				wrote += pagecache_flush_file(sb, ids[i]);
 			break;
 		}
-		vfs_sb_unlock_io(sb);
 	} while (batch_count == FLUSH_SET_BATCH);
 
 #undef FLUSH_SET_BATCH
@@ -1942,17 +2291,16 @@ int pagecache_flush_file(struct vfs_superblock *sb, unsigned long cluster_id)
 		unsigned long eoc = vfs_sb_end_of_chain(sb);
 		unsigned long reserved_meta = vfs_sb_reserved_meta_block(sb);
 
-		vfs_sb_lock_io(sb);
-
 		/* The ordinary case here: one block per page, so neighbouring
 		 * pages sit on consecutive sectors and can go to the device
 		 * together.  The per-page path below still covers the block
 		 * sizes that do not divide evenly. */
 		if (bs == PAGE_SIZE) {
-			wrote += pc_writeback_batch(sb, batch, batch_count);
-			vfs_sb_unlock_io(sb);
+			wrote += pc_writeback_batch_io(sb, batch, batch_count);
 			continue;
 		}
+
+		vfs_sb_lock_io(sb);
 
 		for (int i = 0; i < batch_count; i++) {
 			pc_page_t *p = batch[i];
@@ -2196,19 +2544,18 @@ static int pagecache_flush_all_batch(uint32_t pass, vfs_superblock_t *only)
 		unsigned long eoc = vfs_sb_end_of_chain(sb);
 		unsigned long reserved_meta = vfs_sb_reserved_meta_block(sb);
 
-		vfs_sb_lock_io(sb);
-
 		/* The ordinary case here: one block per page, so neighbouring
 		 * pages sit on consecutive sectors and can go to the device
 		 * together.  The per-page path below still covers the block
 		 * sizes that do not divide evenly. */
 		if (bs == PAGE_SIZE) {
-			wrote += pc_writeback_batch(sb, batch, batch_count);
-			vfs_sb_unlock_io(sb);
+			wrote += pc_writeback_batch_io(sb, batch, batch_count);
 			__atomic_sub_fetch(&sb->pc_wb_active, 1,
 					   __ATOMIC_ACQ_REL);
 			continue;
 		}
+
+		vfs_sb_lock_io(sb);
 
 		for (int i = 0; i < batch_count; i++) {
 			pc_page_t *p = batch[i];
@@ -2407,38 +2754,86 @@ static void pc_detach(pc_page_t *pg)
 	pagecache_put(pg);
 }
 
+/* Take out of the cache the pages of one file from page `first' on.  Only
+ * the file's own pages are visited (its list in the per-file index), a
+ * batch at a time: each is held (so it cannot be freed meanwhile) under the
+ * file bucket's lock, then taken out of the hash under its own bucket's
+ * lock -- unless something else took it out first -- and detached.  The
+ * page after a full batch is held too, and the next batch starts there
+ * while it is still on the list, so pages kept (below `first') are passed
+ * once, not once a batch. */
+static void pc_invalidate_pages(struct vfs_superblock *sb,
+				unsigned long cluster_id, unsigned long first)
+{
+	unsigned long fb = pc_fkey(sb, cluster_id);
+	pc_page_t *resume = 0;
+	int busy = 0;
+
+	for (;;) {
+#define PC_INVAL_BATCH 32
+		pc_page_t *batch[PC_INVAL_BATCH];
+		pc_page_t *from = resume, *pg;
+		int n = 0;
+		uint64_t flags;
+
+		resume = 0;
+		spin_lock_irqsave(&pc_fhash[fb].lock, &flags);
+		pc_file_t *f = pc_file_find_locked(fb, sb, cluster_id);
+
+		pg = !f ? 0 : (from && from->file == f) ? from : f->pages;
+		for (; pg && n < PC_INVAL_BATCH; pg = pg->f_next) {
+			if (pg->page_index < first)
+				continue;
+			/* None left: reclaim is evicting it under its hash
+			 * bucket's lock, and unlinks it in a moment. */
+			if (refcount_inc_not_zero(&pg->refs))
+				batch[n++] = pg;
+			else
+				busy = 1;
+		}
+		if (pg && refcount_inc_not_zero(&pg->refs))
+			resume = pg;
+		else if (pg)
+			busy = 1; /* passed over: met again from the head */
+		spin_unlock_irqrestore(&pc_fhash[fb].lock, flags);
+#undef PC_INVAL_BATCH
+		if (from)
+			pagecache_put(from);
+		if (n == 0 && !resume) {
+			/* The end of the list: done, unless a page was busy
+			 * on the way -- then once more from the head. */
+			if (!busy || !f)
+				return;
+			busy = 0;
+			__asm__ volatile("pause" ::: "memory");
+			continue;
+		}
+		for (int i = 0; i < n; i++) {
+			pc_page_t *bp = batch[i];
+			unsigned long b =
+				pc_hash_key(bp->cluster_id, bp->page_index);
+			pc_file_t *dead = 0;
+			int removed;
+
+			spin_lock_irqsave(&pc_hash[b].lock, &flags);
+			removed = hash_remove_locked(bp, b, &dead);
+			spin_unlock_irqrestore(&pc_hash[b].lock, flags);
+			if (dead)
+				kfree(dead);
+			if (removed)
+				pc_detach(bp); /* the cache's reference */
+			pagecache_put(bp); /* ours */
+		}
+	}
+}
+
 void pagecache_invalidate_file(struct vfs_superblock *sb,
 			       unsigned long cluster_id)
 {
 	VM_BUG_ON(cluster_id < 2);
 	if (!pc_initialized || cluster_id < 2)
 		return;
-
-	// Scan all hash buckets for pages with this cluster_id.
-	// This is O(n) but invalidation is infrequent (unlink/truncate).
-	for (int b = 0; b < PC_HASH_BUCKETS; b++) {
-		uint64_t flags;
-		spin_lock_irqsave(&pc_hash[b].lock, &flags);
-
-		pc_page_t **pp = &pc_hash[b].head;
-		while (*pp) {
-			pc_page_t *pg = *pp;
-			if (pg->cluster_id == cluster_id && pg->sb == sb) {
-				// Remove from hash chain
-				*pp = pg->hash_next;
-				pg->hash_next = 0;
-				spin_unlock_irqrestore(&pc_hash[b].lock, flags);
-				pc_detach(pg);
-
-				// Re-acquire bucket lock and restart scan (chain modified)
-				spin_lock_irqsave(&pc_hash[b].lock, &flags);
-				pp = &pc_hash[b].head;
-				continue;
-			}
-			pp = &(*pp)->hash_next;
-		}
-		spin_unlock_irqrestore(&pc_hash[b].lock, flags);
-	}
+	pc_invalidate_pages(sb, cluster_id, 0);
 }
 
 void pagecache_invalidate_range(struct vfs_superblock *sb,
@@ -2447,32 +2842,9 @@ void pagecache_invalidate_range(struct vfs_superblock *sb,
 {
 	if (!pc_initialized || cluster_id < 2)
 		return;
-
 	// Invalidate pages with page_index >= ceil(new_size / PAGE_SIZE)
-	unsigned long first_invalid = (new_size + PAGE_SIZE - 1) / PAGE_SIZE;
-
-	for (int b = 0; b < PC_HASH_BUCKETS; b++) {
-		uint64_t flags;
-		spin_lock_irqsave(&pc_hash[b].lock, &flags);
-
-		pc_page_t **pp = &pc_hash[b].head;
-		while (*pp) {
-			pc_page_t *pg = *pp;
-			if (pg->cluster_id == cluster_id && pg->sb == sb &&
-			    pg->page_index >= first_invalid) {
-				*pp = pg->hash_next;
-				pg->hash_next = 0;
-				spin_unlock_irqrestore(&pc_hash[b].lock, flags);
-				pc_detach(pg);
-
-				spin_lock_irqsave(&pc_hash[b].lock, &flags);
-				pp = &pc_hash[b].head;
-				continue;
-			}
-			pp = &(*pp)->hash_next;
-		}
-		spin_unlock_irqrestore(&pc_hash[b].lock, flags);
-	}
+	pc_invalidate_pages(sb, cluster_id,
+			    (new_size + PAGE_SIZE - 1) / PAGE_SIZE);
 }
 
 void pagecache_invalidate_all(void)
@@ -2480,23 +2852,26 @@ void pagecache_invalidate_all(void)
 	if (!pc_initialized)
 		return;
 
-	for (int b = 0; b < PC_HASH_BUCKETS; b++) {
-		uint64_t flags;
-		spin_lock_irqsave(&pc_hash[b].lock, &flags);
+	for (unsigned long b = 0; b < pc_hash_n; b++) {
+		for (;;) {
+			uint64_t flags;
+			pc_file_t *dead = 0;
 
-		pc_page_t *pg = pc_hash[b].head;
-		pc_hash[b].head = 0;
-		spin_unlock_irqrestore(&pc_hash[b].lock, flags);
-
-		while (pg) {
-			pc_page_t *next = pg->hash_next;
-
-			/* Same rule as the other invalidations: a held page is
-			 * detached now and freed by whoever releases it. */
-			pg->hash_next = 0;
+			spin_lock_irqsave(&pc_hash[b].lock, &flags);
+			pc_page_t *pg = pc_hash[b].head;
+			if (pg) {
+				pc_hash[b].head = pg->hash_next;
+				pg->hash_next = 0;
+				dead = pc_file_unlink(pg);
+			}
+			spin_unlock_irqrestore(&pc_hash[b].lock, flags);
+			if (!pg)
+				break;
+			if (dead)
+				kfree(dead);
+			/* Same rule as the other invalidations: a held page
+			 * is detached now and freed by whoever releases it. */
 			pc_detach(pg);
-
-			pg = next;
 		}
 	}
 }
@@ -2574,7 +2949,7 @@ void pagecache_invalidate_sb(struct vfs_superblock *sb)
 	while (__atomic_load_n(&sb->pc_wb_active, __ATOMIC_SEQ_CST) != 0)
 		sched_yield_in_kernel();
 
-	for (int b = 0; b < PC_HASH_BUCKETS; b++) {
+	for (unsigned long b = 0; b < pc_hash_n; b++) {
 		uint64_t flags;
 		spin_lock_irqsave(&pc_hash[b].lock, &flags);
 
@@ -2584,7 +2959,11 @@ void pagecache_invalidate_sb(struct vfs_superblock *sb)
 			if (pg->sb == sb) {
 				*pp = pg->hash_next;
 				pg->hash_next = 0;
+				pc_file_t *dead = pc_file_unlink(pg);
+
 				spin_unlock_irqrestore(&pc_hash[b].lock, flags);
+				if (dead)
+					kfree(dead);
 				pc_detach(pg);
 				spin_lock_irqsave(&pc_hash[b].lock, &flags);
 				pp = &pc_hash[b].head;

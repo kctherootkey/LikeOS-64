@@ -531,6 +531,19 @@ INSTALLER_LIVE_MAN = res/man-live/likeos-install.1 \
 	res/man-live/likeos-installer.1
 INSTALLER_LIVE_PROGS = $(BUILD_DIR)/likeos-installer $(BUILD_DIR)/likeos-install
 
+# make NO_DISKINSTALLER=1: a quicker live medium without the installed
+# system's archive.  $(ROOTFS_TARBALL) is neither packed nor copied to
+# /install, and a copy a previous build left in the staging is removed, so
+# "Install LikeOS from USB" has nothing to install from on such a medium.
+ROOTFS_IN_INSTALL = $(EXT4_STAGING)/install/$(notdir $(ROOTFS_TARBALL))
+ifeq ($(strip $(NO_DISKINSTALLER)),1)
+INSTALLER_ROOTFS_DEP =
+INSTALLER_COPY_ROOTFS = rm -f $(ROOTFS_IN_INSTALL) $(ROOTFS_IN_INSTALL).sha256 $(ROOTFS_IN_INSTALL).info
+else
+INSTALLER_ROOTFS_DEP = $(ROOTFS_TARBALL)
+INSTALLER_COPY_ROOTFS = install -m 0644 $(ROOTFS_TARBALL) $(ROOTFS_TARBALL).sha256 $(ROOTFS_TARBALL).info $(EXT4_STAGING)/install/
+endif
+
 # luakit's RAM launcher and /ram are not in here: both systems have them
 # (top-level Makefile, common staging; the kernel mounts /ram).
 define INSTALLER_STAGE_LIVE
@@ -547,7 +560,7 @@ install -m 0644 $(INSTALLER_LIVE_MAN) $(EXT4_STAGING)/usr/share/man/man1/
 install -m 0644 /dev/null $(EXT4_STAGING)/etc/likeos/live
 mkdir -p $(EXT4_STAGING)/install
 chmod 0755 $(EXT4_STAGING)/install
-install -m 0644 $(ROOTFS_TARBALL) $(ROOTFS_TARBALL).sha256 $(ROOTFS_TARBALL).info $(EXT4_STAGING)/install/
+$(INSTALLER_COPY_ROOTFS)
 endef
 
 # Inside the shell command that builds the EFI system partition image.
@@ -555,5 +568,5 @@ INSTALLER_ESP_EXTRA = MTOOLS_SKIP_CHECK=1 mmd -i $(EXT4_ESP_IMG) ::/EFI/LIKEOS; 
 	MTOOLS_SKIP_CHECK=1 mcopy -i $(EXT4_ESP_IMG) res/boot/bootmenu.conf \
 	::/EFI/LIKEOS/bootmenu.conf;
 
-$(GPT_DISK): $(ROOTFS_TARBALL) $(INSTALLER_LIVE_PROGS) $(INSTALLER_LIVE_FILES)
+$(GPT_DISK): $(INSTALLER_ROOTFS_DEP) $(INSTALLER_LIVE_PROGS) $(INSTALLER_LIVE_FILES)
 # --- release end ---

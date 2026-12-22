@@ -253,7 +253,7 @@ int pthread_cond_broadcast(pthread_cond_t *cond)
 		return EINVAL;
 
 	// Increment sequence number
-	unsigned int old_seq = __sync_fetch_and_add(&cond->seq, 1);
+	(void)__sync_fetch_and_add(&cond->seq, 1);
 
 	// If there are waiters, wake all of them
 	if (cond->waiters > 0) {

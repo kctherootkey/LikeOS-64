@@ -17,7 +17,10 @@
 extern "C" {
 #endif
 
+#ifndef __nl_item_defined
+#define __nl_item_defined
 typedef int nl_item;
+#endif
 
 #define CODESET    0
 #define D_T_FMT    1
@@ -75,12 +78,21 @@ typedef int nl_item;
 #define ERA_T_FMT  53
 #define ALT_DIGITS 54
 
-/* Aliases the standard spells this way. */
+/* Aliases the standard spells this way.  DECIMAL_POINT and THOUSANDS_SEP
+ * are common words: they name enumerators (identifiers, not numbers), so a
+ * program that uses them for its own members, e.g.
+ * "static constexpr char DECIMAL_POINT = '.';", still compiles. */
 #define RADIXCHAR_ RADIXCHAR
-#define DECIMAL_POINT RADIXCHAR
-#define THOUSANDS_SEP THOUSEP
+enum {
+    __DECIMAL_POINT = RADIXCHAR,
+    __THOUSANDS_SEP = THOUSEP
+};
+#define DECIMAL_POINT __DECIMAL_POINT
+#define THOUSANDS_SEP __THOUSANDS_SEP
 
 char *nl_langinfo(nl_item item);
+/* The same in a given locale; there is one locale here. */
+char *nl_langinfo_l(nl_item item, locale_t loc);
 
 #ifdef __cplusplus
 }

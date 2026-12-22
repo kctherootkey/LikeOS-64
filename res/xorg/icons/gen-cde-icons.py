@@ -1039,6 +1039,12 @@ def a_browser(d):
     g_globe(d, 16, 16, 14)
 
 
+def a_chromium(d):
+    # The second browser: the same globe in other colours, so the two are
+    # told apart in the menus and on the taskbar.
+    g_globe(d, 16, 16, 14, sea=TEAL, land=CARD)
+
+
 def a_calculator(d):
     d.box3(5, 2, 20, 27, 3, 2, BEIGE)
     d.box(8, 6.5, 14, 5, hexrgb("#a9bf8c"), raised=False)
@@ -1139,6 +1145,7 @@ APPS = {
     "internet-mail": a_mail,
     "internet-chat": a_chat,
     "web-browser": a_browser,
+    "likeos-chromium": a_chromium,
     "accessories-calculator": a_calculator,
     "utilities-terminal": a_terminal,
     "avatar-default": a_avatar,

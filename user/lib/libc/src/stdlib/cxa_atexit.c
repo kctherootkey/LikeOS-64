@@ -176,7 +176,7 @@ void __cxa_purge_range(void *base, unsigned long size)
 		return;
 	exit_lock_acquire();
 	for (struct exit_block *b = exit_head; b; b = b->next) {
-		size_t i = 0;
+		int i = 0;
 		while (i < b->count) {
 			uintptr_t fn = (uintptr_t)b->h[i].fn;
 			uintptr_t arg = (uintptr_t)b->h[i].arg;
@@ -185,7 +185,7 @@ void __cxa_purge_range(void *base, unsigned long size)
 				/* Order among the survivors is preserved:
 				 * later handlers still run before earlier
 				 * ones, which is what exit(3) promises. */
-				for (size_t j = i + 1; j < b->count; j++)
+				for (int j = i + 1; j < b->count; j++)
 					b->h[j - 1] = b->h[j];
 				b->count--;
 				continue;

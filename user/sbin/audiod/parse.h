@@ -51,8 +51,8 @@ size_t mr_partial(const struct msg_reader *mr);
 /* Allowed payload length range for a client->server type; -1 if the
  * type may not be sent by a client at all. */
 int proto_len_range(uint32_t type, uint32_t *min, uint32_t *max);
-/* Does this request belong on a stream (1), control (2) or either (3)
- * connection?  0 for anything else. */
+/* Which connection kinds may send this request: a mask of 1 (stream),
+ * 2 (control) and 4 (capture).  0 for anything else. */
 int proto_kind_of(uint32_t type);
 const char *proto_type_name(uint32_t type);
 
@@ -85,6 +85,21 @@ struct stream_req {
  * value out of range (a refusable request). */
 int proto_check_stream_open(const struct aud_stream_open *o,
 			    struct stream_req *out);
+struct capture_req {
+	int fmt; /* SF_* */
+	uint32_t aud_fmt;
+	uint32_t rate;
+	uint32_t channels;
+	uint32_t buffer_ms; /* the default filled in */
+	char name[AUDIOD_NAME_MAX];
+};
+
+#define PROTO_MAX_CAPTURE_BUFFER_MS 2000u
+#define PROTO_DEFAULT_CAPTURE_BUFFER_MS 200u
+
+/* Same contract as proto_check_stream_open. */
+int proto_check_capture_open(const struct aud_capture_open *o,
+			     struct capture_req *out);
 int proto_check_volume(const struct aud_volume *v);
 int proto_check_mute(const struct aud_mute *m);
 

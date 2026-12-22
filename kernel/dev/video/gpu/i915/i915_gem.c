@@ -55,6 +55,10 @@ void i915_gem_postclose(struct drm_device *dev, struct drm_file *fp)
 	for (int i = 0; i < I915_MAX_CONTEXTS; i++) {
 		if (f->ctx[i]) {
 			f->ctx[i]->closed = 1;
+			/* The context outlives the file (its requests and the
+			 * engines hold it), the file does not: it is freed as
+			 * soon as this returns. */
+			__atomic_store_n(&f->ctx[i]->fp, NULL, __ATOMIC_RELEASE);
 			i915_context_put(f->ctx[i]);
 			f->ctx[i] = NULL;
 		}
@@ -115,8 +119,7 @@ void i915_gem_object_free(struct drm_gem_object *o)
 		bo->vmas = v->next;
 		/* the translations are cleared only if they are still this
 		 * object's: another object may own the range by now */
-		if (i915_vm_vma_release(v->vm, v))
-			i915_vm_unbind(v->vm, v->addr, v->npages);
+		i915_vm_vma_unbind(v->vm, v);
 		i915_vm_put(v->vm);
 		kfree(v);
 	}

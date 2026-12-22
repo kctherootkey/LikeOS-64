@@ -78,13 +78,7 @@ static bool wait_pid_matches(const task_t *c, int64_t pid, const task_t *cur)
 {
 	if (c->reaped)
 		return false;
-	if (pid > 0 && c->id != (uint32_t)pid)
-		return false;
-	if (pid == 0 && c->pgid != cur->pgid)
-		return false;
-	if (pid < -1 && c->pgid != (int)(-pid))
-		return false;
-	return true;
+	return wait_sel_matches(pid, c->id, c->pgid, cur->pgid);
 }
 
 /* Has child `c' finished, as far as its parent is concerned?  A group
@@ -100,9 +94,55 @@ static bool wait_child_finished(const task_t *c)
 	return true;
 }
 
-int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
-		    uint64_t rusage_ptr)
+#define WAIT_NOHANG 0x1
+#define WAIT_STOPPED 0x2 /* WUNTRACED for waitpid */
+#define WAIT_EXITED 0x4
+#define WAIT_CONTINUED 0x8
+#define WAIT_NOWAIT 0x01000000
+
+/* What one wait reports, for waitpid()'s status word and waitid()'s
+ * siginfo alike. */
+struct wait_res {
+	int pid;
+	int code; /* CLD_* */
+	int info_status; /* exit code or signal */
+	uint32_t uid; /* the child's real uid */
+	bool uid_unknown; /* a trace stop: looked up afterwards */
+	int wstatus; /* the waitpid() status word */
+};
+
+/* `res' for finished child `c': listed, or claimed by the caller. */
+static void wait_res_exited(struct wait_res *res, const task_t *c)
 {
+	int csig, ccode;
+
+	/* The process's status: the group's, when it ended as a group
+	 * (task_exit_status()). */
+	task_exit_status(c, &csig, &ccode);
+	res->pid = (int)c->id;
+	res->uid = c->cred.uid;
+	res->uid_unknown = false;
+	if (csig != 0) {
+		/* Killed by a signal: WIFSIGNALED, low 7 bits = signal number.
+		 * Distinguished from exit(128+N) by the explicit term_sig flag
+		 * -- exit_code alone is ambiguous (a program exiting with a
+		 * status >= 128, e.g. ssh's 255, is NOT a signal death). */
+		res->code = CLD_KILLED;
+		res->info_status = csig & 0x7F;
+		res->wstatus = csig & 0x7F;
+	} else {
+		/* Normal exit: exit_code << 8 (WIFEXITED) */
+		res->code = CLD_EXITED;
+		res->info_status = ccode & 0xFF;
+		res->wstatus = (ccode & 0xFF) << 8;
+	}
+}
+
+static int64_t do_wait(int64_t pid, uint64_t options, struct wait_res *res,
+		       uint64_t rusage_ptr)
+{
+	bool nowait = (options & WAIT_NOWAIT) != 0;
+
 	task_t *cur = sched_current();
 	if (!cur)
 		return -EFAULT;
@@ -130,6 +170,7 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 		uint64_t trace_seq = owner->ptrace_notify_seq;
 
 		task_t *child = NULL; /* zombie to reap */
+		bool peeked = false; /* WNOWAIT: `res' filled from a zombie */
 		task_t *stopped = NULL; /* WUNTRACED: freshly stopped child */
 		task_t *continued = NULL; /* WCONTINUED: freshly continued */
 		int matched_any = 0;
@@ -138,7 +179,8 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 		 *   pid > 0   that child only
 		 *   pid == -1 any child
 		 *   pid == 0  any child in the caller's process group
-		 *   pid < -1  any child in process group -pid */
+		 *   pid < -1  any child in process group -pid
+		 * (and the waitid() group form, see wait_sel_matches) */
 		/* Under g_wait_lock: the list is edited from other CPUs (a
 		 * child exiting, a dying ancestor reparenting a whole list into
 		 * ours) and walking it unlocked both reads half-spliced links
@@ -152,7 +194,15 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 			if (!wait_pid_matches(c, pid, cur))
 				continue;
 			matched_any = 1;
-			if (wait_child_finished(c)) {
+			if ((options & WAIT_EXITED) && wait_child_finished(c)) {
+				if (nowait) {
+					/* Left for a later wait: everything
+					 * reported is read now, while the
+					 * lock keeps the child listed. */
+					wait_res_exited(res, c);
+					peeked = true;
+					break;
+				}
 				/* Claimed here, under the lock: another thread
 				 * of this process waiting at the same time
 				 * must not report (and queue for freeing) the
@@ -161,14 +211,27 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 				child = c;
 				break;
 			}
-			if ((options & 2 /* WUNTRACED */) && c->jc_stop_signo &&
+			if ((options & WAIT_STOPPED) && c->jc_stop_signo &&
 			    !stopped)
 				stopped = c;
-			if ((options & 8 /* WCONTINUED */) && c->jc_continued &&
+			if ((options & WAIT_CONTINUED) && c->jc_continued &&
 			    !continued)
 				continued = c;
 		}
 		spin_unlock_irqrestore(&g_wait_lock, scan_flags);
+		if (peeked) {
+			if (rusage_ptr &&
+			    validate_user_ptr(rusage_ptr,
+					      sizeof(struct k_rusage_compat))) {
+				struct k_rusage_compat ru;
+
+				for (size_t i = 0; i < sizeof(ru); i++)
+					((uint8_t *)&ru)[i] = 0;
+				copy_to_user((void *)rusage_ptr, &ru,
+					     sizeof(ru));
+			}
+			return res->pid;
+		}
 
 		/* Trace stops, before the ECHILD decision: a tracer's tracees
 		 * are usually not its children, so `matched_any' says nothing
@@ -181,15 +244,30 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 		 * Taken outside g_wait_lock: this takes the task-list lock, and
 		 * nesting the two would invent a lock order nothing else here
 		 * uses. */
-		{
+		/* A wait that leaves what it reports in place has no way to
+		 * leave a trace stop in place: those are only reported by
+		 * consuming them. */
+		if (!nowait) {
 			int tstatus = 0;
 			int tpid = task_reap_trace_stop(owner, pid, &tstatus);
 
 			if (tpid) {
-				if (status_ptr &&
-				    validate_user_ptr(status_ptr, sizeof(int)))
-					copy_to_user((void *)status_ptr,
-						     &tstatus, sizeof(tstatus));
+				res->pid = tpid;
+				/* A stop, or the death of a tracee that is not
+				 * our child, in the status word's own terms. */
+				if ((tstatus & 0x7F) == 0x7F) {
+					res->code = CLD_TRAPPED;
+					res->info_status = (tstatus >> 8) & 0xFF;
+				} else if ((tstatus & 0x7F) == 0) {
+					res->code = CLD_EXITED;
+					res->info_status = (tstatus >> 8) & 0xFF;
+				} else {
+					res->code = CLD_KILLED;
+					res->info_status = tstatus & 0x7F;
+				}
+				res->uid = 0;
+				res->wstatus = tstatus;
+				res->uid_unknown = true;
 				return tpid;
 			}
 		}
@@ -229,67 +307,53 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 					listed_continued = true;
 			}
 			if (listed_stopped)
-				stop_signo = __atomic_exchange_n(
-					&stopped->jc_stop_signo, 0,
-					__ATOMIC_SEQ_CST);
+				stop_signo =
+					nowait ? __atomic_load_n(
+							 &stopped->jc_stop_signo,
+							 __ATOMIC_SEQ_CST) :
+						 __atomic_exchange_n(
+							 &stopped->jc_stop_signo,
+							 0, __ATOMIC_SEQ_CST);
 			if (!stop_signo)
 				stopped = NULL;
 			if (stopped || !listed_continued ||
-			    !__atomic_exchange_n(&continued->jc_continued, 0,
-						 __ATOMIC_SEQ_CST))
+			    !(nowait ? __atomic_load_n(&continued->jc_continued,
+						       __ATOMIC_SEQ_CST) :
+				       __atomic_exchange_n(
+					       &continued->jc_continued, 0,
+					       __ATOMIC_SEQ_CST)))
 				continued = NULL;
 			/* Read while it is still listed: once the lock goes, a
 			 * sibling waiter may reap it. */
-			if (stopped)
+			if (stopped) {
 				jc_pid = stopped->id;
-			else if (continued)
+				res->uid = stopped->cred.uid;
+			} else if (continued) {
 				jc_pid = continued->id;
+				res->uid = continued->cred.uid;
+			}
 			spin_unlock_irqrestore(&g_wait_lock, scan_flags);
 			if (!stopped && !continued)
 				continue;
 		}
 		if (!child && stopped) {
-			int status = ((stop_signo & 0xFF) << 8) | 0x7F;
-			if (status_ptr &&
-			    validate_user_ptr(status_ptr, sizeof(int)))
-				copy_to_user((void *)status_ptr, &status,
-					     sizeof(status));
+			res->pid = jc_pid;
+			res->code = CLD_STOPPED;
+			res->info_status = stop_signo & 0xFF;
+			res->wstatus = ((stop_signo & 0xFF) << 8) | 0x7F;
 			return jc_pid;
 		}
 		if (!child && continued) {
-			int status = 0xFFFF; /* conventional "continued" code */
-			if (status_ptr &&
-			    validate_user_ptr(status_ptr, sizeof(int)))
-				copy_to_user((void *)status_ptr, &status,
-					     sizeof(status));
+			res->pid = jc_pid;
+			res->code = CLD_CONTINUED;
+			res->info_status = SIGCONT;
+			res->wstatus = 0xFFFF; /* conventional "continued" code */
 			return jc_pid;
 		}
 
 		if (child) {
 			// Found a zombie child - reap it
-			int status = 0;
-			int csig, ccode;
-
-			/* The process's status: the group's, when it ended as
-			 * a group (task_exit_status()). */
-			task_exit_status(child, &csig, &ccode);
-			if (csig != 0) {
-				// Killed by a signal: WIFSIGNALED, low 7 bits =
-				// signal number.  Distinguished from exit(128+N)
-				// by the explicit term_sig flag — exit_code alone
-				// is ambiguous (a program exiting with a status
-				// >= 128, e.g. ssh's 255, is NOT a signal death).
-				status = csig & 0x7F;
-			} else {
-				// Normal exit: exit_code << 8 (WIFEXITED)
-				status = (ccode & 0xFF) << 8;
-			}
-
-			if (status_ptr &&
-			    validate_user_ptr(status_ptr, sizeof(int))) {
-				copy_to_user((void *)status_ptr, &status,
-					     sizeof(status));
-			}
+			wait_res_exited(res, child);
 
 			/* Fill in resource usage from the child's accounting data */
 			/* The same struct sys_getrusage reports, and the same
@@ -330,7 +394,7 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 		}
 
 		// No zombie child yet
-		if (options & 1) { // WNOHANG
+		if (options & WAIT_NOHANG) {
 			return 0; // No child exited yet, return immediately
 		}
 
@@ -376,10 +440,11 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 		while (zombie_check) {
 			if (wait_pid_matches(zombie_check, pid, cur)) {
 				any_match = true;
-				if (wait_child_finished(zombie_check) ||
-				    ((options & 2) &&
+				if (((options & WAIT_EXITED) &&
+				     wait_child_finished(zombie_check)) ||
+				    ((options & WAIT_STOPPED) &&
 				     zombie_check->jc_stop_signo) ||
-				    ((options & 8) &&
+				    ((options & WAIT_CONTINUED) &&
 				     zombie_check->jc_continued)) {
 					found_zombie = true;
 					break;
@@ -456,6 +521,104 @@ int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
 
 		// Loop back to check for zombie children again
 	}
+}
+
+
+int64_t sys_waitpid(int64_t pid, uint64_t status_ptr, uint64_t options,
+		    uint64_t rusage_ptr)
+{
+	struct wait_res res = { 0 };
+	int64_t r;
+
+	/* The argument is an int: whatever the upper half of the register
+	 * holds is not part of it. */
+	pid = (int64_t)(int32_t)pid;
+	/* waitpid() always reports children that finished; WUNTRACED and
+	 * WCONTINUED add the others.  WNOWAIT is waitid()'s alone. */
+	r = do_wait(pid,
+		    (options & (WAIT_NOHANG | WAIT_STOPPED | WAIT_CONTINUED)) |
+			    WAIT_EXITED,
+		    &res, rusage_ptr);
+	if (r > 0 && status_ptr && validate_user_ptr(status_ptr, sizeof(int)))
+		copy_to_user((void *)status_ptr, &res.wstatus, sizeof(int));
+	return r;
+}
+
+#define P_ALL 0
+#define P_PID 1
+#define P_PGID 2
+#define P_PIDFD 3
+/* Accepted and without effect: every child is waited for alike. */
+#define WAIT_KIND_FLAGS 0xE0000000U
+
+/* The real uid of task `pid', for a report taken from a record that does
+ * not carry it; 0 when it is gone. */
+static uint32_t task_uid_of(int pid)
+{
+	uint64_t fl;
+	uint32_t uid = 0;
+	task_t *t;
+
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	t = sched_find_task_by_id_locked((uint32_t)pid);
+	if (t)
+		uid = t->cred.uid;
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	return uid;
+}
+
+int64_t sys_waitid(uint64_t idtype, uint64_t id, uint64_t infop,
+		   uint64_t options, uint64_t rusage_ptr)
+{
+	struct wait_res res = { 0 };
+	siginfo_t si;
+	int64_t pid, r;
+
+	if (options & ~(uint64_t)(WAIT_NOHANG | WAIT_STOPPED | WAIT_EXITED |
+				  WAIT_CONTINUED | WAIT_NOWAIT |
+				  WAIT_KIND_FLAGS))
+		return -EINVAL;
+	if (!(options & (WAIT_STOPPED | WAIT_EXITED | WAIT_CONTINUED)))
+		return -EINVAL;
+	switch (idtype) {
+	case P_ALL:
+		pid = -1;
+		break;
+	case P_PID:
+		if ((int32_t)id <= 0)
+			return -EINVAL;
+		pid = (int32_t)id;
+		break;
+	case P_PGID:
+		/* 0: the caller's own process group. */
+		if ((int32_t)id < 0)
+			return -EINVAL;
+		pid = id ? wait_sel_pgid((int32_t)id) : 0;
+		break;
+	default:
+		return -EINVAL; /* P_PIDFD included: there are no pidfds */
+	}
+	if (infop && !validate_user_ptr(infop, sizeof(si)))
+		return -EFAULT;
+
+	r = do_wait(pid, options & ~(uint64_t)WAIT_KIND_FLAGS, &res,
+		    rusage_ptr);
+	if (r < 0)
+		return r;
+
+	for (size_t i = 0; i < sizeof(si); i++)
+		((uint8_t *)&si)[i] = 0;
+	if (r > 0) {
+		si.si_signo = SIGCHLD;
+		si.si_code = res.code;
+		si.si_pid = res.pid;
+		si.si_uid = res.uid_unknown ? task_uid_of(res.pid) : res.uid;
+		si.si_status = res.info_status;
+	}
+	/* WNOHANG with nothing to report: zeroed, si_pid 0 saying so. */
+	if (infop && copy_to_user((void *)infop, &si, sizeof(si)) != 0)
+		return -EFAULT;
+	return 0;
 }
 
 // SYS_EXIT_GROUP - terminate all threads in the process

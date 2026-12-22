@@ -58,8 +58,6 @@ static int completion_claim_locked(struct completion *x, task_t **batch,
 			e->next = NULL;
 			e->pprev = NULL;
 		}
-		e->task->wait_channel = NULL;
-		e->task->wakeup_tick = 0;
 		batch[n++] = e->task;
 	}
 	return n;

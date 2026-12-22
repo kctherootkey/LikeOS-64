@@ -77,6 +77,9 @@ for d in "$port"/*/; do
 	# can put it back -- and losing it is quiet: the next build simply
 	# produces an image with one page missing.
 	man) continue ;;
+	# rust/ (Chromium) holds the Rust target definition for LikeOS and its
+	# linker wrapper: checked in, written here, in no tarball.
+	rust) continue ;;
 	esac
 	[ -f "$d/packages.list" ] && continue
 	# In-tree packages ("in-tree" as the source in packages.list) are
@@ -93,7 +96,11 @@ for d in "$port"/*/; do
 	n=$((n + 1))
 done
 
-rm -rf "$port/.stamps" "$port/.logs"
+# .rust-work/ (Chromium) is the scratch area of the Rust target work: a
+# cargo home and proof crates, all of it rebuilt on demand.  .pristine/ stays:
+# it holds the unpatched originals patchwork.sh diffs against, and a fresh
+# unpack is already patched, so they could not be taken from it again.
+rm -rf "$port/.stamps" "$port/.logs" "$port/.rust-work"
 
 # The sysroot and the host-tool prefix are shared by both package sets, so only
 # the top-level clean removes them.

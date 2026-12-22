@@ -16,6 +16,9 @@
 #include <kernel/fs/pseudofs.h>
 
 void sysfs_init(void);
+/* The per-processor directories under /sys/devices/system/cpu, once the
+ * application processors are up. */
+void sysfs_cpu_init(void);
 
 /* Register a character device node `name' (e.g. "dri/card0", as it
  * appears under /dev) with major:minor, belonging to class `class'

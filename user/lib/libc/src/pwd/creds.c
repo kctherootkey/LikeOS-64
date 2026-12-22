@@ -15,43 +15,35 @@
 #define LOGIN_NAME_MAX 256
 #endif
 
-int setreuid(int ruid, int euid)
+int setreuid(uid_t ruid, uid_t euid)
 {
-	int r, e, s;
-	int nr, ne, ns;
+	uid_t r, e, s;
+	uid_t ns = (uid_t)-1; /* leave saved-uid unchanged by default */
 
 	if (getresuid(&r, &e, &s) != 0)
 		return -1;
 
-	nr = (ruid == -1) ? -1 : ruid;
-	ne = (euid == -1) ? -1 : euid;
-	ns = -1; /* leave saved-uid unchanged by default */
-
 	/* POSIX: the saved-uid follows the new effective-uid when the real-uid
 	 * is changed, or when the effective-uid is set to something other than
 	 * the previous real-uid. */
-	if (ruid != -1 || (euid != -1 && euid != r))
-		ns = (euid != -1) ? euid : e;
+	if (ruid != (uid_t)-1 || (euid != (uid_t)-1 && euid != r))
+		ns = (euid != (uid_t)-1) ? euid : e;
 
-	return setresuid(nr, ne, ns);
+	return setresuid(ruid, euid, ns);
 }
 
-int setregid(int rgid, int egid)
+int setregid(gid_t rgid, gid_t egid)
 {
-	int r, e, s;
-	int nr, ne, ns;
+	gid_t r, e, s;
+	gid_t ns = (gid_t)-1;
 
 	if (getresgid(&r, &e, &s) != 0)
 		return -1;
 
-	nr = (rgid == -1) ? -1 : rgid;
-	ne = (egid == -1) ? -1 : egid;
-	ns = -1;
+	if (rgid != (gid_t)-1 || (egid != (gid_t)-1 && egid != r))
+		ns = (egid != (gid_t)-1) ? egid : e;
 
-	if (rgid != -1 || (egid != -1 && egid != r))
-		ns = (egid != -1) ? egid : e;
-
-	return setresgid(nr, ne, ns);
+	return setresgid(rgid, egid, ns);
 }
 
 /* ---- login name ---- */

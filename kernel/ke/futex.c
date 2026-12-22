@@ -153,6 +153,9 @@ typedef struct futex_waiter {
 	struct futex_waiter *next; // Next waiter in bucket
 	uint32_t bitset; // For FUTEX_WAIT_BITSET
 	volatile bool removed_by_wake; // Set by futex_wake under bucket lock
+	/* The bucket it is linked on.  Changed by a requeue, with the locks of
+	 * both buckets held. */
+	struct futex_bucket *bucket;
 } futex_waiter_t;
 
 // Hash bucket
@@ -354,7 +357,11 @@ void futex_init(void)
 static int futex_wait_once(uint64_t uaddr, uint32_t expected_val,
 			   uint64_t timeout_ns, uint32_t bitset, bool shared)
 {
-	if (!validate_user_ptr(uaddr, sizeof(uint32_t))) {
+	/* The word must be one the process could read: a PROT_NONE page is
+	 * -EFAULT, not a value the kernel reads anyway. */
+	if (!validate_user_ptr(uaddr, sizeof(uint32_t)) ||
+	    mm_user_access_prefix(uaddr, sizeof(uint32_t), 1) !=
+		    sizeof(uint32_t)) {
 		return -EFAULT;
 	}
 
@@ -391,6 +398,7 @@ static int futex_wait_once(uint64_t uaddr, uint32_t expected_val,
 	waiter->task = cur;
 	waiter->bitset = bitset; /* FUTEX_BITSET_MATCH_ANY for plain waits */
 	waiter->removed_by_wake = false;
+	waiter->bucket = bucket;
 
 	// Add to wait queue
 	uint64_t flags;
@@ -500,8 +508,19 @@ static int futex_wait_once(uint64_t uaddr, uint32_t expected_val,
 	ftrace_log(FT_WAIT_WOKE, uaddr, (uint32_t)waiter->removed_by_wake,
 		   (uint32_t)cur->id);
 
-	// Re-acquire the lock and check if waiter was removed by futex_wake
-	spin_lock_irqsave(&bucket->lock, &flags);
+	/* Re-acquire the lock and check if waiter was removed by futex_wake.
+	 * The lock of the bucket it is on NOW: a requeue may have moved it, and
+	 * may be moving it as this looks, so the bucket is read again under its
+	 * own lock.  Searched for on the bucket it first slept on, a moved
+	 * waiter that timed out was not found and was freed while still linked
+	 * on the other one. */
+	for (;;) {
+		bucket = __atomic_load_n(&waiter->bucket, __ATOMIC_ACQUIRE);
+		spin_lock_irqsave(&bucket->lock, &flags);
+		if (waiter->bucket == bucket)
+			break;
+		spin_unlock_irqrestore(&bucket->lock, flags);
+	}
 
 	if (!waiter->removed_by_wake) {
 		// Still in list - we were woken by timeout/signal, not futex_wake
@@ -680,8 +699,6 @@ static int futex_wake_common(uint64_t uaddr, int nr_wake, uint32_t bitset,
 					       (uint32_t)task->state, w->key,
 					       bucket_idx, 0);
 				if (sched_claim_wake(task, TASK_BLOCKED)) {
-					task->wait_channel = NULL;
-					task->wakeup_tick = 0;
 					wake_list[wake_count] = task;
 					wake_count++;
 					woken++;
@@ -790,8 +807,6 @@ int futex_wake_for_task(uint64_t uaddr, int nr_wake, task_t *on_behalf_of)
 			task_t *task = w->task;
 			/* Atomic claim — see the comment in futex_wake. */
 			if (sched_claim_wake(task, TASK_BLOCKED)) {
-				task->wait_channel = NULL;
-				task->wakeup_tick = 0;
 				wake_list[wake_count] = task;
 				wake_count++;
 				woken++;
@@ -862,8 +877,6 @@ int futex_requeue(uint64_t uaddr, uint64_t uaddr2, int nr_wake, int nr_requeue,
 				// blocked).  Atomic claim — see futex_wake.
 				task_t *task = w->task;
 				if (sched_claim_wake(task, TASK_BLOCKED)) {
-					task->wait_channel = NULL;
-					task->wakeup_tick = 0;
 					wake_list[wake_count] = task;
 					wake_count++;
 					woken++;
@@ -873,9 +886,10 @@ int futex_requeue(uint64_t uaddr, uint64_t uaddr2, int nr_wake, int nr_requeue,
 				// Requeue to bucket2
 				w->uaddr = uaddr2;
 				w->key = key2;
-				w->task->wait_channel = (void *)uaddr2;
 				w->next = bucket2->head;
 				bucket2->head = w;
+				__atomic_store_n(&w->bucket, bucket2,
+						 __ATOMIC_RELEASE);
 				requeued++;
 			} else {
 				// Already hit limits, re-insert at head

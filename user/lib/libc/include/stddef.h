@@ -31,15 +31,15 @@ typedef __WCHAR_TYPE__ wchar_t;
  *
  * ((void*)0) is correct in C and WRONG in C++, where a void* does not convert
  * implicitly to another pointer type: every `f(ptr, NULL)` becomes "invalid
- * conversion from void* to T*".  __null is what the compiler provides for
- * exactly this case, and nullptr where the language has it.
+ * conversion from void* to T*".  C++ gets the compiler's __null instead, in
+ * every language version: an integer constant of pointer size that also
+ * converts to any pointer type.  nullptr would not do: it has no integer
+ * conversion, so code that passes NULL where an integer is taken (a
+ * printf-style "%d" argument, an overload set with an integer member) stops
+ * compiling, and the compiler can no longer warn about NULL used as a number.
  */
 #ifdef __cplusplus
-# if __cplusplus >= 201103L
-#  define NULL nullptr
-# else
-#  define NULL __null
-# endif
+# define NULL __null
 #else
 # define NULL ((void *)0)
 #endif

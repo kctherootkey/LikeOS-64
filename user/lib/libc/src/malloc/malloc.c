@@ -1722,7 +1722,7 @@ static void _int_free(struct malloc_state *av, mchunkptr p, int have_lock)
 /* Public entry points                                                */
 /* ------------------------------------------------------------------ */
 
-void *malloc(size_t bytes)
+static void *m_malloc(size_t bytes)
 {
     if (!malloc_initialized)
         malloc_init_once();
@@ -1765,7 +1765,7 @@ void *malloc(size_t bytes)
     return mem;
 }
 
-void free(void *mem)
+static void m_free(void *mem)
 {
     if (!mem)
         return;
@@ -1823,7 +1823,7 @@ void free(void *mem)
     _int_free(arena_for_chunk(p), p, 0);
 }
 
-void *calloc(size_t nmemb, size_t size)
+static void *m_calloc(size_t nmemb, size_t size)
 {
     if (size != 0 && nmemb > (size_t)-1 / size) {
         errno = ENOMEM;
@@ -1831,7 +1831,7 @@ void *calloc(size_t nmemb, size_t size)
     }
     size_t bytes = nmemb * size;
 
-    void *mem = malloc(bytes);
+    void *mem = m_malloc(bytes);
     if (!mem)
         return NULL;
 
@@ -1846,12 +1846,12 @@ void *calloc(size_t nmemb, size_t size)
     return memset(mem, 0, bytes);
 }
 
-void *realloc(void *oldmem, size_t bytes)
+static void *m_realloc(void *oldmem, size_t bytes)
 {
     if (!oldmem)
-        return malloc(bytes);
+        return m_malloc(bytes);
     if (bytes == 0) {
-        free(oldmem);
+        m_free(oldmem);
         return NULL;
     }
 
@@ -1881,7 +1881,7 @@ void *realloc(void *oldmem, size_t bytes)
             }
             return oldmem;
         }
-        void *newmem = malloc(bytes);
+        void *newmem = m_malloc(bytes);
         if (!newmem)
             return NULL;
         size_t copy = oldsize - CHUNK_HDR_SZ;
@@ -1967,7 +1967,7 @@ void *realloc(void *oldmem, size_t bytes)
 static void *internal_memalign(size_t alignment, size_t bytes)
 {
     if (alignment <= MALLOC_ALIGNMENT)
-        return malloc(bytes);
+        return m_malloc(bytes);
     if (alignment < MINSIZE)
         alignment = MINSIZE;
 
@@ -1977,7 +1977,7 @@ static void *internal_memalign(size_t alignment, size_t bytes)
         return NULL;
     }
 
-    void *mem = malloc(nb + alignment + MINSIZE);
+    void *mem = m_malloc(nb + alignment + MINSIZE);
     if (!mem)
         return NULL;
 
@@ -2029,7 +2029,7 @@ static void *internal_memalign(size_t alignment, size_t bytes)
     return chunk2mem(p);
 }
 
-void *memalign(size_t alignment, size_t size)
+static void *m_memalign(size_t alignment, size_t size)
 {
     if (alignment == 0)
         alignment = MALLOC_ALIGNMENT;
@@ -2043,7 +2043,7 @@ void *memalign(size_t alignment, size_t size)
     return internal_memalign(alignment, size);
 }
 
-int posix_memalign(void **memptr, size_t alignment, size_t size)
+static int m_posix_memalign(void **memptr, size_t alignment, size_t size)
 {
     if (alignment % sizeof(void *) != 0 ||
         (alignment & (alignment - 1)) != 0 ||
@@ -2057,7 +2057,7 @@ int posix_memalign(void **memptr, size_t alignment, size_t size)
     return 0;
 }
 
-void *aligned_alloc(size_t alignment, size_t size)
+static void *m_aligned_alloc(size_t alignment, size_t size)
 {
     if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
         errno = EINVAL;
@@ -2066,12 +2066,12 @@ void *aligned_alloc(size_t alignment, size_t size)
     return internal_memalign(alignment, size);
 }
 
-void *valloc(size_t size)
+static void *m_valloc(size_t size)
 {
     return internal_memalign(PAGE_SIZE, size);
 }
 
-void *pvalloc(size_t size)
+static void *m_pvalloc(size_t size)
 {
     return internal_memalign(PAGE_SIZE, page_align_up(size ? size : 1));
 }
@@ -2080,7 +2080,7 @@ void *pvalloc(size_t size)
 /* Introspection                                                      */
 /* ------------------------------------------------------------------ */
 
-size_t malloc_usable_size(void *mem)
+static size_t m_usable_size(void *mem)
 {
     if (!mem || misaligned_mem(mem))
         return 0;
@@ -2239,3 +2239,40 @@ void __malloc_fork_child(void)
     } while (av != &main_arena);
     mlock_reset(&arena_list_lock);
 }
+
+/* ------------------------------------------------------------------ */
+/* The exported names                                                 */
+/* ------------------------------------------------------------------ */
+
+/* malloc, free, calloc, realloc, the aligned family and
+ * malloc_usable_size can be replaced: a program (or a library it links)
+ * that defines them takes over every allocation in the process, this
+ * library's own included -- strdup, getline, the stdio buffers -- because
+ * libc.so is linked so that its calls to these names go through the PLT
+ * (see malloc.dynlist).  The bodies above call one another only by their
+ * internal names, so a replacement never receives a chunk this allocator
+ * made or the other way round.  A replacement has to provide at least
+ * malloc, free, calloc and realloc, and the aligned functions too if the
+ * program uses them.
+ *
+ * __libc_malloc and the rest always reach this allocator: a replacement
+ * may hand requests on to them. */
+void *malloc(size_t) __attribute__((alias("m_malloc")));
+void free(void *) __attribute__((alias("m_free")));
+void *calloc(size_t, size_t) __attribute__((alias("m_calloc")));
+void *realloc(void *, size_t) __attribute__((alias("m_realloc")));
+void *memalign(size_t, size_t) __attribute__((alias("m_memalign")));
+int posix_memalign(void **, size_t, size_t)
+    __attribute__((alias("m_posix_memalign")));
+void *aligned_alloc(size_t, size_t) __attribute__((alias("m_aligned_alloc")));
+void *valloc(size_t) __attribute__((alias("m_valloc")));
+void *pvalloc(size_t) __attribute__((alias("m_pvalloc")));
+size_t malloc_usable_size(void *) __attribute__((alias("m_usable_size")));
+
+void *__libc_malloc(size_t) __attribute__((alias("m_malloc")));
+void __libc_free(void *) __attribute__((alias("m_free")));
+void *__libc_calloc(size_t, size_t) __attribute__((alias("m_calloc")));
+void *__libc_realloc(void *, size_t) __attribute__((alias("m_realloc")));
+void *__libc_memalign(size_t, size_t) __attribute__((alias("m_memalign")));
+void *__libc_valloc(size_t) __attribute__((alias("m_valloc")));
+void *__libc_pvalloc(size_t) __attribute__((alias("m_pvalloc")));

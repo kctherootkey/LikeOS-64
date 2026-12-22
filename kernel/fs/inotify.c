@@ -50,13 +50,7 @@
 #include <kernel/mm/memory.h>
 #include <kernel/net/net.h>
 
-/* Queued events per instance before IN_Q_OVERFLOW stands in for the rest. */
-#define INOTIFY_MAX_QUEUED 16384
-/* Watches per instance, and in the whole system. */
-#define INOTIFY_MAX_WATCHES 8192
-#define INOTIFY_MAX_WATCHES_ALL 65536
-/* Instances in the whole system. */
-#define INOTIFY_MAX_INSTANCES 1024
+/* The limits: INOTIFY_MAX_* in fsnotify.h. */
 
 #define MARK_BUCKETS 256
 

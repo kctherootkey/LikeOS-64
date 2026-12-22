@@ -1,0 +1,17 @@
+v8: backtrace() from the LikeOS C library
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/v8/src/base/debug/stack_trace_posix.cc
++++ b/v8/src/base/debug/stack_trace_posix.cc
+@@ -25,7 +25,9 @@
+ #include <string>
+ #include <vector>
+ 
+-#if V8_LIBC_GLIBC || V8_LIBC_BSD || V8_LIBC_UCLIBC || V8_OS_SOLARIS
++// The LikeOS C library has backtrace() and backtrace_symbols() too.
++#if V8_LIBC_GLIBC || V8_LIBC_BSD || V8_LIBC_UCLIBC || V8_OS_SOLARIS || \
++    defined(__LIKEOS__)
+ #define HAVE_EXECINFO_H 1
+ #endif
+ 

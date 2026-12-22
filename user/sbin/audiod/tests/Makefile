@@ -16,7 +16,8 @@ HOSTCFLAGS = -std=gnu11 -O1 -g -D_GNU_SOURCE -Wall -Wextra -Werror \
 
 UNITS = $(SRC_DIR)/convert.c $(SRC_DIR)/resample.c $(SRC_DIR)/stream.c \
 	$(SRC_DIR)/mixer.c $(SRC_DIR)/proto.c $(SRC_DIR)/wav.c \
-	$(SRC_DIR)/config.c $(SRC_DIR)/state.c $(SRC_DIR)/log.c
+	$(SRC_DIR)/config.c $(SRC_DIR)/state.c $(SRC_DIR)/log.c \
+	$(SRC_DIR)/cappipe.c $(SRC_DIR)/access.c
 
 all: $(OUT)/test_audiod
 

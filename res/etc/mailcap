@@ -20,13 +20,21 @@
 #
 # When the user ticks "Remember" in the Open with prompt, Claws writes the
 # choice to ~/.mailcap, which takes precedence over this file.
+#
+# Copyright (C) 2026 The LikeOS Project
 
-# PDF goes to the browser: WebKit is built with its PDF.js viewer, so luakit
-# renders a PDF given its path, and nothing else on the image displays one.
-# The quotes keep a saved path containing spaces as one argument.  Claws
-# splits the command itself (execute_command_line), not through a shell.
-# Both spellings, because the reader's match is exact: application/pdf is
-# what a compliant sender uses, and application/x-pdf is what enough others
-# still send that a rule for one alone would be a prompt on the other.
+# PDF goes to the browser: Chromium, the default browser, has its own PDF
+# viewer; luakit, on an image built without Chromium, renders one with
+# WebKit's PDF.js viewer.  Nothing else on the image displays a PDF.  The
+# first entry whose test passes is the one used, so Chromium's lines are
+# tried first and luakit's are the fallback.  The quotes keep a saved path
+# containing spaces as one argument.  Claws splits the command itself
+# (execute_command_line), not through a shell; the test does go through one
+# (system()).  Both spellings, because the reader's match is exact:
+# application/pdf is what a compliant sender uses, and application/x-pdf is
+# what enough others still send that a rule for one alone would be a prompt
+# on the other.
+application/pdf; chromium '%s'; test=test -x /usr/bin/chromium
+application/x-pdf; chromium '%s'; test=test -x /usr/bin/chromium
 application/pdf; luakit '%s'
 application/x-pdf; luakit '%s'

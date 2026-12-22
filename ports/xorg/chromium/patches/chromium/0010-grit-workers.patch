@@ -1,0 +1,145 @@
+grit: build arguments for machines with little memory: grit_max_workers caps the worker processes one grit run forks (--max-workers), grit_pool_depth how many grit runs go at once; both off by default
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/tools/grit/grit/tool/build.py
++++ b/tools/grit/grit/tool/build.py
+@@ -1,6 +1,8 @@
+ # Copyright 2012 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ '''The 'grit build' tool.'''
+ 
+@@ -184,6 +186,11 @@
+                       in
+                       GN.
+ 
++    --max-workers N   Fork at most N worker processes to write the outputs
++                      (default: up to 16, one per CPU).  Each worker grows to
++                      a large part of the resource tree's memory, so a build
++                      on a machine with little memory caps them.
++
+   Conditional inclusion of resources only affects the output of files which
+   control which resources get linked into a binary, e.g. it affects .rc files
+   meant for compilation but it does not affect resource header files (that
+@@ -232,6 +239,7 @@
+         'brotli=',
+         'translate-genders',
+         'android-output-zip=',
++        'max-workers=',
+       ),
+     )
+     for key, val in own_opts:
+@@ -282,6 +290,11 @@
+         translate_genders = True
+       elif key == '--android-output-zip':
+         self.android_output_zip_path = val
++      elif key == '--max-workers':
++        if not val.isdigit() or int(val) < 1:
++          print('--max-workers takes a positive number, not %r' % val)
++          return 2
++        self.max_workers = int(val)
+       elif key == '--help':
+         self.ShowUsage()
+         sys.exit(0)
+@@ -370,6 +383,9 @@
+     # specified file.
+     self.android_output_zip_path = None
+ 
++    # If not None, the most worker processes Process() forks.
++    self.max_workers = None
++
+   @staticmethod
+   def AddAllowlistTags(start_node, allowlist_names):
+     # Walk the tree of nodes added attributes for the nodes that shouldn't
+@@ -563,6 +579,8 @@
+       # Copy-On-Write
+       # page faults caused by Python reference counting on the 100MB AST.
+       num_workers = min(16, multiprocessing.cpu_count(), len(remaining_outputs))
++      if self.max_workers is not None:
++        num_workers = min(num_workers, self.max_workers)
+       chunks = [remaining_outputs[i::num_workers] for i in range(num_workers)]
+       pids = []
+       tmp_dir = tempfile.mkdtemp()
+--- a/tools/grit/grit_args.gni
++++ b/tools/grit/grit_args.gni
+@@ -1,11 +1,25 @@
+ # Copyright 2020 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/config/chrome_build.gni")
+ import("//build/config/devtools.gni")
+ import("//build/config/ui.gni")
+ 
++declare_args() {
++  # The most worker processes one grit build forks to write its outputs
++  # (--max-workers).  Each holds a copy-on-write image of the resource tree
++  # that grows to about 1 GB for the largest .grd files.  0: grit's own
++  # choice, up to 16.
++  grit_max_workers = 0
++
++  # How many grit builds run at once (the //tools/grit:grit_pool depth).
++  # 0: no pool of their own, as many as the build's job count allows.
++  grit_pool_depth = 0
++}
++
+ shared_intermediate_dir = rebase_path(root_gen_dir, root_build_dir)
+ devtools_grd_path = "$shared_intermediate_dir/$devtools_grd_location"
+ devtools_grd_path_no_ext = get_path_info(devtools_grd_path, "dir") + "/" +
+--- a/tools/grit/grit_rule.gni
++++ b/tools/grit/grit_rule.gni
+@@ -1,6 +1,9 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
++
+ # Instantiate grit. This will produce a script target to run grit (named
+ # ${target_name}_grit), and a static library that compiles the .cc files.
+ #
+@@ -251,6 +254,13 @@
+              "--depend-on-stamp",
+            ] + _grit_flags
+ 
++    if (grit_max_workers > 0) {
++      args += [ "--max-workers=$grit_max_workers" ]
++    }
++    if (grit_pool_depth > 0) {
++      pool = "//tools/grit:grit_pool($default_toolchain)"
++    }
++
+     if (_create_android_resources) {
+       args += [
+         "--android-output-zip",
+--- a/tools/grit/BUILD.gn
++++ b/tools/grit/BUILD.gn
+@@ -1,12 +1,22 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ # This target creates a stamp file that depends on all the sources in the grit
+ # directory. By depending on this, a target can force itself to be rebuilt if
+ # grit itself changes.
+ 
+ import("//build/config/sanitizers/sanitizers.gni")
++import("//tools/grit/grit_args.gni")
++
++if (grit_pool_depth > 0 && current_toolchain == default_toolchain) {
++  # The grit builds, grit_pool_depth at a time (see grit_args.gni).
++  pool("grit_pool") {
++    depth = grit_pool_depth
++  }
++}
+ 
+ action("grit_sources") {
+   depfile = "$target_out_dir/grit_sources.d"

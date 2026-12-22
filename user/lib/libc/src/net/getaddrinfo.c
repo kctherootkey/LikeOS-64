@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 
 /* h_errno: set by gethostbyname() on failure */
 int h_errno = 0;
@@ -54,6 +55,10 @@ const char *gai_strerror(int e)
 		return "Temporary failure in name resolution";
 	case EAI_FAIL:
 		return "Non-recoverable failure in name resolution";
+	case EAI_NODATA:
+		return "No address associated with hostname";
+	case EAI_ADDRFAMILY:
+		return "Address family for hostname not supported";
 	case EAI_FAMILY:
 		return "Address family not supported";
 	case EAI_SOCKTYPE:
@@ -262,8 +267,10 @@ struct hostent *gethostbyname(const char *name)
 			res_init();
 			resolv_loaded = 1;
 		}
-		if (dns_resolve(name, &ip) < 0)
+		if (dns_resolve(name, &ip) < 0) {
+			h_errno = HOST_NOT_FOUND;
 			return 0;
+		}
 		addr = htonl(ip);
 	}
 
@@ -282,6 +289,19 @@ struct hostent *gethostbyname(const char *name)
 	he.h_length = 4;
 	he.h_addr_list = addr_list;
 	return &he;
+}
+
+struct hostent *gethostbyname2(const char *name, int af)
+{
+	if (af == AF_INET)
+		return gethostbyname(name);
+	if (af == AF_INET6) {
+		h_errno = NO_DATA;
+		return 0;
+	}
+	errno = EAFNOSUPPORT;
+	h_errno = NETDB_INTERNAL;
+	return 0;
 }
 
 struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type)

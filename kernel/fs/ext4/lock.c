@@ -62,6 +62,18 @@ static void ext4_rwsem_park(ext4_rwsem_t *sem, uint64_t *flags)
 	sched_schedule();
 }
 
+/* The sem has just fallen free (sem->lock held): when writers are queued and
+ * no reader cohort is owed a turn, it goes to a writer next -- see `handoff'
+ * in the struct.  Returns whether anyone is waiting, i.e. whether the caller
+ * has a wake to do; with nobody queued, the wake (a walk of every task with
+ * interrupts off) is skipped. */
+static int ext4_rwsem_freed(ext4_rwsem_t *sem)
+{
+	sem->handoff = sem->w_wait > 0 &&
+		       !(sem->reader_turn && sem->r_wait > 0);
+	return sem->w_wait > 0 || sem->r_wait > 0;
+}
+
 /* Record one more shared hold of `cur' (sem->lock held). */
 static void ext4_rhold_add(ext4_rwsem_t *sem, task_t *cur)
 {
@@ -88,6 +100,18 @@ static void ext4_rhold_add(ext4_rwsem_t *sem, task_t *cur)
 	}
 	sem->rh[free_slot].task = (uint64_t)cur->id;
 	sem->rh[free_slot].count = 1;
+}
+
+/* Does `cur' hold the sem shared (as far as the table tells; sem->lock
+ * held)? */
+static int ext4_rhold_has(const ext4_rwsem_t *sem, const task_t *cur)
+{
+	if (!sem->rh)
+		return 0;
+	for (unsigned i = 0; i < sem->rh_hi; i++)
+		if (sem->rh[i].count && sem->rh[i].task == (uint64_t)cur->id)
+			return 1;
+	return 0;
 }
 
 /* Forget one shared hold of `cur' (sem->lock held). */
@@ -136,14 +160,22 @@ int ext4_rwsem_release_owner(ext4_rwsem_t *sem, uint64_t task_id,
 		sem->writer = 0;
 		sem->owner = (uint64_t)-1;
 		sem->wdepth = 0;
+		sem->shared_ok = 0;
+		sem->upgrading = 0;
 		if (sem->r_wait > 0)
 			sem->reader_turn = 1;
 		if (had_excl)
 			*had_excl = 1;
 		released = 1;
 	}
+	int wake;
+
+	if (sem->writer) /* a downgraded owner may wait for the readers */
+		wake = released && sem->readers == 0 && sem->upgrading;
+	else
+		wake = released && sem->readers == 0 && ext4_rwsem_freed(sem);
 	spin_unlock_irqrestore(&sem->lock, flags);
-	if (released)
+	if (wake)
 		sched_wake_channel((void *)sem);
 	return released;
 }
@@ -166,10 +198,24 @@ static void ext4_rwsem_read_lock(ext4_rwsem_t *sem)
 			return;
 		}
 		/* Defer to queued writers -- unless it is this cohort's turn,
-		 * or deferring would deadlock a nested shared acquisition. */
-		int defer_to_writers = sem->w_wait && !sem->reader_turn &&
-				       !(cur && cur->fs_rdepth);
-		if (!sem->writer && !defer_to_writers) {
+		 * or deferring would deadlock a nested shared acquisition.
+		 * Not when the sem is being handed to a writer: then nobody
+		 * holds it, so no shared hold of it can be waiting on us. */
+		int defer_to_writers =
+			sem->w_wait && !sem->reader_turn &&
+			(sem->handoff || !(cur && cur->fs_rdepth));
+		/* Beside a downgraded owner every reader is let in: the
+		 * owner only reads what the sem protects, and the writers
+		 * queued behind it wait for the owner, not for the readers.
+		 * Once it takes the sem back (upgrading) only a nested hold
+		 * of a task already inside is: the owner waits for that task
+		 * to leave, which it cannot do while it waits here. */
+		int beside_owner =
+			sem->writer &&
+			(sem->shared_ok ||
+			 (sem->upgrading && cur && cur->fs_rdepth &&
+			  (sem->untracked || ext4_rhold_has(sem, cur))));
+		if ((!sem->writer && !defer_to_writers) || beside_owner) {
 			sem->readers++;
 			ext4_rhold_add(sem, cur);
 			if (cur) {
@@ -218,7 +264,12 @@ static void ext4_rwsem_read_unlock(ext4_rwsem_t *sem)
 		cur->fs_rdepth--;
 	if (cur && cur->fs_held > 0)
 		cur->fs_held--;
-	int wake = (sem->readers == 0);
+	int wake;
+
+	if (sem->writer) /* beside a downgraded owner */
+		wake = sem->readers == 0 && sem->upgrading;
+	else
+		wake = sem->readers == 0 && ext4_rwsem_freed(sem);
 	spin_unlock_irqrestore(&sem->lock, flags);
 	if (wake)
 		sched_wake_channel((void *)sem);
@@ -251,6 +302,7 @@ void ext4_rwsem_write_lock(ext4_rwsem_t *sem)
 			sem->writer = 1;
 			sem->owner = my_id;
 			sem->wdepth = 1;
+			sem->handoff = 0;
 			if (queued)
 				sem->w_wait--;
 			if (cur)
@@ -279,6 +331,9 @@ void ext4_rwsem_write_unlock(ext4_rwsem_t *sem)
 		spin_unlock_irqrestore(&sem->lock, flags);
 		return;
 	}
+	/* A downgraded owner takes the sem back before it lets go. */
+	WARN_ON(sem->shared_ok || sem->readers);
+	sem->shared_ok = 0;
 	sem->writer = 0;
 	sem->owner = (uint64_t)-1;
 	sem->wdepth = 0;
@@ -286,8 +341,10 @@ void ext4_rwsem_write_unlock(ext4_rwsem_t *sem)
 	 * see reader_turn in the struct. */
 	if (sem->r_wait > 0)
 		sem->reader_turn = 1;
+	int wake = ext4_rwsem_freed(sem);
 	spin_unlock_irqrestore(&sem->lock, flags);
-	sched_wake_channel((void *)sem);
+	if (wake)
+		sched_wake_channel((void *)sem);
 }
 
 
@@ -301,6 +358,9 @@ void ext4_rwsem_init(ext4_rwsem_t *sem, const char *name,
 	sem->w_wait = 0;
 	sem->r_wait = 0;
 	sem->reader_turn = 0;
+	sem->handoff = 0;
+	sem->shared_ok = 0;
+	sem->upgrading = 0;
 	sem->rh = rh;
 	sem->rh_n = rh ? rh_n : 0;
 	sem->rh_hi = 0;
@@ -312,6 +372,54 @@ void ext4_rwsem_init(ext4_rwsem_t *sem, const char *name,
 	spinlock_init(&sem->lock, name);
 }
 
+
+/* Let readers in beside the exclusive hold of the current task, which keeps
+ * the sem against every other writer.  For work that changes nothing the sem
+ * protects but takes long -- the device I/O of a journal commit: lookups,
+ * stat, exec and page-ins go on meanwhile instead of waiting for the device.
+ * Returns 1 if downgraded (the caller then calls ext4_rwsem_upgrade). */
+static int ext4_rwsem_downgrade(ext4_rwsem_t *sem)
+{
+	task_t *cur = sched_current();
+	uint64_t flags;
+	int wake;
+
+	if (!cur)
+		return 0;
+	spin_lock_irqsave(&sem->lock, &flags);
+	if (!sem->writer || sem->owner != (uint64_t)cur->id ||
+	    sem->shared_ok) {
+		spin_unlock_irqrestore(&sem->lock, flags);
+		return 0;
+	}
+	sem->shared_ok = 1;
+	wake = sem->r_wait > 0;
+	spin_unlock_irqrestore(&sem->lock, flags);
+	if (wake)
+		sched_wake_channel((void *)sem);
+	return 1;
+}
+
+/* Take the sem back to exclusive: no new reader is let in, and the ones
+ * that are in are waited for (they hold nothing the owner holds: every
+ * other lock of the filesystem comes before this one, or is taken and
+ * dropped inside it). */
+static void ext4_rwsem_upgrade(ext4_rwsem_t *sem)
+{
+	for (;;) {
+		uint64_t flags;
+
+		spin_lock_irqsave(&sem->lock, &flags);
+		sem->shared_ok = 0;
+		if (sem->readers == 0) {
+			sem->upgrading = 0;
+			spin_unlock_irqrestore(&sem->lock, flags);
+			return;
+		}
+		sem->upgrading = 1;
+		ext4_rwsem_park(sem, &flags);
+	}
+}
 
 /* Debug mirrors read by the scheduler's Ctrl+D dump (legacy names).  They
  * describe the root filesystem's metadata lock. */
@@ -374,6 +482,18 @@ int ext4_meta_held_excl(ext4_fs_t *fs)
 	task_t *cur = sched_current();
 	return fs->st->meta.writer && cur &&
 	       fs->st->meta.owner == (uint64_t)cur->id;
+}
+
+/* The metadata lock, held exclusive by the current task, shared with readers
+ * for a while (see ext4_rwsem_downgrade).  Returns 1 if it was. */
+int ext4_meta_downgrade(ext4_fs_t *fs)
+{
+	return ext4_rwsem_downgrade(&fs->st->meta);
+}
+
+void ext4_meta_upgrade(ext4_fs_t *fs)
+{
+	ext4_rwsem_upgrade(&fs->st->meta);
 }
 
 /* Per-inode locks. */

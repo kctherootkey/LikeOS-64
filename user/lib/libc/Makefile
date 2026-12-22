@@ -57,9 +57,9 @@ ICONV_SRC = src/iconv/iconv.c
 # host/gen-unicode-tables.py.
 LOCALE_SRC = src/locale/locale.c src/locale/multibyte.c src/locale/wctype.c \
              src/locale/wcwidth.c src/locale/wcstr.c src/locale/unicode.c \
-             src/locale/uchar.c
+             src/locale/uchar.c src/locale/xlocale.c
 EXTRA_STDIO_SRC = src/stdio/getline.c src/stdio/err.c src/stdio/popen.c src/stdio/vfscanf.c src/stdio/wstdio.c src/stdio/stdio_ext.c src/stdio/mntent.c src/stdio/fmemopen.c
-SYSCALLS_SRC = src/syscalls/unistd.c src/syscalls/mman.c src/syscalls/signal.c src/syscalls/termios.c src/syscalls/pty.c src/syscalls/shm.c src/syscalls/sysvshm.c src/syscalls/sysvsem.c src/syscalls/sched.c src/syscalls/socket.c src/syscalls/uio.c src/syscalls/resource.c src/syscalls/pty_util.c src/syscalls/ptrace.c src/syscalls/anonfd.c src/syscalls/inotify.c src/syscalls/readlinkat.c
+SYSCALLS_SRC = src/syscalls/unistd.c src/syscalls/process.c src/syscalls/mman.c src/syscalls/signal.c src/syscalls/termios.c src/syscalls/pty.c src/syscalls/shm.c src/syscalls/sysvshm.c src/syscalls/sysvsem.c src/syscalls/sched.c src/syscalls/socket.c src/syscalls/uio.c src/syscalls/resource.c src/syscalls/pty_util.c src/syscalls/ptrace.c src/syscalls/anonfd.c src/syscalls/inotify.c src/syscalls/readlinkat.c src/syscalls/sysmisc.c
 DLFCN_SRC = src/dl/dlfcn.c
 PWD_SRC = src/pwd/pwd.c src/pwd/grp.c src/pwd/shadow.c src/pwd/creds.c
 NET_SRC = src/net/inet.c src/net/getaddrinfo.c src/net/getifaddrs.c src/net/netdb_extra.c src/net/resolv.c
@@ -70,7 +70,8 @@ PTHREAD_ASM = src/pthread/clone.S
 SYSCALLS_ASM = src/syscalls/vfork.S
 SETJMP_ASM  = src/setjmp.S
 UCONTEXT_ASM = src/misc/ucontext.S
-MISC_SRC = src/misc/makecontext.c src/misc/threads.c
+MISC_SRC = src/misc/makecontext.c src/misc/threads.c src/misc/vdso.c src/misc/execinfo.c \
+           src/misc/syslog.c src/misc/mqueue.c src/misc/nl_catalog.c
 # POSIX asynchronous I/O (<aio.h>): a worker-thread pool over pread/pwrite/fsync.
 AIO_SRC = src/aio/aio.c
 CRT0_SRC = src/crt0.S
@@ -125,7 +126,7 @@ CRT1        = crt1.o
 CRTI        = crti.o
 CRTN        = crtn.o
 
-all: $(LIBC_A) $(CRT0) $(CRT1) $(CRTI) $(CRTN) $(LIBC_SO) libm.a
+all: $(LIBC_A) $(CRT0) $(CRT1) $(CRTI) $(CRTN) $(LIBC_SO) libm.a libdl.a libpthread.a librt.a libresolv.a
 
 # ---- Static library (libc.a) — contains everything including pthread ----
 $(LIBC_A): $(ALL_OBJ)
@@ -138,10 +139,25 @@ $(LIBC_A): $(ALL_OBJ)
 # thrown through a libc callback -- a qsort comparator, a signal handler -- has
 # no unwind tables for these frames and reaches std::terminate instead of the
 # handler waiting for it.
-$(LIBC_SO): $(LIBC_PIC)
+#
+# --dynamic-list keeps the allocator's entry points preemptible despite
+# -Bsymbolic-functions, so that a replacement allocator gets this library's
+# own allocations too (see malloc.dynlist and src/malloc/malloc.c).  A
+# dynamic list alone also binds every DATA symbol it does not name inside
+# this library; --dynamic-list-data keeps them all preemptible, as they were
+# before.  Without it a program's copy of optarg, optind, environ and the
+# rest (R_X86_64_COPY) was never the one this library wrote: getopt's
+# argument read as NULL in every program.
+$(LIBC_SO): $(LIBC_PIC) malloc.dynlist
 	$(LD) -shared -nostdlib -Bsymbolic-functions --hash-style=gnu \
+		--dynamic-list=malloc.dynlist --dynamic-list-data \
 		-z relro \
-	    --eh-frame-hdr -soname libc.so -o $@ $^
+	    --eh-frame-hdr -soname libc.so -o $@ $(LIBC_PIC)
+	@# The data a program may copy (optind, environ) must stay preemptible:
+	@# refuse a library that binds them to itself.
+	@readelf -rW $@ | grep -q 'GLOB_DAT .* optind + 0' && \
+	 readelf -rW $@ | grep -q 'GLOB_DAT .* environ + 0' || \
+	 { echo "ERROR: $@ binds optind/environ to itself" >&2; rm -f $@; exit 1; }
 
 # ---- CRT objects ----
 $(CRT0): $(CRT0_OBJ)
@@ -205,6 +221,14 @@ distclean: clean
 # nothing to the binary, and creates no runtime dependency: the symbols still
 # resolve from libc.so.
 libm.a:
+	$(AR) rcs $@
+
+# libdl.a, libpthread.a, librt.a, libresolv.a -- EMPTY for the same reason:
+# dlopen, the threads, the real-time calls (clocks, timers, message queues,
+# shared memory) and the DNS resolver (res_ninit, res_nsearch, dn_expand) are
+# all in libc, and builds that pass -ldl, -lpthread, -lrt or -lresolv find
+# an archive that adds nothing.
+libdl.a libpthread.a librt.a libresolv.a:
 	$(AR) rcs $@
 
 # The header dependencies recorded by -MMD above.  `-include' because they do

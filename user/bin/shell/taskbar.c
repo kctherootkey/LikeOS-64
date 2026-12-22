@@ -872,6 +872,16 @@ static struct app *app_by_id(const char *id)
 	return id && g_app_by_id ? g_hash_table_lookup(g_app_by_id, id) : NULL;
 }
 
+/* app_by_id() of the first `len' characters of `id'. */
+static struct app *app_by_id_len(const char *id, size_t len)
+{
+	char *name = g_strndup(id, len);
+	struct app *a = app_by_id(name);
+
+	g_free(name);
+	return a;
+}
+
 /* An icon by name or path at `size' pixels, from the cache.  The reference is
  * the cache's. */
 static GdkPixbuf *icon_load(const char *name, int size)
@@ -998,14 +1008,17 @@ static struct app *app_for_task(const struct task *t)
 
 /* The buttons pinned to the panel and the launcher's favourites, as lists of
  * entry names in ~/.config/likeos.  Until the user changes them, these are
- * the defaults; an entry that is not installed is skipped. */
+ * the defaults; an entry that is not installed is skipped.  "a|b" is the
+ * first of the two that is installed: the web browser is Chromium, or luakit
+ * on an image built without Chromium. */
 static const char *const g_default_bar_pins[] = {
-	"likeos-explorer.desktop", "luakit.desktop", "xfce4-terminal.desktop",
-	"mediaplayer.desktop", NULL
+	"likeos-explorer.desktop", "chromium.desktop|luakit.desktop",
+	"xfce4-terminal.desktop", "mediaplayer.desktop", NULL
 };
 
 static const char *const g_default_favorites[] = {
-	"likeos-explorer.desktop", "luakit.desktop", "xfce4-terminal.desktop",
+	"likeos-explorer.desktop", "chromium.desktop", "luakit.desktop",
+	"xfce4-terminal.desktop",
 	"org.xfce.mousepad.desktop", "mediaplayer.desktop",
 	"claws-mail.desktop", "io.github.Hexchat.desktop",
 	"galculator.desktop", "xterm.desktop",
@@ -1036,8 +1049,16 @@ static GPtrArray *pins_read(const char *file, const char *const *defaults)
 		g_strfreev(lines);
 		g_free(text);
 	} else {
-		for (const char *const *d = defaults; *d; d++)
-			g_ptr_array_add(list, g_strdup(*d));
+		for (const char *const *d = defaults; *d; d++) {
+			const char *bar = strchr(*d, '|');
+
+			if (!bar)
+				g_ptr_array_add(list, g_strdup(*d));
+			else if (app_by_id_len(*d, (size_t)(bar - *d)))
+				g_ptr_array_add(list, g_strndup(*d, bar - *d));
+			else
+				g_ptr_array_add(list, g_strdup(bar + 1));
+		}
 	}
 	g_free(path);
 	return list;

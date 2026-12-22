@@ -1,0 +1,21 @@
+ui: keep AT-SPI's own ATSPI_CHECK_VERSION when it has one
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/ui/accessibility/platform/inspect/ax_inspect_utils_auralinux.cc
++++ b/ui/accessibility/platform/inspect/ax_inspect_utils_auralinux.cc
+@@ -41,11 +41,14 @@
+ #define QUOTE(X) \
+   { X, #X }
+ 
++// AT-SPI 2.58 and later define the same check in <atspi/atspi-version.h>.
++#ifndef ATSPI_CHECK_VERSION
+ #define ATSPI_CHECK_VERSION(major, minor, micro)                           \
+   (major) < ATSPI_MAJOR_VERSION ||                                         \
+       ((major) == ATSPI_MAJOR_VERSION && (minor) < ATSPI_MINOR_VERSION) || \
+       ((major) == ATSPI_MAJOR_VERSION && (minor) == ATSPI_MINOR_VERSION && \
+        (micro) <= ATSPI_MICRO_VERSION)
++#endif
+ 
+ #define CHECK_ATSPI_ERROR_NULLPTR(error) \
+   if (error) {                           \

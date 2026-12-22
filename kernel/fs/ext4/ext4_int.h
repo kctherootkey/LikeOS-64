@@ -97,6 +97,25 @@ typedef struct {
 	 * exclusive hold, a writer at most one cohort. */
 	volatile int r_wait; /* readers queued (cohort size)           */
 	volatile int reader_turn; /* queued cohort admitted before writers  */
+	/* Set when the sem falls free with writers queued and no reader
+	 * cohort owed a turn: the next owner is one of those writers.  A
+	 * reader that holds some OTHER ext4 lock shared (fs_rdepth > 0)
+	 * otherwise walks past queued writers, and one that takes and drops
+	 * this sem page after page -- a large read, or a mapping faulted in --
+	 * gets it back before the writer it just woke is even running, so
+	 * the writers wait for as long as the read lasts, and every reader
+	 * without that exemption queues behind them.  While set, every new
+	 * reader waits: nobody holds the sem, so there is no shared hold of
+	 * it a nested reader could be waiting on, and a woken writer takes
+	 * it as soon as it runs. */
+	volatile int handoff;
+	/* The exclusive owner let readers in beside it (ext4_rwsem_downgrade):
+	 * it keeps the sem against every other writer, but shared holds are
+	 * granted while it does work that only reads the state the sem
+	 * protects (the device I/O of a journal commit).  `upgrading': the
+	 * owner waits for those readers to leave (ext4_rwsem_upgrade). */
+	volatile int shared_ok;
+	volatile int upgrading;
 	/* Shared holds, attributed to their tasks.  A task can die inside
 	 * the driver only one way: a fault in kernel mode on a user address
 	 * abandons its frame (the scheduler never ends another task in place;
@@ -123,8 +142,10 @@ typedef struct ext4_rhold {
 	{                                                            \
 		.readers = 0, .writer = 0, .owner = (uint64_t)-1,    \
 		.wdepth = 0, .w_wait = 0, .r_wait = 0,               \
-		.reader_turn = 0, .rh = 0, .rh_n = 0, .rh_hi = 0,    \
-		.untracked = 0, .lock = SPINLOCK_INIT(name)          \
+		.reader_turn = 0, .handoff = 0, .shared_ok = 0,      \
+		.upgrading = 0, .rh = 0, .rh_n = 0,                  \
+		.rh_hi = 0, .untracked = 0,                          \
+		.lock = SPINLOCK_INIT(name)                          \
 	}
 
 /* Tasks whose shared holds are recorded at a time: of the metadata lock
@@ -133,7 +154,10 @@ typedef struct ext4_rhold {
 
 #define EXT4_ILOCK_TRACK 8
 
-#define EXT4_ILOCKS 64
+/* Per-inode locks, hashed by inode number: enough of them that two files in
+ * use at the same time rarely share one (a writer of one would hold up every
+ * reader of the other). */
+#define EXT4_ILOCKS 1024
 
 #define EXT4_BGLOCKS 32
 
@@ -548,6 +572,10 @@ void ext4_meta_rlock(ext4_fs_t *fs);
 void ext4_meta_runlock(ext4_fs_t *fs);
 
 int ext4_meta_held_excl(ext4_fs_t *fs);
+
+int ext4_meta_downgrade(ext4_fs_t *fs);
+
+void ext4_meta_upgrade(ext4_fs_t *fs);
 
 void ext4_ilock_shared(ext4_fs_t *fs, unsigned long ino);
 pc_page_t *ext4_cache_page_impl(vfs_file_t *f, unsigned long idx);
@@ -975,6 +1003,9 @@ int ext4_zero_range(ext4_fs_t *fs, unsigned long chain_id,
 
 long ext4_write_impl_at(vfs_file_t *f, const void *buf, long bytes,
 			       unsigned long *posp, int append);
+
+long ext4_write_inplace(vfs_file_t *f, const void *buf, long bytes,
+			unsigned long *posp, int append, int *slow);
 
 /* ---- symlink.c --------------------------------------------------------- */
 

@@ -7,6 +7,7 @@
 #include <kernel/fs/icache.h>
 #include <kernel/ke/uaccess.h>
 #include <kernel/fs/file.h>
+#include <kernel/mm/memory.h>
 
 int64_t sys_getdents64(uint64_t fd, uint64_t dirp, uint64_t count)
 {
@@ -16,6 +17,11 @@ int64_t sys_getdents64(uint64_t fd, uint64_t dirp, uint64_t count)
 	if (count == 0)
 		return 0;
 	if (!validate_user_ptr(dirp, count))
+		return -EFAULT;
+	/* The filesystems store straight into the buffer: listed no further
+	 * than the process can reach (a PROT_NONE page, a hole). */
+	count = mm_prefault_user_range(dirp, count, 1);
+	if (!count)
 		return -EFAULT;
 	vfs_file_t *file = fdget(cur, (int)fd);
 	long ret;

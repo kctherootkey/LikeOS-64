@@ -571,6 +571,8 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/ke_exec.o \
 			  $(BUILD_DIR)/ke_process.o \
 			  $(BUILD_DIR)/ke_time.o \
+			  $(BUILD_DIR)/ke_vdso.o \
+			  $(BUILD_DIR)/ke_vdso_blob.o \
 			  $(BUILD_DIR)/ke_system.o \
 			  $(BUILD_DIR)/sched_syscalls.o \
 			  $(BUILD_DIR)/futex_syscalls.o \
@@ -1562,6 +1564,7 @@ RES_PREREQS = res/Uni2-Terminus16.psf res/left_ptr res/nanorc \
 	$(wildcard res/man/*.1) $(wildcard res/etc/*) \
 	$(wildcard res/etc/ssl/certs/*) $(wildcard res/xorg/*) \
 	$(wildcard res/xorg/applications/*) \
+	$(wildcard res/xorg/chromium/*) \
 	$(wildcard res/xorg/gtk3/*) \
 	$(wildcard res/xorg/gtk3/fonts/*) \
 	res/xorg/themes/cde/ctwmrc.in \
@@ -1633,6 +1636,33 @@ RES_PREREQS = res/Uni2-Terminus16.psf res/left_ptr res/nanorc \
 # after the port: SHELL_MESON_PROGS.)
 GTK3_SENTINEL = $(BUILD_DIR)/xorg-sysroot/usr/bin/lightdm-webkit2-greeter
 GTK3_TESTCXX = $(BUILD_DIR)/testcxx
+# Chromium (ports/xorg/chromium; the ports-chromium rule below).  Its build
+# lives in the tree, chromium-<version>/.likeos-build, and its stamp in
+# ports/xorg/chromium/.stamps -- both outside build/, so `make clean' leaves
+# them alone and the next image takes the browser that is already built.
+# Only `make distclean' removes them (ports/xorg/chromium/clean.sh).
+CHROMIUM_DIR = ports/xorg/chromium
+CHROMIUM_VERSION := $(shell awk '$$2 == "chromium" { print $$3 }' $(CHROMIUM_DIR)/packages.list 2>/dev/null)
+CHROMIUM_SRC = $(CHROMIUM_DIR)/chromium-$(CHROMIUM_VERSION)
+CHROMIUM_OUT = $(CHROMIUM_SRC)/.likeos-build
+# Written by build.sh when a build of `chrome' succeeds, with the time that
+# build started.
+CHROMIUM_STAMP = $(CHROMIUM_DIR)/.stamps/chrome
+# What the build is rebuilt for.  The tree itself is an unpacked tarball and
+# changes only where LikeOS changes it: the files patchwork.sh keeps pristine
+# copies of (.pristine/, a new file marked <path>.new), and the patches they
+# end up in.  Plus the manifest (the version), build.sh (args.gn) and the
+# Rust target files.  The sysroot and the C library are not on the list:
+# a change there seldom concerns Chromium, and every header change would
+# recompile all of it.  When one does concern it, build it by hand with
+# `ports/xorg/chromium/build.sh --wait chrome' -- ninja knows exactly which
+# files include the changed header -- and the next `make' sees the stamp.
+CHROMIUM_EDITED := $(shell cd $(CHROMIUM_DIR)/.pristine 2>/dev/null && \
+	find . -type f | sed 's|^\./||; s|\.new$$||')
+CHROMIUM_INPUTS = $(CHROMIUM_DIR)/packages.list $(CHROMIUM_DIR)/build.sh \
+	$(wildcard $(CHROMIUM_DIR)/patches/chromium/*.patch) \
+	$(wildcard $(CHROMIUM_DIR)/rust/*) \
+	$(wildcard $(addprefix $(CHROMIUM_SRC)/,$(CHROMIUM_EDITED)))
 # The desktop bar widgets; built like testcxx, against the GTK3 sysroot.
 GTK3_BAR_PROGS = $(BUILD_DIR)/datetime $(BUILD_DIR)/load $(BUILD_DIR)/taskbar \
 	$(BUILD_DIR)/likeos-display-settings $(BUILD_DIR)/likeos-settings \
@@ -1654,6 +1684,7 @@ GPT_PREREQS = $(addprefix $(BUILD_DIR)/,$(ROOT_BIN_PROGS) $(ROOT_SBIN_PROGS) $(R
 	$(BUILD_DIR)/xorg-sysroot/usr/bin/Xorg \
 	$(GTK3_SENTINEL) \
 	$(GTK3_TESTCXX) \
+	$(CHROMIUM_STAMP) \
 	$(GTK3_BAR_PROGS) \
 	$(SHELL_MESON_STAMPS) \
 	$(KEYMAPS_STAMP) \
@@ -2376,6 +2407,30 @@ $(BUILD_DIR)/ke_process.o: $(KERNEL_DIR)/ke/process.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/ke_time.o: $(KERNEL_DIR)/ke/time.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+# The vDSO: a small position-independent shared object, built with its own
+# flags and linker script, checked to need no relocations, and embedded in
+# the kernel as data (kernel/ke/vdso_blob.S).
+VDSO_CFLAGS = -O2 -fPIC -m64 -ffreestanding -nostdlib -nostdinc -fno-builtin \
+	-fno-stack-protector -fno-plt -fno-jump-tables -mno-sse -mno-sse2 \
+	-mno-mmx -mno-80387 -Wall -Wextra -Werror -I.
+
+$(BUILD_DIR)/vdso_image.o: $(KERNEL_DIR)/ke/vdso_image.c $(KERNEL_DIR)/ke/vdso_data.h | $(BUILD_DIR)
+	$(GCC) $(VDSO_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/vdso.so: $(BUILD_DIR)/vdso_image.o $(KERNEL_DIR)/ke/vdso.lds
+	$(LD) -shared -nostdlib -T $(KERNEL_DIR)/ke/vdso.lds --hash-style=both \
+		--eh-frame-hdr -soname=likeos-vdso.so.1 -z max-page-size=4096 \
+		-z noexecstack --no-undefined -o $@ $<
+	@if readelf -rW $@ | grep -q 'R_X86_64'; then \
+		echo "vdso.so: the vDSO must not need relocations" >&2; \
+		rm -f $@; exit 1; fi
+
+$(BUILD_DIR)/ke_vdso_blob.o: $(KERNEL_DIR)/ke/vdso_blob.S $(BUILD_DIR)/vdso.so | $(BUILD_DIR)
+	$(GCC) -c -Wa,-I$(BUILD_DIR) $< -o $@
+
+$(BUILD_DIR)/ke_vdso.o: $(KERNEL_DIR)/ke/vdso.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/ke_system.o: $(KERNEL_DIR)/ke/system.c | $(BUILD_DIR)
@@ -4175,6 +4230,39 @@ $(GTK3_SENTINEL): ports-gtk3 | $(BUILD_DIR)
 		exit 1; \
 	}
 
+# Chromium, the second web browser (ports/xorg/chromium).
+#
+# Not a manifest of packages like the GTK3 sub-port: one tree, built by gn and
+# ninja with the toolchain inside the tarball, in a memory-capped systemd unit
+# (see build.sh).  A full build takes most of a day, so it runs only when
+# something it is built from changed (CHROMIUM_INPUTS above) or `chrome' is
+# missing; otherwise the stamp is current and ninja is not started at all.
+# build.sh --wait stays until the unit has ended and returns ninja's status,
+# so the image is staged from a finished build or not at all.
+#
+# After the GTK3 port: Chromium links against GTK, GLib, NSS and the rest of
+# the sysroot, and against the C library and its runtime linker.  Order-only,
+# because neither being rebuilt makes the browser out of date.
+.PHONY: ports-chromium
+ports-chromium: $(CHROMIUM_STAMP)
+
+$(CHROMIUM_STAMP): $(CHROMIUM_INPUTS) $(if $(wildcard $(CHROMIUM_OUT)/chrome),,FORCE) \
+		| userland-libc userland-rtld $(GTK3_SENTINEL)
+	$(CHROMIUM_DIR)/fetch.sh
+	$(CHROMIUM_DIR)/unpack.sh
+	@# gn gen on a fresh tree, and after build.sh changed: it writes args.gn.
+	@if [ ! -f $(CHROMIUM_OUT)/build.ninja ] || \
+	    [ $(CHROMIUM_DIR)/build.sh -nt $(CHROMIUM_OUT)/args.gn ]; then \
+		echo "$(CHROMIUM_DIR)/build.sh gen"; \
+		$(CHROMIUM_DIR)/build.sh gen || exit 1; \
+	fi
+	$(CHROMIUM_DIR)/build.sh --wait chrome
+	@test -f $@ && test -x $(CHROMIUM_OUT)/chrome || { \
+		echo "ERROR: the Chromium build ended without $(CHROMIUM_OUT)/chrome"; \
+		echo "  or its stamp $@; see $(CHROMIUM_DIR)/.logs/chromium-build.log"; \
+		exit 1; \
+	}
+
 
 $(KERNEL_ELF): $(KERNEL_OBJS) kernel.lds | $(BUILD_DIR)
 	@echo "Building LikeOS kernel as ELF64..."
@@ -4439,6 +4527,11 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	chmod 0755 $(EXT4_STAGING)/usr/bin/likeos-logout
 	cp res/xorg/xdg-open.sh $(EXT4_STAGING)/usr/bin/xdg-open
 	chmod 0755 $(EXT4_STAGING)/usr/bin/xdg-open
+	# The default web browser and URL handlers, asked and set by browsers
+	# (Chromium's "Make default"): mimeapps.list through gio, as xdg-open
+	# reads it.
+	cp res/xorg/xdg-settings.sh $(EXT4_STAGING)/usr/bin/xdg-settings
+	chmod 0755 $(EXT4_STAGING)/usr/bin/xdg-settings
 	# The hardware databases Device Viewer names devices from (PCI and
 	# USB IDs, the manufacturer codes of screens and firmware IDs), and
 	# their licence (GPL-2.0-or-later or BSD-3-Clause; res/hwdata/COPYING).
@@ -4668,6 +4761,8 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# /bin/sh when the file is missing, whatever the password database says.
 	cp res/etc/shells        $(EXT4_STAGING)/etc/shells
 	cp res/etc/hosts         $(EXT4_STAGING)/etc/hosts
+	# adduser's defaults: new accounts join `audio' (microphone) and `users'.
+	install -m 0644 res/etc/adduser.conf $(EXT4_STAGING)/etc/adduser.conf
 	# /etc/mtab is the kernel's mount table, as on the distributions: what
 	# setmntent("/etc/mtab") readers (lvm, e2fsprogs, df) look at.
 	ln -sfn ../proc/self/mounts $(EXT4_STAGING)/etc/mtab
@@ -4754,6 +4849,13 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	done
 	cp res/etc/skel/Desktop/*.desktop $(EXT4_STAGING)/etc/skel/Desktop/
 	cp res/etc/skel/Desktop/*.desktop $(EXT4_STAGING)/root/Desktop/
+	# Chromium's shortcut only in an image that carries Chromium: the
+	# same test ports/xorg/gtk3/stage.sh stages it by.
+	if ! ls ports/xorg/chromium/chromium-*/.likeos-build/chrome \
+		>/dev/null 2>&1; then \
+		rm -f $(EXT4_STAGING)/etc/skel/Desktop/chromium.desktop \
+		      $(EXT4_STAGING)/root/Desktop/chromium.desktop; \
+	fi
 	# The icons appear in modification-time order, oldest first: PCManFM's
 	# desktop defaults to sorting by mtime (desktop_sort_by, app-config.c),
 	# not by name.  cp gives every file the same timestamp, so the tie broke
@@ -4761,9 +4863,9 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# Calculator at the very top.  Stamping them one second apart in the
 	# order below is what actually decides the layout, so it is written here
 	# rather than left to fall out of the filenames.  The two that do the
-	# same job are kept together and the newer one first: Terminal before
-	# Xterm.
-	i=0; for f in explorer xfce4-terminal xterm mousepad luakit \
+	# same job are kept together and the preferred one first: Terminal
+	# before Xterm, Chromium (the default browser) before luakit.
+	i=0; for f in explorer xfce4-terminal xterm mousepad chromium luakit \
 	              hexchat claws-mail mediaplayer imageviewer galculator; do \
 		for d in $(EXT4_STAGING)/etc/skel/Desktop \
 		         $(EXT4_STAGING)/root/Desktop; do \
@@ -5548,6 +5650,7 @@ help:
 	@echo "  bash-manpage - Re-render res/man/bash.1 from the bash port's troff source (needs groff)"
 	@echo "  clean      - Clean build files (ports are preserved for fast incremental rebuild)"
 	@echo "  distclean  - Clean everything including ports (full rebuild next time)"
+	@echo "  ports-chromium - Build Chromium if anything it is built from changed (clean keeps the build, distclean removes it)"
 	@echo "  deps       - Install build dependencies"
 	@echo ""
 	@echo "Environment/Options:"
@@ -5557,6 +5660,7 @@ help:
 	@echo "  SCREEN_SIZE=medium - Real-hardware start resolution 1280x800 (fallback: 1280x768, 1024x768)"
 	@echo "  MAX_SCREEN_SIZE=WxH - Ceiling on the size the machine starts in on its own, e.g. MAX_SCREEN_SIZE=1920x1080 picks 1920x1080 instead of 1920x1200; a saved Display setting is not held to it (default: no ceiling)"
 	@echo "  ADD_USER=<name>     - The live medium ships an ordinary account <name> (password likeos), made as adduser makes one; not in likeos-rootfs.tar.zst (the installer makes the accounts)"
+	@echo "  NO_DISKINSTALLER=1  - Faster live medium: do not pack likeos-rootfs.tar.zst and leave /install empty (the installer then has nothing to install), e.g. make usb-write NO_DISKINSTALLER=1 USB_DEVICE=/dev/sdX"
 	@echo "  ROOTFS_ZSTD_LEVEL=N - zstd level of likeos-rootfs.tar.zst (default: 19; lower packs faster, e.g. 3 for a quick test build)"
 	@echo "  ROOTFS_ZSTD_THREADS=N - zstd threads for likeos-rootfs.tar.zst (default: 0 = one per CPU; the archive is the same for any count)"
 	@echo "  SOURCE_DATE_EPOCH=N - Latest time stamp in likeos-rootfs.tar.zst and its build date (default: the time of the last commit)"

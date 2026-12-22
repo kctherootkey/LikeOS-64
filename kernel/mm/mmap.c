@@ -15,6 +15,7 @@
 #include <kernel/fs/icache.h>
 #include <kernel/net/net.h>
 #include <kernel/fs/file.h>
+#include <kernel/mm/reserve.h>
 
 /* The mmap region table lives in the mm layer: mm_find_mmap_region(),
  * mm_alloc_mmap_region() and mm_unmap_range_and_regions() (kernel/mm/memory.c,
@@ -488,37 +489,26 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 	// Round up length to page size
 	length = PAGE_ALIGN(length);
 
-	/* Upper bound on one call.  Private mappings are lazy, so a large
-	 * reservation costs page tables only as it is touched: language
-	 * runtimes reserve gigabytes up front (a JIT's executable pool, a
-	 * WebAssembly linear memory with guard region) and commit pieces with
-	 * mprotect.  64 GB leaves the 47-bit user space comfortably shared
-	 * between such reservations and the ordinary heap. */
-	if (length > (64ULL * 1024 * 1024 * 1024)) {
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	/* ...and the machine's own bound underneath it: a mapping larger than
-	 * all the RAM there is can never be backed, however lazily it is
-	 * filled in.  Refusing it here is the difference between a caller
-	 * that can handle the answer and one that dies on a page fault
-	 * half-way through its data.
-	 *
-	 * MAP_NORESERVE is the caller saying it knows what it is doing, and
-	 * keeps the reservations the paragraph above is about working on any
-	 * size of machine: what a runtime reserves and never commits is
-	 * exactly what the flag is for. */
-	if ((flags & MAP_ANONYMOUS) && !(flags & MAP_NORESERVE)) {
-		uint64_t ram = mm_get_usable_pages() * PAGE_SIZE;
-		if (ram && length > ram) {
-			ret = -ENOMEM;
-			goto out;
-		}
-	}
-
 	bool is_anonymous = !given &&
 			    ((flags & MAP_ANONYMOUS) || (int64_t)fd == -1);
+
+	/* Upper bounds on one call (kernel/mm/reserve.h).  Private mappings
+	 * are lazy, so a large one costs page tables only as it is touched:
+	 * language runtimes reserve gigabytes -- a heap cage, a terabyte --
+	 * with PROT_NONE up front and open pieces of it with mprotect().  Such
+	 * a reservation is address space only and is bounded by
+	 * MM_RESERVE_MAX alone; it meets the memory check below when
+	 * mprotect() opens it (sys_mprotect).
+	 *
+	 * An accessible anonymous mapping larger than all the RAM there is
+	 * can never be backed, however lazily it is filled in.  Refusing it
+	 * here is the difference between a caller that can handle the answer
+	 * and one that dies on a page fault half-way through its data.
+	 * MAP_NORESERVE is the caller saying it knows what it is doing. */
+	ret = mm_reserve_check_mmap(length, prot, flags, is_anonymous,
+				    mm_get_usable_pages() * PAGE_SIZE);
+	if (ret < 0)
+		goto out;
 
 	/* Resolve and validate the backing file up front (also needed for the
 	 * lazy path) -- before a MAP_FIXED request tears down what is mapped
@@ -669,14 +659,10 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 		goto out;
 	}
 
-	// Calculate page flags
-	uint64_t page_flags = PAGE_PRESENT | PAGE_USER;
-	if (prot & PROT_WRITE) {
-		page_flags |= PAGE_WRITABLE;
-	}
-	if (!(prot & PROT_EXEC)) {
-		page_flags |= PAGE_NO_EXECUTE;
-	}
+	/* The entries' bits for `prot'.  PROT_NONE included: the eagerly
+	 * mapped device pages below get no user access then, as the lazy
+	 * paths do. */
+	uint64_t page_flags = mm_prot_pte_flags(prot);
 
 	/* Device mapping: /dev/fb0 maps the framebuffer BAR itself.  Pages
 	 * are mapped eagerly with PAGE_DEVICE PTEs (never freed back to the
@@ -1053,6 +1039,9 @@ int64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot,
 {
 	int64_t ret;
 	struct mmap_prefill pre = { NULL, 0, NULL };
+
+	if (flags & MAP_HUGETLB)
+		return -ENOMEM;
 
 	/* A mapping of /dev/zero is zero-filled memory of its own --
 	 * private or shared as asked, like MAP_ANONYMOUS -- never pages read

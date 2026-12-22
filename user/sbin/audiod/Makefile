@@ -1,8 +1,9 @@
 # audiod - the LikeOS audio service
-# Copyright (C) 2026 The LikeOS Project
 #
 # Built and linked exactly like the programs in user/bin: PIE, crt1.o,
 # dynamically against libc.so through ld-likeos.so.
+#
+# Copyright (C) 2026 The LikeOS Project
 
 CC = gcc
 LD = ld
@@ -31,7 +32,8 @@ CRT1 = $(LIBC_DIR)/crt1.o
 LIBS = -lc -l:ld-likeos.so
 
 SRCS = audiod.c device.c clients.c control.c events.c config.c state.c \
-	log.c mixer.c convert.c resample.c stream.c proto.c wav.c
+	log.c mixer.c convert.c resample.c stream.c proto.c wav.c \
+	capture.c cappipe.c access.c
 OBJS = $(SRCS:.c=.o)
 
 all: audiod

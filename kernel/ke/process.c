@@ -4,6 +4,7 @@
 
 #include <kernel/fs/file.h>
 #include <kernel/ke/sched.h>
+#include <kernel/uapi/bug.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/ke/timer.h>
@@ -11,6 +12,9 @@
 #include <kernel/fs/icache.h>
 #include <kernel/ke/uaccess.h>
 #include <kernel/uapi/rusage.h>
+#include <kernel/ke/signal.h>
+#include <kernel/ke/task_path.h>
+#include <kernel/ke/percpu.h>
 
 int64_t sys_setpgid(uint64_t pid, uint64_t pgid)
 {
@@ -201,6 +205,7 @@ int64_t sys_getpgid(uint64_t pid)
 
 #define K_RUSAGE_SELF 0
 #define K_RUSAGE_CHILDREN (-1)
+#define K_RUSAGE_THREAD 1
 
 int64_t sys_getrusage(uint64_t who, uint64_t uptr)
 {
@@ -226,6 +231,17 @@ int64_t sys_getrusage(uint64_t who, uint64_t uptr)
 		/* The children this process has waited for, each with the
 		 * children IT waited for (added as waitpid() reaps them). */
 		task_proc_child_cputime(cur, &utime, &stime);
+		break;
+	case K_RUSAGE_THREAD:
+		/* The calling thread alone: its own counters, which the
+		 * timer interrupt charges while it runs (hence the atomic
+		 * reads), the same figure CLOCK_THREAD_CPUTIME_ID adds up. */
+		if (cur) {
+			utime = __atomic_load_n(&cur->utime_us,
+						__ATOMIC_RELAXED);
+			stime = __atomic_load_n(&cur->stime_us,
+						__ATOMIC_RELAXED);
+		}
 		break;
 	default:
 		return -EINVAL;
@@ -285,6 +301,8 @@ int64_t sys_set_tid_address(uint64_t tidptr)
 }
 
 // prctl options handled by the kernel
+#define PR_SET_PDEATHSIG 1
+#define PR_GET_PDEATHSIG 2
 #define PR_GET_DUMPABLE 3
 #define PR_SET_DUMPABLE 4
 
@@ -306,6 +324,21 @@ int64_t sys_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
 	if (!cur)
 		return -ESRCH;
 	switch (option) {
+	case PR_SET_PDEATHSIG:
+		/* The signal this thread gets when the thread that created
+		 * it exits (task_pdeath_notify()); 0 turns it off. */
+		if (arg2 >= NSIG)
+			return -EINVAL;
+		__atomic_store_n(&cur->pdeath_signal, (int)arg2,
+				 __ATOMIC_SEQ_CST);
+		return 0;
+	case PR_GET_PDEATHSIG: {
+		int sig = __atomic_load_n(&cur->pdeath_signal, __ATOMIC_SEQ_CST);
+
+		if (copy_to_user((void *)arg2, &sig, sizeof(sig)) != 0)
+			return -EFAULT;
+		return 0;
+	}
 	case PR_GET_DUMPABLE:
 		return task_dumpable(cur) ? 1 : 0;
 	case PR_SET_DUMPABLE:
@@ -351,12 +384,10 @@ int64_t sys_arch_prctl(uint64_t code, uint64_t addr)
 	}
 
 	case ARCH_GET_FS:
-		if (!validate_user_ptr(addr, sizeof(uint64_t))) {
+		/* copy_to_user(): no write into a PROT_NONE page. */
+		if (copy_to_user((void *)addr, &cur->fs_base,
+				 sizeof(uint64_t)) != 0)
 			return -EFAULT;
-		}
-		smap_disable();
-		*(uint64_t *)addr = cur->fs_base;
-		smap_enable();
 		return 0;
 
 	case ARCH_SET_GS: {
@@ -373,15 +404,204 @@ int64_t sys_arch_prctl(uint64_t code, uint64_t addr)
 	}
 
 	case ARCH_GET_GS:
-		if (!validate_user_ptr(addr, sizeof(uint64_t))) {
+		/* copy_to_user(): no write into a PROT_NONE page. */
+		if (copy_to_user((void *)addr, &cur->gs_base,
+				 sizeof(uint64_t)) != 0)
 			return -EFAULT;
-		}
-		smap_disable();
-		*(uint64_t *)addr = cur->gs_base;
-		smap_enable();
 		return 0;
 
 	default:
 		return -EINVAL;
 	}
+}
+
+/* ---- Resource limits --------------------------------------------------
+ *
+ * Per process, inherited across fork and kept across exec: every thread
+ * carries a copy (the task-struct copy of fork and clone hands it on), and
+ * a change is written into all of them together, under the task-list lock,
+ * so whichever thread asks reads the same.  Enforced where the kernel has
+ * the mechanism: RLIMIT_NOFILE by the descriptor allocator, RLIMIT_STACK by
+ * the size exec gives the main thread's stack.  The others are kept and
+ * reported. */
+
+void task_rlimit_defaults(task_t *t)
+{
+	for (int i = 0; i < RLIM_NLIMITS; i++) {
+		t->rlim[i].rlim_cur = RLIM64_INFINITY;
+		t->rlim[i].rlim_max = RLIM64_INFINITY;
+	}
+	t->rlim[RLIMIT_NOFILE].rlim_cur = TASK_NOFILE_DEFAULT;
+	t->rlim[RLIMIT_NOFILE].rlim_max = TASK_MAX_FDS;
+	t->rlim[RLIMIT_STACK].rlim_cur = USER_STACK_SIZE;
+	t->rlim[RLIMIT_CORE].rlim_cur = 0;
+	t->rlim[RLIMIT_MEMLOCK].rlim_cur = 8ULL << 20;
+	t->rlim[RLIMIT_MEMLOCK].rlim_max = 8ULL << 20;
+	t->rlim[RLIMIT_MSGQUEUE].rlim_cur = 819200;
+	t->rlim[RLIMIT_MSGQUEUE].rlim_max = 819200;
+	t->rlim[RLIMIT_NICE].rlim_cur = 0;
+	t->rlim[RLIMIT_NICE].rlim_max = 0;
+	t->rlim[RLIMIT_RTPRIO].rlim_cur = 0;
+	t->rlim[RLIMIT_RTPRIO].rlim_max = 0;
+}
+
+/* May `cur' read and change `t's limits?  Its own process, a process of
+ * the same user (all three ids of each kind alike), or root. */
+static bool rlimit_may_access(task_t *cur, task_t *t)
+{
+	const cred_t *a = &cur->cred, *b = &t->cred;
+
+	if ((cur->tgid ? cur->tgid : cur->id) == (t->tgid ? t->tgid : t->id))
+		return true;
+	if (capable())
+		return true;
+	return a->uid == b->uid && a->uid == b->euid && a->uid == b->suid &&
+	       a->gid == b->gid && a->gid == b->egid && a->gid == b->sgid;
+}
+
+/* SYS_PRLIMIT64 (pid, resource, new, old): read and/or set one limit of a
+ * process.  pid 0 is the caller's own.  0, or -EINVAL (unknown resource,
+ * soft above hard), -EPERM (another user's process, a hard limit raised
+ * without privilege, a descriptor limit past the table), -ESRCH, -EFAULT. */
+int64_t sys_prlimit64(uint64_t pid, uint64_t resource, uint64_t new_ptr,
+		      uint64_t old_ptr)
+{
+	task_t *cur = sched_current();
+	struct k_rlimit64 nl, ol;
+	bool privileged = capable() != 0;
+	int64_t ret = 0;
+	uint64_t fl;
+
+	if (!cur)
+		return -ESRCH;
+	if (resource >= RLIM_NLIMITS)
+		return -EINVAL;
+	if (new_ptr) {
+		if (copy_from_user(&nl, (const void *)new_ptr, sizeof(nl)) != 0)
+			return -EFAULT;
+		if (nl.rlim_cur > nl.rlim_max)
+			return -EINVAL;
+		if (resource == RLIMIT_NOFILE && nl.rlim_max > TASK_MAX_FDS)
+			return -EPERM;
+	}
+
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	task_t *t = (pid == 0) ? cur :
+				 sched_find_task_by_id_locked((uint32_t)pid);
+	task_t *leader, *src = NULL, *w;
+
+	if (!t || (int64_t)(int32_t)pid < 0) {
+		ret = -ESRCH;
+		goto out;
+	}
+	/* The limits are the process's: read from a thread of it that still
+	 * runs -- the leader may have left with its threads still going (the
+	 * process is alive under its pid then). */
+	leader = t->group_leader ? t->group_leader : t;
+	if (!task_ptr_ok(leader))
+		leader = t;
+	if (!t->has_exited) {
+		src = t;
+	} else {
+		for_each_thread(leader, w) {
+			if (!w->has_exited) {
+				src = w;
+				break;
+			}
+		}
+	}
+	if (!src) {
+		ret = -ESRCH;
+		goto out;
+	}
+	if (!rlimit_may_access(cur, src)) {
+		ret = -EPERM;
+		goto out;
+	}
+	ol = src->rlim[resource];
+	if (new_ptr) {
+		if (nl.rlim_max > ol.rlim_max && !privileged) {
+			ret = -EPERM;
+			goto out;
+		}
+		/* Every thread of the process; a thread created meanwhile
+		 * copies them under this same lock (thread_group_link_locked).
+		 * The leader and `t' too, which a walk past an exited leader
+		 * does not reach. */
+		for_each_thread(leader, w)
+			w->rlim[resource] = nl;
+		leader->rlim[resource] = nl;
+		t->rlim[resource] = nl;
+	}
+out:
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	if (ret == 0 && old_ptr &&
+	    copy_to_user((void *)old_ptr, &ol, sizeof(ol)) != 0)
+		ret = -EFAULT;
+	return ret;
+}
+
+/* fork and clone: the new task is created with no parent-death signal of
+ * its own (it asks with PR_SET_PDEATHSIG) and records the thread that made
+ * it -- a thread made with CLONE_THREAD keeps its creator's record, since
+ * its parent is its process's. */
+void task_pdeath_fork(task_t *child, task_t *creator, bool is_thread)
+{
+	child->pdeath_signal = 0;
+	child->pdeath_pending = false;
+	if (!is_thread) {
+		child->pdeath_creator_id = creator->id;
+		child->pdeath_creator_inc = creator->incarnation;
+	}
+}
+
+/* SYS_GETCPU (cpu, node, unused): the processor the caller is running on
+ * (it may have moved by the time it looks), node 0. */
+int64_t sys_getcpu(uint64_t cpu_ptr, uint64_t node_ptr, uint64_t unused)
+{
+	unsigned cpu = this_cpu_id();
+	unsigned node = 0;
+
+	(void)unused;
+	if (cpu_ptr && copy_to_user((void *)cpu_ptr, &cpu, sizeof(cpu)) != 0)
+		return -EFAULT;
+	if (node_ptr && copy_to_user((void *)node_ptr, &node, sizeof(node)) != 0)
+		return -EFAULT;
+	return 0;
+}
+
+#define UNSHARE_CLONE_FS 0x00000200
+#define UNSHARE_CLONE_FILES 0x00000400
+
+/* SYS_UNSHARE (flags): give the calling thread its own copy of what it
+ * shares.  CLONE_FILES (its own descriptor table) and CLONE_FS (its own
+ * working directory, root and umask) are done.  Every namespace flag is
+ * -EINVAL -- there are no namespaces, and a caller asking for one must hear
+ * so rather than believe it got one -- and so is anything else.  0 does
+ * nothing. */
+int64_t sys_unshare(uint64_t flags)
+{
+	task_t *cur = sched_current();
+
+	if (!cur)
+		return -ESRCH;
+	if (flags & ~(uint64_t)(UNSHARE_CLONE_FS | UNSHARE_CLONE_FILES))
+		return -EINVAL;
+	if (flags & UNSHARE_CLONE_FILES) {
+		int rc = files_exec_unshare(cur, NULL);
+
+		if (rc < 0)
+			return rc;
+	}
+	if (flags & UNSHARE_CLONE_FS)
+		task_fs_unshare(cur);
+	return 0;
+}
+
+/* SYS_SETNS (fd, nstype): there are no namespaces to join. */
+int64_t sys_setns(uint64_t fd, uint64_t nstype)
+{
+	(void)fd;
+	(void)nstype;
+	return -ENOSYS;
 }

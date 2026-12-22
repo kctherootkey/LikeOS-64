@@ -479,6 +479,7 @@ menu "defops" ("#141a24":"#eef3fd")
     "LikeOS Explorer"	!"likeos-explorer &"
     "Editor"		!"mousepad &"
     "Mail"		!"claws-mail &"
+    "Chromium Web Browser"	!"chromium &"
     "Luakit Web Browser"	!"luakit &"
     "LikeOS Media Player"	!"mediaplayer &"
     "Calculator"	!"galculator &"

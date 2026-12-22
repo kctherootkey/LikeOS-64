@@ -34,6 +34,9 @@
 #include <sys/xattr.h>
 #include <dirent.h>
 #include "syscall.h"
+#include "../misc/vdso.h"
+
+static long nofile_limit(void);
 
 /* Fallback errno for contexts with no thread control block: a statically
  * linked program whose loader reserved none, or anything running before
@@ -327,26 +330,31 @@ pid_t getppid(void)
 	return syscall0(SYS_GETPPID);
 }
 
-int getuid(void)
+uid_t getuid(void)
 {
-	return (int)syscall0(SYS_GETUID);
+	return (uid_t)syscall0(SYS_GETUID);
 }
-int geteuid(void)
+uid_t geteuid(void)
 {
-	return (int)syscall0(SYS_GETEUID);
+	return (uid_t)syscall0(SYS_GETEUID);
 }
-int getgid(void)
+gid_t getgid(void)
 {
-	return (int)syscall0(SYS_GETGID);
+	return (gid_t)syscall0(SYS_GETGID);
 }
-int getegid(void)
+gid_t getegid(void)
 {
-	return (int)syscall0(SYS_GETEGID);
+	return (gid_t)syscall0(SYS_GETEGID);
 }
 
-int setuid(int uid)
+/* A uid_t or gid_t argument goes to the kernel as the int it always was:
+ * (uid_t)-1 ("leave unchanged") arrives sign-extended, exactly as before
+ * the parameters were typed uid_t/gid_t. */
+#define ID_ARG(x) ((long)(int)(x))
+
+int setuid(uid_t uid)
 {
-	long ret = syscall1(SYS_SETUID, uid);
+	long ret = syscall1(SYS_SETUID, ID_ARG(uid));
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
@@ -354,9 +362,9 @@ int setuid(int uid)
 	return 0;
 }
 
-int seteuid(int uid)
+int seteuid(uid_t uid)
 {
-	long ret = syscall1(SYS_SETEUID, uid);
+	long ret = syscall1(SYS_SETEUID, ID_ARG(uid));
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
@@ -364,9 +372,9 @@ int seteuid(int uid)
 	return 0;
 }
 
-int setgid(int gid)
+int setgid(gid_t gid)
 {
-	long ret = syscall1(SYS_SETGID, gid);
+	long ret = syscall1(SYS_SETGID, ID_ARG(gid));
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
@@ -374,9 +382,9 @@ int setgid(int gid)
 	return 0;
 }
 
-int setegid(int gid)
+int setegid(gid_t gid)
 {
-	long ret = syscall1(SYS_SETEGID, gid);
+	long ret = syscall1(SYS_SETEGID, ID_ARG(gid));
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
@@ -384,9 +392,10 @@ int setegid(int gid)
 	return 0;
 }
 
-int setresuid(int ruid, int euid, int suid)
+int setresuid(uid_t ruid, uid_t euid, uid_t suid)
 {
-	long ret = syscall3(SYS_SETRESUID, ruid, euid, suid);
+	long ret = syscall3(SYS_SETRESUID, ID_ARG(ruid), ID_ARG(euid),
+			    ID_ARG(suid));
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
@@ -394,9 +403,10 @@ int setresuid(int ruid, int euid, int suid)
 	return 0;
 }
 
-int setresgid(int rgid, int egid, int sgid)
+int setresgid(gid_t rgid, gid_t egid, gid_t sgid)
 {
-	long ret = syscall3(SYS_SETRESGID, rgid, egid, sgid);
+	long ret = syscall3(SYS_SETRESGID, ID_ARG(rgid), ID_ARG(egid),
+			    ID_ARG(sgid));
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
@@ -424,7 +434,7 @@ int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid)
 	return 0;
 }
 
-int getgroups(int size, int *list)
+int getgroups(int size, gid_t list[])
 {
 	long ret = syscall2(SYS_GETGROUPS, size, (long)list);
 	if (ret < 0) {
@@ -434,7 +444,7 @@ int getgroups(int size, int *list)
 	return (int)ret;
 }
 
-int setgroups(int size, const int *list)
+int setgroups(int size, const gid_t *list)
 {
 	long ret = syscall2(SYS_SETGROUPS, size, (long)list);
 	if (ret < 0) {
@@ -470,6 +480,10 @@ extern void __atfork_run_prepare(void);
 extern void __atfork_run_parent(void);
 extern void __atfork_run_child(void);
 
+/* The dynamic loader's own state in the child (absent in a static
+ * program). */
+extern void _rtld_fork_child(int parent_tid) __attribute__((weak));
+
 pid_t fork(void)
 {
 	/* Application atfork handlers outermost, then the libc's own.
@@ -480,8 +494,11 @@ pid_t fork(void)
 	__env_fork_prepare();
 	__pthread_fork_prepare();
 	__malloc_fork_prepare();
+	pid_t parent_tid = (pid_t)syscall0(SYS_GETTID);
 	long ret = syscall0(SYS_FORK);
 	if (ret == 0) {
+		if (_rtld_fork_child)
+			_rtld_fork_child(parent_tid);
 		__malloc_fork_child();
 		__pthread_fork_child();
 		__env_fork_child();
@@ -517,46 +534,100 @@ int execv(const char *pathname, char *const argv[])
 	return execve(pathname, argv, environ);
 }
 
-int execvp(const char *file, char *const argv[])
+/* A file with neither a binary format nor an interpreter line is a shell
+ * script to the PATH-searching exec calls. */
+static void exec_as_script(const char *path, char *const argv[],
+			   char *const envp[])
 {
+	int argc = 0;
+
+	while (argv[argc])
+		argc++;
+	char *nargv[argc + 3];
+	nargv[0] = (char *)"sh";
+	nargv[1] = (char *)path;
+	for (int i = 1; i < argc; i++)
+		nargv[i + 1] = argv[i];
+	nargv[argc > 0 ? argc + 1 : 2] = NULL;
+	execve("/bin/sh", nargv, envp);
+}
+
+/* execvp() with the caller's environment.  A name with a slash is run as
+ * it is; otherwise each PATH directory is tried in turn (an empty entry is
+ * the current directory).  A directory where the file exists but cannot be
+ * run makes the final error EACCES rather than ENOENT; any error other than
+ * "not here" ends the search. */
+int execvpe(const char *file, char *const argv[], char *const envp[])
+{
+	const char *path, *p;
+	size_t flen;
+	int seen_eacces = 0;
+	char full[PATH_MAX];
+
 	if (!file || !*file) {
 		errno = ENOENT;
 		return -1;
 	}
-	for (const char *p = file; *p; ++p) {
-		if (*p == '/') {
-			return execv(file, argv);
-		}
+	if (strchr(file, '/')) {
+		execve(file, argv, envp);
+		if (errno == ENOEXEC)
+			exec_as_script(file, argv, envp);
+		return -1;
 	}
-	// PATH search
-	const char *path = getenv("PATH");
-	if (!path) {
+	path = getenv("PATH");
+	if (!path)
 		path = "/bin:/usr/local/bin";
+	flen = strlen(file);
+	if (flen > NAME_MAX) {
+		errno = ENAMETOOLONG;
+		return -1;
 	}
-	char full[PATH_MAX];
-	const char *start = path;
-	const char *cur = path;
-	while (1) {
-		if (*cur == ':' || *cur == '\0') {
-			size_t len = (size_t)(cur - start);
-			if (len + 1 + strlen(file) + 1 < sizeof(full)) {
-				memcpy(full, start, len);
-				if (len > 0 && full[len - 1] == '/') {
-					strcpy(full + len, file);
-				} else {
-					full[len] = '/';
-					strcpy(full + len + 1, file);
-				}
-				execv(full, argv);
+	p = path;
+	for (;;) {
+		const char *end = p;
+		size_t len;
+
+		while (*end && *end != ':')
+			end++;
+		len = (size_t)(end - p);
+		if (len + 1 + flen + 1 <= sizeof(full)) {
+			if (len == 0) {
+				memcpy(full, file, flen + 1);
+			} else {
+				memcpy(full, p, len);
+				full[len] = '/';
+				memcpy(full + len + 1, file, flen + 1);
 			}
-			if (*cur == '\0')
+			execve(full, argv, envp);
+			switch (errno) {
+			case EACCES:
+				seen_eacces = 1;
 				break;
-			start = cur + 1;
+			case ENOEXEC:
+				exec_as_script(full, argv, envp);
+				return -1;
+			case ENOENT:
+			case ENOTDIR:
+			case ESTALE:
+			case ENODEV:
+			case ETIMEDOUT:
+				break;
+			default:
+				return -1;
+			}
 		}
-		cur++;
+		if (!*end)
+			break;
+		p = end + 1;
 	}
-	errno = ENOENT;
+	errno = seen_eacces ? EACCES : ENOENT;
 	return -1;
+}
+
+int execvp(const char *file, char *const argv[])
+{
+	extern char **environ;
+	return execvpe(file, argv, environ);
 }
 
 /*
@@ -816,7 +887,7 @@ int ioctl(int fd, unsigned long request, ...)
 	return (int)ret;
 }
 
-int setpgid(int pid, int pgid)
+int setpgid(pid_t pid, pid_t pgid)
 {
 	long ret = syscall2(SYS_SETPGID, pid, pgid);
 	if (ret < 0) {
@@ -826,22 +897,22 @@ int setpgid(int pid, int pgid)
 	return 0;
 }
 
-int getpgrp(void)
+pid_t getpgrp(void)
 {
-	return (int)syscall0(SYS_GETPGRP);
+	return (pid_t)syscall0(SYS_GETPGRP);
 }
 
-int tcgetpgrp(int fd)
+pid_t tcgetpgrp(int fd)
 {
 	long ret = syscall1(SYS_TCGETPGRP, fd);
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
 	}
-	return (int)ret;
+	return (pid_t)ret;
 }
 
-int tcsetpgrp(int fd, int pgrp)
+int tcsetpgrp(int fd, pid_t pgrp)
 {
 	long ret = syscall2(SYS_TCSETPGRP, fd, pgrp);
 	if (ret < 0) {
@@ -976,7 +1047,10 @@ int uname(struct utsname *buf)
 
 int gettimeofday(struct timeval *tv, void *tz)
 {
-	long ret = syscall2(SYS_GETTIMEOFDAY, (long)tv, (long)tz);
+	vdso_gettimeofday_t v =
+		(vdso_gettimeofday_t)__libc_vdso_sym(VDSO_GETTIMEOFDAY);
+	long ret = v ? v(tv, tz) :
+		       syscall2(SYS_GETTIMEOFDAY, (long)tv, (long)tz);
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
@@ -996,7 +1070,8 @@ int settimeofday(const struct timeval *tv, const void *tz)
 
 time_t time(time_t *tloc)
 {
-	long ret = syscall1(SYS_TIME, (long)tloc);
+	vdso_time_t v = (vdso_time_t)__libc_vdso_sym(VDSO_TIME);
+	long ret = v ? v((long *)tloc) : syscall1(SYS_TIME, (long)tloc);
 	if (ret < 0) {
 		errno = -ret;
 		return (time_t)-1;
@@ -1052,7 +1127,7 @@ int rename(const char *oldpath, const char *newpath)
 	return 0;
 }
 
-int mkdir(const char *path, unsigned int mode)
+int mkdir(const char *path, mode_t mode)
 {
 	long ret = syscall2(SYS_MKDIR, (long)path, mode);
 	if (ret < 0) {
@@ -1201,14 +1276,14 @@ int symlink(const char *target, const char *linkpath)
 	return 0;
 }
 
-int readlink(const char *path, char *buf, size_t bufsiz)
+ssize_t readlink(const char *path, char *buf, size_t bufsiz)
 {
 	long ret = syscall3(SYS_READLINK, (long)path, (long)buf, bufsiz);
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
 	}
-	return (int)ret;
+	return (ssize_t)ret;
 }
 
 int getdents64(int fd, void *dirp, unsigned int count)
@@ -1231,9 +1306,9 @@ int getdents(int fd, struct dirent *dirp, unsigned int count)
 	return (int)ret;
 }
 
-int chown(const char *path, int owner, int group)
+int chown(const char *path, uid_t owner, gid_t group)
 {
-	long ret = syscall3(SYS_CHOWN, (long)path, owner, group);
+	long ret = syscall3(SYS_CHOWN, (long)path, ID_ARG(owner), ID_ARG(group));
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
@@ -1241,9 +1316,9 @@ int chown(const char *path, int owner, int group)
 	return 0;
 }
 
-int fchown(int fd, int owner, int group)
+int fchown(int fd, uid_t owner, gid_t group)
 {
-	long ret = syscall3(SYS_FCHOWN, fd, owner, group);
+	long ret = syscall3(SYS_FCHOWN, fd, ID_ARG(owner), ID_ARG(group));
 	if (ret < 0) {
 		errno = -ret;
 		return -1;
@@ -1447,6 +1522,27 @@ long fpathconf(int fd, int name)
 		return 255;
 	case _PC_LINK_MAX:
 		return 127;
+	case _PC_MAX_CANON:
+	case _PC_MAX_INPUT:
+		return 255;
+	case _PC_VDISABLE:
+		return (unsigned char)_POSIX_VDISABLE;
+	case _PC_FILESIZEBITS:
+		return 64;
+	case _PC_2_SYMLINKS:
+		return 1;
+	case _PC_REC_XFER_ALIGN:
+	case _PC_ALLOC_SIZE_MIN:
+		return 4096;
+	case _PC_SYNC_IO:
+	case _PC_ASYNC_IO:
+	case _PC_PRIO_IO:
+	case _PC_REC_INCR_XFER_SIZE:
+	case _PC_REC_MAX_XFER_SIZE:
+	case _PC_REC_MIN_XFER_SIZE:
+	case _PC_SYMLINK_MAX:
+		/* Not supported, or no fixed limit: -1, errno untouched. */
+		return -1;
 	default:
 		errno = EINVAL;
 		return -1;
@@ -1465,9 +1561,8 @@ long sysconf(int name)
 	case _SC_PAGESIZE:
 		return 4096;
 	case _SC_OPEN_MAX:
-		/* From the macro, not a second copy of the number: this used to
-		 * be a literal 256 that stayed behind when OPEN_MAX moved. */
-		return OPEN_MAX;
+		/* The process's descriptor limit, which setrlimit() moves. */
+		return nofile_limit();
 	case _SC_CLK_TCK:
 		return 100;
 	case _SC_NPROCESSORS_CONF:
@@ -1537,6 +1632,145 @@ long sysconf(int name)
 				      4096UL);
 		}
 	}
+	/* Options this system has: the values <unistd.h> announces. */
+	case _SC_REALTIME_SIGNALS:
+	case _SC_TIMERS:
+	case _SC_ASYNCHRONOUS_IO:
+	case _SC_FSYNC:
+	case _SC_MAPPED_FILES:
+	case _SC_MEMORY_PROTECTION:
+	case _SC_MESSAGE_PASSING:
+	case _SC_SHARED_MEMORY_OBJECTS:
+	case _SC_THREADS:
+	case _SC_THREAD_SAFE_FUNCTIONS:
+	case _SC_THREAD_ATTR_STACKADDR:
+	case _SC_THREAD_ATTR_STACKSIZE:
+	case _SC_ADVISORY_INFO:
+	case _SC_BARRIERS:
+	case _SC_CLOCK_SELECTION:
+	case _SC_CPUTIME:
+	case _SC_THREAD_CPUTIME:
+	case _SC_MONOTONIC_CLOCK:
+	case _SC_READER_WRITER_LOCKS:
+	case _SC_SPIN_LOCKS:
+	case _SC_SPAWN:
+	case _SC_TIMEOUTS:
+	case _SC_2_VERSION:
+	case _SC_2_C_BIND:
+		return 200809L;
+	case _SC_REGEXP:
+	case _SC_SHELL:
+	case _SC_V6_LP64_OFF64:
+	case _SC_V7_LP64_OFF64:
+		return 1;
+	/* Limits. */
+	case _SC_STREAM_MAX:
+		return nofile_limit();
+	case _SC_TZNAME_MAX:
+		return TZNAME_MAX;
+	case _SC_DELAYTIMER_MAX:
+		return DELAYTIMER_MAX;
+	case _SC_MQ_PRIO_MAX:
+		return MQ_PRIO_MAX;
+	case _SC_RTSIG_MAX:
+		return RTSIG_MAX;
+	case _SC_SIGQUEUE_MAX:
+		return SIGQUEUE_MAX;
+	case _SC_TIMER_MAX:
+		return TIMER_MAX;
+	case _SC_SEM_VALUE_MAX:
+		return 2147483647L;
+	case _SC_BC_BASE_MAX:
+		return BC_BASE_MAX;
+	case _SC_BC_DIM_MAX:
+		return BC_DIM_MAX;
+	case _SC_BC_SCALE_MAX:
+		return BC_SCALE_MAX;
+	case _SC_BC_STRING_MAX:
+		return BC_STRING_MAX;
+	case _SC_COLL_WEIGHTS_MAX:
+		return COLL_WEIGHTS_MAX;
+	case _SC_EXPR_NEST_MAX:
+		return EXPR_NEST_MAX;
+	case _SC_RE_DUP_MAX:
+		return RE_DUP_MAX;
+	case _SC_IOV_MAX:
+		return IOV_MAX;
+	case _SC_LOGIN_NAME_MAX:
+		return LOGIN_NAME_MAX;
+	case _SC_TTY_NAME_MAX:
+		return TTY_NAME_MAX;
+	case _SC_THREAD_DESTRUCTOR_ITERATIONS:
+		return PTHREAD_DESTRUCTOR_ITERATIONS;
+	case _SC_THREAD_KEYS_MAX:
+		return PTHREAD_KEYS_MAX;
+	case _SC_THREAD_STACK_MIN:
+		return PTHREAD_STACK_MIN;
+	case _SC_AIO_PRIO_DELTA_MAX:
+		return 0; /* request priorities are not supported */
+	/* Options this system does not have, and limits with no fixed value:
+	 * -1 with errno untouched. */
+	case _SC_PRIORITY_SCHEDULING:
+	case _SC_PRIORITIZED_IO:
+	case _SC_SYNCHRONIZED_IO:
+	case _SC_MEMLOCK:
+	case _SC_MEMLOCK_RANGE:
+	case _SC_SEMAPHORES:
+	case _SC_AIO_LISTIO_MAX:
+	case _SC_AIO_MAX:
+	case _SC_MQ_OPEN_MAX:
+	case _SC_SEM_NSEMS_MAX:
+	case _SC_2_C_DEV:
+	case _SC_2_FORT_DEV:
+	case _SC_2_FORT_RUN:
+	case _SC_2_SW_DEV:
+	case _SC_2_LOCALEDEF:
+	case _SC_2_CHAR_TERM:
+	case _SC_2_UPE:
+	case _SC_THREAD_THREADS_MAX:
+	case _SC_THREAD_PRIORITY_SCHEDULING:
+	case _SC_THREAD_PRIO_INHERIT:
+	case _SC_THREAD_PRIO_PROTECT:
+	case _SC_THREAD_PROCESS_SHARED:
+	case _SC_ATEXIT_MAX:
+	case _SC_XOPEN_VERSION:
+	case _SC_XOPEN_UNIX:
+	case _SC_XOPEN_CRYPT:
+	case _SC_XOPEN_ENH_I18N:
+	case _SC_XOPEN_SHM:
+	case _SC_XOPEN_LEGACY:
+	case _SC_XOPEN_REALTIME:
+	case _SC_XOPEN_REALTIME_THREADS:
+	case _SC_XOPEN_STREAMS:
+	case _SC_SPORADIC_SERVER:
+	case _SC_THREAD_SPORADIC_SERVER:
+	case _SC_TYPED_MEMORY_OBJECTS:
+	case _SC_2_PBS:
+	case _SC_2_PBS_ACCOUNTING:
+	case _SC_2_PBS_LOCATE:
+	case _SC_2_PBS_MESSAGE:
+	case _SC_2_PBS_TRACK:
+	case _SC_2_PBS_CHECKPOINT:
+	case _SC_V6_ILP32_OFF32:
+	case _SC_V6_ILP32_OFFBIG:
+	case _SC_V6_LPBIG_OFFBIG:
+	case _SC_V7_ILP32_OFF32:
+	case _SC_V7_ILP32_OFFBIG:
+	case _SC_V7_LPBIG_OFFBIG:
+	case _SC_TRACE:
+	case _SC_TRACE_EVENT_FILTER:
+	case _SC_TRACE_INHERIT:
+	case _SC_TRACE_LOG:
+	case _SC_TRACE_EVENT_NAME_MAX:
+	case _SC_TRACE_NAME_MAX:
+	case _SC_TRACE_SYS_MAX:
+	case _SC_TRACE_USER_EVENT_MAX:
+	case _SC_SS_REPL_MAX:
+	case _SC_IPV6:
+	case _SC_RAW_SOCKETS:
+	case _SC_THREAD_ROBUST_PRIO_INHERIT:
+	case _SC_THREAD_ROBUST_PRIO_PROTECT:
+		return -1;
 	default:
 		errno = EINVAL;
 		return -1;
@@ -1614,11 +1848,24 @@ int flock(int fd, int op)
 	return 0;
 }
 
-/* BSD-style pipe2: emulated via pipe() + fcntl() since the kernel only
- * exposes the legacy two-argument pipe call. flags accepts O_CLOEXEC
- * and O_NONBLOCK like the BSD/SUSv4 variant. */
+/* pipe2: both descriptors created with O_CLOEXEC / O_NONBLOCK already set,
+ * in one call -- no window in which another thread's fork+exec inherits
+ * them.  On a kernel without SYS_PIPE2 (ENOSYS) the flags are applied
+ * afterwards with fcntl(), as this library used to. */
 int pipe2(int pipefd[2], int flags)
 {
+	long ret = syscall2(SYS_PIPE2, (long)pipefd, (long)flags);
+	if (ret != -ENOSYS) {
+		if (ret < 0) {
+			errno = (int)-ret;
+			return -1;
+		}
+		return 0;
+	}
+	if (flags & ~(O_CLOEXEC | O_NONBLOCK)) {
+		errno = EINVAL;
+		return -1;
+	}
 	if (pipe(pipefd) < 0)
 		return -1;
 	if (flags & O_CLOEXEC) {
@@ -1639,9 +1886,20 @@ int getpagesize(void)
 	return 4096;
 }
 
+/* The descriptor limit is the process's RLIMIT_NOFILE soft limit. */
+static long nofile_limit(void)
+{
+	struct rlimit rl;
+	if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+		return OPEN_MAX;
+	if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > (rlim_t)INT_MAX)
+		return INT_MAX;
+	return (long)rl.rlim_cur;
+}
+
 int getdtablesize(void)
 {
-	return OPEN_MAX;
+	return (int)nofile_limit();
 }
 
 /* umask: file-mode creation mask.

@@ -33,6 +33,7 @@
 #include <kernel/ke/signal.h>
 #include <kernel/ke/timer.h>
 #include <kernel/ke/syscall.h>
+#include <kernel/mm/reserve.h> // OOM badness
 #include <kernel/ke/percpu.h>
 #include <kernel/ke/smp.h>
 #include <kernel/hal/lapic.h> // lapic_get_tsc_freq: the fair scheduler's clock
@@ -334,6 +335,7 @@ volatile int g_preempt_count = 0;
 
 // Global all-tasks linked list (linear, via task->next)
 static task_t *g_task_list_head = NULL;
+static void wc_unlink(task_t *t);
 spinlock_t g_task_list_lock = SPINLOCK_INIT("task_list");
 // Approximate task count maintained atomically alongside the list.
 // Updated under g_task_list_lock but readable lock-free for pre-allocation.
@@ -401,6 +403,7 @@ int sched_alloc_task_id(void)
 static void task_group_exec_fields_reset(task_t *t);
 static void exit_release_done(task_t *t);
 static void task_finish_deferred_close(task_t *t);
+static void task_pdeath_notify(task_t *dying);
 static void task_put_leader_ref(task_t *ldr);
 static void sched_kill_wake(task_t *task);
 static void task_ptrace_notify_tracer_of_exit(task_t *t);
@@ -592,10 +595,16 @@ static void task_close_open_files(task_t *task)
 		 *
 		 * Clear them, do not release them.  Dropping a reference this
 		 * task never owned cannot be made safe by ordering. */
-		for (int i = 0; i < TASK_MAX_FDS; i++) {
+		for (int i = 0; i < TASK_FDS_INLINE; i++) {
 			if (task->fd_table[i]) {
 				WARN_ON_ONCE(1); /* stale fd in a shared table */
 				task->fd_table[i] = NULL;
+			}
+		}
+		for (int i = 0; i < TASK_FD_CHUNKS; i++) {
+			if (task->fd_ext[i]) {
+				WARN_ON_ONCE(1); /* stale chunk, likewise */
+				task->fd_ext[i] = NULL;
 			}
 		}
 		{
@@ -611,7 +620,8 @@ static void task_close_open_files(task_t *task)
 			files_struct_put(f);
 		}
 	} else {
-		for (int i = 0; i < TASK_MAX_FDS; i++) {
+		fd_ext_release(task->fd_ext);
+		for (int i = 0; i < TASK_FDS_INLINE; i++) {
 			if (task->fd_table[i]) {
 				uint64_t marker = (uint64_t)task->fd_table[i];
 				if (marker >= 1 && marker <= 3) {
@@ -2196,6 +2206,17 @@ uint32_t sched_new_login_session(void)
 static void task_init_common(task_t *t)
 {
 	BUG_ON(t == NULL);
+	/* No descriptor past the built-in slots, the default limits, and
+	 * no parent-death signal. */
+	for (int i = 0; i < TASK_FD_CHUNKS; i++)
+		t->fd_ext[i] = NULL;
+	task_rlimit_defaults(t);
+	t->pdeath_signal = 0;
+	t->oom_score_adj = 0;
+	t->oom_score_adj_min = 0;
+	t->pdeath_creator_id = 0;
+	t->pdeath_creator_inc = 0;
+	t->pdeath_pending = false;
 	t->next = NULL;
 	t->rq_next = NULL;
 	t->on_rq = false;
@@ -2287,7 +2308,7 @@ static void task_init_common(task_t *t)
 	t->syscall_regs_valid = 0;
 	t->syscall_frame = NULL;
 	t->incarnation = task_next_incarnation();
-	for (int i = 0; i < TASK_MAX_FDS; i++)
+	for (int i = 0; i < TASK_FDS_INLINE; i++)
 		t->fd_table[i] = NULL;
 	t->brk_start = 0;
 	t->brk = 0;
@@ -2660,6 +2681,14 @@ __attribute__((no_stack_protector)) void sched_schedule(void)
 	    me->state != TASK_READY)
 		blk_flush_plug(me->plug, 1);
 	__sched_schedule();
+	/* The sleep is over, and what it was for with it: a deadline left
+	 * behind would end the next sleep at once, a channel left behind may
+	 * be a dead stack frame.  Cleared here, by the task itself, and never
+	 * by a waker: see sched_claim_wake(). */
+	if (me) {
+		me->wait_channel = NULL;
+		me->wakeup_tick = 0;
+	}
 	if (worker)
 		kblockd_worker_running(me);
 }
@@ -3263,6 +3292,24 @@ void sched_after_fork_child(void)
 		dead_thread_queue(this_cpu()->deferred_zombie);
 		this_cpu()->deferred_zombie = NULL;
 	}
+
+	/* CLONE_CHILD_SETTID for a child with its own address space: the TID
+	 * is stored into the child's own memory, as the child, before its
+	 * first user instruction.  The store may fault (a copy-on-write page,
+	 * a page not yet present), and the fault path can sleep, so it runs
+	 * with interrupts on; fork_child_return expects them off again. */
+	if (child && child->privilege == TASK_USER && child->set_child_tid) {
+		int *tidp = (int *)child->set_child_tid;
+		int tid = (int)child->id;
+
+		extern int copy_to_user(void *user_dst, const void *kernel_src,
+					size_t len);
+
+		child->set_child_tid = NULL;
+		__asm__ volatile("sti" ::: "memory");
+		(void)copy_to_user(tidp, &tid, sizeof(tid));
+		__asm__ volatile("cli" ::: "memory");
+	}
 }
 
 /*
@@ -3439,7 +3486,8 @@ static uint32_t g_oom_victim_id;
 int sched_oom_kill(void)
 {
 	task_t *victim = NULL, *dying = NULL;
-	uint64_t victim_pages = 0;
+	uint64_t victim_pages = 0, victim_points = 0;
+	uint64_t total = mm_get_usable_pages();
 	uint64_t fl;
 
 	spin_lock_irqsave(&g_task_list_lock, &fl);
@@ -3454,14 +3502,21 @@ int sched_oom_kill(void)
 			dying = t;
 			continue;
 		}
-		/* The measure of a candidate is what it has resident.  Read
-		 * under the task-list lock, which is what
-		 * keeps the tables from being torn down under the walk. */
+		/* The measure of a candidate is what it has resident, moved
+		 * by its oom_score_adj (mm_oom_badness): -1000 is never
+		 * chosen, +1000 ahead of everything else.  Read under the
+		 * task-list lock, which is what keeps the tables from being
+		 * torn down under the walk. */
 		uint64_t pages = mm_count_resident_pages(t->pml4);
+		uint64_t points = mm_oom_badness(
+			pages,
+			__atomic_load_n(&t->oom_score_adj, __ATOMIC_RELAXED),
+			total);
 
-		if (pages > victim_pages) {
+		if (points > victim_points) {
 			victim = t;
 			victim_pages = pages;
+			victim_points = points;
 		}
 	}
 	if (dying) {
@@ -3900,6 +3955,21 @@ __attribute__((noreturn)) void sched_exit_park(void)
 	 * it then, see task_finish_deferred_close()). */
 	if (me) {
 		__atomic_store_n(&me->exit_parked, true, __ATOMIC_SEQ_CST);
+		/* A close left over from an exit marked with interrupts off
+		 * is done here, by the task itself, now that they are on:
+		 * the reaper would otherwise run it -- device releases,
+		 * buffer frees, socket teardown -- inside whatever task
+		 * switches in next, a network worker or a shell's fork
+		 * included, and that task would stall for as long as the
+		 * close takes.  Not while this task still holds a lock of
+		 * its own (a fatal fault inside a system call parks it
+		 * mid-operation): the close could need that same lock. */
+		if (__atomic_load_n(&me->fds_pending_close, __ATOMIC_SEQ_CST) &&
+		    __atomic_load_n(&me->fs_held, __ATOMIC_RELAXED) == 0 &&
+		    __atomic_load_n(&me->fs_rdepth, __ATOMIC_RELAXED) == 0 &&
+		    __atomic_load_n(&me->sleep_locks_held, __ATOMIC_RELAXED) == 0 &&
+		    __atomic_load_n(&me->mm_rdepth, __ATOMIC_RELAXED) == 0)
+			task_finish_deferred_close(me);
 		if (!__atomic_load_n(&me->fds_pending_close, __ATOMIC_SEQ_CST)) {
 			exit_release_done(me);
 		} else {
@@ -3959,6 +4029,8 @@ static void exit_release_done(task_t *t)
  * released if it has also given its address space back. */
 static void task_finish_deferred_close(task_t *t)
 {
+	if (__atomic_exchange_n(&t->pdeath_pending, false, __ATOMIC_SEQ_CST))
+		task_pdeath_notify(t);
 	if (__atomic_exchange_n(&t->fds_pending_close, false,
 				__ATOMIC_SEQ_CST))
 		task_close_open_files(t);
@@ -4134,6 +4206,8 @@ void sched_remove_task(task_t *task)
 	 * its filesystem locks, so an unmount waiting for these finds the
 	 * instance unlocked. */
 	vfs_mnt_release_task(task);
+	if (__atomic_exchange_n(&task->pdeath_pending, false, __ATOMIC_SEQ_CST))
+		task_pdeath_notify(task);
 	if (__atomic_exchange_n(&task->fds_pending_close, false,
 				__ATOMIC_SEQ_CST))
 		task_close_open_files(task);
@@ -4275,6 +4349,9 @@ void sched_remove_task(task_t *task)
 		kfree(task->signals.sigfd_proc_wq);
 		task->signals.sigfd_proc_wq = NULL;
 	}
+	/* Off the wait-channel table, where a waker would otherwise still
+	 * find it. */
+	wc_unlink(task);
 	/* From this instant, any pointer to this task_t is stale; the enqueue
 	 * check keys on this. */
 	task->alive_magic = TASK_MAGIC_DEAD;
@@ -4380,6 +4457,12 @@ task_t *sched_fork_current(void)
 
 	// Copy parent
 	mm_memcpy(child, cur, sizeof(task_t));
+	sched_wc_reset(child);
+	/* The creator's descriptor chunks are the creator's: a child with a
+	 * table of its own gets its own chunks (fd_table_clone()). */
+	for (int i = 0; i < TASK_FD_CHUNKS; i++)
+		child->fd_ext[i] = NULL;
+	task_pdeath_fork(child, cur, false);
 	/* The working directory, root and executable path are references:
 	 * none is taken yet, so a failure before the child is listed has
 	 * nothing to give back (task_paths_fork below takes them). */
@@ -4695,7 +4778,7 @@ void sched_reap_zombies(task_t *parent)
  * task's first run: it can find the task re-BLOCKED (would enqueue a waiting
  * task), RUNNING, or already exited — observed as the rq_enqueue_locked
  * "double-enqueue" warnings under parallel teststress.  CAS makes exactly one
- * waker win; only the winner may clear wait state and enqueue. */
+ * waker win; only the winner may enqueue. */
 /* Claim a sleeping task: the CAS every waker in this kernel goes through.
  *
  * Which imposes a rule on the other side, on every site that parks a task.
@@ -4722,6 +4805,15 @@ void sched_reap_zombies(task_t *parent)
  * re-checks its condition in a loop; it is paid for in syscalls, and in
  * threaded processes it is paid continuously.
  *
+ * And a rule on the waker: after the claim it enqueues the task and writes
+ * nothing of it.  A task claimed before it has switched away needs no enqueue
+ * to go on -- it finds itself READY, returns from sched_schedule() and may be
+ * asleep again, on something else, before the waker's next instruction (which
+ * an interrupt can put off for as long as it likes).  A waker that cleared
+ * the two fields then cleared the NEW sleep's: a task parked on a lock with
+ * no channel to find it by and no deadline, asleep for good, and everything
+ * behind that lock with it.  sched_schedule() clears them when it returns.
+ *
  * (Publishing BLOCKED before arming a comparator or re-checking a condition
  * is a separate and also-necessary ordering; the two nest, identity first.
  * kernel/ke/hrtimer.c does both.) */
@@ -4737,10 +4829,107 @@ int sched_claim_wake(task_t *t, task_state_t from)
 static void sched_wake_task(task_t *task)
 {
 	if (task && sched_claim_wake(task, TASK_BLOCKED)) {
-		task->wait_channel = NULL;
-		task->wakeup_tick = 0;
 		sched_enqueue_ready(task);
 	}
+}
+
+/* The wait-channel table.
+ *
+ * A wake used to walk every task in the system -- the whole global list,
+ * under its one lock, interrupts off -- to find the few parked on its
+ * channel.  Every socket message, pipe write, poll wake and sleeping-lock
+ * release in the system paid for that walk, and they all queued for the same
+ * lock to do it: a browser at work keeps eight processors busy with hundreds
+ * of threads passing messages, and the walks alone took most of each
+ * processor, the rest of the system stalling behind them.
+ *
+ * So a task that parks on a channel is first linked onto the bucket of a
+ * hash table that channel maps to (task_set_blocked -> sched_wc_link), and
+ * a wake looks only there.  Every task BLOCKED on a channel is on that
+ * channel's bucket: it is linked before it publishes BLOCKED, and the only
+ * ones that leave a bucket are those a waker claimed (they are no longer
+ * BLOCKED) and those being freed.  A task woken any other way -- a deadline,
+ * a signal, a direct wake -- stays linked until it parks again; the claim
+ * below never takes one that is not BLOCKED on this channel, which is the
+ * same test the walk made.  Each bucket's lock is a leaf: nothing is taken
+ * under it. */
+#define WC_BUCKETS 1024
+static struct {
+	spinlock_t lock;
+	task_t *head;
+} g_wc[WC_BUCKETS] = { [0 ... WC_BUCKETS - 1] = {
+			       .lock = SPINLOCK_INIT("wchan"),
+			       .head = NULL,
+		       } };
+
+static inline uint32_t wc_hash(const void *channel)
+{
+	uint64_t x = (uint64_t)channel;
+
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdULL;
+	x ^= x >> 33;
+	return (uint32_t)(x & (WC_BUCKETS - 1));
+}
+
+/* Take `t' off bucket `b' (whose lock is held, and which `t' is on). */
+static void wc_unlink_locked(uint32_t b, task_t *t)
+{
+	if (t->wc_prev)
+		t->wc_prev->wc_next = t->wc_next;
+	else
+		g_wc[b].head = t->wc_next;
+	if (t->wc_next)
+		t->wc_next->wc_prev = t->wc_prev;
+	t->wc_next = NULL;
+	t->wc_prev = NULL;
+	t->wc_bucket = 0;
+}
+
+/* Take `t' off whatever bucket it is on.  Every change of wc_bucket is made
+ * under the lock of the bucket it names, so the value is checked again
+ * under that lock. */
+static void wc_unlink(task_t *t)
+{
+	uint32_t old = __atomic_load_n(&t->wc_bucket, __ATOMIC_ACQUIRE);
+	uint64_t fl;
+
+	if (!old || old > WC_BUCKETS)
+		return;
+	spin_lock_irqsave(&g_wc[old - 1].lock, &fl);
+	if (t->wc_bucket == old)
+		wc_unlink_locked(old - 1, t);
+	spin_unlock_irqrestore(&g_wc[old - 1].lock, fl);
+}
+
+/* The calling task is about to park on t->wait_channel: be on its bucket.
+ * Only the task itself links itself, so once off its old bucket it can be on
+ * no other but this one. */
+void sched_wc_link(task_t *t)
+{
+	uint32_t b = wc_hash(t->wait_channel);
+	uint64_t fl;
+
+	if (__atomic_load_n(&t->wc_bucket, __ATOMIC_ACQUIRE) != b + 1)
+		wc_unlink(t);
+	spin_lock_irqsave(&g_wc[b].lock, &fl);
+	if (t->wc_bucket != b + 1) {
+		t->wc_prev = NULL;
+		t->wc_next = g_wc[b].head;
+		if (t->wc_next)
+			t->wc_next->wc_prev = t;
+		g_wc[b].head = t;
+		t->wc_bucket = b + 1;
+	}
+	spin_unlock_irqrestore(&g_wc[b].lock, fl);
+}
+
+/* A task_t made by copying another one: the copy is on no bucket. */
+void sched_wc_reset(task_t *t)
+{
+	t->wc_next = NULL;
+	t->wc_prev = NULL;
+	t->wc_bucket = 0;
 }
 
 // Wake all tasks blocked on a channel
@@ -4767,39 +4956,26 @@ void sched_wake_channel(void *channel)
 	 *
 	 * Bounding the claim to the batch (nwake < 16 in the scan condition)
 	 * and looping until a partial batch wakes them all with none dropped.
-	 * Terminates: each woken task's wait_channel is cleared so it never
-	 * re-matches, and freshly-woken tasks cannot re-block on the channel
-	 * until they run (which cannot happen before this call returns). */
+	 * Terminates: a woken task is off the bucket and no longer BLOCKED, and
+	 * comes back only by running and going to sleep on this channel
+	 * again. */
+	uint32_t b = wc_hash(channel);
+
 	for (;;) {
 		task_t *to_wake[16];
 		int nwake = 0;
 
 		uint64_t flags;
-		spin_lock_irqsave(&g_task_list_lock, &flags);
-		for (task_t *t = g_task_list_head; t && nwake < 16;
-		     t = t->next) {
+		spin_lock_irqsave(&g_wc[b].lock, &flags);
+		for (task_t *t = g_wc[b].head, *nx; t && nwake < 16; t = nx) {
+			nx = t->wc_next;
 			if (t->wait_channel == channel &&
 			    sched_claim_wake(t, TASK_BLOCKED)) {
-				t->wait_channel = NULL;
-				/* And the deadline with it.  A waiter woken by
-				 * its channel has no use for the timer it may
-				 * also have armed, and leaving the tick behind
-				 * makes it a trap for the task's NEXT sleep:
-				 * sched_wake_expired_sleepers() matches on
-				 * `state == BLOCKED && wakeup_tick != 0 &&
-				 * now >= wakeup_tick' with no channel to
-				 * qualify it, so a deadline left in the past
-				 * claims the task at the very next tick of
-				 * whatever it parks on afterwards.  Every other
-				 * waker here -- sched_wake_task(),
-				 * sched_wake_channel_once(), the expiry scan
-				 * itself -- clears both fields; this one
-				 * cleared only the channel. */
-				t->wakeup_tick = 0;
+				wc_unlink_locked(b, t);
 				to_wake[nwake++] = t;
 			}
 		}
-		spin_unlock_irqrestore(&g_task_list_lock, flags);
+		spin_unlock_irqrestore(&g_wc[b].lock, flags);
 
 		for (int i = 0; i < nwake; i++)
 			sched_enqueue_ready(to_wake[i]);
@@ -4824,17 +5000,18 @@ int sched_wake_channel_once(void *channel, int max)
 	if (max > (int)(sizeof(to_wake) / sizeof(to_wake[0])))
 		max = (int)(sizeof(to_wake) / sizeof(to_wake[0]));
 
+	uint32_t b = wc_hash(channel);
 	uint64_t flags;
-	spin_lock_irqsave(&g_task_list_lock, &flags);
-	for (task_t *t = g_task_list_head; t && nwake < max; t = t->next) {
+	spin_lock_irqsave(&g_wc[b].lock, &flags);
+	for (task_t *t = g_wc[b].head, *nx; t && nwake < max; t = nx) {
+		nx = t->wc_next;
 		if (t->wait_channel == channel &&
 		    sched_claim_wake(t, TASK_BLOCKED)) {
-			t->wait_channel = NULL;
-			t->wakeup_tick = 0;
+			wc_unlink_locked(b, t);
 			to_wake[nwake++] = t;
 		}
 	}
-	spin_unlock_irqrestore(&g_task_list_lock, flags);
+	spin_unlock_irqrestore(&g_wc[b].lock, flags);
 
 	for (int i = 0; i < nwake; i++)
 		sched_enqueue_ready(to_wake[i]);
@@ -4876,9 +5053,8 @@ int sched_wake_channel_once(void *channel, int max)
  * left READY on no run queue and stranded -- and the loop is what turns
  * "skipped this tick" back into "woken this tick".
  *
- * Terminates: a woken task is CAS'd out of TASK_BLOCKED and has its deadline
- * cleared, so it cannot match a later pass, and it cannot re-arm one until it
- * runs, which cannot happen while this call is still on the processor.  Each
+ * Terminates: a woken task is CAS'd out of TASK_BLOCKED, so it cannot match a
+ * later pass until it has run and gone to sleep again.  Each
  * full pass therefore strictly reduces the number of matches, so there are at
  * most ceil(N / SLEEPER_WAKE_BATCH) of them.
  */
@@ -4974,7 +5150,6 @@ void sched_wake_expired_sleepers(uint64_t current_tick)
 				continue;
 			if (!sched_claim_wake(t, TASK_BLOCKED))
 				continue;
-			t->wakeup_tick = 0;
 			to_wake[nwake++] = t;
 		}
 		spin_unlock_irqrestore(&g_task_list_lock, flags);
@@ -5104,61 +5279,106 @@ void sched_kill_thread_group(task_t *task, int exit_code)
 		return;
 	}
 
-	task_t *targets[TASK_GROUP_KILL_MAX];
-	int n = 0;
-	uint64_t flags;
+	/* EVERY other thread of the group is killed, in batches of the
+	 * on-stack array.  A single batch used to be all there was: the
+	 * threads past TASK_GROUP_KILL_MAX were never signalled, and went on
+	 * running in a process that had already started to end -- the
+	 * descriptors, the address space and every device object of the
+	 * process held by them, and its parent never told.  No allocation
+	 * here: this runs on the fatal-signal paths, interrupts possibly off.
+	 *
+	 * A later pass leaves out the threads that already have SIGKILL
+	 * pending or have started their exit -- the earlier passes reached
+	 * them -- so each pass reaches new ones; the pass count is bounded all
+	 * the same, from the size of the group when the kill began. */
+	int passes = 0;
+	int max_passes = 2;
 
-	spin_lock_irqsave(&g_task_list_lock, &flags);
-	/* Another thread is killing the group to exec: see
-	 * group_dies_alone_locked().  Otherwise the process ends, and an exec
-	 * in progress ends with it -- its thread is in the ring and is
-	 * signalled below like every other. */
-	if (leader->group_exec_task && leader->group_exec_task != task &&
-	    !leader->group_exiting && group_dies_alone_locked(task, sig)) {
-		spin_unlock_irqrestore(&g_task_list_lock, flags);
-		return;
-	}
-	group_exit_start_locked(leader, exit_code, sig);
-	{
-		/* From this thread, not from the leader: a leader that has
-		 * already exited is out of the ring, and a walk from it finds
-		 * nobody. */
-		task_t *t = task;
-		int guard = 0;
+	for (;;) {
+		task_t *targets[TASK_GROUP_KILL_MAX];
+		int n = 0;
+		bool more = false;
+		uint64_t flags;
 
-		do {
-			/* Pinned HERE, while the task-list lock still proves
-			 * this pointer names a live task.  A target that
-			 * cannot be pinned is already being destroyed and is
-			 * skipped: it needs no signal, it is leaving anyway. */
-			if (t != task && !t->has_exited &&
-			    n < TASK_GROUP_KILL_MAX && sched_task_pin(t))
-				targets[n++] = t;
-			t = t->thread_group_next;
-			/* A ring that does not lead back to where it started
-			 * is broken, and following it dereferences whatever
-			 * it happens to point at -- with the task-list lock
-			 * held and interrupts off, where a fault wedges the
-			 * processor still holding the lock.  Stop and say so;
-			 * whatever broke the ring must not cost the system. */
-			if (!task_ptr_ok(t) ||
-			    ++guard > TASK_GROUP_KILL_MAX * 4) {
-				WARN_ON_ONCE(1);
-				kprintf("BUG: thread group ring of tgid %d broken at %p (guard %d)\n",
-					leader->id, (void *)t, guard);
-				break;
+		spin_lock_irqsave(&g_task_list_lock, &flags);
+		if (passes == 0) {
+			/* Another thread is killing the group to exec: see
+			 * group_dies_alone_locked().  Otherwise the process
+			 * ends, and an exec in progress ends with it -- its
+			 * thread is in the ring and is signalled below like
+			 * every other. */
+			if (leader->group_exec_task &&
+			    leader->group_exec_task != task &&
+			    !leader->group_exiting &&
+			    group_dies_alone_locked(task, sig)) {
+				spin_unlock_irqrestore(&g_task_list_lock,
+						       flags);
+				return;
 			}
-		} while (t != task);
-	}
-	spin_unlock_irqrestore(&g_task_list_lock, flags);
+			group_exit_start_locked(leader, exit_code, sig);
+			/* group_exiting (just set, or already) admits no new
+			 * thread, so the group can only shrink from here. */
+			max_passes = leader->nr_threads / TASK_GROUP_KILL_MAX +
+				     2;
+		}
+		{
+			/* From this thread, not from the leader: a leader that
+			 * has already exited is out of the ring, and a walk from
+			 * it finds nobody.  The guard is sized from the group,
+			 * as in exit_group(): a fixed one broke off the walk of
+			 * a large group half-way round. */
+			task_t *t = task;
+			int guard = 0;
+			int guard_max = leader->nr_threads + TASK_GROUP_KILL_MAX * 4;
 
-	/* Collected under the task-list lock and used after it is dropped.
-	 * Each one carries a pin taken during the walk, so the task_t cannot
-	 * be freed underneath signal_send() -- which is what took a GPF here,
-	 * reading a wait-queue pointer out of a page-poisoned task_t. */
-	for (int i = 0; i < n; i++) {
-		sched_signal_task(targets[i], SIGKILL);
-		sched_task_unpin(targets[i]);
+			do {
+				/* Pinned HERE, while the task-list lock still
+				 * proves this pointer names a live task.  A
+				 * target that cannot be pinned is already being
+				 * destroyed and is skipped: it needs no signal,
+				 * it is leaving anyway. */
+				if (t != task && !t->has_exited &&
+				    (passes == 0 ||
+				     (!sigismember_k(&t->signals.pending,
+						     SIGKILL) &&
+				      !__atomic_load_n(&t->exit_lock,
+						       __ATOMIC_ACQUIRE)))) {
+					if (n == TASK_GROUP_KILL_MAX) {
+						more = true;
+						break;
+					}
+					if (sched_task_pin(t))
+						targets[n++] = t;
+				}
+				t = t->thread_group_next;
+				/* A ring that does not lead back to where it
+				 * started is broken, and following it
+				 * dereferences whatever it happens to point at
+				 * -- with the task-list lock held and interrupts
+				 * off, where a fault wedges the processor still
+				 * holding the lock.  Stop and say so; whatever
+				 * broke the ring must not cost the system. */
+				if (!task_ptr_ok(t) || ++guard > guard_max) {
+					WARN_ON_ONCE(1);
+					kprintf("BUG: thread group ring of tgid %d broken at %p (guard %d)\n",
+						leader->id, (void *)t, guard);
+					break;
+				}
+			} while (t != task);
+		}
+		spin_unlock_irqrestore(&g_task_list_lock, flags);
+
+		/* Collected under the task-list lock and used after it is
+		 * dropped.  Each one carries a pin taken during the walk, so
+		 * the task_t cannot be freed underneath signal_send() -- which
+		 * is what took a GPF here, reading a wait-queue pointer out of
+		 * a page-poisoned task_t. */
+		for (int i = 0; i < n; i++) {
+			sched_signal_task(targets[i], SIGKILL);
+			sched_task_unpin(targets[i]);
+		}
+		if (!more || ++passes >= max_passes)
+			break;
 	}
 }
 
@@ -6279,8 +6499,6 @@ void task_ptrace_group_resume(task_t *t)
 				if (sched_claim_wake(w, TASK_STOPPED)) {
 					/* As any waker: the sleep a stop was
 					 * claimed from is over. */
-					w->wait_channel = NULL;
-					w->wakeup_tick = 0;
 					sched_enqueue_ready(w);
 				}
 			}
@@ -6828,16 +7046,9 @@ static int task_tracee_matches(task_t *tracer, task_t *t, int64_t pid_sel)
 	    t->tracer_incarnation != tracer->incarnation)
 		return 0;
 
-	/* Same pid selector waitpid() applies to children:
-	 *   > 0   that one    == 0  the caller's process group
-	 *   == -1 any         < -1  process group -pid            */
-	if (pid_sel > 0 && (uint32_t)t->id != (uint32_t)pid_sel)
-		return 0;
-	if (pid_sel == 0 && t->pgid != tracer->pgid)
-		return 0;
-	if (pid_sel < -1 && t->pgid != (int)(-pid_sel))
-		return 0;
-	return 1;
+	/* Same pid selector waitpid() applies to children. */
+	return wait_sel_matches(pid_sel, (uint32_t)t->id, t->pgid,
+				tracer->pgid) ? 1 : 0;
 }
 
 int task_has_tracees(task_t *tracer, int64_t pid_sel)
@@ -7108,6 +7319,49 @@ void sched_notify_parent_of_exit(task_t *task)
 	sched_task_unpin(parent);
 }
 
+/* PR_SET_PDEATHSIG: the thread `dying' is exiting; every task it created
+ * that asked for a signal on its creator's death gets it now.  Each such
+ * task names its creator by id and incarnation (task_pdeath_fork()); the
+ * mark is cleared as the task is collected, so it is signalled once.
+ * Collected under the task-list lock and pinned, signalled after it is
+ * dropped -- the signal path takes locks of its own.  Process context. */
+static void task_pdeath_notify(task_t *dying)
+{
+	int more;
+
+	might_sleep();
+	do {
+		task_t *batch[32];
+		int sigs[32];
+		int n = 0;
+		uint64_t fl;
+
+		more = 0;
+		spin_lock_irqsave(&g_task_list_lock, &fl);
+		for (task_t *t = g_task_list_head; t; t = t->next) {
+			if (!t->pdeath_signal || t == dying ||
+			    t->pdeath_creator_id != dying->id ||
+			    t->pdeath_creator_inc != dying->incarnation ||
+			    t->has_exited)
+				continue;
+			if (n == 32) {
+				more = 1;
+				break;
+			}
+			if (!sched_task_pin(t))
+				continue;
+			t->pdeath_creator_inc = 0;
+			sigs[n] = t->pdeath_signal;
+			batch[n++] = t;
+		}
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		for (int i = 0; i < n; i++) {
+			sched_signal_task(batch[i], sigs[i]);
+			sched_task_unpin(batch[i]);
+		}
+	} while (more);
+}
+
 void sched_mark_task_exited(task_t *task, int status)
 {
 	if (!task)
@@ -7256,6 +7510,17 @@ void sched_mark_task_exited(task_t *task, int status)
 
 		for (int i = 0; i < nt; i++)
 			task_ptrace_detach(tracees[i]);
+	}
+
+	/* The tasks this thread created that asked to be told of its death
+	 * (PR_SET_PDEATHSIG).  Signalling may allocate: with interrupts off
+	 * it is left to process context (sched_remove_task() at the latest). */
+	if (task->privilege == TASK_USER) {
+		if (irqs_disabled())
+			__atomic_store_n(&task->pdeath_pending, true,
+					 __ATOMIC_SEQ_CST);
+		else
+			task_pdeath_notify(task);
 	}
 
 	// Remove from thread group
@@ -8525,8 +8790,6 @@ static void sig_proc_wake(task_t *t, enum sig_proc_wake what)
 	if (t == sched_current() && t->state == TASK_RUNNING)
 		return;
 	if (sched_claim_wake(t, TASK_BLOCKED)) {
-		t->wait_channel = NULL;
-		t->wakeup_tick = 0;
 		sched_enqueue_ready(t);
 	} else if (what != SIGP_HANDLER && t->state == TASK_READY) {
 		/* READY: it only has to get scheduled -- re-enqueued, a no-op
@@ -9808,6 +10071,15 @@ int thread_group_link_locked(task_t *leader, task_t *thread, task_t *creator)
 		if (!at)
 			return -EINTR;
 	}
+	/* The process-wide values a setter changes for every thread under
+	 * this lock: taken from a live member in the same step, so a change
+	 * made between the clone's copy of its creator and now is not lost
+	 * on the new thread. */
+	mm_memcpy(thread->rlim, at->rlim, sizeof(thread->rlim));
+	thread->oom_score_adj =
+		__atomic_load_n(&at->oom_score_adj, __ATOMIC_RELAXED);
+	thread->oom_score_adj_min =
+		__atomic_load_n(&at->oom_score_adj_min, __ATOMIC_RELAXED);
 	thread->thread_group_next = at->thread_group_next;
 	thread->thread_group_prev = at;
 	at->thread_group_next->thread_group_prev = thread;
@@ -10156,7 +10428,9 @@ files_struct_t *files_struct_create(void)
 	files->refcount = 1;
 	spinlock_init(&files->lock, "files");
 
-	for (int i = 0; i < TASK_MAX_FDS; i++) {
+	for (int i = 0; i < TASK_FD_CHUNKS; i++)
+		files->fd_ext[i] = NULL;
+	for (int i = 0; i < TASK_FDS_INLINE; i++) {
 		files->fd_table[i] = NULL;
 		/* kalloc does not guarantee zeroed memory (the slab's large
 		 * path poisons instead of zeroing in DEBUG builds), and these
@@ -10166,60 +10440,6 @@ files_struct_t *files_struct_create(void)
 		files->fd_flags[i] = 0;
 	}
 
-	return files;
-}
-
-// Clone a files_struct (for fork - duplicates all file descriptors)
-files_struct_t *files_struct_clone(files_struct_t *src)
-{
-	if (!src)
-		return NULL;
-
-	files_struct_t *files = files_struct_create();
-	if (!files)
-		return NULL;
-
-	uint64_t flags;
-	spin_lock_irqsave(&src->lock, &flags);
-
-	for (int i = 0; i < TASK_MAX_FDS; i++) {
-		if (src->fd_table[i]) {
-			uint64_t marker = (uint64_t)src->fd_table[i];
-			if (marker >= 1 && marker <= 3) {
-				// Stdin/stdout/stderr markers
-				files->fd_table[i] = src->fd_table[i];
-			} else if (IS_SOCKET_FD(src->fd_table[i])) {
-				int idx = SOCKET_FD_IDX(src->fd_table[i]);
-				net_socket_t *s = sock_get(idx);
-				if (s)
-					__atomic_fetch_add(&s->ref_count, 1,
-							   __ATOMIC_ACQ_REL);
-				files->fd_table[i] = src->fd_table[i];
-			} else if (unix_sock_is(src->fd_table[i])) {
-				unix_socket_t *us =
-					(unix_socket_t *)src->fd_table[i];
-				/* Both counters together: the descriptor
-				 * count that decides the hangup, and the
-				 * reference that keeps the socket in
-				 * existence. */
-				unix_sock_fdget(us);
-				files->fd_table[i] = src->fd_table[i];
-			} else if (IS_EPOLL_FD(src->fd_table[i])) {
-				epoll_get(EPOLL_FD_IDX(src->fd_table[i]));
-				files->fd_table[i] = src->fd_table[i];
-			} else if (pipe_is_end(src->fd_table[i])) {
-				// Pipe end - duplicate it
-				pipe_end_t *new_end = pipe_dup_end(
-					(pipe_end_t *)src->fd_table[i]);
-				files->fd_table[i] = (vfs_file_t *)new_end;
-			} else {
-				// Regular file - duplicate it
-				files->fd_table[i] = vfs_dup(src->fd_table[i]);
-			}
-		}
-	}
-
-	spin_unlock_irqrestore(&src->lock, flags);
 	return files;
 }
 
@@ -10240,7 +10460,8 @@ void files_struct_put(files_struct_t *files)
 	int old = __atomic_fetch_sub(&files->refcount, 1, __ATOMIC_SEQ_CST);
 	if (old == 1) {
 		// Last reference - close all files
-		for (int i = 0; i < TASK_MAX_FDS; i++) {
+		fd_ext_release(files->fd_ext);
+		for (int i = 0; i < TASK_FDS_INLINE; i++) {
 			if (files->fd_table[i]) {
 				uint64_t marker = (uint64_t)files->fd_table[i];
 				if (marker >= 1 && marker <= 3) {

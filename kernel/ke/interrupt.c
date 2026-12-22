@@ -1036,6 +1036,8 @@ static void report_userspace_crash_detailed(task_t *cur, uint64_t *regs,
 		reason = "illegal instruction";
 	} else if (int_no == (uint64_t)-1) {
 		reason = "signal raised by the process itself";
+	} else if (int_no == (uint64_t)-2) {
+		reason = "no room on the stack for the handler's signal frame";
 	} else if (int_no == 0) {
 		reason = "divide by zero";
 	} else if (int_no == 4) {
@@ -1054,7 +1056,7 @@ static void report_userspace_crash_detailed(task_t *cur, uint64_t *regs,
 	task_tty_printf(cur, "CPU:       %u\n\n", this_cpu_id());
 	task_tty_printf(cur, "Signal:    %s\n", signame);
 	task_tty_printf(cur, "Reason:    %s\n", reason);
-	if (int_no == 14)
+	if (int_no == 14 || (int_no == (uint64_t)-2 && cr2))
 		task_tty_printf(cur, "Fault VA:  %016llx\n", cr2);
 	task_tty_printf(cur, "Access:    %s\n", access);
 	task_tty_printf(cur, "Mode:      user\n\n");
@@ -1503,19 +1505,16 @@ static void report_userspace_crash(task_t *cur, uint64_t *regs, int signum,
  * they feed the same report -- registers, memory map, and the executable
  * addresses on the stack that stand in for a call chain.  Called from
  * sys_kill(), in the sender's own syscall, with no lock held. */
-void report_userspace_self_signal(task_t *sender, int signum,
-				  const char *signame)
-{
-	int tgid = sender->tgid ? (int)sender->tgid : (int)sender->id;
-
-	kprintf("process %d (%s) raised %s (%d) on itself from thread %d\n",
-		tgid, sender->comm, signame, signum, (int)sender->id);
 #ifdef CRASH_VERBOSE
-	syscall_user_frame_t *f = sender->syscall_frame;
-	uint64_t regs[22];
+/* The user's registers as syscall_entry left them on the kernel stack, laid
+ * out as the exception path pushes them (REGS_*).  0 if there is no such
+ * frame. */
+static int regs_from_syscall_frame(task_t *t, uint64_t regs[22])
+{
+	syscall_user_frame_t *f = t->syscall_frame;
 
 	if (!f)
-		return;
+		return 0;
 	for (int i = 0; i < 22; i++)
 		regs[i] = 0;
 	regs[REGS_R15] = f->r15;
@@ -1539,7 +1538,153 @@ void report_userspace_self_signal(task_t *sender, int signum,
 	regs[REGS_RSP] = f->rsp;
 	regs[REGS_CS] = 0x1b;
 	regs[REGS_SS] = 0x23;
+	return 1;
+}
+#endif
+
+void report_userspace_self_signal(task_t *sender, int signum,
+				  const char *signame)
+{
+	int tgid = sender->tgid ? (int)sender->tgid : (int)sender->id;
+
+	kprintf("process %d (%s) raised %s (%d) on itself from thread %d\n",
+		tgid, sender->comm, signame, signum, (int)sender->id);
+#ifdef CRASH_VERBOSE
+	uint64_t regs[22];
+
+	if (!regs_from_syscall_frame(sender, regs))
+		return;
 	report_userspace_crash_detailed(sender, regs, signum, signame, 0, (uint64_t)-1);
+#endif
+}
+
+/* A signal with a handler that could not be entered: the handler's frame
+ * does not fit on the stack the thread is on (it ran out of stack, or its
+ * stack pointer leads nowhere usable), so the process ends with the signal
+ * instead.  Nothing else reports this ending -- the program's handler never
+ * ran -- so it is reported here, as any other fatal fault is: one line
+ * always, the full report (registers, map, call chain) for the first few.
+ * `regs' is the interrupted context (an exception's frame), or NULL for a
+ * signal delivered on the way out of a system call.  Called with no lock
+ * held, on the way back to user mode. */
+void report_userspace_bad_frame(task_t *t, int signum, uint64_t fault_addr,
+				uint64_t *regs)
+{
+	static const char *const names[] = {
+		[SIGHUP] = "SIGHUP",   [SIGINT] = "SIGINT",
+		[SIGQUIT] = "SIGQUIT", [SIGILL] = "SIGILL",
+		[SIGTRAP] = "SIGTRAP", [SIGABRT] = "SIGABRT",
+		[SIGBUS] = "SIGBUS",   [SIGFPE] = "SIGFPE",
+		[SIGUSR1] = "SIGUSR1", [SIGSEGV] = "SIGSEGV",
+		[SIGUSR2] = "SIGUSR2", [SIGPIPE] = "SIGPIPE",
+		[SIGALRM] = "SIGALRM", [SIGTERM] = "SIGTERM",
+		[SIGCHLD] = "SIGCHLD",
+	};
+	const char *name = signum > 0 &&
+					   (unsigned)signum <
+						   sizeof(names) / sizeof(names[0]) &&
+					   names[signum] ?
+				   names[signum] :
+				   "a signal";
+	int tgid;
+
+	if (!t)
+		return;
+	/* An address only a fault's siginfo carries. */
+	if (signum != SIGSEGV && signum != SIGBUS && signum != SIGILL &&
+	    signum != SIGFPE && signum != SIGTRAP)
+		fault_addr = 0;
+	tgid = t->tgid ? (int)t->tgid : (int)t->id;
+	task_tty_printf(t,
+			"process %d (%s) thread %d: no room on the stack for "
+			"the %s (%d) handler's frame (RSP %016llx); killed "
+			"by the signal\n",
+			tgid, t->comm, (int)t->id, name, signum,
+			(unsigned long long)(regs ? regs[REGS_RSP] :
+					     t->syscall_rsp));
+#ifdef CRASH_VERBOSE
+	static int reported;
+	uint64_t own[22];
+
+	/* A program that starts the same doomed process over and over must
+	 * not bury the terminal under copies of one report. */
+	if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) >= 4)
+		return;
+	if (!regs) {
+		if (!regs_from_syscall_frame(t, own))
+			return;
+		regs = own;
+	}
+	{
+		int from_user = (regs[REGS_CS] & 3) == 3;
+		int had_if = (regs[REGS_RFLAGS] & 0x200ULL) != 0;
+		int reenable = from_user && had_if && !irqs_enabled();
+
+		if (reenable)
+			__asm__ volatile("sti" ::: "memory");
+		report_userspace_crash_detailed(t, regs, signum, name,
+						fault_addr, (uint64_t)-2);
+		if (reenable)
+			__asm__ volatile("cli" ::: "memory");
+	}
+#else
+	(void)fault_addr;
+#endif
+}
+
+/* A system call that faulted on a user address it was handed: the kernel
+ * ends the process with SIGSEGV (exception_handler, the kernel-mode page
+ * fault arm).  Unlike a fault in the program's own code, this ending is
+ * fatal whether or not the program has a SIGSEGV handler -- the handler
+ * never runs -- so it is always reported, or the process just disappears
+ * with status SIGSEGV and nothing anywhere says why.  One line always (the
+ * system call, the address, the kernel instruction that touched it); the
+ * full report of the user context that made the call for the first few.
+ * `regs' is the kernel's own exception frame. */
+static void report_syscall_user_fault(task_t *t, uint64_t *regs,
+				      uint64_t fault_addr)
+{
+	syscall_user_frame_t *f;
+	uint64_t err = regs[REGS_ERRC];
+	int tgid;
+
+	if (!t)
+		return;
+	f = t->syscall_frame;
+	tgid = t->tgid ? (int)t->tgid : (int)t->id;
+	task_tty_printf(t,
+			"process %d (%s) thread %d: system call %lld faulted "
+			"on user address %016llx (%s, %s) at kernel RIP "
+			"%016llx; killed by SIGSEGV\n",
+			tgid, t->comm, (int)t->id,
+			f ? (long long)f->rax : -1LL,
+			(unsigned long long)fault_addr,
+			(err & 0x2) ? "write" : "read",
+			(err & 0x1) ? "protection violation" :
+				      "page not present",
+			(unsigned long long)regs[REGS_RIP]);
+#ifdef CRASH_VERBOSE
+	static int reported;
+	uint64_t own[22];
+
+	if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) >= 4)
+		return;
+	if (!regs_from_syscall_frame(t, own))
+		return;
+	/* The kernel fault's own error code, so the report says which kind
+	 * of access to the user address failed. */
+	own[REGS_ERRC] = err;
+	{
+		int reenable = (regs[REGS_RFLAGS] & 0x200ULL) != 0 &&
+			       !irqs_enabled();
+
+		if (reenable)
+			__asm__ volatile("sti" ::: "memory");
+		report_userspace_crash_detailed(t, own, SIGSEGV, "SIGSEGV",
+						fault_addr, 14);
+		if (reenable)
+			__asm__ volatile("cli" ::: "memory");
+	}
 #endif
 }
 
@@ -1892,9 +2037,8 @@ static void exception_handler_body(uint64_t *regs)
 				 * it stayed pending for ever.  A browser closing
 				 * a tab produced one per closed page. */
 				if (!task_is_dying(cur)) {
-					report_userspace_crash(cur, regs,
-							       SIGSEGV, "SIGSEGV",
-							       cr2, 14);
+					report_syscall_user_fault(cur, regs,
+								  cr2);
 					cur->exit_code = 128 + SIGSEGV;
 					cur->term_sig = SIGSEGV;
 					/* The exit runs with interrupts on when

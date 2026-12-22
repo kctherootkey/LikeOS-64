@@ -63,8 +63,6 @@ static task_t *mutex_claim_waiter_locked(struct mutex *m)
 			e->next->pprev = e->pprev;
 		e->next = NULL;
 		e->pprev = NULL;
-		e->task->wait_channel = NULL;
-		e->task->wakeup_tick = 0;
 		return e->task;
 	}
 	return NULL;

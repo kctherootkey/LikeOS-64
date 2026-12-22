@@ -215,7 +215,16 @@ static void dc_lru_touch(dc_entry_t *e)
 static inline unsigned long dc_bucket_index(unsigned long parent_cluster,
 					    unsigned long name_hash)
 {
-	return (parent_cluster * 2654435761UL ^ name_hash) & DC_HASH_MASK;
+	/* Mixed in full: the directory id's high bits (where ext4 keeps the
+	 * inode number) must reach the bucket too. */
+	unsigned long x = parent_cluster ^ (name_hash * 0x9e3779b97f4a7c15UL);
+
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdUL;
+	x ^= x >> 33;
+	x *= 0xc4ceb9fe1a85ec53UL;
+	x ^= x >> 33;
+	return x & DC_HASH_MASK;
 }
 
 // ============================================================================

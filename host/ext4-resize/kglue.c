@@ -259,6 +259,14 @@ void mm_buffercache_account(long delta)
 	(void)delta;
 }
 
+/* A 1 GiB machine: the page cache sizes its hash table from this. */
+void mm_get_memory_stats(memory_stats_t *stats)
+{
+	*stats = (memory_stats_t){ 0 };
+	stats->total_pages = (1UL << 30) / 4096;
+	stats->total_memory = 1UL << 30;
+}
+
 uint64_t mm_get_free_pages(void)
 {
 	return 1ull << 20;
@@ -380,6 +388,12 @@ void sched_schedule(void)
 void sched_yield_in_kernel(void)
 {
 	host_yield();
+}
+
+/* The kernel's wait-channel table: these wakes search by channel without it. */
+void sched_wc_link(task_t *t)
+{
+	(void)t;
 }
 
 void sched_wake_channel(void *ch)

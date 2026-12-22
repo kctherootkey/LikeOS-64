@@ -184,8 +184,6 @@ static inline int wq_ctx_claim(struct wq_wake_ctx *ctx, task_t *t)
 		return 0;
 	if (!sched_claim_wake(t, TASK_BLOCKED))
 		return 0;
-	t->wait_channel = NULL;
-	t->wakeup_tick = 0;
 	ctx->tasks[ctx->ntasks++] = t;
 	return 1;
 }
@@ -372,7 +370,6 @@ static inline int __wq_wake_common(struct wait_queue_head *h,
 				e->next = NULL;
 				e->pprev = NULL;
 			}
-			e->task->wait_channel = NULL;
 			ctx.tasks[ctx.ntasks++] = e->task;
 			if (excl)
 				excl_left--;

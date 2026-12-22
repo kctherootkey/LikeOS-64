@@ -1,0 +1,6 @@
+/*
+ * Version script for the symbol-version test libraries (ver_lib.c).
+ *
+ * Copyright (C) 2026 The LikeOS Project
+ */
+V1 { global: vf; local: *; };

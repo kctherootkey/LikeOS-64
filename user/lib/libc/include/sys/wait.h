@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 #include <sys/types.h>
+#include <signal.h>     /* siginfo_t, for waitid() */
 #include <sys/time.h>
 
 // Options for waitpid
@@ -17,6 +18,17 @@ extern "C" {
 #define WUNTRACED   2   // Also wait for stopped children
 #define WCONTINUED  8   // Also wait for SIGCONT-resumed children
 #define WSTOPPED    WUNTRACED
+/* waitid() only: which state changes to report, and "leave it waitable". */
+#define WEXITED     4
+#define WNOWAIT     0x01000000
+
+/* waitid(): what `id' names. */
+typedef enum {
+    P_ALL = 0,      /* any child */
+    P_PID = 1,      /* the child with process id `id' */
+    P_PGID = 2,     /* any child in process group `id' (0: the caller's) */
+    P_PIDFD = 3     /* a process descriptor: there are none, EINVAL */
+} idtype_t;
 
 // Macros to interpret status
 #define WIFEXITED(status)    (((status) & 0x7f) == 0)
@@ -90,10 +102,17 @@ struct rusage {
 
 #define RUSAGE_SELF     0
 #define RUSAGE_CHILDREN (-1)
+/* The calling thread alone: its own user and system time (the figure
+ * clock_gettime(CLOCK_THREAD_CPUTIME_ID) adds up). */
+#define RUSAGE_THREAD   1
 
 pid_t wait(int* status);
 pid_t waitpid(pid_t pid, int* status, int options);
 pid_t wait4(pid_t pid, int* status, int options, struct rusage* rusage);
+/* Wait for a child to change state and describe it in *info (si_signo
+ * SIGCHLD, si_code CLD_*, si_pid, si_uid, si_status).  0 on success; with
+ * WNOHANG and nothing to report, 0 with info->si_pid 0. */
+int waitid(idtype_t idtype, id_t id, siginfo_t* info, int options);
 
 #ifdef __cplusplus
 }

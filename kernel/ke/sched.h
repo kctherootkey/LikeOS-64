@@ -19,18 +19,63 @@ struct tty;
 struct task;
 struct blk_plug;
 
-/* Maximum file descriptors per task.
+/* File descriptors per task.
  *
- * Userspace must be told the same number: OPEN_MAX in user/lib/libc/limits.h,
- * which FOPEN_MAX, NOFILE, sysconf(_SC_OPEN_MAX), getdtablesize() and
- * getrlimit(RLIMIT_NOFILE) all derive from.  They disagreed for a long time --
- * libc said 256 while this said 1024 -- so anything that sized a table by what
- * libc reported got a quarter of the descriptors it could actually have.
+ * TASK_MAX_FDS is the ceiling no process can go past: the hard default of
+ * RLIMIT_NOFILE, whose soft default (TASK_NOFILE_DEFAULT) is what the
+ * descriptor allocator hands out up to.  Userspace learns the limits from
+ * getrlimit(RLIMIT_NOFILE).
  *
- * Not free to raise: task_t embeds fd_table[] and fd_flags[] (9 KB at 1024, of
- * a 56 KB task_t) and fork() copies all of it, and files_struct_t embeds the
- * same pair again.  1024 is what a conventional system offers by default. */
-#define TASK_MAX_FDS 4096
+ * The first TASK_FDS_INLINE slots are built into the table (task_t embeds
+ * fd_table[] and fd_flags[], and files_struct_t the same pair again); the
+ * rest come in chunks of TASK_FD_CHUNK slots, allocated the first time a
+ * descriptor in their range is handed out (a process that raised its limit)
+ * and published once.  A chunk never moves and is freed only with its table,
+ * so a slot pointer read under the table lock -- or without it, as the
+ * descriptor's own flag byte is -- stays valid for as long as the table does.
+ * Every slot is reached through task_fd_slot(); nothing indexes the built-in
+ * arrays past TASK_FDS_INLINE. */
+#define TASK_FDS_INLINE 4096
+#define TASK_FD_CHUNK 1024
+#define TASK_MAX_FDS 65536
+#define TASK_FD_CHUNKS ((TASK_MAX_FDS - TASK_FDS_INLINE) / TASK_FD_CHUNK)
+#define TASK_NOFILE_DEFAULT 4096
+
+struct fd_chunk {
+	struct vfs_file *fd[TASK_FD_CHUNK];
+	uint8_t flags[TASK_FD_CHUNK];
+	/* Freed with its table, after a grace period: /proc reads another
+	 * task's table under rcu_read_lock() alone. */
+	struct rcu_head rcu;
+};
+
+/* Resource limits (getrlimit/setrlimit/prlimit), numbered as userspace
+ * numbers them.  Per process: every thread carries the same copy, written
+ * together (kernel/ke/process.c), inherited across fork and kept across
+ * exec. */
+#define RLIMIT_CPU 0
+#define RLIMIT_FSIZE 1
+#define RLIMIT_DATA 2
+#define RLIMIT_STACK 3
+#define RLIMIT_CORE 4
+#define RLIMIT_RSS 5
+#define RLIMIT_NPROC 6
+#define RLIMIT_NOFILE 7
+#define RLIMIT_MEMLOCK 8
+#define RLIMIT_AS 9
+#define RLIMIT_LOCKS 10
+#define RLIMIT_SIGPENDING 11
+#define RLIMIT_MSGQUEUE 12
+#define RLIMIT_NICE 13
+#define RLIMIT_RTPRIO 14
+#define RLIMIT_RTTIME 15
+#define RLIM_NLIMITS 16
+#define RLIM64_INFINITY (~0ULL)
+
+struct k_rlimit64 {
+	uint64_t rlim_cur;
+	uint64_t rlim_max;
+};
 
 // Maximum memory regions per task (for mmap tracking)
 /* Address-space regions per process.  The dynamic linker maps roughly one
@@ -380,8 +425,9 @@ typedef struct files_struct {
 	struct rcu_head rcu;
 	volatile int refcount; // Number of tasks sharing this fd table
 	spinlock_t lock; // Protects fd table operations
-	struct vfs_file *fd_table[TASK_MAX_FDS]; // File descriptor array
-	uint8_t fd_flags[TASK_MAX_FDS]; // Per-fd flags (FD_CLOEXEC = 1)
+	struct vfs_file *fd_table[TASK_FDS_INLINE]; // File descriptor array
+	uint8_t fd_flags[TASK_FDS_INLINE]; // Per-fd flags (FD_CLOEXEC = 1)
+	struct fd_chunk *fd_ext[TASK_FD_CHUNKS]; // slots past the built-in ones
 } files_struct_t;
 
 // sighand_struct - Shared signal handlers (for CLONE_SIGHAND)
@@ -1009,8 +1055,28 @@ typedef struct task {
 	uint32_t console_flags;
 
 	// File descriptor table (legacy - used when files == NULL)
-	struct vfs_file *fd_table[TASK_MAX_FDS];
-	uint8_t fd_flags[TASK_MAX_FDS]; // Per-fd flags (FD_CLOEXEC = 1)
+	struct vfs_file *fd_table[TASK_FDS_INLINE];
+	uint8_t fd_flags[TASK_FDS_INLINE]; // Per-fd flags (FD_CLOEXEC = 1)
+	struct fd_chunk *fd_ext[TASK_FD_CHUNKS]; // slots past the built-in ones
+
+	/* Resource limits (RLIMIT_*), the process's: see struct k_rlimit64. */
+	struct k_rlimit64 rlim[RLIM_NLIMITS];
+
+	/* PR_SET_PDEATHSIG: the signal this task gets when the thread that
+	 * created it exits (0: none), and that thread -- by id and
+	 * incarnation, never by pointer.  pdeath_pending: this thread exited
+	 * with interrupts off and its children's signals are still owed. */
+	int pdeath_signal;
+	int pdeath_creator_id;
+	uint64_t pdeath_creator_inc;
+	bool pdeath_pending;
+	/* The lowest oom_score_adj an unprivileged writer may set: the
+	 * value a privileged writer set last (0 until one does).  The
+	 * process's, like oom_score_adj, and inherited with it. */
+	int16_t oom_score_adj_min;
+	/* /proc/<pid>/oom_score_adj: -1000..1000, the process's (every
+	 * thread holds the same value), inherited across fork and exec. */
+	int oom_score_adj;
 
 	// Memory management (legacy - used when mm == NULL)
 	uint64_t brk; // Current program break (heap end)
@@ -1436,6 +1502,14 @@ typedef struct task {
 	 * (vfs_mnt_release_task), so an unmount does not wait for them in
 	 * vain.  Never inherited. */
 	struct vfs_mount *mnt_held[TASK_MNT_HOLDS];
+	/* The wait-channel table (sched.c, sched_wc_link): the bucket this
+	 * task is on, plus one (0: none), and its neighbours there.  A task
+	 * links itself when it parks on a channel; a waker that claims it
+	 * unlinks it; anything else leaves it where it is until it parks
+	 * again or is freed. */
+	struct task *wc_next;
+	struct task *wc_prev;
+	uint32_t wc_bucket;
 } task_t;
 
 /* THE descriptor table of `t`.  A thread created with CLONE_FILES shares one
@@ -1444,27 +1518,99 @@ typedef struct task {
  * used to diverge (flags were read from files->fd_flags while objects came
  * from the in-task table), which left a freshly cloned thread with an EMPTY
  * descriptor table — every fd >= 3 answered EBADF and its stdio fell back to
- * the console, bypassing the process's own redirection. */
+ * the console, bypassing the process's own redirection.
+ *
+ * Only the first TASK_FDS_INLINE slots are in the arrays returned here; the
+ * rest are reached through task_fd_slot(). */
 static inline struct vfs_file **task_fds(task_t *t)
 {
 	return t->files ? t->files->fd_table : t->fd_table;
 }
 
+static inline struct fd_chunk **task_fd_ext(task_t *t)
+{
+	return t->files ? t->files->fd_ext : t->fd_ext;
+}
+
+/* The slot of descriptor `fd' in a table, or NULL when the table has no
+ * storage for it (past TASK_MAX_FDS, or in a chunk not allocated yet --
+ * nothing was ever installed there, so it reads as closed). */
+static inline struct vfs_file **fdt_slot(struct vfs_file **inl,
+					 struct fd_chunk **ext, unsigned fd,
+					 uint8_t **flagp)
+{
+	struct fd_chunk *c;
+
+	if (fd < TASK_FDS_INLINE) {
+		if (flagp)
+			*flagp = NULL;
+		return &inl[fd];
+	}
+	if (fd >= TASK_MAX_FDS)
+		return NULL;
+	c = __atomic_load_n(&ext[(fd - TASK_FDS_INLINE) / TASK_FD_CHUNK],
+			    __ATOMIC_ACQUIRE);
+	if (!c)
+		return NULL;
+	if (flagp)
+		*flagp = &c->flags[(fd - TASK_FDS_INLINE) % TASK_FD_CHUNK];
+	return &c->fd[(fd - TASK_FDS_INLINE) % TASK_FD_CHUNK];
+}
+
+static inline struct vfs_file **task_fd_slot(task_t *t, unsigned fd)
+{
+	return fdt_slot(task_fds(t), task_fd_ext(t), fd, NULL);
+}
+
+/* What descriptor `fd' holds, NULL when closed or out of range.  The plain
+ * read the callers of the built-in array always made: under the table lock
+ * where the answer is acted on. */
+static inline struct vfs_file *task_fd_get(task_t *t, unsigned fd)
+{
+	struct vfs_file **slot = task_fd_slot(t, fd);
+
+	return slot ? *slot : NULL;
+}
+
 /* Helper: get the fd_flags byte for fd (uses files->fd_flags if shared, else task->fd_flags) */
 static inline uint8_t task_get_fd_flags(task_t *t, unsigned fd)
 {
-	if (t->files)
-		return t->files->fd_flags[fd];
-	return t->fd_flags[fd];
+	uint8_t *fp;
+
+	if (fd < TASK_FDS_INLINE)
+		return t->files ? t->files->fd_flags[fd] : t->fd_flags[fd];
+	if (!fdt_slot(task_fds(t), task_fd_ext(t), fd, &fp))
+		return 0;
+	return *fp;
 }
 
-/* Helper: set the fd_flags byte for fd */
+/* Helper: set the fd_flags byte for fd.  A descriptor with no storage has
+ * nothing to set. */
 static inline void task_set_fd_flags(task_t *t, unsigned fd, uint8_t flags)
 {
-	if (t->files)
-		t->files->fd_flags[fd] = flags;
-	else
-		t->fd_flags[fd] = flags;
+	uint8_t *fp;
+
+	if (fd < TASK_FDS_INLINE) {
+		if (t->files)
+			t->files->fd_flags[fd] = flags;
+		else
+			t->fd_flags[fd] = flags;
+		return;
+	}
+	if (fdt_slot(task_fds(t), task_fd_ext(t), fd, &fp))
+		*fp = flags;
+}
+
+/* One past the highest descriptor the table has storage for: the bound of a
+ * walk over every open descriptor. */
+static inline unsigned task_fd_span(task_t *t)
+{
+	struct fd_chunk **ext = task_fd_ext(t);
+
+	for (unsigned c = TASK_FD_CHUNKS; c > 0; c--)
+		if (__atomic_load_n(&ext[c - 1], __ATOMIC_ACQUIRE))
+			return TASK_FDS_INLINE + c * TASK_FD_CHUNK;
+	return TASK_FDS_INLINE;
 }
 
 /* Descriptors 0/1/2 are the console when their table slot is EMPTY: the console
@@ -1488,12 +1634,22 @@ static inline int task_fd_is_console(task_t *t, uint64_t fd)
 }
 
 /* True when nothing occupies `fd`, so open()/dup() may claim it.  0/1/2 are
- * occupied by the console until the process closes them. */
+ * occupied by the console until the process closes them.  The slot must
+ * have storage (task_fd_slot()). */
 static inline int task_fd_slot_free(task_t *t, unsigned fd)
 {
-	if (task_fds(t)[fd] != NULL)
+	if (task_fd_get(t, fd) != NULL)
 		return 0;
 	return fd >= 3 || (task_get_fd_flags(t, fd) & FD_STDIO_CLOSED);
+}
+
+/* The soft RLIMIT_NOFILE of `t's process, bounded by the table: one past the
+ * highest descriptor the allocator may hand out. */
+static inline unsigned task_nofile_limit(task_t *t)
+{
+	uint64_t cur = t->rlim[RLIMIT_NOFILE].rlim_cur;
+
+	return cur > TASK_MAX_FDS ? TASK_MAX_FDS : (unsigned)cur;
 }
 
 void sched_init(void);
@@ -1565,8 +1721,14 @@ uint32_t sched_new_login_session(void);
  * value: the sleeper sees no event, the waker sees a running task and wakes
  * nobody, and the task sleeps through the event until something unrelated
  * wakes it.  A sequentially consistent store (xchg) closes that window. */
+void sched_wc_link(task_t *t);
+void sched_wc_reset(task_t *t);
 static inline void task_set_blocked(task_t *t)
 {
+	/* Onto the table its channel's wakers search, before it can be
+	 * found BLOCKED: see sched_wake_channel(). */
+	if (t->wait_channel)
+		sched_wc_link(t);
 	__atomic_store_n(&t->state, TASK_BLOCKED, __ATOMIC_SEQ_CST);
 }
 int sched_has_user_tasks(void); // Check if any user tasks are running
@@ -1788,6 +1950,9 @@ void sched_remove_task(task_t *task); // Remove task from scheduler
 void sched_defer_reap(
 	task_t *child); // waitpid reap: unlink from parent, destroy deferred
 task_t *sched_find_task_by_id(uint32_t pid); // Find task by PID
+/* Resource limits and the parent-death signal (kernel/ke/process.c). */
+void task_rlimit_defaults(task_t *t);
+void task_pdeath_fork(task_t *child, task_t *creator, bool is_thread);
 task_t *sched_find_task_by_id_locked(
 	uint32_t pid);
 /* Session `sid' loses `tty' as its controlling terminal: every member that
@@ -2029,7 +2194,6 @@ void mm_struct_put(mm_struct_t *mm); // Decrement refcount, free if 0
 
 // files_struct operations
 files_struct_t *files_struct_create(void); // Create new files_struct
-files_struct_t *files_struct_clone(files_struct_t *src); // Clone (for fork)
 void files_struct_get(files_struct_t *files); // Increment refcount
 void files_struct_put(files_struct_t *files); // Decrement refcount, free if 0
 
@@ -2180,6 +2344,35 @@ void task_ptrace_group_resume(task_t *t);
 /* Detach `t' from its tracer, resuming it if it is parked in a trace stop.
  * Used by PTRACE_DETACH and when a tracer exits. */
 void task_ptrace_detach(task_t *t);
+
+/* The pid selector of a wait (waitpid's pid argument, widened):
+ *   > 0  that pid        == 0  the caller's process group
+ *   == -1 any            < -1  process group -sel
+ * waitpid() cannot name process group 1 (-1 means "any"); waitid(P_PGID)
+ * can, so every group also has an encoding of its own below
+ * -WAIT_SEL_PGID_BASE, which no 32-bit pid argument reaches. */
+#define WAIT_SEL_PGID_BASE (1LL << 32)
+
+static inline int64_t wait_sel_pgid(int32_t pgid)
+{
+	return -(int64_t)pgid - WAIT_SEL_PGID_BASE;
+}
+
+/* Does a task with pid `id' in process group `pgid' answer selector `sel'
+ * of a waiter in process group `self_pgid'? */
+static inline bool wait_sel_matches(int64_t sel, uint32_t id, int pgid,
+				    int self_pgid)
+{
+	if (sel > 0)
+		return id == (uint32_t)sel;
+	if (sel == 0)
+		return pgid == self_pgid;
+	if (sel == -1)
+		return true;
+	if (sel <= -WAIT_SEL_PGID_BASE)
+		return (int64_t)pgid == -(sel + WAIT_SEL_PGID_BASE);
+	return (int64_t)pgid == -sel;
+}
 
 /* Does `tracer' have any tracee matching waitpid's pid selector?  Consumes
  * nothing -- it is how waitpid tells "nothing ready yet" (sleep) from "nothing

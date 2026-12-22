@@ -19,8 +19,15 @@
 #include <string.h>
 
 /* Declarations of the runtime linker functions */
-extern void *_rtld_dlopen(const char *filename, int flags);
-extern void *_rtld_dlsym(void *handle, const char *symbol);
+/* `caller' is an address in the calling object: a relative name is searched
+ * along that object's DT_RPATH/DT_RUNPATH, and RTLD_NEXT/RTLD_DEFAULT are
+ * relative to it. */
+extern void *_rtld_dlopen_from(const char *filename, int flags,
+			       const void *caller);
+extern void *_rtld_dlsym_from(void *handle, const char *symbol,
+			      const void *caller);
+extern void *_rtld_dlvsym_from(void *handle, const char *symbol,
+			       const char *version, const void *caller);
 extern int _rtld_dlclose(void *handle);
 extern char *_rtld_dlerror(void);
 extern int _rtld_find_object(void *addr, struct dl_find_object *result);
@@ -79,22 +86,28 @@ static void dl_capture_error(void)
 	dl_error_set = 1;
 }
 
-void *dlopen(const char *filename, int flags)
+__attribute__((noinline)) void *dlopen(const char *filename, int flags)
 {
+	const void *caller = __builtin_return_address(0);
 	_rtld_lock();
-	void *r = _rtld_dlopen(filename, flags);
+	void *r = _rtld_dlopen_from(filename, flags, caller);
 	dl_capture_error();
 	_rtld_unlock();
 	return r;
 }
 
-void *dlsym(void *handle, const char *symbol)
+static void *dlsym_from(void *handle, const char *symbol, const void *caller)
 {
 	_rtld_lock();
-	void *r = _rtld_dlsym(handle, symbol);
+	void *r = _rtld_dlsym_from(handle, symbol, caller);
 	dl_capture_error();
 	_rtld_unlock();
 	return r;
+}
+
+__attribute__((noinline)) void *dlsym(void *handle, const char *symbol)
+{
+	return dlsym_from(handle, symbol, __builtin_return_address(0));
 }
 
 int dlclose(void *handle)
@@ -144,8 +157,15 @@ int _dl_find_object(void *address, struct dl_find_object *result)
 	return _rtld_find_object(address, result);
 }
 
-void *dlvsym(void *handle, const char *symbol, const char *version)
+/* The definition of exactly that version of the symbol (a hidden one, such
+ * as an old ABI kept beside the default, included). */
+__attribute__((noinline)) void *dlvsym(void *handle, const char *symbol,
+					const char *version)
 {
-	(void)version;
-	return dlsym(handle, symbol);
+	const void *caller = __builtin_return_address(0);
+	_rtld_lock();
+	void *r = _rtld_dlvsym_from(handle, symbol, version, caller);
+	dl_capture_error();
+	_rtld_unlock();
+	return r;
 }

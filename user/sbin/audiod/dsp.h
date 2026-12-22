@@ -275,6 +275,39 @@ double dsp_stream_pending_frames(const struct dsp_stream *s);
  * when it is less than `frames' the stream ran dry for the rest. */
 size_t dsp_stream_mix(struct dsp_stream *s, float *acc, size_t frames);
 
+/* ---- capture conversion (cappipe.c) ---------------------------------------- */
+
+/* Recorded device frames -> the format, rate and channel count one capture
+ * client asked for.  It is the playback pipeline run the other way round:
+ * the device's frames go into the stream's ring as its source, and the
+ * "bus" it renders to is the client's rate and layout, at unity gain and
+ * without dither.  A client at the device's own format, rate and channel
+ * count gets the recorded bytes as they are. */
+struct cap_pipe {
+	struct dsp_stream dsp;
+	int passthrough; /* the client wants the device's own format */
+	int out_fmt; /* SF_* */
+	size_t out_fb;
+	struct dither dither;
+	float *acc; /* DSP_CHUNK frames of the client's channels */
+};
+
+int cap_pipe_init(struct cap_pipe *p, int in_fmt, uint32_t in_rate,
+		  int in_ch, int out_fmt, uint32_t out_rate, int out_ch,
+		  int quality);
+void cap_pipe_free(struct cap_pipe *p);
+/* Forget everything held (the stream stopped). */
+void cap_pipe_reset(struct cap_pipe *p);
+/* The most client frames `in_frames' device frames can produce. */
+size_t cap_pipe_out_max(const struct cap_pipe *p, size_t in_frames);
+/* Convert `in_frames' device frames (all of them are taken) into `out',
+ * which has room for `out_cap' client frames (at least cap_pipe_out_max).
+ * Returns the client frames written. */
+size_t cap_pipe_run(struct cap_pipe *p, const void *in, size_t in_frames,
+		    void *out, size_t out_cap);
+/* Device frames taken in but not yet out (the resampler's delay). */
+double cap_pipe_held_in(const struct cap_pipe *p);
+
 /* ---- the bus (mixer.c) -------------------------------------------------- */
 
 struct mixer {

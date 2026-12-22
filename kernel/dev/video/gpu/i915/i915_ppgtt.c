@@ -450,16 +450,15 @@ int i915_vm_bind_pat(struct i915_vm *vm, uint64_t addr, const uint64_t *pages,
 	return 0;
 }
 
-void i915_vm_unbind(struct i915_vm *vm, uint64_t addr, uint32_t npages)
+/* Caller holds vm->lock. */
+static void vm_unbind_locked(struct i915_vm *vm, uint64_t addr, uint32_t npages)
 {
 	struct i915_device *i915 = &g_i915;
-	uint64_t fl;
 
 	if (i915_is_legacy(i915)) {
 		i915_legacy_vm_unbind(vm, addr, npages);
 		return;
 	}
-	spin_lock_irqsave(&vm->lock, &fl);
 	for (uint32_t i = 0; i < npages; i++) {
 		uint64_t a = addr + (uint64_t)i * 4096;
 		uint64_t *pt = pt_for(vm, a, 0, NULL);
@@ -470,5 +469,36 @@ void i915_vm_unbind(struct i915_vm *vm, uint64_t addr, uint32_t npages)
 			table_flush(i915, virt_to_phys(pt));
 	}
 	vm->tlb_dirty = 1;
+}
+
+void i915_vm_unbind(struct i915_vm *vm, uint64_t addr, uint32_t npages)
+{
+	uint64_t fl;
+
+	spin_lock_irqsave(&vm->lock, &fl);
+	vm_unbind_locked(vm, addr, npages);
+	spin_unlock_irqrestore(&vm->lock, fl);
+}
+
+/* `v' gives its range up, and its translations are cleared if the range was
+ * still its own (another binding may have taken it, and the translations
+ * are that binding's then).
+ *
+ * Both under one hold of the lock.  An object is torn down when its last
+ * request retires, on another processor and just after the completion that
+ * told the client the range is free again: with the lock dropped between
+ * giving the range up and clearing it, the client's next object could be
+ * bound there in between, and lost its translations to the old object's
+ * teardown.  Nothing binds an object again that is where it belongs, so it
+ * read the scratch page from then on -- and a batch buffer that reads as
+ * scratch is a run of no-ops without an end, which the engine executes for
+ * ever while every client queued behind it waits. */
+void i915_vm_vma_unbind(struct i915_vm *vm, struct i915_vma *v)
+{
+	uint64_t fl;
+
+	spin_lock_irqsave(&vm->lock, &fl);
+	if (i915_vma_list_detach(&vm->vmas, v))
+		vm_unbind_locked(vm, v->addr, v->npages);
 	spin_unlock_irqrestore(&vm->lock, fl);
 }

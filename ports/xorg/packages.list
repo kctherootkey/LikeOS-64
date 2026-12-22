@@ -55,6 +55,10 @@ lib       libXrandr          1.5.4    libxrandr
 lib       libXcursor         1.2.3    libxcursor
 lib       libXi              1.8.2    libxi
 lib       libXtst            1.2.5    libxtst
+# libXScrnSaver (libXss): the client half of the MIT-SCREEN-SAVER extension.
+# Chromium asks the server through it how long the user has been idle and
+# whether the screen saver is on (its idle detection and power-save logic).
+lib       libXScrnSaver      1.2.5    libxss
 
 # ---- toolkit stack (needed by xterm, ctwm, xclock) ----
 lib       libICE             1.1.2    libice

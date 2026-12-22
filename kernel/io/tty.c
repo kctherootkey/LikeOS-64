@@ -1299,6 +1299,43 @@ void __attribute__((format(printf, 2, 3))) tty_printf(tty_t *tty,
 		kprintf("%s", buf);
 }
 
+/* tcflush(TCIFLUSH): throw away what was typed and not read yet, the
+ * line being edited included.  A pty master waiting for room in the queue
+ * gets it. */
+static void tty_flush_input(tty_t *tty)
+{
+	uint64_t flags;
+
+	spin_lock_irqsave(&tty_lock, &flags);
+	tty->canon_len = 0;
+	tty->read_head = 0;
+	tty->read_tail = 0;
+	tty->read_count = 0;
+	tty->eof_pending = 0;
+	spin_unlock_irqrestore(&tty_lock, flags);
+	if (tty->is_pty && !tty->is_master && tty->priv)
+		tty_wake_readers(&((pty_t *)tty->priv)->slave_write_waiters,
+				 &((pty_t *)tty->priv)->poll_wq);
+}
+
+/* tcflush(TCOFLUSH): throw away output not delivered yet.  The console
+ * writes through at once; a pty slave's output waits in the master's
+ * queue until the terminal emulator reads it. */
+static void tty_flush_output(tty_t *tty)
+{
+	uint64_t flags;
+
+	if (!tty->is_pty || tty->is_master || !tty->priv)
+		return;
+	pty_t *pty = (pty_t *)tty->priv;
+
+	spin_lock_irqsave(&pty->lock, &flags);
+	pty->m_head = 0;
+	pty->m_tail = 0;
+	pty->m_count = 0;
+	spin_unlock_irqrestore(&pty->lock, flags);
+}
+
 int tty_ioctl(tty_t *tty, unsigned long req, void *argp, task_t *cur)
 {
 	return tty_ioctl_file(tty, req, argp, cur, 0);
@@ -1477,6 +1514,31 @@ int tty_ioctl_file(tty_t *tty, unsigned long req, void *argp, task_t *cur,
 		}
 		return 0;
 	}
+	/* tcdrain() and tcsendbreak().  Output is handed on as it is
+	 * written -- to the screen, or to the pty master's queue -- so there
+	 * is never any left to wait for, and neither line has a break
+	 * condition to send. */
+	case TCSBRK:
+	case TCSBRKP:
+		if (cur && signal_pending(cur))
+			return -EINTR;
+		return 0;
+	/* tcflush(): the argument is the queue selector itself. */
+	case TCFLSH:
+		switch ((unsigned long)argp) {
+		case TCIFLUSH:
+			tty_flush_input(tty);
+			return 0;
+		case TCOFLUSH:
+			tty_flush_output(tty);
+			return 0;
+		case TCIOFLUSH:
+			tty_flush_input(tty);
+			tty_flush_output(tty);
+			return 0;
+		default:
+			return -EINVAL;
+		}
 	case TIOCSGUARD:
 		if (tty == tty_get_console()) {
 			console_set_prompt_guard();

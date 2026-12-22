@@ -1,0 +1,26 @@
+No "Google API keys are missing" infobar on LikeOS (no keys can ship)
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/chrome/browser/ui/startup/infobar_utils.cc
++++ b/chrome/browser/ui/startup/infobar_utils.cc
+@@ -253,6 +253,11 @@
+   infobars::ContentInfoBarManager* infobar_manager =
+       infobars::ContentInfoBarManager::FromWebContents(web_contents);
+ 
++  // LikeOS ships no Google API keys: they are issued by Google to each
++  // distributor and cannot be part of this build.  The features that need
++  // them (sign-in and sync, among others) are simply unavailable, and a
++  // warning about it on every start tells the user nothing they can act on.
++#if !BUILDFLAG(IS_LIKEOS)
+   if (!google_apis::HasAPIKeyConfigured()) {
+     if (infobars::IsInfoBarMigrated(
+             infobars::InfoBarDelegate::GOOGLE_API_KEYS_INFOBAR_DELEGATE)) {
+@@ -266,6 +271,7 @@
+       GoogleApiKeysInfoBarDelegate::Create(infobar_manager);
+     }
+   }
++#endif  // !BUILDFLAG(IS_LIKEOS)
+ 
+   if (ObsoleteSystem::IsObsoleteNowOrSoon()) {
+     PrefService* local_state = g_browser_process->local_state();

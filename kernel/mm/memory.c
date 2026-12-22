@@ -18,6 +18,7 @@
 #include <kernel/ke/timer.h> // timer_get_precise_us: the slow-fault detector
 #include <kernel/ke/hrtimer.h> // hrtimer_sleep_until: waiting for a killed process's memory
 #include <kernel/ke/signal.h> // signal_pending: the allocation's owner may be the victim
+#include <kernel/mm/reserve.h> // PROT_NONE entries, stepping over absent tables
 
 // Enable SLAB allocator (comment out to use legacy fixed-size heap)
 #define USE_SLAB_ALLOCATOR
@@ -3798,6 +3799,54 @@ uint64_t mm_count_resident_pages(uint64_t *pml4)
 	return pages;
 }
 
+void mm_rollup_count(task_t *mm, struct mm_rollup *ro)
+{
+	const uint64_t top = 0x0000800000000000ULL;
+	mmap_region_t *r = NULL;
+	uint64_t *pml4;
+
+	mm_memset(ro, 0, sizeof(*ro));
+	if (!mm || !(pml4 = mm->pml4))
+		return;
+	for (uint64_t va = mm_pt_next_table(pml4, 0, top); va < top;) {
+		uint64_t bytes = PAGE_SIZE;
+		const uint64_t *e = mm_pt_leaf(pml4, va, &bytes);
+		uint64_t v = e ? __atomic_load_n(e, __ATOMIC_RELAXED) : 0;
+		int file, cached;
+
+		/* Device entries are somebody else's memory (a framebuffer,
+		 * a shared-memory object, the vDSO): mapped, not held, as
+		 * the resident count has it. */
+		if ((v & PAGE_PRESENT) && !(v & PAGE_DEVICE)) {
+			if (!r || va < r->start || va >= r->start + r->length)
+				r = mm_find_mmap_region(mm, va);
+			if (r && (va < r->start || va >= r->start + r->length))
+				r = NULL;
+			if (r) {
+				file = r->file != NULL;
+				cached = file && !(r->flags & MAP_SHARED);
+			} else if (mm->brk_start && va >= mm->brk_start &&
+				   va < ((mm->brk + 0xFFFULL) & ~0xFFFULL)) {
+				file = 0; /* the heap */
+				cached = 0;
+			} else {
+				/* No record: the program image loaded at exec
+				 * and the stack's first part, private copies
+				 * -- written ones count as anonymous. */
+				file = 1;
+				cached = 1;
+			}
+			mm_rollup_add(ro, v, bytes,
+				      mm_get_page_refcount(v & PTE_ADDR_MASK),
+				      file, cached);
+		}
+		va = (va & ~(bytes - 1)) + bytes;
+		if (va >= top)
+			break;
+		va = mm_pt_next_table(pml4, va, top);
+	}
+}
+
 /*
  * Drop the pages of [addr, addr+length) without touching the mapping.
  *
@@ -3851,7 +3900,10 @@ void mm_dontneed_range(task_t *task, uint64_t addr, uint64_t length)
 			 * never a file-backed one: dropping those would lose
 			 * writes that were never written back. */
 			if (!r->file) {
-				for (; va < stop; va += PAGE_SIZE)
+				for (va = mm_pt_next_table(task->pml4, va, stop);
+				     va < stop;
+				     va = mm_pt_next_table(task->pml4,
+							   va + PAGE_SIZE, stop))
 					mm_unmap_page_gathered(task->pml4, va,
 							       &gather);
 			}
@@ -3908,7 +3960,8 @@ void mm_zap_range(task_t *task, uint64_t start, uint64_t end)
 	mm_assert_write_locked(&task->mmap_lock);
 	WARN_ON(irqs_disabled());
 	mm_tlb_gather_init(&gather, task->pml4);
-	for (uint64_t va = start; va < end; va += PAGE_SIZE)
+	for (uint64_t va = mm_pt_next_table(task->pml4, start, end); va < end;
+	     va = mm_pt_next_table(task->pml4, va + PAGE_SIZE, end))
 		mm_unmap_page_gathered(task->pml4, va, &gather);
 	mm_tlb_gather_flush(&gather);
 }
@@ -3954,8 +4007,14 @@ int mm_unmap_range_and_regions(task_t *task, uint64_t addr, uint64_t length)
 
 		/* Clear the entries within [cur_addr, unmap_end).  The pages
 		 * are not released yet -- the gather holds them until every
-		 * CPU has dropped the translation. */
-		for (uint64_t va = cur_addr; va < unmap_end; va += PAGE_SIZE)
+		 * CPU has dropped the translation.  Unpopulated page-table
+		 * subtrees are stepped over: a reservation of a terabyte with
+		 * a few pages in it is a few walks, not one per page. */
+		for (uint64_t va = mm_pt_next_table(task->pml4, cur_addr,
+						    unmap_end);
+		     va < unmap_end;
+		     va = mm_pt_next_table(task->pml4, va + PAGE_SIZE,
+					   unmap_end))
 			mm_unmap_page_gathered(task->pml4, va, &gather);
 
 		/* Update or free the region record. */
@@ -5563,6 +5622,10 @@ bool mm_user_addr_mapped(uint64_t vaddr, size_t len)
 		uint64_t pte = pt[pti];
 		if (!(pte & PAGE_PRESENT))
 			return false;
+		/* Resident but PROT_NONE: no access the process could make,
+		 * so none the kernel makes for it either. */
+		if (pte & PAGE_PROT_NONE)
+			return false;
 	}
 	return true;
 }
@@ -6199,6 +6262,14 @@ static bool mm_cow_fault_locked(uint64_t fault_addr)
 		return false;
 	}
 
+	/* A resident page of a PROT_NONE mapping (mprotect): no access of any
+	 * kind is to be granted, whatever else the entry says.  Asked first,
+	 * before anything below could hand out the write bit -- which, on an
+	 * entry without the user bit, would only make the same fault come
+	 * back for ever. */
+	if (*pte & PAGE_PROT_NONE)
+		return false;
+
 	/* A tracked device entry whose write bit the dirty tracker is
 	 * holding: bookkeeping, not a protection error.  Checked before the
 	 * copy-on-write test because a device entry is never COW -- its
@@ -6508,7 +6579,8 @@ bool mm_make_writable_in(uint64_t *pml4, uint64_t vaddr)
 		}
 		uint64_t f = ((*pte & 0xFFF) & ~PAGE_COW) | PAGE_WRITABLE;
 
-		*pte = (*pte & PAGE_NO_EXECUTE) | new_phys | f;
+		*pte = (*pte & (PAGE_NO_EXECUTE | PAGE_PROT_NONE)) | new_phys |
+		       f;
 		spin_unlock_irqrestore(&mm_refcount_lock, uflags);
 		goto invalidate;
 	}
@@ -6562,7 +6634,8 @@ bool mm_make_writable_in(uint64_t *pml4, uint64_t vaddr)
 	{
 		uint64_t f = ((*pte & 0xFFF) & ~PAGE_COW) | PAGE_WRITABLE;
 
-		*pte = (*pte & PAGE_NO_EXECUTE) | new_phys | f;
+		*pte = (*pte & (PAGE_NO_EXECUTE | PAGE_PROT_NONE)) | new_phys |
+		       f;
 	}
 	spin_unlock_irqrestore(&mm_refcount_lock, irq_flags);
 
@@ -6950,30 +7023,138 @@ bool mm_user_write_ready(uint64_t addr, uint64_t len)
 	return true;
 }
 
-void mm_prefault_user_range(uint64_t addr, uint64_t len, int for_write)
+/* The top of the user half: no user range reaches past it. */
+#define MM_USER_TOP 0x0000800000000000ULL
+
+uint64_t mm_user_access_prefix(uint64_t addr, uint64_t len, int resolve)
 {
-	if (!len || addr >= 0x0000800000000000ULL)
-		return;
+	task_t *cur = sched_current();
+	const uint64_t *pml4;
+	uint64_t end, p;
+
+	if (!len)
+		return 0;
+	if (addr >= MM_USER_TOP || len > MM_USER_TOP - addr)
+		return 0;
+	if (!cur || cur->privilege != TASK_USER || !cur->pml4)
+		return 0;
+	/* The tables the access itself goes through. */
+	pml4 = mm_get_current_address_space();
+	end = addr + len;
+	p = addr & ~(uint64_t)(PAGE_SIZE - 1);
+	while (p < end) {
+		const uint64_t *e = mm_pt_leaf(pml4, p, NULL);
+		uint64_t v = e ? __atomic_load_n(e, __ATOMIC_RELAXED) : 0;
+
+		if (v & PAGE_PRESENT) {
+			/* Resident: reachable unless the mapping allows no
+			 * access at all, which only this check enforces --
+			 * the kernel is not held back by the user bit. */
+			if (v & PAGE_PROT_NONE)
+				break;
+			p += PAGE_SIZE;
+			continue;
+		}
+		if (!resolve || irqs_disabled()) {
+			/* Left to the access: a fault there resolves it (or
+			 * ends the process, as it always has).  Absent
+			 * subtrees are passed in one step. */
+			p = mm_pt_next_table(pml4, p + PAGE_SIZE, end);
+			continue;
+		}
+		/* Not resident: what the fault the access would take does,
+		 * done now, so a hole or a PROT_NONE mapping is an error to
+		 * report rather than a fault in the middle of a copy. */
+		if (!mm_handle_demand_fault(p, 1))
+			break;
+		p += PAGE_SIZE;
+	}
+	if (p >= end)
+		return len;
+	return p > addr ? p - addr : 0;
+}
+
+bool mm_user_make_writable(uint64_t addr, uint64_t len)
+{
+	task_t *cur = sched_current();
+	const uint64_t *pml4;
+	uint64_t end, p;
+
+	if (!len)
+		return true;
+	if (addr >= MM_USER_TOP || len > MM_USER_TOP - addr)
+		return false;
+	if (!cur || cur->privilege != TASK_USER || !cur->pml4)
+		return false;
+	if (irqs_disabled())
+		return true;
+	pml4 = mm_get_current_address_space();
+	end = addr + len;
+	for (p = addr & ~(uint64_t)(PAGE_SIZE - 1); p < end; p += PAGE_SIZE) {
+		const uint64_t *e = mm_pt_leaf(pml4, p, NULL);
+		uint64_t v = e ? __atomic_load_n(e, __ATOMIC_RELAXED) : 0;
+
+		/* Not resident: the access's own fault decides (the caller
+		 * has already ruled out holes and PROT_NONE). */
+		if (!(v & PAGE_PRESENT) || (v & PAGE_WRITABLE))
+			continue;
+		/* What the write fault would do; a page the program made
+		 * read-only stays as it is and the write is refused. */
+		if (!mm_handle_cow_fault(p))
+			return false;
+	}
+	return true;
+}
+
+uint64_t mm_prefault_user_range(uint64_t addr, uint64_t len, int for_write)
+{
+	if (!len)
+		return 0;
+	/* A kernel buffer (an in-kernel caller): not this check's to judge. */
+	if (addr >= MM_USER_TOP)
+		return len;
 	task_t *cur = sched_current();
 	if (!cur || cur->privilege != TASK_USER || !cur->pml4)
-		return;
+		return len;
 	uint64_t end = addr + len;
-	if (end < addr || end > 0x0000800000000000ULL)
-		end = 0x0000800000000000ULL;
+	if (end < addr || end > MM_USER_TOP)
+		end = MM_USER_TOP;
+	len = end - addr;
 	/* Bound the walk: no legitimate single I/O here exceeds this, and a
 	 * hostile length must not turn into an unbounded loop.  Anything
 	 * beyond the cap still works — anon faults resolve safely inline
 	 * from any context; only file-backed lazy pages past the cap would
 	 * hit the kernel-mode-fault warning above. */
+	uint64_t cap_end = end;
 	if (end - addr > (64ULL << 20))
-		end = addr + (64ULL << 20);
-	for (uint64_t p = addr & ~0xFFFULL; p < end; p += PAGE_SIZE) {
-		uint64_t *pte = mm_get_page_table(p, false);
-		if (!pte || !(*pte & PAGE_PRESENT))
-			mm_handle_demand_fault(p, 0);
-		else if (for_write && (*pte & PAGE_COW))
+		cap_end = addr + (64ULL << 20);
+	const uint64_t *pml4 = mm_get_current_address_space();
+	uint64_t p;
+
+	for (p = addr & ~0xFFFULL; p < cap_end; p += PAGE_SIZE) {
+		const uint64_t *e = mm_pt_leaf(pml4, p, NULL);
+		uint64_t v = e ? __atomic_load_n(e, __ATOMIC_RELAXED) : 0;
+
+		if (!(v & PAGE_PRESENT)) {
+			/* Nothing maps it, or a PROT_NONE mapping does: the
+			 * transfer ends before it.  (Without interrupts the
+			 * fault cannot be resolved here; left to the copy.) */
+			if (!mm_handle_demand_fault(p, 0) && !irqs_disabled())
+				break;
+			continue;
+		}
+		if (v & PAGE_PROT_NONE)
+			break;
+		if (for_write && (v & PAGE_COW))
 			mm_handle_cow_fault(p);
 	}
+	if (p < cap_end)
+		return p > addr ? p - addr : 0;
+	/* Past the cap only what is resident can be judged. */
+	if (cap_end < end)
+		return (cap_end - addr) +
+		       mm_prot_none_prefix(pml4, cap_end, end - cap_end);
+	return len;
 }
 
 // Clone an address space for fork() - uses COW for efficiency
@@ -7106,7 +7287,11 @@ uint64_t *mm_clone_address_space(uint64_t *src_pml4)
 							continue;
 						}
 
-						if (src_pt[l] & PAGE_USER) {
+						/* A user page -- one made
+						 * PROT_NONE included, which
+						 * has the user bit clear. */
+						if (src_pt[l] &
+						    (PAGE_USER | PAGE_PROT_NONE)) {
 							// User page — mark both parent and child COW.
 							// Disable IRQs for only this PTE so the
 							// {mark-COW, incref} pair is atomic w.r.t. any
@@ -7341,7 +7526,11 @@ uint64_t *mm_clone_address_space_with_shared(uint64_t *src_pml4,
 							vaddr_base |
 							((uint64_t)l << 12);
 
-						if (src_pt[l] & PAGE_USER) {
+						/* A user page -- one made
+						 * PROT_NONE included, which
+						 * has the user bit clear. */
+						if (src_pt[l] &
+						    (PAGE_USER | PAGE_PROT_NONE)) {
 							uint64_t phys_page =
 								src_pt[l] &
 								0x000FFFFFFFFFF000ULL;

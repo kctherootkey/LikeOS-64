@@ -115,32 +115,23 @@ CODE facilitynames[] = {
 };
 #endif /* SYSLOG_NAMES */
 
-#include <stdio.h>
+/* The system log.  Messages go as datagrams to the logging daemon's socket,
+ * /dev/log, in the conventional "<PRI>TIMESTAMP TAG[PID]: MESSAGE" form.
+ * When nothing is listening there the message is dropped -- quietly, as
+ * everywhere -- unless openlog() asked for LOG_CONS, which writes it to
+ * /dev/console instead.  LOG_PERROR copies every message to stderr as well.
+ * setlogmask() filters by priority (LOG_MASK/LOG_UPTO); 0 leaves the mask
+ * unchanged and only returns it.  "%m" in a format is the text of errno. */
+void openlog(const char *ident, int option, int facility);
+void closelog(void);
+int setlogmask(int mask);
+void syslog(int priority, const char *format, ...)
+	__attribute__((__format__(__printf__, 2, 3)));
+void vsyslog(int priority, const char *format, va_list ap)
+	__attribute__((__format__(__printf__, 2, 0)));
 
-/* On LikeOS syslog writes to stderr */
-static __inline void openlog(const char *ident, int option, int facility)
-{
-    (void)ident; (void)option; (void)facility;
-}
-static __inline void closelog(void) {}
-static __inline int setlogmask(int mask) { (void)mask; return 0xff; }
-
-static __inline void syslog(int priority, const char *fmt, ...)
-{
-    (void)priority;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
-}
-
-static __inline void vsyslog(int priority, const char *fmt, va_list ap)
-{
-    (void)priority;
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
-}
+/* Where the daemon listens. */
+#define _PATH_LOG "/dev/log"
 
 #ifdef __cplusplus
 }

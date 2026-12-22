@@ -1,0 +1,27 @@
+libc++: its own ctype table on LikeOS (the C library is neither glibc nor musl)
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/buildtools/third_party/libc++/__config_site
++++ b/buildtools/third_party/libc++/__config_site
+@@ -1,3 +1,5 @@
++// Copyright (C) 2026 The LikeOS Project
++
+ #ifndef _LIBCPP_CONFIG_SITE
+ #define _LIBCPP_CONFIG_SITE
+ 
+@@ -32,6 +34,14 @@
+ #define _LIBCPP_HAS_MUSL_LIBC 0
+ #endif
+ 
++#if defined(__LIKEOS__)
++// The LikeOS C library is neither glibc nor musl and has no ctype table of
++// the layout libc++ reads (__GLIBC__ selects that one): libc++ uses its own
++// table and masks.  Everything else of the __linux__ configuration
++// applies (support/linux.h for the locale functions, pthreads).
++#define _LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE
++#endif
++
+ #ifdef _WIN32
+ #define _LIBCPP_HAS_THREAD_API_PTHREAD 0
+ #define _LIBCPP_HAS_THREAD_API_EXTERNAL 0

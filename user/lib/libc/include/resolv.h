@@ -85,7 +85,24 @@ struct __res_state {
 	int res_h_errno; /* Error from the most recent lookup */
 	int _vcsock;     /* TCP socket, while one is open */
 	int _flags;
-	char _pad[52]; /* Room the interface reserves */
+	/* The extension area other C libraries keep here, in their layout:
+	 * Chromium and others read the IPv6 nameserver slots (nsaddrs) next
+	 * to nsaddr_list.  This resolver keeps IPv4 nameservers only, so the
+	 * slots stay NULL and nscount6 0.  The union is as large as the
+	 * 52-byte reserve it replaces rounds up to, so the size of the state
+	 * is unchanged. */
+	union {
+		char pad[52];
+		struct {
+			uint16_t nscount;
+			uint16_t nsmap[MAXNS];
+			int nssocks[MAXNS];
+			uint16_t nscount6;
+			uint16_t nsinit;
+			struct sockaddr_in6 *nsaddrs[MAXNS];
+			unsigned int __reserved[2];
+		} _ext;
+	} _u;
 };
 
 typedef struct __res_state *res_state;

@@ -1,0 +1,18 @@
+# Symbols of libc.so that stay preemptible although the library is linked
+# with -Bsymbolic-functions: the allocator's entry points.  A program or a
+# library it links that defines them replaces the allocator for the whole
+# process, the C library's own allocations included (src/malloc/malloc.c).
+#
+# Copyright (C) 2026 The LikeOS Project
+{
+	malloc;
+	free;
+	calloc;
+	realloc;
+	memalign;
+	posix_memalign;
+	aligned_alloc;
+	valloc;
+	pvalloc;
+	malloc_usable_size;
+};

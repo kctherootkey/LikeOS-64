@@ -97,9 +97,20 @@ void icache_init(void)
 // Hash function
 // ============================================================================
 
+/* A full 64-bit mix: every bit of the id reaches the bucket.  The multiply-
+ * and-mask this replaces saw only the id's low bits, and an ext4 id keeps
+ * the inode number in bits 32-62 with zeros below -- every ext4 inode went
+ * to bucket 0, one chain walked by every lookup. */
 static inline unsigned long ic_bucket_index(unsigned long start_cluster)
 {
-	return (start_cluster * 2654435761UL) & IC_HASH_MASK;
+	unsigned long x = start_cluster;
+
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdUL;
+	x ^= x >> 33;
+	x *= 0xc4ceb9fe1a85ec53UL;
+	x ^= x >> 33;
+	return x & IC_HASH_MASK;
 }
 
 // ============================================================================
@@ -125,6 +136,25 @@ static void ic_lru_remove(ic_inode_t *n)
 		n->lru_next->lru_prev = n->lru_prev;
 	n->lru_prev = 0;
 	n->lru_next = 0;
+}
+
+/* Take a reference, and the inode off the LRU if it was unused.  The count
+ * and the list change together, under the lock icache_unref() decides under:
+ * taken apart, an inode being let go of by one task and opened by another at
+ * the same moment ended up on the list while in use, and was added a second
+ * time when it was closed -- a list that leads back to itself.  Returns the
+ * count before. */
+static int ic_ref_locked(ic_inode_t *n)
+{
+	uint64_t flags;
+	int old;
+
+	spin_lock_irqsave(&ic_lru_lock, &flags);
+	old = n->refcount++;
+	if (n->lru_prev || n->lru_next)
+		ic_lru_remove(n);
+	spin_unlock_irqrestore(&ic_lru_lock, flags);
+	return old;
 }
 
 // ============================================================================
@@ -308,14 +338,7 @@ ic_inode_t *icache_get(struct vfs_superblock *sb, unsigned long start_cluster,
 			WARN_ON_ONCE(
 				n->refcount <
 				0); /* negative refcount before icache_get bump: use-after-free or icache_unref overcounted */
-			__sync_fetch_and_add(&n->refcount, 1);
-			// Remove from LRU if it was there (refcount was 0, now > 0)
-			if (n->lru_prev || n->lru_next) {
-				uint64_t lru_flags;
-				spin_lock_irqsave(&ic_lru_lock, &lru_flags);
-				ic_lru_remove(n);
-				spin_unlock_irqrestore(&ic_lru_lock, lru_flags);
-			}
+			ic_ref_locked(n);
 			spin_unlock_irqrestore(&ic_hash[bucket].lock, flags);
 			__sync_fetch_and_add(&ic_stat_hits, 1);
 			return n;
@@ -370,16 +393,9 @@ void icache_ref(ic_inode_t *inode)
 	BUG_ON(inode == NULL);
 	if (!inode)
 		return;
-	int old = __sync_fetch_and_add(&inode->refcount, 1);
+	int old = ic_ref_locked(inode);
 	WARN_ON(old <
 		0); /* refcount was negative - use-after-free or corruption */
-	// If was on LRU (refcount was 0), remove it
-	if (old == 0 && (inode->lru_prev || inode->lru_next)) {
-		uint64_t flags;
-		spin_lock_irqsave(&ic_lru_lock, &flags);
-		ic_lru_remove(inode);
-		spin_unlock_irqrestore(&ic_lru_lock, flags);
-	}
 }
 
 int icache_flag_if_referenced(struct vfs_superblock *sb,
@@ -788,14 +804,7 @@ static ic_inode_t *ic_lookup_ref(struct vfs_superblock *sb,
 	for (ic_inode_t *n = ic_hash[bucket].head; n; n = n->hash_next) {
 		if (n->start_cluster != start_cluster || n->sb != sb)
 			continue;
-		if (__sync_fetch_and_add(&n->refcount, 1) == 0 &&
-		    (n->lru_prev || n->lru_next)) {
-			uint64_t lf;
-
-			spin_lock_irqsave(&ic_lru_lock, &lf);
-			ic_lru_remove(n);
-			spin_unlock_irqrestore(&ic_lru_lock, lf);
-		}
+		ic_ref_locked(n);
 		found = n;
 		break;
 	}

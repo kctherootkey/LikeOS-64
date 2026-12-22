@@ -1,9 +1,11 @@
-/* Private: the syscall instruction wrappers.  The numbers live in the
-   * public <sys/syscall.h>.
+/* Private: the syscall instruction wrappers.  The C library's upper-case
+   * SYS_* numbers live in the private sysnum.h, the public lower-case ones in
+   * <sys/syscall.h>.
    *
    * Copyright (C) 2026 The LikeOS Project
    */
 
+#include "sysnum.h"
 #include <sys/syscall.h>
 // Syscall numbers (must match kernel)
 

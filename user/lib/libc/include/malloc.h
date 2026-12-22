@@ -10,24 +10,35 @@ extern "C" {
 #endif
 
 #include <stddef.h>
+#include <bits/throw.h>
 
 // Core allocation API (also declared in stdlib.h)
-void* malloc(size_t size);
-void* calloc(size_t nmemb, size_t size);
-void* realloc(void* ptr, size_t size);
-void free(void* ptr);
+void* malloc(size_t size) __THROW;
+void* calloc(size_t nmemb, size_t size) __THROW;
+void* realloc(void* ptr, size_t size) __THROW;
+void free(void* ptr) __THROW;
 
 // Aligned allocation
-void* memalign(size_t alignment, size_t size);
-void* valloc(size_t size);
-void* pvalloc(size_t size);
+void* memalign(size_t alignment, size_t size) __THROW;
+void* valloc(size_t size) __THROW;
+void* pvalloc(size_t size) __THROW;
 
 // Introspection
-size_t malloc_usable_size(void* ptr);
+size_t malloc_usable_size(void* ptr) __THROW;
+
+/* The C library's own allocator, whatever malloc() has been replaced by:
+ * a replacement allocator may pass requests on to these. */
+void* __libc_malloc(size_t size) __THROW;
+void __libc_free(void* ptr) __THROW;
+void* __libc_calloc(size_t nmemb, size_t size) __THROW;
+void* __libc_realloc(void* ptr, size_t size) __THROW;
+void* __libc_memalign(size_t alignment, size_t size) __THROW;
+void* __libc_valloc(size_t size) __THROW;
+void* __libc_pvalloc(size_t size) __THROW;
 
 // Return unused heap pages to the OS where possible.
 // Returns 1 if any memory was released, 0 otherwise.
-int malloc_trim(size_t pad);
+int malloc_trim(size_t pad) __THROW;
 
 // Allocation statistics.  mallinfo() truncates to int and is kept for
 // source compatibility; prefer mallinfo2().
@@ -57,8 +68,8 @@ struct mallinfo2 {
     size_t keepcost;
 };
 
-struct mallinfo mallinfo(void);
-struct mallinfo2 mallinfo2(void);
+struct mallinfo mallinfo(void) __THROW;
+struct mallinfo2 mallinfo2(void) __THROW;
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,21 @@
+SQLite databases are read with read(), not through a shared mapping, on LikeOS (shared file mappings are copies there)
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/sql/database.cc
++++ b/sql/database.cc
+@@ -496,7 +496,14 @@
+ 
+ Database::Database(DatabaseOptions options, Database::Tag tag)
+     : options_(options),
++#if BUILDFLAG(IS_LIKEOS)
++      // A shared file mapping on LikeOS is a copy taken when it is made, not
++      // a window onto the file: SQLite would read pages back from it that
++      // its own writes have since changed.  Reads go through read() instead.
++      mmap_disabled_(true),
++#else
+       mmap_disabled_(!options.mmap_enabled_),
++#endif
+       histogram_tag_(tag.value),
+       tracing_track_(
+           perfetto::NamedTrack::FromPointer(perfetto::StaticString(tag.value),

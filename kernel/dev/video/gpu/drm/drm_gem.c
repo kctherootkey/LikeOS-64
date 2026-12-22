@@ -153,10 +153,16 @@ void drm_gem_get(struct drm_gem_object *o)
 	__atomic_fetch_add(&o->refs, 1, __ATOMIC_ACQ_REL);
 }
 
-/* How many objects may sit waiting for the device before a free waits after
- * all.  The queue exists to move a wait off the drawing thread, not to let an
- * unbounded amount of memory sit unreclaimed: a client that destroys objects
- * far faster than the device retires them must still be made to slow down. */
+/* How many objects may sit waiting for the device before the reaper thread
+ * starts asking the device itself on each of its rounds, rather than leaving
+ * that to the fence interrupt and to whoever waits.  No caller of
+ * drm_gem_put() ever waits for an object: the last reference goes from
+ * places that must not sleep or block -- an address space being torn down
+ * with its lock held, a file closed by the exit of a process (possibly
+ * finished on another task's behalf), the release of a buffer descriptor in
+ * the display server that imported it -- and a wait there for a device that
+ * is slow or stuck stalled that caller, two seconds an object, with nothing
+ * said after the first few. */
 #define DRM_GEM_DEAD_MAX 256
 
 static void gem_destroy_final(struct drm_gem_object *o);
@@ -278,9 +284,9 @@ static void gem_reap(struct drm_device *dev, int poll)
  * processors it costs the machine nothing either.
  *
  * A plain 2ms tick rather than a wait queue: the only thing the timing
- * affects is how long a freed object's memory stays unreclaimed, the queue
- * has a cap for the case where that matters (DRM_GEM_DEAD_MAX), and a tick
- * cannot miss a wakeup. */
+ * affects is how long a freed object's memory stays unreclaimed, past
+ * DRM_GEM_DEAD_MAX queued objects the reaper asks the device itself, and a
+ * tick cannot miss a wakeup. */
 static struct drm_device *g_reap_dev;
 static uint8_t g_reap_stack[16384] __attribute__((aligned(16)));
 
@@ -302,7 +308,9 @@ static void gem_reap_thread(void *arg)
 				self->state = TASK_RUNNING;
 		}
 		if (g_reap_dev) {
-			gem_reap(g_reap_dev, 0);
+			gem_reap(g_reap_dev,
+				 __atomic_load_n(&g_reap_dev->dead_n, __ATOMIC_RELAXED) >
+					 DRM_GEM_DEAD_MAX);
 			if (g_reap_dev->drv && g_reap_dev->drv->idle_reclaim) {
 				/* Not while the device is down: see
 				 * gem_pm_tryenter(). */
@@ -359,71 +367,6 @@ void drm_gem_pm_resumed(struct drm_device *dev)
 		sched_wake_channel((void *)&g_reap_dev);
 }
 
-/* Wait for the oldest queued object and finish it, however long that takes.
- * Only for the cap above and for teardown; the ordinary path never waits. */
-static void gem_reap_one_blocking(struct drm_device *dev)
-{
-	struct drm_gem_object *o;
-	uint64_t fl;
-	int pm;
-
-	/* Not while the device is down, and without waiting for it to come
-	 * back: the cap is for a client outrunning the device, and while the
-	 * device is suspended nobody submits anything. */
-	pm = gem_pm_tryenter(dev);
-	if (pm == GEM_PM_REFUSED)
-		return;
-	if (__atomic_exchange_n(&dev->reaping, 1, __ATOMIC_ACQUIRE)) {
-		gem_pm_exit(dev, pm);
-		return; /* someone is already emptying it */
-	}
-	spin_lock_irqsave(&dev->lock, &fl);
-	o = dev->dead;
-	if (o) {
-		dev->dead = o->dead_next;
-		dev->dead_n--;
-	}
-	spin_unlock_irqrestore(&dev->lock, fl);
-	if (!o) {
-		__atomic_store_n(&dev->reaping, 0, __ATOMIC_RELEASE);
-		gem_pm_exit(dev, pm);
-		return;
-	}
-	if (o->fence) {
-		/* Uninterruptibly.  The pages go back to the allocator below
-		 * whatever happens here, so a wait that gives up because a
-		 * signal is pending does not defer the free -- it performs it
-		 * while the device is still reading, and the memory is handed
-		 * to the next caller of the allocator to write over.  A
-		 * browser is the worst case: its threads carry a pending
-		 * signal almost continuously, so the interruptible form
-		 * returned at once nearly every time it was called. */
-		drm_fence_wait_flags(o->fence, 2000000000ULL, 0);
-		if (!o->fence->signaled) {
-			/* Still not done after two seconds: a device that
-			 * hangs.  Freeing now would hand pages the device
-			 * may still write to the next caller of the
-			 * allocator, so the object goes back on the queue,
-			 * and is freed once its fence passes (a hung
-			 * engine's reset signals it). */
-			static int said;
-			if (said < 4) {
-				said++;
-				kprintf("[drm] an object's fence did not pass in 2 s; its memory stays queued\n");
-			}
-			(void)gem_dead_push(dev, o);
-			__atomic_store_n(&dev->reaping, 0, __ATOMIC_RELEASE);
-			gem_pm_exit(dev, pm);
-			return;
-		}
-		drm_fence_put(o->fence);
-		o->fence = NULL;
-	}
-	gem_destroy_final(o);
-	__atomic_store_n(&dev->reaping, 0, __ATOMIC_RELEASE);
-	gem_pm_exit(dev, pm);
-}
-
 void drm_gem_put(struct drm_gem_object *o)
 {
 	if (!o)
@@ -445,9 +388,9 @@ void drm_gem_put(struct drm_gem_object *o)
 	 * is what named it: nothing about destroying an object needs the
 	 * thread that destroys it to stop drawing. */
 	if (o->fence && !o->fence->signaled) {
-		int over = gem_dead_push(dev, o) > DRM_GEM_DEAD_MAX;
-		if (over)
-			gem_reap_one_blocking(dev);
+		/* Never waited for here (see DRM_GEM_DEAD_MAX): the reaper
+		 * finishes it once its fence has passed. */
+		(void)gem_dead_push(dev, o);
 		return;
 	}
 	/* Done with, but the device is down (or going down, or coming up):
@@ -939,6 +882,10 @@ static short dmabuf_poll(vfs_file_t *f, short events, struct poll_table *pt)
 	struct drm_gem_object *o = c->obj;
 	short ready = 0;
 
+	/* On the queue first, then the look: a fence that signals in between
+	 * wakes a poller that is there to be woken.  And always, ready or
+	 * not -- a set watching the buffer registers once, when it is added. */
+	poll_wait(pt, f, &o->dev->vbl_wq);
 	if (events & POLLIN) {
 		struct drm_fence *w = dmabuf_busy_fence(o, 0);
 		if (!w || w->signaled)
@@ -953,8 +900,6 @@ static short dmabuf_poll(vfs_file_t *f, short events, struct poll_table *pt)
 		if (a)
 			drm_fence_put(a);
 	}
-	if ((ready & events & (POLLIN | POLLOUT)) != (events & (POLLIN | POLLOUT)))
-		poll_wait(pt, f, &o->dev->vbl_wq);
 	return ready;
 }
 

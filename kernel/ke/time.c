@@ -162,6 +162,26 @@ int64_t sys_timer_create(uint64_t clockid, uint64_t sevp_ptr,
 		sevp.sigev_signo = SIGALRM;
 	}
 
+	/* SIGEV_THREAD_ID: the signal goes to one thread, which has to be a
+	 * thread of this process. */
+	if (sevp.sigev_notify == SIGEV_THREAD_ID) {
+		uint32_t mytg = cur->tgid ? cur->tgid : cur->id;
+		uint32_t tg = 0;
+		task_t *t;
+		uint64_t fl;
+
+		if (sevp.sigev_signo <= 0 || sevp.sigev_signo >= NSIG ||
+		    sevp.sigev_tid <= 0)
+			return -EINVAL;
+		spin_lock_irqsave(&g_task_list_lock, &fl);
+		t = sched_find_task_by_id_locked((uint32_t)sevp.sigev_tid);
+		if (t && !t->reaped && !t->condemned)
+			tg = t->tgid ? t->tgid : t->id;
+		spin_unlock_irqrestore(&g_task_list_lock, fl);
+		if (tg != mytg)
+			return -EINVAL;
+	}
+
 	ktimer_t tid = timer_create_internal(cur, (clockid_t)clockid, &sevp);
 	if (tid < 0) {
 		return -EAGAIN;

@@ -18,6 +18,16 @@
 #include <kernel/uapi/types.h>
 #include <kernel/uapi/inotify.h>
 
+/* inotify's limits (kernel/fs/inotify.c), also published read-only under
+ * /proc/sys/fs/inotify for the programs that size their use by them. */
+/* Queued events per instance before IN_Q_OVERFLOW stands in for the rest. */
+#define INOTIFY_MAX_QUEUED 16384
+/* Watches per instance, and in the whole system. */
+#define INOTIFY_MAX_WATCHES 8192
+#define INOTIFY_MAX_WATCHES_ALL 65536
+/* Instances in the whole system. */
+#define INOTIFY_MAX_INSTANCES 1024
+
 /* The union of the event bits of every live watch.  Zero when nothing is
  * watched. */
 extern uint32_t g_fsnotify_mask;
@@ -28,9 +38,8 @@ static inline int fsnotify_wants(uint32_t mask)
 	       0;
 }
 
-/* Who an event is about.  `fs' is the operations table of the filesystem
- * that owns the object -- the only key that tells one filesystem from
- * another, as the disk filesystems all report st_dev 0. */
+/* Who an event is about.  `fs' is the mount (the filesystem instance) that
+ * owns the object; with the inode number it names the object. */
 struct fsnotify_ident {
 	const void *fs;
 	uint64_t ino;

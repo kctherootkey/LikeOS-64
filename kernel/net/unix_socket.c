@@ -41,8 +41,29 @@ static int unix_tryhold(unix_socket_t *us);
 static void unix_put(unix_socket_t *us);
 static void unix_hangup_and_put(unix_socket_t *s);
 
-// UNIX socket table
-static unix_socket_t unix_sockets[MAX_UNIX_SOCKETS];
+/* UNIX socket table: chunks of UNIX_SOCK_CHUNK slots, the first
+ * unix_nchunks of them published (in order, under unix_table_lock), never
+ * freed. */
+static unix_socket_t *unix_chunks[MAX_UNIX_SOCKETS / UNIX_SOCK_CHUNK];
+static int unix_nchunks;
+
+/* Slots there are to look at: every one below this exists. */
+static int unix_nslots(void)
+{
+	return __atomic_load_n(&unix_nchunks, __ATOMIC_ACQUIRE) *
+	       UNIX_SOCK_CHUNK;
+}
+
+/* Slot `i' (below unix_nslots()). */
+static unix_socket_t *unix_slot(int i)
+{
+	unix_socket_t *c = __atomic_load_n(&unix_chunks[i / UNIX_SOCK_CHUNK],
+					   __ATOMIC_ACQUIRE);
+
+	return &c[i % UNIX_SOCK_CHUNK];
+}
+
+static int unix_table_grow(void);
 
 /* Size of a connected socket's data ring.
  *
@@ -88,6 +109,195 @@ static int unix_ring_ensure(unix_socket_t *s)
 
 	if (nb)
 		kfree(nb); /* lost the race; the winner's ring is in place */
+	return 0;
+}
+
+/* Give `s' its in-band descriptor queue if it has none: allocated outside
+ * the socket lock, installed under it, the loser of a race freeing its
+ * spare.  Kept until the socket is destroyed. */
+static int unix_fdq_ensure(unix_socket_t *s)
+{
+	struct unix_fd_ring *q;
+	uint64_t f;
+
+	if (!s)
+		return -EINVAL;
+	if (__atomic_load_n(&s->fdq, __ATOMIC_ACQUIRE))
+		return 0;
+	q = (struct unix_fd_ring *)kcalloc(1, sizeof(*q));
+	if (!q)
+		return -ENOMEM;
+	spin_lock_irqsave(&s->lock, &f);
+	if (!s->fdq) {
+		__atomic_store_n(&s->fdq, q, __ATOMIC_RELEASE);
+		q = NULL;
+	}
+	spin_unlock_irqrestore(&s->lock, f);
+	if (q)
+		kfree(q);
+	return 0;
+}
+
+/* Free slots in `s''s descriptor queue (none when it has no queue yet).
+ * Under s->lock. */
+static int unix_fdq_room_locked(const unix_socket_t *s)
+{
+	if (!s->fdq)
+		return 0;
+	return (s->pending_fd_head - s->pending_fd_tail - 1 +
+		UNIX_PENDING_FDS) % UNIX_PENDING_FDS;
+}
+
+/* ============================================================================
+ * Sender credentials (SO_PASSCRED / SCM_CREDENTIALS).
+ *
+ * A receiver that sets SO_PASSCRED learns, with every message, which process
+ * sent it.  A process host that hands one end of a socket pair to a child it
+ * has just forked relies on this to learn the child's real pid: the socket
+ * was made by the parent, so SO_PEERCRED names the parent, but the message
+ * comes from the child.
+ *
+ * The credentials are recorded on the RECEIVING socket, in the same critical
+ * section that places the bytes, as change points: (offset, who) each time
+ * the writer differs from the last one recorded.  A connection with one
+ * writer costs one entry for its whole life.  A change point is kept until
+ * the reader has read past the one after it; a full queue is a full ring --
+ * the writer waits for the reader as it would for space -- so credentials
+ * are never dropped or guessed.  Only sockets with the option on record any.
+ * ==========================================================================*/
+#define UNIX_CRED_MARKS 32
+
+struct unix_cred_ring {
+	uint64_t off[UNIX_CRED_MARKS];
+	struct ucred cred[UNIX_CRED_MARKS];
+};
+
+/* Credentials of data nobody recorded a sender for (queued before the option
+ * was set): no process, the overflow ids. */
+static const struct ucred unix_cred_unknown = { 0, 65534, 65534 };
+
+static int unix_cred_same(const struct ucred *a, const struct ucred *b)
+{
+	return a->pid == b->pid && a->uid == b->uid && a->gid == b->gid;
+}
+
+/* Drop the change points no unread byte needs any more: each whose
+ * successor starts before what has been read.  Under s->lock. */
+static void unix_cred_prune_locked(unix_socket_t *s)
+{
+	while (s->cred_count >= 2) {
+		int nx = (s->cred_head + 1) % UNIX_CRED_MARKS;
+
+		if (s->credq->off[nx] >= s->bytes_read)
+			break;
+		s->cred_head = nx;
+		s->cred_count--;
+	}
+}
+
+/* The bytes about to be placed at peer->bytes_written come from `c'.  0 when
+ * that is recorded (or nothing needs recording), -EAGAIN when the change-point
+ * queue is full: nothing may be placed, exactly as for a full ring.  Under
+ * peer->lock. */
+static int unix_cred_mark_locked(unix_socket_t *peer, const struct ucred *c)
+{
+	int slot;
+
+	if (!peer->passcred || !peer->credq)
+		return 0;
+	unix_cred_prune_locked(peer);
+	if (peer->cred_count) {
+		slot = (peer->cred_head + peer->cred_count - 1) %
+		       UNIX_CRED_MARKS;
+		if (unix_cred_same(&peer->credq->cred[slot], c))
+			return 0;
+	}
+	if (peer->cred_count == UNIX_CRED_MARKS)
+		return -EAGAIN;
+	slot = (peer->cred_head + peer->cred_count) % UNIX_CRED_MARKS;
+	peer->credq->off[slot] = peer->bytes_written;
+	peer->credq->cred[slot] = *c;
+	peer->cred_count++;
+	return 0;
+}
+
+/* Would unix_cred_mark_locked() refuse `c' now?  Under peer->lock. */
+static int unix_cred_full_locked(unix_socket_t *peer, const struct ucred *c)
+{
+	int slot;
+
+	if (!peer->passcred || !peer->credq)
+		return 0;
+	unix_cred_prune_locked(peer);
+	if (peer->cred_count < UNIX_CRED_MARKS)
+		return 0;
+	slot = (peer->cred_head + peer->cred_count - 1) % UNIX_CRED_MARKS;
+	return !unix_cred_same(&peer->credq->cred[slot], c);
+}
+
+int unix_cred_at(unix_socket_t *us, uint64_t start, struct ucred *out)
+{
+	uint64_t f;
+
+	if (!us || !us->passcred)
+		return 0;
+	*out = unix_cred_unknown;
+	spin_lock_irqsave(&us->lock, &f);
+	for (int i = 0; us->credq && i < us->cred_count; i++) {
+		int slot = (us->cred_head + i) % UNIX_CRED_MARKS;
+
+		if (us->credq->off[slot] > start)
+			break;
+		*out = us->credq->cred[slot];
+	}
+	spin_unlock_irqrestore(&us->lock, f);
+	return 1;
+}
+
+int unix_cred_next(unix_socket_t *us, uint64_t start, uint64_t *off)
+{
+	uint64_t f;
+	int found = 0;
+
+	if (!us || !us->passcred)
+		return 0;
+	spin_lock_irqsave(&us->lock, &f);
+	for (int i = 0; us->credq && i < us->cred_count; i++) {
+		int slot = (us->cred_head + i) % UNIX_CRED_MARKS;
+
+		if (us->credq->off[slot] > start) {
+			*off = us->credq->off[slot];
+			found = 1;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&us->lock, f);
+	return found;
+}
+
+/* SO_PASSCRED on: give `s' its change-point queue (allocated outside the
+ * lock, the loser of a race freeing its spare), then turn the option on. */
+static int unix_passcred_enable(unix_socket_t *s)
+{
+	struct unix_cred_ring *q = NULL;
+	uint64_t f;
+
+	if (!__atomic_load_n(&s->credq, __ATOMIC_ACQUIRE)) {
+		q = (struct unix_cred_ring *)kcalloc(1, sizeof(*q));
+		if (!q)
+			return -ENOMEM;
+	}
+	spin_lock_irqsave(&s->lock, &f);
+	if (!s->credq && q) {
+		s->credq = q;
+		s->cred_head = 0;
+		s->cred_count = 0;
+		q = NULL;
+	}
+	s->passcred = 1;
+	spin_unlock_irqrestore(&s->lock, f);
+	if (q)
+		kfree(q);
 	return 0;
 }
 
@@ -272,18 +482,56 @@ bool unix_sock_is(const void *p)
 // Caller MUST hold unix_table_lock.  Marks the slot active=1 atomically with
 // the search so no second caller can claim the same index.
 // ============================================================================
+/* Where the next search for a free slot starts (under the table lock): next
+ * fit, so a table of tens of thousands of live sockets is not walked from
+ * the start, with interrupts off, for every socket made. */
+static int unix_alloc_hint;
+
 static int unix_alloc_locked(void)
 {
-	for (int i = 0; i < MAX_UNIX_SOCKETS; i++) {
-		if (!unix_sockets[i].active) {
+	int n = unix_nslots();
+	int start = unix_alloc_hint < n ? unix_alloc_hint : 0;
+
+	for (int k = 0; k < n; k++) {
+		int i = start + k < n ? start + k : start + k - n;
+
+		if (!unix_slot(i)->active) {
 			// Claim the slot before releasing the table lock.  active=1
 			// makes the slot opaque to other allocators and to
 			// unix_find_by_path (which also requires bound=1).
-			unix_sockets[i].active = 1;
+			unix_slot(i)->active = 1;
+			unix_alloc_hint = i + 1;
 			return i;
 		}
 	}
 	return -1;
+}
+
+/* Another chunk of slots, made with no lock held (allocating may sleep) and
+ * published under the table lock.  0 when there is more room now (made here
+ * or by somebody else meanwhile), -ENOMEM when there is none to be had. */
+static int unix_table_grow(void)
+{
+	int seen = unix_nslots() / UNIX_SOCK_CHUNK;
+	unix_socket_t *c;
+	uint64_t tf;
+
+	might_sleep();
+	if (seen >= MAX_UNIX_SOCKETS / UNIX_SOCK_CHUNK)
+		return -ENOMEM;
+	c = (unix_socket_t *)kcalloc(UNIX_SOCK_CHUNK, sizeof(*c));
+	if (!c)
+		return -ENOMEM;
+	spin_lock_irqsave(&unix_table_lock, &tf);
+	if (unix_nchunks == seen) {
+		__atomic_store_n(&unix_chunks[seen], c, __ATOMIC_RELEASE);
+		__atomic_store_n(&unix_nchunks, seen + 1, __ATOMIC_RELEASE);
+		c = NULL;
+	}
+	spin_unlock_irqrestore(&unix_table_lock, tf);
+	if (c)
+		kfree(c); /* somebody else grew it first */
+	return 0;
 }
 
 // ============================================================================
@@ -307,15 +555,19 @@ static unix_socket_t *unix_find_by_name_locked(const char *name, int len)
 {
 	if (!name || len <= 0)
 		return NULL;
-	for (int i = 0; i < MAX_UNIX_SOCKETS; i++) {
-		if (!unix_sockets[i].active)
+	int n = unix_nslots();
+
+	for (int i = 0; i < n; i++) {
+		unix_socket_t *u = unix_slot(i);
+
+		if (!u->active)
 			continue;
-		if (!unix_sockets[i].bound)
+		if (!u->bound)
 			continue;
-		if (unix_sockets[i].path_len != len)
+		if (u->path_len != len)
 			continue;
-		if (uds_memcmp(unix_sockets[i].path, name, len) == 0)
-			return &unix_sockets[i];
+		if (uds_memcmp(u->path, name, len) == 0)
+			return u;
 	}
 	return NULL;
 }
@@ -354,14 +606,19 @@ int unix_create(int type, unix_socket_t **out)
 		return -EINVAL;
 
 	uint64_t tflags;
-	spin_lock_irqsave(&unix_table_lock, &tflags);
-	int idx = unix_alloc_locked();
-	if (idx < 0) {
+	int idx;
+
+	for (;;) {
+		spin_lock_irqsave(&unix_table_lock, &tflags);
+		idx = unix_alloc_locked();
+		if (idx >= 0)
+			break;
 		spin_unlock_irqrestore(&unix_table_lock, tflags);
-		return -ENOMEM;
+		if (unix_table_grow() < 0)
+			return -ENOMEM;
 	}
 
-	unix_socket_t *us = &unix_sockets[idx];
+	unix_socket_t *us = unix_slot(idx);
 	// Zero out the struct, then re-establish active=1 (claimed by alloc).
 	// The zeroing is done while we still hold unix_table_lock so that no
 	// other allocator/finder can observe the half-zeroed state.
@@ -590,7 +847,8 @@ struct unix_dgram {
 	int from_len; /* the sender's name: raw bytes, 0 = unnamed */
 	char from[UNIX_PATH_MAX];
 	int nfds;
-	void *fds[UNIX_PENDING_FDS];
+	void **fds; /* kalloc'd with the first descriptor */
+	struct ucred cred; /* who sent it (SCM_CREDENTIALS) */
 	uint8_t data[];
 };
 
@@ -642,6 +900,7 @@ static void unix_dg_put(struct unix_dgram *d)
 		return;
 	for (int i = 0; i < d->nfds; i++)
 		fd_release_entry((vfs_file_t *)d->fds[i]);
+	kfree(d->fds);
 	if (d->sender) {
 		unix_dg_uncharge(d->sender, d->charge);
 		unix_put(d->sender);
@@ -679,13 +938,15 @@ static void unix_dg_wake_writers(unix_socket_t *s)
 	int start = 0;
 
 	sched_wake_channel(&s->dg_count);
-	while (start < MAX_UNIX_SOCKETS) {
+	while (start < unix_nslots()) {
 		uint64_t tf;
 		int n = 0, i;
+		int lim;
 
 		spin_lock_irqsave(&unix_table_lock, &tf);
-		for (i = start; i < MAX_UNIX_SOCKETS && n < 32; i++) {
-			unix_socket_t *w = &unix_sockets[i];
+		lim = unix_nslots();
+		for (i = start; i < lim && n < 32; i++) {
+			unix_socket_t *w = unix_slot(i);
 
 			if (w->active && w->dg_peer == s && unix_tryhold(w))
 				batch[n++] = w;
@@ -891,7 +1152,7 @@ int unix_dgram_send(unix_socket_t *us, const struct sockaddr_un *addr,
 		return -EBADF;
 	if (flags & MSG_OOB)
 		return -EOPNOTSUPP;
-	if (nfds < 0 || nfds > UNIX_PENDING_FDS || iovcnt < 0)
+	if (nfds < 0 || nfds > SCM_MAX_FD || iovcnt < 0)
 		return -EINVAL;
 	for (int i = 0; i < iovcnt; i++) {
 		if (iov[i].iov_len > UNIX_DGRAM_MAX - len)
@@ -908,20 +1169,32 @@ int unix_dgram_send(unix_socket_t *us, const struct sockaddr_un *addr,
 	d->refs = 1;
 	d->len = (uint32_t)len;
 	d->charge = (uint32_t)(len + sizeof(*d));
+	if (nfds) {
+		/* Filled only once the datagram is queued; until then the
+		 * descriptors are the caller's. */
+		d->fds = (void **)kcalloc((size_t)nfds, sizeof(void *));
+		if (!d->fds) {
+			kfree(d);
+			return -ENOBUFS;
+		}
+	}
 	for (int i = 0; i < iovcnt; i++) {
 		size_t l = iov[i].iov_len;
 
 		if (l && copy_from_user(d->data + off, iov[i].iov_base, l)) {
+			kfree(d->fds);
 			kfree(d);
 			return -EFAULT;
 		}
 		off += l;
 	}
 
+	unix_cred_of_current(&d->cred);
 	/* The sender's name as it is now, and its send buffer. */
 	spin_lock_irqsave(&us->lock, &f);
 	if (us->shut_wr || us->closed) {
 		spin_unlock_irqrestore(&us->lock, f);
+		kfree(d->fds);
 		kfree(d);
 		return -EPIPE;
 	}
@@ -933,6 +1206,7 @@ int unix_dgram_send(unix_socket_t *us, const struct sockaddr_un *addr,
 		spin_lock_irqsave(&us->lock, &f);
 		if (us->shut_wr || us->closed) {
 			spin_unlock_irqrestore(&us->lock, f);
+			kfree(d->fds);
 			kfree(d);
 			return -EPIPE;
 		}
@@ -943,11 +1217,13 @@ int unix_dgram_send(unix_socket_t *us, const struct sockaddr_un *addr,
 		}
 		spin_unlock_irqrestore(&us->lock, f);
 		if (nonblock) {
+			kfree(d->fds);
 			kfree(d);
 			return -EAGAIN;
 		}
 		r = unix_dg_wait(us, &us->dg_wmem, unix_dg_still_charged, NULL);
 		if (r) {
+			kfree(d->fds);
 			kfree(d);
 			return r;
 		}
@@ -1054,6 +1330,13 @@ fail:
 	return r;
 }
 
+void unix_dgram_rx_free(struct unix_dgram_rx *rx)
+{
+	kfree(rx->fds);
+	rx->fds = NULL;
+	rx->nfds = 0;
+}
+
 int unix_dgram_recv(unix_socket_t *us, const struct iovec *iov, int iovcnt,
 		    int flags, struct unix_dgram_rx *rx)
 {
@@ -1139,17 +1422,64 @@ int unix_dgram_recv(unix_socket_t *us, const struct iovec *iov, int iovcnt,
 		if (rx->fromlen > sizeof(struct sockaddr_un))
 			rx->fromlen = sizeof(struct sockaddr_un);
 	}
+	rx->cred = d->cred;
 	if (!peek && !r) {
 		/* the descriptors are the reader's from here on */
 		rx->nfds = d->nfds;
-		for (int i = 0; i < d->nfds; i++)
-			rx->fds[i] = d->fds[i];
+		rx->fds = d->fds;
+		d->fds = NULL;
 		d->nfds = 0;
 	}
 	unix_dg_put(d);
 	if (r)
 		return r;
 	return (flags & MSG_TRUNC) ? (int)dlen : (int)n;
+}
+
+/* FIONREAD (SIOCINQ) on a connected socket: the payload bytes waiting in
+ * its ring.  A stream counts every unread byte; a SEQPACKET socket every
+ * queued record's payload, without the length headers.  -EINVAL on a
+ * listening socket, which has no data of its own. */
+int unix_stream_inq(unix_socket_t *us, int *val)
+{
+	uint64_t f;
+	uint64_t total = 0;
+
+	if (!us || us->dgram)
+		return -ENOTTY;
+	spin_lock_irqsave(&us->lock, &f);
+	if (us->listening) {
+		spin_unlock_irqrestore(&us->lock, f);
+		return -EINVAL;
+	}
+	if (us->buf && us->bufsz > 0) {
+		int used = (us->tail - us->head + us->bufsz) % us->bufsz;
+
+		if (us->type != SOCK_SEQPACKET) {
+			total = (uint64_t)used;
+		} else {
+			/* Records go into the ring whole, so each header
+			 * found here has its payload behind it. */
+			int pos = us->head;
+
+			while (used >= 4) {
+				uint32_t reclen = 0;
+
+				for (int i = 0; i < 4; i++) {
+					reclen |= (uint32_t)us->buf[pos] << (8 * i);
+					pos = (pos + 1) % us->bufsz;
+				}
+				if ((uint64_t)reclen + 4 > (uint64_t)used)
+					break;
+				total += reclen;
+				used -= 4 + (int)reclen;
+				pos = (int)((pos + (uint64_t)reclen) % (uint64_t)us->bufsz);
+			}
+		}
+	}
+	spin_unlock_irqrestore(&us->lock, f);
+	*val = total > 0x7fffffffu ? 0x7fffffff : (int)total;
+	return 0;
 }
 
 int unix_dgram_ioctl(unix_socket_t *us, unsigned long req, int *val)
@@ -1472,16 +1802,36 @@ int unix_connect(unix_socket_t *us, const struct sockaddr_un *addr,
 		return -ENOMEM;
 	}
 
-	spin_lock_irqsave(&unix_table_lock, &tflags);
-	{
-		int new_idx = unix_alloc_locked();
+	/* The accepted end inherits SO_PASSCRED from the listener, from its
+	 * first byte on: its change-point queue, made with no lock held. */
+	struct unix_cred_ring *srv_credq = NULL;
 
-		if (new_idx < 0) {
-			spin_unlock_irqrestore(&unix_table_lock, tflags);
+	if (listener->passcred) {
+		srv_credq = (struct unix_cred_ring *)kcalloc(
+			1, sizeof(*srv_credq));
+		if (!srv_credq) {
 			unix_put(listener);
 			return -ENOMEM;
 		}
-		server = &unix_sockets[new_idx];
+	}
+
+	int new_idx;
+
+	for (;;) {
+		spin_lock_irqsave(&unix_table_lock, &tflags);
+		new_idx = unix_alloc_locked();
+		if (new_idx >= 0)
+			break;
+		spin_unlock_irqrestore(&unix_table_lock, tflags);
+		/* Full: more slots, made with no lock held. */
+		if (unix_table_grow() < 0) {
+			kfree(srv_credq);
+			unix_put(listener);
+			return -ENOMEM;
+		}
+	}
+	{
+		server = unix_slot(new_idx);
 		/* All but the poll queue: a poller of the connection that had
 		 * this slot before may still be on it, and clearing the head
 		 * would orphan that entry -- its unlink would then write into
@@ -1503,6 +1853,10 @@ int unix_connect(unix_socket_t *us, const struct sockaddr_un *addr,
 		refcount_set(&server->refcount, 1);
 		server->parent = listener;
 		spinlock_init(&server->lock, "unix_sock");
+		if (srv_credq) {
+			server->credq = srv_credq;
+			server->passcred = 1;
+		}
 
 		/* The accepted end reports the listener's name: it is the
 		 * address the client connected TO.  `bound` stays clear -- the
@@ -1652,7 +2006,7 @@ int unix_connect(unix_socket_t *us, const struct sockaddr_un *addr,
  * call queued nothing) and turns queue-full into the same wait the ring
  * uses. */
 static int unix_send_record(unix_socket_t *us, unix_socket_t *peer,
-			    const void *buf, size_t len,
+			    const void *buf, size_t len, int flags,
 			    void **fd_entries, int nfds)
 {
 	uint64_t irqflags;
@@ -1670,6 +2024,10 @@ static int unix_send_record(unix_socket_t *us, unix_socket_t *peer,
 	 * insert below has to be one atomic critical section. */
 	uint8_t *kbuf = NULL;
 	if (len) {
+		/* A record goes whole or not at all: every byte of it must be
+		 * one the process can reach (no PROT_NONE page, no hole). */
+		if (mm_prefault_user_range((uint64_t)buf, len, 0) != len)
+			return -EFAULT;
 		kbuf = (uint8_t *)kalloc(len);
 		if (!kbuf)
 			return -ENOMEM;
@@ -1687,6 +2045,9 @@ static int unix_send_record(unix_socket_t *us, unix_socket_t *peer,
 	}
 
 	size_t need = 4 + len;
+	struct ucred me;
+
+	unix_cred_of_current(&me);
 	for (;;) {
 		spin_lock_irqsave(&peer->lock, &irqflags);
 		if (peer->closed) {
@@ -1698,10 +2059,11 @@ static int unix_send_record(unix_socket_t *us, unix_socket_t *peer,
 		size_t free_space = (size_t)((peer->head - peer->tail - 1 +
 					      peer->bufsz) %
 					     peer->bufsz);
-		int fd_free = (peer->pending_fd_head - peer->pending_fd_tail -
-			       1 + UNIX_PENDING_FDS) %
-			      UNIX_PENDING_FDS;
-		if (free_space >= need && fd_free >= nfds) {
+		int fd_free = unix_fdq_room_locked(peer);
+		/* Credentials last, so a change point is recorded only for a
+		 * record that is going in. */
+		if (free_space >= need && fd_free >= nfds &&
+		    unix_cred_mark_locked(peer, &me) == 0) {
 			/* The record's start offset, which is what recvmsg
 			 * matches pending descriptors against -- captured
 			 * before the header advances it. */
@@ -1720,9 +2082,9 @@ static int unix_send_record(unix_socket_t *us, unix_socket_t *peer,
 			 * Space was checked above; peer->lock is what
 			 * unix_push_fd would take, so push inline. */
 			for (int i = 0; i < nfds; i++) {
-				peer->pending_fds[peer->pending_fd_tail] =
+				peer->fdq->fds[peer->pending_fd_tail] =
 					fd_entries[i];
-				peer->pending_fd_off[peer->pending_fd_tail] =
+				peer->fdq->off[peer->pending_fd_tail] =
 					rec_off;
 				peer->pending_fd_tail =
 					(peer->pending_fd_tail + 1) %
@@ -1740,7 +2102,7 @@ static int unix_send_record(unix_socket_t *us, unix_socket_t *peer,
 		/* Not enough room for the whole record.  Nothing has been
 		 * written, so returning EAGAIN or EINTR here is always
 		 * clean. */
-		if (us->nonblock) {
+		if (us->nonblock || (flags & MSG_DONTWAIT)) {
 			spin_unlock_irqrestore(&peer->lock, irqflags);
 			if (kbuf)
 				kfree(kbuf);
@@ -1771,7 +2133,7 @@ static int unix_send_record(unix_socket_t *us, unix_socket_t *peer,
 /* sendmsg(2)'s entry: one SEQPACKET record and its descriptors, atomically.
  * Peer resolution mirrors unix_send. */
 int unix_send_record_msg(unix_socket_t *us, const void *buf, size_t len,
-			 void **fd_entries, int nfds)
+			 int flags, void **fd_entries, int nfds)
 {
 	might_sleep();
 	if (!us)
@@ -1791,7 +2153,13 @@ int unix_send_record_msg(unix_socket_t *us, const void *buf, size_t len,
 		unix_put(peer);
 		return -EPIPE;
 	}
-	int r = unix_send_record(us, peer, buf, len, fd_entries, nfds);
+	/* The peer's descriptor queue, made with no lock held. */
+	if (nfds && unix_fdq_ensure(peer) != 0) {
+		unix_put(peer);
+		return -ENOMEM;
+	}
+	int r = unix_send_record(us, peer, buf, len, flags, fd_entries,
+				 nfds);
 	unix_put(peer);
 	return r;
 }
@@ -1813,6 +2181,10 @@ static int unix_recv_record(unix_socket_t *us, uint8_t *dst, size_t len)
 	 * anywhere.  Allocated before the lock -- kalloc can sleep. */
 	uint8_t *kbuf = NULL;
 	if (cap) {
+		/* Checked before the record is taken off the ring: a buffer
+		 * the copy-out could not reach must not lose the record. */
+		if (mm_prefault_user_range((uint64_t)dst, cap, 1) != cap)
+			return -EFAULT;
 		kbuf = (uint8_t *)kalloc(cap);
 		if (!kbuf)
 			return -ENOMEM;
@@ -1941,7 +2313,8 @@ int unix_send_fds(unix_socket_t *us, const void *buf, size_t len, int flags,
 		return unix_dgram_send(us, NULL, 0, &iov, 1, flags,
 				       fd_entries, nfds);
 	}
-	(void)flags;
+	/* This one call only, whatever the socket's own O_NONBLOCK says. */
+	int dontwait = (flags & MSG_DONTWAIT) ? 1 : 0;
 
 	/* Take a reference on the peer and keep it for the whole call.
 	 *
@@ -1971,11 +2344,29 @@ int unix_send_fds(unix_socket_t *us, const void *buf, size_t len, int flags,
 		unix_put(peer);
 		return -EPIPE;
 	}
+	/* The peer's descriptor queue, made with no lock held. */
+	if (nfds && unix_fdq_ensure(peer) != 0) {
+		unix_put(peer);
+		return -ENOMEM;
+	}
 
 	if (us->type == SOCK_SEQPACKET) {
-		int r = unix_send_record(us, peer, buf, len, fd_entries, nfds);
+		int r = unix_send_record(us, peer, buf, len, flags, fd_entries,
+				 nfds);
 		unix_put(peer);
 		return r;
+	}
+
+	/* A stream sends no further than the process can reach (a PROT_NONE
+	 * page, a hole): short, or -EFAULT when that is the first byte. */
+	if (len) {
+		uint64_t reach = mm_prefault_user_range((uint64_t)buf, len, 0);
+
+		if (!reach) {
+			unix_put(peer);
+			return -EFAULT;
+		}
+		len = (size_t)reach;
 	}
 
 	const uint8_t *src = (const uint8_t *)buf;
@@ -1989,12 +2380,11 @@ int unix_send_fds(unix_socket_t *us, const void *buf, size_t len, int flags,
 		int room;
 
 		spin_lock_irqsave(&peer->lock, &irqflags);
-		room = ((peer->pending_fd_head - peer->pending_fd_tail - 1 +
-			 UNIX_PENDING_FDS) % UNIX_PENDING_FDS) >= nfds;
+		room = unix_fdq_room_locked(peer) >= nfds;
 		if (room) {
 			for (int i = 0; i < nfds; i++) {
-				peer->pending_fds[peer->pending_fd_tail] = fd_entries[i];
-				peer->pending_fd_off[peer->pending_fd_tail] = peer->bytes_written;
+				peer->fdq->fds[peer->pending_fd_tail] = fd_entries[i];
+				peer->fdq->off[peer->pending_fd_tail] = peer->bytes_written;
 				peer->pending_fd_tail =
 					(peer->pending_fd_tail + 1) % UNIX_PENDING_FDS;
 			}
@@ -2021,7 +2411,9 @@ int unix_send_fds(unix_socket_t *us, const void *buf, size_t len, int flags,
 	 * completion IRQ that can never be delivered on this CPU — wedged
 	 * forever, still holding the lock.  Chunked to keep the stack small. */
 	uint8_t kbuf[256];
+	struct ucred me;
 
+	unix_cred_of_current(&me);
 	while ((size_t)sent < len) {
 		size_t chunk = len - (size_t)sent;
 		if (chunk > sizeof(kbuf))
@@ -2050,9 +2442,12 @@ int unix_send_fds(unix_socket_t *us, const void *buf, size_t len, int flags,
 		 * full-ring path below parks or reports EAGAIN exactly as for
 		 * bytes. */
 		int fd_room = 1;
-		if (nfds &&
-		    ((peer->pending_fd_head - peer->pending_fd_tail - 1 +
-		      UNIX_PENDING_FDS) % UNIX_PENDING_FDS) < nfds)
+		if (nfds && unix_fdq_room_locked(peer) < nfds)
+			fd_room = 0;
+		/* The same for the receiver's record of who sent the bytes
+		 * (SO_PASSCRED): asked only when a byte can go in. */
+		if (fd_room && (peer->tail + 1) % peer->bufsz != peer->head &&
+		    unix_cred_mark_locked(peer, &me) != 0)
 			fd_room = 0;
 		/* The offset the first byte below will have: what the receiver
 		 * matches the descriptors against.  Captured before it moves. */
@@ -2070,8 +2465,8 @@ int unix_send_fds(unix_socket_t *us, const void *buf, size_t len, int flags,
 			/* Same critical section as the bytes they ride with.
 			 * From here on the peer owns the references. */
 			for (int i = 0; i < nfds; i++) {
-				peer->pending_fds[peer->pending_fd_tail] = fd_entries[i];
-				peer->pending_fd_off[peer->pending_fd_tail] = rec_off;
+				peer->fdq->fds[peer->pending_fd_tail] = fd_entries[i];
+				peer->fdq->off[peer->pending_fd_tail] = rec_off;
 				peer->pending_fd_tail =
 					(peer->pending_fd_tail + 1) % UNIX_PENDING_FDS;
 			}
@@ -2121,7 +2516,7 @@ int unix_send_fds(unix_socket_t *us, const void *buf, size_t len, int flags,
 		 *
 		 * O_NONBLOCK is the one case where a short write IS the
 		 * contract, and it keeps the old behaviour. */
-		if (us->nonblock) {
+		if (us->nonblock || dontwait) {
 			if (sent > 0)
 				break; /* what fitted; the caller expects this */
 			unix_put(peer);
@@ -2150,11 +2545,15 @@ int unix_send_fds(unix_socket_t *us, const void *buf, size_t len, int flags,
 			/* Full means: no byte fits, OR descriptors still to
 			 * queue have no slots -- the reader's pop is what frees
 			 * those, and it wakes this channel too
-			 * (unix_fd_space_wake). */
+			 * (unix_fd_space_wake) -- OR the receiver's record of
+			 * who sent what has no room for this sender, which
+			 * reading frees as well.  Every reason the loop above
+			 * can place nothing has to be here: one left out is a
+			 * sender that goes round without ever sleeping or
+			 * looking at a signal or a close. */
 			while ((peer->tail + 1) % peer->bufsz == peer->head ||
-			       (nfds &&
-				((peer->pending_fd_head - peer->pending_fd_tail - 1 +
-				  UNIX_PENDING_FDS) % UNIX_PENDING_FDS) < nfds)) {
+			       (nfds && unix_fdq_room_locked(peer) < nfds) ||
+			       unix_cred_full_locked(peer, &me)) {
 				if (peer->closed) {
 					spin_unlock_irqrestore(&peer->lock,
 							       irqflags);
@@ -2229,6 +2628,7 @@ int unix_recv(unix_socket_t *us, void *buf, size_t len, int flags)
 
 		for (int i = 0; i < rx.nfds; i++)
 			fd_release_entry((vfs_file_t *)rx.fds[i]);
+		unix_dgram_rx_free(&rx);
 		return r;
 	}
 
@@ -2298,7 +2698,7 @@ restart:
 			 * arrived between the check above and here, and a
 			 * sleeper that misses it would never be woken. */
 			if (us->head == us->tail && !us->peer_closed &&
-			    !us->closed) {
+			    !us->shut_rd && !us->closed) {
 				rcv_cur->wait_channel = us;
 				task_set_blocked(rcv_cur);
 				spin_unlock_irqrestore(&us->lock, rf);
@@ -2318,6 +2718,16 @@ restart:
 		if (r == -ENODATA)
 			goto restart;
 		return r;
+	}
+
+	/* A stream receives no further than the process can reach (see
+	 * unix_send_fds). */
+	if (len) {
+		uint64_t reach = mm_prefault_user_range((uint64_t)dst, len, 1);
+
+		if (!reach)
+			return -EFAULT;
+		len = (size_t)reach;
 	}
 
 	uint64_t irqflags;
@@ -2488,8 +2898,9 @@ static void unix_put(unix_socket_t *us)
 	 *
 	 * Collected under the lock and released after it: releasing can close
 	 * a socket or a pipe of its own, which takes locks and can free. */
-	void *dead_fds[UNIX_PENDING_FDS];
-	int n_dead = 0;
+	struct unix_fd_ring *dead_q;
+	struct unix_cred_ring *dead_credq;
+	int dq_head, dq_tail;
 
 	spin_lock_irqsave(&unix_table_lock, &tflags);
 	spin_lock_irqsave(&us->lock, &flags);
@@ -2498,12 +2909,18 @@ static void unix_put(unix_socket_t *us)
 	WARN_ON(us->dg_peer != NULL || us->dg_head != NULL);
 	WARN_ON(us->accept_head !=
 		us->accept_tail); /* destroyed with connections queued */
-	while (us->pending_fd_head != us->pending_fd_tail &&
-	       n_dead < UNIX_PENDING_FDS) {
-		dead_fds[n_dead++] = us->pending_fds[us->pending_fd_head];
-		us->pending_fds[us->pending_fd_head] = NULL;
-		us->pending_fd_head = (us->pending_fd_head + 1) % UNIX_PENDING_FDS;
-	}
+	/* The whole queue is taken: nothing can reach it from here on. */
+	dead_q = us->fdq;
+	dq_head = us->pending_fd_head;
+	dq_tail = us->pending_fd_tail;
+	us->fdq = NULL;
+	us->pending_fd_head = 0;
+	us->pending_fd_tail = 0;
+	dead_credq = us->credq;
+	us->credq = NULL;
+	us->passcred = 0;
+	us->cred_head = 0;
+	us->cred_count = 0;
 	dead_ring = us->buf;
 	us->buf = NULL;
 	us->bufsz = 0;
@@ -2518,9 +2935,15 @@ static void unix_put(unix_socket_t *us)
 	spin_unlock_irqrestore(&us->lock, flags);
 	spin_unlock_irqrestore(&unix_table_lock, tflags);
 
-	for (int i = 0; i < n_dead; i++)
-		fd_release_entry((vfs_file_t *)dead_fds[i]);
+	if (dead_q) {
+		for (int i = dq_head; i != dq_tail;
+		     i = (i + 1) % UNIX_PENDING_FDS)
+			fd_release_entry((vfs_file_t *)dead_q->fds[i]);
+		kfree(dead_q);
+	}
 
+	if (dead_credq)
+		kfree(dead_credq);
 	if (dead_ring)
 		kfree(dead_ring);
 }
@@ -2789,22 +3212,24 @@ int unix_socketpair(int type, unix_socket_t *sv[2])
 	// under unix_table_lock so no concurrent unix_create can alias the
 	// same slot.
 	uint64_t tflags;
-	spin_lock_irqsave(&unix_table_lock, &tflags);
-	int idx0 = unix_alloc_locked();
-	if (idx0 < 0) {
+	int idx0, idx1;
+
+	for (;;) {
+		spin_lock_irqsave(&unix_table_lock, &tflags);
+		idx0 = unix_alloc_locked();
+		idx1 = idx0 >= 0 ? unix_alloc_locked() : -1;
+		if (idx1 >= 0)
+			break;
+		if (idx0 >= 0)
+			unix_slot(idx0)->active = 0;
 		spin_unlock_irqrestore(&unix_table_lock, tflags);
-		return -ENOMEM;
+		/* Full: more slots, made with no lock held. */
+		if (unix_table_grow() < 0)
+			return -ENOMEM;
 	}
 
-	int idx1 = unix_alloc_locked();
-	if (idx1 < 0) {
-		unix_sockets[idx0].active = 0;
-		spin_unlock_irqrestore(&unix_table_lock, tflags);
-		return -ENOMEM;
-	}
-
-	unix_socket_t *s0 = &unix_sockets[idx0];
-	unix_socket_t *s1 = &unix_sockets[idx1];
+	unix_socket_t *s0 = unix_slot(idx0);
+	unix_socket_t *s1 = unix_slot(idx1);
 
 	// Initialize s0 (all but its poll queue -- see wq_zero_around())
 	struct wait_queue_head *keep0[] = { &s0->poll_wq };
@@ -2998,6 +3423,18 @@ int unix_setsockopt(unix_socket_t *us, int level, int optname,
 			return -EINVAL;
 		return 0;
 
+	case SO_PASSCRED: {
+		/* Every message received from now on carries its sender's
+		 * credentials; see "Sender credentials".  Turning it off keeps
+		 * the queue for a later turn on. */
+		if (!optval || optlen < (socklen_t)sizeof(int))
+			return -EINVAL;
+		if (*(const int *)optval)
+			return unix_passcred_enable(us);
+		us->passcred = 0;
+		return 0;
+	}
+
 	default:
 		return -ENOPROTOOPT;
 	}
@@ -3044,6 +3481,10 @@ int unix_getsockopt(unix_socket_t *us, int level, int optname, void *optval,
 	switch (optname) {
 	case SO_TYPE:
 		val = us->type;
+		break;
+
+	case SO_PASSCRED:
+		val = us->passcred ? 1 : 0;
 		break;
 
 	case SO_ACCEPTCONN:
@@ -3216,19 +3657,21 @@ int unix_push_fd(unix_socket_t *sock, void *entry)
 {
 	if (!sock)
 		return -EBADF;
+	if (unix_fdq_ensure(sock) != 0)
+		return -ENOMEM;
 	uint64_t flags;
 	spin_lock_irqsave(&sock->lock, &flags);
 	int next = (sock->pending_fd_tail + 1) % UNIX_PENDING_FDS;
-	if (next == sock->pending_fd_head) {
+	if (unix_fdq_room_locked(sock) < 1) {
 		spin_unlock_irqrestore(&sock->lock, flags);
 		return -EAGAIN;
 	}
-	sock->pending_fds[sock->pending_fd_tail] = entry;
+	sock->fdq->fds[sock->pending_fd_tail] = entry;
 	/* Associate this fd with the byte offset that immediately precedes
      * the data the sender is about to push.  recvmsg uses this to clamp
      * the byte count it returns so the cmsg lines up with the right
      * imsg frame on the peer side. */
-	sock->pending_fd_off[sock->pending_fd_tail] = sock->bytes_written;
+	sock->fdq->off[sock->pending_fd_tail] = sock->bytes_written;
 	sock->pending_fd_tail = next;
 	spin_unlock_irqrestore(&sock->lock, flags);
 	return 0;
@@ -3269,7 +3712,7 @@ int unix_pop_fd(unix_socket_t *sock, void **out_entry)
 		spin_unlock_irqrestore(&sock->lock, flags);
 		return -EAGAIN;
 	}
-	*out_entry = sock->pending_fds[sock->pending_fd_head];
+	*out_entry = sock->fdq->fds[sock->pending_fd_head];
 	sock->pending_fd_head = (sock->pending_fd_head + 1) % UNIX_PENDING_FDS;
 	spin_unlock_irqrestore(&sock->lock, flags);
 	return 0;
@@ -3285,7 +3728,7 @@ int unix_peek_fd_offset(unix_socket_t *sock, uint64_t *out_off)
 		spin_unlock_irqrestore(&sock->lock, flags);
 		return -EAGAIN;
 	}
-	*out_off = sock->pending_fd_off[sock->pending_fd_head];
+	*out_off = sock->fdq->off[sock->pending_fd_head];
 	spin_unlock_irqrestore(&sock->lock, flags);
 	return 0;
 }
@@ -3306,8 +3749,10 @@ int unix_peek_fd_offset(unix_socket_t *sock, uint64_t *out_off)
 void unix_dump_sockets(struct tty *tty)
 {
 	tty_printf(tty, "=== AF_UNIX table ===\n");
-	for (int i = 0; i < MAX_UNIX_SOCKETS; i++) {
-		unix_socket_t *u = &unix_sockets[i];
+	int nslots = unix_nslots();
+
+	for (int i = 0; i < nslots; i++) {
+		unix_socket_t *u = unix_slot(i);
 		if (!*(volatile int *)&u->active)
 			continue;
 		unix_socket_t *peer =
@@ -3340,12 +3785,12 @@ void unix_dump_sockets(struct tty *tty)
 		}
 		tty_printf(
 			tty,
-			"u%d ref=%d ty=%d bnd=%d lsn=%d con=%d cls=%d pcls=%d ah=%d at=%d h=%d t=%d peer=%d par=%d nlen=%d name=%s\n",
-			i, u->ref_count, u->type, u->bound, u->listening,
+			"u%d id=%d ref=%d ty=%d bnd=%d lsn=%d con=%d cls=%d pcls=%d ah=%d at=%d h=%d t=%d peer=%d par=%d nlen=%d name=%s\n",
+			i, (int)u->id, u->ref_count, u->type, u->bound, u->listening,
 			u->connected, u->closed, u->peer_closed, u->accept_head,
 			u->accept_tail, u->head, u->tail,
-			peer ? (int)(peer - unix_sockets) : -1,
-			par ? (int)(par - unix_sockets) : -1, nlen, nm);
+			peer ? (int)peer->id : -1, par ? (int)par->id : -1,
+			nlen, nm);
 	}
 
 	tty_printf(tty, "=====================\n");

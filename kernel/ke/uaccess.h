@@ -30,5 +30,10 @@ int copy_user_string_array(const char *const *user_arr, size_t *count_left,
 void free_user_string_array(char **arr);
 int user_strnlen(const char *user_str, size_t max_len, size_t *out_len);
 bool validate_user_ptr(uint64_t ptr, size_t len);
+/* validate_user_ptr(), and every byte of the range one the calling process
+ * could reach itself -- no PROT_NONE page, no hole (pages not yet resident
+ * are faulted in).  For the raw accesses (smap_disable()) a syscall makes
+ * to a user object of known size. */
+bool user_access_ok(uint64_t ptr, size_t len);
 
 #endif /* _KERNEL_KE_UACCESS_H */

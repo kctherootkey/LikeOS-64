@@ -22,7 +22,8 @@ typedef long     time_t;
 typedef uint32_t nlink_t;
 typedef uint64_t dev_t;
 typedef uint64_t ino_t;
-typedef uint32_t blksize_t;
+/* Signed, as POSIX asks for both; st_blksize is 64 bits wide. */
+typedef int64_t  blksize_t;
 typedef int64_t  blkcnt_t;
 /* The 64-bit file offset of the large-file system calls; off_t is 64 bits
  * here already, so it is the same type. */
@@ -62,6 +63,9 @@ typedef unsigned int   u_int32_t;
 typedef unsigned long  u_int64_t;
 
 typedef int64_t  off64_t;
+/* The other large-file names: the same types, which are 64 bits already. */
+typedef uint64_t ino64_t;
+typedef int64_t  blkcnt64_t;
 typedef long     suseconds_t;
 /* The argument type of usleep(3) and ualarm(3): a count of microseconds,
  * unsigned and at least 32 bits.  POSIX dropped the type in 2008 along with
@@ -70,7 +74,9 @@ typedef long     suseconds_t;
 typedef unsigned int useconds_t;
 typedef long     clock_t;
 typedef int      key_t;
-typedef int      id_t;
+/* Wide enough for any pid_t, uid_t or gid_t (POSIX), so unsigned like
+ * uid_t. */
+typedef uint32_t id_t;
 
 typedef char*    caddr_t;
 

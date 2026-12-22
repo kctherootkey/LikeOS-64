@@ -40,6 +40,22 @@ extern "C" {
 #define MAP_STACK       0x20000
 /* MAP_FIXED that fails with EEXIST rather than replace an existing mapping. */
 #define MAP_FIXED_NOREPLACE 0x100000
+/* Accepted and ignored by the kernel.  MAP_DENYWRITE is a historical flag
+ * with no effect anywhere.  MAP_LOCKED asks for the pages to stay resident,
+ * as mlock() does: there is no swap, so anonymous memory is never paged out,
+ * and the mapping is made as any other (mlock() likewise succeeds without
+ * doing anything). */
+#define MAP_DENYWRITE   0x0800
+#define MAP_LOCKED      0x2000
+/* Huge-page mappings.  There is no huge-page pool here: mmap() with
+ * MAP_HUGETLB fails with ENOMEM, as it does on any system whose pool is
+ * empty, and the caller falls back to ordinary pages.  MAP_HUGE_2MB and
+ * MAP_HUGE_1GB select a size within MAP_HUGE_MASK << MAP_HUGE_SHIFT. */
+#define MAP_HUGETLB     0x40000
+#define MAP_HUGE_SHIFT  26
+#define MAP_HUGE_MASK   0x3f
+#define MAP_HUGE_2MB    (21 << MAP_HUGE_SHIFT)
+#define MAP_HUGE_1GB    (30 << MAP_HUGE_SHIFT)
 
 // mmap error return
 #define MAP_FAILED      ((void*)-1)
@@ -62,6 +78,17 @@ extern "C" {
 #define MADV_NOHUGEPAGE 15
 #define MADV_DONTDUMP   16
 #define MADV_DODUMP     17
+
+/* posix_madvise(): the POSIX form of the hints above.  POSIX_MADV_DONTNEED
+ * is purely advisory -- unlike MADV_DONTNEED it never discards data -- so
+ * it is accepted and nothing is done.  The return value is an error number,
+ * not -1/errno. */
+#define POSIX_MADV_NORMAL     0
+#define POSIX_MADV_RANDOM     1
+#define POSIX_MADV_SEQUENTIAL 2
+#define POSIX_MADV_WILLNEED   3
+#define POSIX_MADV_DONTNEED   4
+int posix_madvise(void *addr, size_t len, int advice);
 
 int madvise(void* addr, size_t len, int advice);
 /* One byte per page of the range into vec, bit 0 = resident.  Pages a

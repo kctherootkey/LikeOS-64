@@ -91,6 +91,8 @@
 #include <sys/select.h>
 #include <sys/epoll.h>
 #include <net/if.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
 #include <net/if_arp.h>
 /* Netlink (rtnetlink, generic netlink) and packet sockets with classic
  * BPF filters -- the network section. */
@@ -124,6 +126,15 @@
 #include <sys/xattr.h>
 #include <pwd.h>
 #include <grp.h>
+#include <mqueue.h>
+#include <nl_types.h>
+#include <syscall.h>
+#include <syslog.h>
+#include <linux/kdev_t.h>
+#include <sys/personality.h>
+#include <sys/fsuid.h>
+#include <sys/quota.h>
+#include <sys/fanotify.h>
 #include <shadow.h>
 #include <crypt.h>
 #include <security/pam_appl.h>
@@ -388,6 +399,29 @@ static int g_ctor_saw_main_before;
 __attribute__((constructor)) static void likeos_test_ctor(void)
 {
 	g_ctor_ran = 1;
+}
+
+/* Constructors with priorities run lowest first, whatever order they are
+ * defined in, and before the plain ones. */
+static char g_ctor_order[8];
+static int g_ctor_order_n;
+
+__attribute__((constructor(300))) static void likeos_test_ctor_p300(void)
+{
+	if (g_ctor_order_n < 7)
+		g_ctor_order[g_ctor_order_n++] = 'c';
+}
+
+__attribute__((constructor(200))) static void likeos_test_ctor_p200(void)
+{
+	if (g_ctor_order_n < 7)
+		g_ctor_order[g_ctor_order_n++] = 'b';
+}
+
+__attribute__((constructor)) static void likeos_test_ctor_plain(void)
+{
+	if (g_ctor_order_n < 7)
+		g_ctor_order[g_ctor_order_n++] = 'z';
 }
 
 /* ------------------------------------------------------------------ *
@@ -950,39 +984,6 @@ static void run_tcp_large_transfer_case(const char *prefix, uint32_t bind_ip,
 	}
 
 	close(server_fd);
-}
-
-static void run_programerror_case(const char *name, const char *mode,
-				  int expected_sig)
-{
-	pid_t child = fork();
-	if (child < 0) {
-		test_fail(name);
-		return;
-	}
-	if (child == 0) {
-		char *argv_exec[] = { "/usr/local/bin/progerr", (char *)mode,
-				      NULL };
-		char *envp_exec[] = { NULL };
-		execve("/usr/local/bin/progerr", argv_exec, envp_exec);
-		_exit(1);
-	}
-
-	int status = 0;
-	pid_t waited = waitpid(child, &status, 0);
-	if (waited != child) {
-		test_fail(name);
-		return;
-	}
-
-	int ok = 0;
-	if (WIFSIGNALED(status) && WTERMSIG(status) == expected_sig) {
-		ok = 1;
-	} else if (WIFEXITED(status) &&
-		   WEXITSTATUS(status) == (128 + expected_sig)) {
-		ok = 1;
-	}
-	test_result(name, ok);
 }
 
 // ========================================
@@ -3935,7 +3936,7 @@ static void au_test_diag(int fd)
  * supplementary groups, then report, per node, whether the open came out as
  * `want_denied' expects (EACCES), or as allowed (success, or EBUSY when the
  * audio service holds the PCM -- the permission check passed then). */
-static int au_perm_child(uid_t uid, gid_t gid, const int *groups, int ngroups,
+static int au_perm_child(uid_t uid, gid_t gid, const gid_t *groups, int ngroups,
 			 int want_denied)
 {
 	static const struct {
@@ -3974,7 +3975,7 @@ static int au_perm_child(uid_t uid, gid_t gid, const int *groups, int ngroups,
 	return res;
 }
 
-static int au_run_perm_child(uid_t uid, gid_t gid, const int *groups,
+static int au_run_perm_child(uid_t uid, gid_t gid, const gid_t *groups,
 			     int ngroups, int want_denied)
 {
 	fflush(stdout);
@@ -4012,7 +4013,7 @@ static void au_test_permissions(void)
 		    r >= 0 && (r & AU_P_MIXER));
 
 	/* The same user with `audio' as a supplementary group: allowed. */
-	int g = AU_GID_AUDIO;
+	gid_t g = AU_GID_AUDIO;
 	r = au_run_perm_child(AU_NOBODY, AU_NOBODY, &g, 1, 0);
 	test_result("supplementary audio member may open all three nodes",
 		    r == all);
@@ -5692,7 +5693,7 @@ static void test_credentials(void)
 	/* Baseline: a freshly spawned program is privileged. */
 	test_result("getuid() is root at start", getuid() == 0);
 	test_result("geteuid() is root at start", geteuid() == 0);
-	int rr = -1, ee = -1, ss = -1;
+	uid_t rr = (uid_t)-1, ee = (uid_t)-1, ss = (uid_t)-1;
 	test_result("getresuid() succeeds", getresuid(&rr, &ee, &ss) == 0);
 	test_result("getresuid() reports all-root", rr == 0 && ee == 0 &&
 							    ss == 0);
@@ -5748,7 +5749,7 @@ static void test_credentials(void)
 
 	/* A non-root effective uid cannot raise privilege. */
 	test_result("setuid(1) denied for non-root", setuid(1) < 0);
-	int grp[1] = { 7 };
+	gid_t grp[1] = { 7 };
 	test_result("setgroups() denied for non-root", setgroups(1, grp) < 0);
 
 	/* A non-root process cannot read a root-owned 0600 file ... */
@@ -5778,9 +5779,9 @@ static void test_credentials(void)
 	test_result("root can chmod the file", chmod(secret, 0644) == 0);
 
 	/* Supplementary groups round-trip as root. */
-	int setg[2] = { 10, 20 };
+	gid_t setg[2] = { 10, 20 };
 	test_result("setgroups() succeeds as root", setgroups(2, setg) == 0);
-	int gotg[8];
+	gid_t gotg[8];
 	int ng = getgroups(8, gotg);
 	test_result("getgroups() returns the set count", ng == 2);
 
@@ -5865,7 +5866,7 @@ static void test_userdb(void)
 	int ig = initgroups("root", 0);
 	test_result("initgroups(\"root\", 0) succeeds", ig == 0);
 	if (ig == 0) {
-		int list[32];
+		gid_t list[32];
 		int n = getgroups(32, list);
 		int has0 = 0, i;
 		for (i = 0; i < n; i++)
@@ -5956,7 +5957,7 @@ static void test_extra_creds(void)
 	/* Run credential changes in a child so we never disturb the runner. */
 	pid_t pid = fork();
 	if (pid == 0) {
-		int r, e, s;
+		uid_t r, e, s;
 		int ok = 1;
 		/* Change the group id FIRST, while still privileged (euid 0);
 		 * dropping euid via setreuid would remove the privilege needed
@@ -7752,7 +7753,15 @@ static void test_ptrace_signal_delivery_stop(void)
 	if (pid == 0) {
 		if (ptrace(PTRACE_TRACEME, 0, NULL, 0) != 0)
 			_exit(42);
-		*(volatile int *)1 = 1; /* write to a page that is not there */
+		{
+			/* Write to a page that is not there.  Through a value
+			 * the compiler cannot see, so it does not reason about
+			 * the object at address 1. */
+			volatile int *nowhere = (volatile int *)1;
+
+			__asm__ volatile("" : "+r"(nowhere));
+			*nowhere = 1;
+		}
 		_exit(9);		/* not reached */
 	}
 
@@ -12650,8 +12659,10 @@ static void test_semaphores(void)
 	/* pshared is refused rather than silently ignored. */
 	test_result("sem_init(pshared) reports ENOSYS",
 		    sem_init(&s, 1, 0) == -1 && errno == ENOSYS);
-	test_result("sem_open() reports ENOSYS",
-		    sem_open("/x", 0) == SEM_FAILED && errno == ENOSYS);
+	errno = 0;
+	test_result("sem_open() of a missing name without O_CREAT is ENOENT",
+		    sem_open("/likeos-no-such-sem", 0) == SEM_FAILED &&
+			    errno == ENOENT);
 
 	/* Timed wait: must actually time out, and must do so at roughly the
 	 * requested time rather than immediately or never. */
@@ -13801,8 +13812,8 @@ static void test_orphan_reaping(void)
  * testing the wrappers would not have caught it.
  * ====================================================================== */
 
-/* The syscall number, spelled out here: <sys/syscall.h> does not export it
- * and the point of this section is to bypass the libc wrappers entirely. */
+/* The syscall number, spelled out here under a name of this file's own: the
+ * point of this section is to bypass the libc wrappers entirely. */
 #define SYS_FUTEX 315
 
 #define FUTEX_WAIT_OP 0
@@ -18428,6 +18439,7 @@ static int ftw_count_cb(const char *path, const struct stat *st, int type,
 {
 	(void)path;
 	(void)st;
+	(void)f;
 	if (type == FTW_F)
 		g_ftw_files++;
 	if (type == FTW_D || type == FTW_DP) {
@@ -18731,6 +18743,17 @@ static void test_ucontext(void)
 			    *(volatile int *)g_uc_good_buf == 0x11223344);
 	}
 	sigaction(SIGSEGV, &old, NULL);
+
+	/* ---- A handler is entered with the stack aligned as the ABI says ---- */
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = sig_align_handler;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGUSR2, &sa, &old);
+	__sig_align_rsp_ok = -1;
+	raise(SIGUSR2);
+	sigaction(SIGUSR2, &old, NULL);
+	test_result("signal handler entered with a 16-byte aligned stack",
+		    __sig_align_rsp_ok == 1);
 
 	/* ---- SA_ONSTACK: the handler runs on the alternate stack ---- */
 	g_uc_altstack = malloc(SIGSTKSZ);
@@ -21344,7 +21367,8 @@ static void test_drm_vmw_overlay(void)
 		    vmw_cmd(fd, DRM_VMW_UNREF_STREAM, _IOC_WRITE, &sa, sizeof(sa)) == -1 && errno == EINVAL);
 	gp.param = DRM_VMW_PARAM_NUM_FREE_STREAMS;
 	vmw_cmd(fd, DRM_VMW_GET_PARAM, _IOC_READ | _IOC_WRITE, &gp, sizeof(gp));
-	test_result("vmw the stream is free again", gp.value == nstreams);
+	test_result("vmw the stream is free again",
+		    gp.value == (__u64)nstreams);
 	if (brc == 0) {
 		struct drm_vmw_unref_dmabuf_arg ub = { .handle = bo.rep.handle };
 		vmw_cmd(fd, DRM_VMW_UNREF_DMABUF, _IOC_WRITE, &ub, sizeof(ub));
@@ -27572,6 +27596,3613 @@ out:
 	}
 }
 
+// ============================================================================
+// Process-control calls, resource limits, the vDSO, xlocale, backtraces,
+// thread-specific data beyond 128 keys and the kernel-interface headers --
+// what a multi-process browser relies on.
+// ============================================================================
+#include <sys/syscall.h>
+#include <asm/unistd.h>
+/* This file's futex section names its own FUTEX_WAKE_OP (the plain wake);
+ * keep that one for the code below. */
+#pragma push_macro("FUTEX_WAKE_OP")
+#undef FUTEX_WAKE_OP
+#include <linux/futex.h>
+static const int bp_futex_wake_op = FUTEX_WAKE_OP;
+#pragma pop_macro("FUTEX_WAKE_OP")
+#include <linux/memfd.h>
+#include <linux/limits.h>
+#include <sys/user.h>
+#include <sys/sendfile.h>
+#include <sys/statfs.h>
+#include <execinfo.h>
+#include <ctype.h>
+#include <elf.h>
+
+static void test_headers_compat(void)
+{
+	printf("\n--- kernel-interface headers ---\n");
+	test_result("__NR_gettid is the LikeOS number",
+		    __NR_gettid == 313 && SYS_gettid == 313);
+	/* Upper-case SYS_* names are the C library's private spelling:
+	 * programs use them as identifiers of their own. */
+#if defined(SYS_CHROOT) || defined(SYS_READ) || defined(SYS_SOCKET) || \
+	defined(SYS_SEND) || defined(SYS_GETTID) || defined(SYS_PIPE2) || \
+	defined(SYS_GETPROCINFO) || defined(SYS_MEMSTATS)
+	const int upper_sys_names = 1;
+#else
+	const int upper_sys_names = 0;
+#endif
+	test_result("<sys/syscall.h> defines no upper-case SYS_* names",
+		    !upper_sys_names);
+	test_result("SYS_chroot / SYS_socket are the LikeOS numbers",
+		    SYS_chroot == 400 && SYS_socket == 340 &&
+			    __NR_chroot == 400);
+	test_result("syscall(__NR_gettid) == gettid()",
+		    syscall(__NR_gettid) == gettid());
+	test_result("__NR_* of the new calls",
+		    __NR_pipe2 == 443 && __NR_prlimit64 == 444 &&
+			    __NR_waitid == 445 && __NR_getcpu == 446 &&
+			    __NR_close_range == 447 && __NR_unshare == 448 &&
+			    __NR_setns == 449);
+	test_result("SYS_pipe2..SYS_setns",
+		    SYS_pipe2 == 443 && SYS_prlimit64 == 444 &&
+			    SYS_waitid == 445 && SYS_getcpu == 446 &&
+			    SYS_close_range == 447 && SYS_unshare == 448 &&
+			    SYS_setns == 449);
+	test_result("__NR_futex / __NR_sched_yield / __NR_newfstatat",
+		    __NR_futex == 315 && __NR_sched_yield == 24 &&
+			    __NR_newfstatat == 243 && __NR_memfd_create == 416);
+	test_result("<linux/futex.h> private ops",
+		    FUTEX_WAKE_PRIVATE == 129 && FUTEX_WAIT_PRIVATE == 128 &&
+			    FUTEX_TID_MASK == 0x3fffffffu &&
+			    bp_futex_wake_op == 5 &&
+			    sizeof(struct robust_list_head) == 24);
+	test_result("<linux/memfd.h>", MFD_CLOEXEC == 1 &&
+					       MFD_ALLOW_SEALING == 2);
+	test_result("<linux/limits.h>", PATH_MAX == 4096 && NAME_MAX == 255 &&
+						XATTR_SIZE_MAX == 4096);
+	test_result("<sys/user.h> user_regs_struct is the ptrace layout",
+		    sizeof(struct user_regs_struct) ==
+				    sizeof(struct ptrace_regs) &&
+			    offsetof(struct user_regs_struct, rip) ==
+				    offsetof(struct ptrace_regs, rip) &&
+			    offsetof(struct user_regs_struct, fs_base) ==
+				    offsetof(struct ptrace_regs, fs_base) &&
+			    sizeof(struct user_fpregs_struct) == 512);
+	{
+		struct statfs sf;
+		test_result("<sys/statfs.h> statfs(/)",
+			    statfs("/", &sf) == 0 && sf.f_bsize > 0);
+	}
+	{
+		int p[2];
+		char path[128], buf[8] = { 0 };
+		snprintf(path, sizeof(path), "/tmp/sendfile.%d", getpid());
+		int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+		int ok = fd >= 0 && write(fd, "abcdef", 6) == 6 &&
+			 pipe(p) == 0;
+		int64_t off = 1;
+		ok = ok && sendfile(p[1], fd, &off, 3) == 3 && off == 4 &&
+		     read(p[0], buf, 3) == 3 && memcmp(buf, "bcd", 3) == 0;
+		test_result("<sys/sendfile.h> sendfile", ok);
+		if (fd >= 0)
+			close(fd);
+		close(p[0]);
+		close(p[1]);
+		unlink(path);
+	}
+	test_result("PTHREAD_STACK_MIN is 16 KiB",
+		    PTHREAD_STACK_MIN == 16384);
+	{
+		pthread_attr_t a;
+		pthread_attr_init(&a);
+		test_result("pthread_attr_setstacksize(PTHREAD_STACK_MIN)",
+			    pthread_attr_setstacksize(&a, PTHREAD_STACK_MIN) ==
+				    0);
+		test_result("pthread_attr_setstacksize below the minimum",
+			    pthread_attr_setstacksize(&a,
+						      PTHREAD_STACK_MIN - 1) ==
+				    EINVAL);
+		pthread_attr_destroy(&a);
+	}
+}
+
+/* ---- pipe2, prlimit, close_range, unshare, setns, clone ---------------- */
+
+static void test_pipe2_flags_kernel(void)
+{
+	int p[2];
+	errno = 0;
+	test_result("pipe2(O_DIRECT) is EINVAL",
+		    pipe2(p, 0x4000 /* O_DIRECT */) == -1 && errno == EINVAL);
+	errno = 0;
+	test_result("pipe2(unknown flag) is EINVAL",
+		    pipe2(p, 0x1) == -1 && errno == EINVAL);
+	test_result("raw SYS_pipe2 with O_CLOEXEC",
+		    syscall(SYS_pipe2, p, O_CLOEXEC) == 0 &&
+			    (fcntl(p[0], F_GETFD) & FD_CLOEXEC) &&
+			    (fcntl(p[1], F_GETFD) & FD_CLOEXEC));
+	close(p[0]);
+	close(p[1]);
+}
+
+static void test_rlimits(void)
+{
+	struct rlimit rl, old;
+
+	printf("\n--- resource limits ---\n");
+	test_result("getrlimit(RLIMIT_NOFILE)",
+		    getrlimit(RLIMIT_NOFILE, &rl) == 0 &&
+			    rl.rlim_cur <= rl.rlim_max && rl.rlim_cur >= 1024);
+	test_result("RLIMIT_NOFILE hard limit is 65536", rl.rlim_max == 65536);
+	test_result("getdtablesize() is the soft limit",
+		    (rlim_t)getdtablesize() == rl.rlim_cur &&
+			    (rlim_t)sysconf(_SC_OPEN_MAX) == rl.rlim_cur);
+	test_result("getrlimit(RLIMIT_STACK) soft limit is finite",
+		    getrlimit(RLIMIT_STACK, &rl) == 0 &&
+			    rl.rlim_cur != RLIM_INFINITY &&
+			    rl.rlim_cur >= 2 * 1024 * 1024);
+	errno = 0;
+	test_result("getrlimit(16) is EINVAL",
+		    getrlimit(16, &rl) == -1 && errno == EINVAL);
+	{
+		struct rlimit bad = { 10, 5 };
+		errno = 0;
+		test_result("setrlimit cur > max is EINVAL",
+			    setrlimit(RLIMIT_CORE, &bad) == -1 &&
+				    errno == EINVAL);
+	}
+	errno = 0;
+	test_result("prlimit on a pid that does not exist is ESRCH",
+		    prlimit(999999, RLIMIT_NOFILE, NULL, &old) == -1 &&
+			    errno == ESRCH);
+	{
+		struct rlimit64 r64;
+		test_result("prlimit64(0) reads",
+			    prlimit64(0, RLIMIT_NOFILE, NULL, &r64) == 0 &&
+				    r64.rlim_max == 65536);
+	}
+
+	/* Lowered in a child: the descriptor allocator enforces the soft
+	 * limit, a grandchild inherits it, the parent can read it with
+	 * prlimit, and the old value comes back. */
+	int p[2];
+	if (pipe(p) != 0) {
+		test_fail("pipe");
+		return;
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		close(p[0]);
+		int bits = 0;
+		struct rlimit lim = { 16, 32 }, prev;
+		if (prlimit(0, RLIMIT_NOFILE, &lim, &prev) == 0 &&
+		    prev.rlim_max == 65536)
+			bits |= 1;
+		int last = -1, fd;
+		while ((fd = open("/dev/null", O_RDONLY)) >= 0)
+			last = fd;
+		int full = errno == EMFILE && last >= 0;
+		for (fd = 0; fd < 16; fd++)
+			if (fcntl(fd, F_GETFD) < 0)
+				full = 0;
+		if (full)
+			bits |= 2;
+		errno = 0;
+		if (dup2(0, 20) == -1 && errno == EBADF)
+			bits |= 4;
+		errno = 0;
+		if (fcntl(0, F_DUPFD, 20) == -1 && errno == EINVAL)
+			bits |= 8;
+		if (getdtablesize() == 16 && sysconf(_SC_OPEN_MAX) == 16)
+			bits |= 16;
+		struct rlimit hi = { 16, 64 };
+		errno = 0;
+		if (geteuid() != 0) {
+			if (setrlimit(RLIMIT_NOFILE, &hi) == -1 &&
+			    errno == EPERM)
+				bits |= 32;
+		} else {
+			bits |= 32; /* root may raise it */
+		}
+		for (fd = 3; fd <= last; fd++)
+			if (fd != p[1])
+				close(fd);
+		pid_t g = fork();
+		if (g == 0) {
+			struct rlimit r;
+			_exit(getrlimit(RLIMIT_NOFILE, &r) == 0 &&
+					      r.rlim_cur == 16 ?
+				      0 :
+				      1);
+		}
+		int st = 0;
+		if (g > 0 && waitpid(g, &st, 0) == g && WIFEXITED(st) &&
+		    WEXITSTATUS(st) == 0)
+			bits |= 64;
+		if (write(p[1], &bits, sizeof(bits)) != sizeof(bits))
+			_exit(2);
+		/* Stay until the parent has looked at the limit. */
+		usleep(300000);
+		_exit(0);
+	}
+	close(p[1]);
+	int bits = 0;
+	ssize_t got = read(p[0], &bits, sizeof(bits));
+	struct rlimit child;
+	int looked = prlimit(pid, RLIMIT_NOFILE, NULL, &child) == 0 &&
+		     child.rlim_cur == 16 && child.rlim_max == 32;
+	int st;
+	waitpid(pid, &st, 0);
+	close(p[0]);
+	test_result("prlimit(0) sets and returns the old value",
+		    got == sizeof(bits) && (bits & 1));
+	test_result("open() past the soft limit is EMFILE", bits & 2);
+	test_result("dup2() to a descriptor past the limit is EBADF",
+		    bits & 4);
+	test_result("F_DUPFD past the limit is EINVAL", bits & 8);
+	test_result("getdtablesize()/sysconf follow setrlimit", bits & 16);
+	test_result("raising the hard limit needs privilege", bits & 32);
+	test_result("a child inherits the limit", bits & 64);
+	test_result("prlimit reads another process's limit", looked);
+}
+
+static void test_close_range_unshare(void)
+{
+	printf("\n--- close_range / unshare / setns / clone ---\n");
+	int base = 200;
+	for (int i = 0; i < 4; i++)
+		dup2(0, base + i);
+	test_result("close_range(CLOEXEC) marks without closing",
+		    close_range(base, base + 1, CLOSE_RANGE_CLOEXEC) == 0 &&
+			    (fcntl(base, F_GETFD) & FD_CLOEXEC) &&
+			    (fcntl(base + 1, F_GETFD) & FD_CLOEXEC) &&
+			    !(fcntl(base + 2, F_GETFD) & FD_CLOEXEC));
+	test_result("close_range closes the range",
+		    close_range(base, base + 2, 0) == 0 &&
+			    fcntl(base, F_GETFD) == -1 &&
+			    fcntl(base + 2, F_GETFD) == -1 &&
+			    fcntl(base + 3, F_GETFD) >= 0);
+	errno = 0;
+	test_result("close_range first > last is EINVAL",
+		    close_range(base + 3, base, 0) == -1 && errno == EINVAL);
+	errno = 0;
+	test_result("close_range unknown flag is EINVAL",
+		    close_range(base, base + 3, 0x100) == -1 &&
+			    errno == EINVAL);
+	{
+		pid_t pid = fork();
+		if (pid == 0)
+			_exit(close_range(base + 3, base + 3,
+					  CLOSE_RANGE_UNSHARE) == 0 &&
+					      fcntl(base + 3, F_GETFD) == -1 &&
+					      fcntl(0, F_GETFD) >= 0 ?
+				      0 :
+				      1);
+		int st = 0;
+		waitpid(pid, &st, 0);
+		test_result("close_range(UNSHARE) closes in a private table",
+			    WIFEXITED(st) && WEXITSTATUS(st) == 0);
+		close(base + 3);
+	}
+
+	test_result("unshare(0)", unshare(0) == 0);
+	{
+		static const int nsflags[] = { CLONE_NEWNS, CLONE_NEWUSER,
+					       CLONE_NEWPID, CLONE_NEWNET,
+					       CLONE_NEWUTS, CLONE_NEWIPC,
+					       CLONE_NEWCGROUP };
+		int all = 1;
+		for (unsigned i = 0; i < sizeof(nsflags) / sizeof(nsflags[0]);
+		     i++) {
+			errno = 0;
+			if (unshare(nsflags[i]) != -1 || errno != EINVAL)
+				all = 0;
+		}
+		test_result("unshare(CLONE_NEW*) is EINVAL", all);
+	}
+	{
+		pid_t pid = fork();
+		if (pid == 0) {
+			int fd = dup(0);
+			int ok = unshare(CLONE_FILES) == 0 &&
+				 fcntl(fd, F_GETFD) >= 0 &&
+				 unshare(CLONE_FS) == 0;
+			_exit(ok ? 0 : 1);
+		}
+		int st = 0;
+		waitpid(pid, &st, 0);
+		test_result("unshare(CLONE_FILES|CLONE_FS) keeps the descriptors",
+			    WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	}
+	errno = 0;
+	test_result("setns is ENOSYS", setns(0, 0) == -1 && errno == ENOSYS);
+	{
+		errno = 0;
+		long r = syscall(SYS_clone, (long)(CLONE_NEWPID | SIGCHLD), 0L,
+				 0L, 0L, 0L);
+		if (r == 0)
+			_exit(0); /* a child the kernel should not have made */
+		if (r > 0)
+			waitpid((pid_t)r, NULL, 0);
+		test_result("clone(CLONE_NEWPID) is EINVAL",
+			    r == -1 && errno == EINVAL);
+	}
+}
+
+/* ---- waitid ------------------------------------------------------------- */
+
+static void test_waitid(void)
+{
+	siginfo_t si;
+
+	printf("\n--- waitid ---\n");
+	pid_t pid = fork();
+	if (pid == 0)
+		_exit(7);
+	memset(&si, 0xff, sizeof(si));
+	test_result("waitid(P_PID, WEXITED)",
+		    waitid(P_PID, (id_t)pid, &si, WEXITED) == 0);
+	test_result("waitid: SIGCHLD / CLD_EXITED / status / pid / uid",
+		    si.si_signo == SIGCHLD && si.si_code == CLD_EXITED &&
+			    si.si_status == 7 && si.si_pid == pid &&
+			    si.si_uid == (__typeof__(si.si_uid))getuid());
+
+	int p[2];
+	if (pipe(p) != 0)
+		return;
+	pid = fork();
+	if (pid == 0) {
+		char c;
+		close(p[1]);
+		(void)read(p[0], &c, 1);
+		_exit(3);
+	}
+	close(p[0]);
+	memset(&si, 0xff, sizeof(si));
+	test_result("waitid WNOHANG with nothing ready: 0 and si_pid 0",
+		    waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG) == 0 &&
+			    si.si_pid == 0);
+	close(p[1]); /* the child exits */
+	memset(&si, 0, sizeof(si));
+	test_result("waitid WNOWAIT reports without reaping",
+		    waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) == 0 &&
+			    si.si_pid == pid && si.si_status == 3);
+	int st = 0;
+	test_result("the child is still there for waitpid",
+		    waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+			    WEXITSTATUS(st) == 3);
+
+	pid = fork();
+	if (pid == 0) {
+		pause();
+		_exit(0);
+	}
+	kill(pid, SIGKILL);
+	memset(&si, 0, sizeof(si));
+	test_result("waitid: a killed child is CLD_KILLED with the signal",
+		    waitid(P_PID, (id_t)pid, &si, WEXITED) == 0 &&
+			    si.si_code == CLD_KILLED &&
+			    si.si_status == SIGKILL);
+	errno = 0;
+	test_result("waitid for no such child is ECHILD",
+		    waitid(P_PID, 999999, &si, WEXITED) == -1 &&
+			    errno == ECHILD);
+	errno = 0;
+	test_result("waitid without a state option is EINVAL",
+		    waitid(P_ALL, 0, &si, WNOHANG) == -1 && errno == EINVAL);
+	errno = 0;
+	test_result("waitid(P_PIDFD) is EINVAL",
+		    waitid(P_PIDFD, 3, &si, WEXITED) == -1 && errno == EINVAL);
+}
+
+/* ---- getcpu, tgkill, parent-death signal, SCM_RIGHTS -------------------- */
+
+static volatile sig_atomic_t bp_sig_seen;
+static void bp_on_sig(int sig)
+{
+	(void)sig;
+	bp_sig_seen = 1;
+}
+
+static void test_cpu_signals_fds(void)
+{
+	printf("\n--- getcpu / tgkill / PR_SET_PDEATHSIG / SCM_RIGHTS ---\n");
+	{
+		unsigned cpu = ~0u, node = ~0u;
+		long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+		test_result("getcpu", getcpu(&cpu, &node) == 0 &&
+					      (long)cpu < ncpu && node == 0);
+		int c = sched_getcpu();
+		test_result("sched_getcpu", c >= 0 && c < ncpu);
+		cpu_set_t old, one;
+		if (sched_getaffinity(0, sizeof(old), &old) == 0) {
+			int target = ncpu > 1 ? 1 : 0;
+			CPU_ZERO(&one);
+			CPU_SET(target, &one);
+			int ok = sched_setaffinity(0, sizeof(one), &one) == 0;
+			sched_yield();
+			unsigned raw = ~0u;
+			ok = ok && sched_getcpu() == target &&
+			     syscall(SYS_getcpu, &raw, NULL, NULL) == 0 &&
+			     (int)raw == target;
+			sched_setaffinity(0, sizeof(old), &old);
+			test_result("sched_getcpu follows the affinity", ok);
+		}
+	}
+	{
+		struct sigaction sa, old;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = bp_on_sig;
+		sigaction(SIGUSR1, &sa, &old);
+		bp_sig_seen = 0;
+		test_result("tgkill to this thread",
+			    tgkill(getpid(), gettid(), SIGUSR1) == 0 &&
+				    bp_sig_seen);
+		errno = 0;
+		test_result("tgkill with the wrong group is ESRCH",
+			    tgkill(999999, gettid(), SIGUSR1) == -1 &&
+				    errno == ESRCH);
+		sigaction(SIGUSR1, &old, NULL);
+	}
+	{
+		int sig = -1;
+		test_result("PR_SET_PDEATHSIG / PR_GET_PDEATHSIG",
+			    prctl(PR_SET_PDEATHSIG, SIGUSR2) == 0 &&
+				    prctl(PR_GET_PDEATHSIG, &sig) == 0 &&
+				    sig == SIGUSR2);
+		errno = 0;
+		test_result("PR_SET_PDEATHSIG out of range is EINVAL",
+			    prctl(PR_SET_PDEATHSIG, 1000) == -1 &&
+				    errno == EINVAL);
+		pid_t pid = fork();
+		if (pid == 0) {
+			int s = -1;
+			_exit(prctl(PR_GET_PDEATHSIG, &s) == 0 && s == 0 ? 0 :
+									   1);
+		}
+		int st = 0;
+		waitpid(pid, &st, 0);
+		test_result("the parent-death signal is cleared in a fork child",
+			    WIFEXITED(st) && WEXITSTATUS(st) == 0);
+		prctl(PR_SET_PDEATHSIG, 0);
+
+		/* middle forks grandchild; the grandchild asks for SIGUSR1
+		 * on its parent's death and reports it through the pipe. */
+		int p[2];
+		if (pipe(p) == 0) {
+			pid_t mid = fork();
+			if (mid == 0) {
+				close(p[0]);
+				int ready[2];
+				if (pipe(ready) != 0)
+					_exit(1);
+				pid_t g = fork();
+				if (g == 0) {
+					sigset_t set, oldset;
+					sigemptyset(&set);
+					sigaddset(&set, SIGUSR1);
+					sigprocmask(SIG_BLOCK, &set, &oldset);
+					prctl(PR_SET_PDEATHSIG, SIGUSR1);
+					char c = 1;
+					(void)write(ready[1], &c, 1);
+					struct timespec ts = { 5, 0 };
+					int got = sigtimedwait(&set, NULL, &ts);
+					c = got == SIGUSR1 ? 'Y' : 'N';
+					(void)write(p[1], &c, 1);
+					_exit(0);
+				}
+				char c;
+				(void)read(ready[0], &c, 1);
+				_exit(0); /* the parent dies */
+			}
+			close(p[1]);
+			int st2;
+			waitpid(mid, &st2, 0);
+			char res = 0;
+			(void)read(p[0], &res, 1);
+			close(p[0]);
+			test_result("the parent-death signal arrives", res == 'Y');
+		}
+	}
+	{
+		int sv[2];
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+			int fds[254];
+			for (int i = 0; i < 254; i++)
+				fds[i] = 0;
+			char cbuf[CMSG_SPACE(sizeof(fds))]
+				__attribute__((aligned(8)));
+			char b = 'x';
+			struct iovec iov = { &b, 1 };
+			struct msghdr m;
+			memset(&m, 0, sizeof(m));
+			m.msg_iov = &iov;
+			m.msg_iovlen = 1;
+			m.msg_control = cbuf;
+			struct cmsghdr *cm;
+
+			/* 254 descriptors: one more than a message may carry. */
+			m.msg_controllen = CMSG_SPACE(254 * sizeof(int));
+			cm = CMSG_FIRSTHDR(&m);
+			cm->cmsg_level = SOL_SOCKET;
+			cm->cmsg_type = SCM_RIGHTS;
+			cm->cmsg_len = CMSG_LEN(254 * sizeof(int));
+			memcpy(CMSG_DATA(cm), fds, 254 * sizeof(int));
+			errno = 0;
+			test_result("SCM_RIGHTS with 254 descriptors is EINVAL",
+				    sendmsg(sv[0], &m, 0) == -1 &&
+					    errno == EINVAL);
+
+			m.msg_controllen = CMSG_SPACE(253 * sizeof(int));
+			cm = CMSG_FIRSTHDR(&m);
+			cm->cmsg_len = CMSG_LEN(253 * sizeof(int));
+			test_result("SCM_RIGHTS with 253 descriptors",
+				    sendmsg(sv[0], &m, 0) == 1);
+			char rbuf[CMSG_SPACE(253 * sizeof(int))]
+				__attribute__((aligned(8)));
+			memset(&m, 0, sizeof(m));
+			m.msg_iov = &iov;
+			m.msg_iovlen = 1;
+			m.msg_control = rbuf;
+			m.msg_controllen = sizeof(rbuf);
+			int n = 0, cloexec = 1;
+			if (recvmsg(sv[1], &m, MSG_CMSG_CLOEXEC) == 1) {
+				cm = CMSG_FIRSTHDR(&m);
+				if (cm && cm->cmsg_type == SCM_RIGHTS) {
+					n = (int)((cm->cmsg_len - CMSG_LEN(0)) /
+						  sizeof(int));
+					int *got = (int *)CMSG_DATA(cm);
+					for (int i = 0; i < n; i++) {
+						if (!(fcntl(got[i], F_GETFD) &
+						      FD_CLOEXEC))
+							cloexec = 0;
+						close(got[i]);
+					}
+				}
+			}
+			test_result("253 descriptors arrive", n == 253);
+			test_result("MSG_CMSG_CLOEXEC marks them close-on-exec",
+				    n == 253 && cloexec);
+
+			/* Without the flag: not close-on-exec. */
+			m.msg_control = cbuf;
+			m.msg_controllen = CMSG_SPACE(sizeof(int));
+			cm = CMSG_FIRSTHDR(&m);
+			cm->cmsg_level = SOL_SOCKET;
+			cm->cmsg_type = SCM_RIGHTS;
+			cm->cmsg_len = CMSG_LEN(sizeof(int));
+			memcpy(CMSG_DATA(cm), fds, sizeof(int));
+			int plain = -1;
+			if (sendmsg(sv[0], &m, 0) == 1) {
+				m.msg_control = rbuf;
+				m.msg_controllen = sizeof(rbuf);
+				if (recvmsg(sv[1], &m, 0) == 1) {
+					cm = CMSG_FIRSTHDR(&m);
+					int fd = *(int *)CMSG_DATA(cm);
+					plain = fcntl(fd, F_GETFD) & FD_CLOEXEC;
+					close(fd);
+				}
+			}
+			test_result("without MSG_CMSG_CLOEXEC they are not",
+				    plain == 0);
+			close(sv[0]);
+			close(sv[1]);
+		}
+	}
+}
+
+/* ---- The vDSO ------------------------------------------------------------ */
+
+static void test_vdso_clocks(void)
+{
+	printf("\n--- vDSO ---\n");
+	unsigned long base = getauxval(AT_SYSINFO_EHDR);
+	test_result("AT_SYSINFO_EHDR names an ELF image",
+		    base && memcmp((const void *)base, "\177ELF", 4) == 0);
+	{
+		Dl_info info;
+		test_result("dladdr on a vDSO address does not crash",
+			    !base || dladdr((void *)(base + 0x100), &info) >= 0);
+	}
+	struct timespec a, b, k;
+	int ok = 1;
+	for (int i = 0; i < 1000 && ok; i++) {
+		if (clock_gettime(CLOCK_MONOTONIC, &a) != 0 ||
+		    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &k) != 0 ||
+		    clock_gettime(CLOCK_MONOTONIC, &b) != 0)
+			ok = 0;
+		long long ta = a.tv_sec * 1000000000LL + a.tv_nsec;
+		long long tk = k.tv_sec * 1000000000LL + k.tv_nsec;
+		long long tb = b.tv_sec * 1000000000LL + b.tv_nsec;
+		if (!(ta <= tk && tk <= tb))
+			ok = 0;
+	}
+	test_result("CLOCK_MONOTONIC agrees with the system call and never "
+		    "goes back",
+		    ok);
+	{
+		struct timespec r, s;
+		test_result("CLOCK_REALTIME close to the system call's",
+			    clock_gettime(CLOCK_REALTIME, &r) == 0 &&
+				    syscall(SYS_clock_gettime, CLOCK_REALTIME,
+					    &s) == 0 &&
+				    llabs((long long)(s.tv_sec - r.tv_sec)) <= 1);
+		struct timeval tv;
+		time_t t1 = time(NULL);
+		test_result("gettimeofday / time agree",
+			    gettimeofday(&tv, NULL) == 0 &&
+				    llabs((long long)(tv.tv_sec - t1)) <= 1 &&
+				    tv.tv_usec >= 0 && tv.tv_usec < 1000000);
+		test_result("clock_getres(CLOCK_MONOTONIC)",
+			    clock_getres(CLOCK_MONOTONIC, &r) == 0 &&
+				    r.tv_sec == 0 && r.tv_nsec > 0);
+		test_result("CLOCK_PROCESS_CPUTIME_ID through the vDSO",
+			    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &r) == 0);
+		errno = 0;
+		test_result("an unknown clock is -1/EINVAL",
+			    clock_gettime((clockid_t)999, &r) == -1 &&
+				    errno == EINVAL);
+		errno = 0;
+		test_result("clock_getres of an unknown clock is -1/EINVAL",
+			    clock_getres((clockid_t)999, &r) == -1 &&
+				    errno == EINVAL);
+	}
+}
+
+/* ---- Thread-specific data beyond 128 keys ------------------------------- */
+
+static volatile int bp_dtor_count;
+static void bp_dtor(void *v)
+{
+	(void)v;
+	__atomic_add_fetch(&bp_dtor_count, 1, __ATOMIC_RELAXED);
+}
+
+static pthread_key_t bp_keys[PTHREAD_KEYS_MAX];
+static int bp_nkeys;
+
+static void *bp_tsd_thread(void *arg)
+{
+	(void)arg;
+	int ok = 1;
+	for (int i = 0; i < bp_nkeys; i++)
+		if (pthread_getspecific(bp_keys[i]) != NULL)
+			ok = 0;
+	for (int i = 0; i < bp_nkeys; i++)
+		pthread_setspecific(bp_keys[i], (void *)(long)(i + 1));
+	for (int i = 0; i < bp_nkeys; i++)
+		if (pthread_getspecific(bp_keys[i]) != (void *)(long)(i + 1))
+			ok = 0;
+	return (void *)(long)ok;
+}
+
+static void test_tsd_many_keys(void)
+{
+	printf("\n--- 1024 thread-specific data keys ---\n");
+	test_result("PTHREAD_KEYS_MAX is 1024", PTHREAD_KEYS_MAX == 1024);
+	bp_nkeys = 0;
+	while (bp_nkeys < PTHREAD_KEYS_MAX &&
+	       pthread_key_create(&bp_keys[bp_nkeys], bp_dtor) == 0)
+		bp_nkeys++;
+	pthread_key_t extra;
+	test_result("keys run out with EAGAIN, not before 900",
+		    bp_nkeys > 900 && pthread_key_create(&extra, NULL) == EAGAIN);
+	int hi = 0;
+	for (int i = 0; i < bp_nkeys; i++)
+		if (bp_keys[i] >= 128)
+			hi++;
+	test_result("keys above 128 handed out", hi > 700);
+	bp_dtor_count = 0;
+	pthread_t t;
+	void *res = NULL;
+	int ok = pthread_create(&t, NULL, bp_tsd_thread, NULL) == 0 &&
+		 pthread_join(t, &res) == 0;
+	test_result("a thread stores and reads every key", ok && res);
+	test_result("every destructor ran at thread exit",
+		    bp_dtor_count == bp_nkeys);
+	for (int i = 0; i < bp_nkeys; i++)
+		pthread_key_delete(bp_keys[i]);
+	test_result("deleted keys can be created again",
+		    pthread_key_create(&extra, NULL) == 0 &&
+			    pthread_key_delete(extra) == 0);
+}
+
+/* ---- xlocale ------------------------------------------------------------- */
+
+static void *bp_locale_thread(void *arg)
+{
+	(void)arg;
+	return uselocale(NULL) == LC_GLOBAL_LOCALE ? (void *)1 : NULL;
+}
+
+static void test_xlocale(void)
+{
+	printf("\n--- xlocale ---\n");
+	locale_t c = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+	test_result("newlocale(LC_ALL_MASK, \"C\")", c != (locale_t)0);
+	errno = 0;
+	test_result("newlocale with a bad mask is EINVAL",
+		    newlocale(1 << 20, "C", (locale_t)0) == (locale_t)0 &&
+			    errno == EINVAL);
+	locale_t d = duplocale(c);
+	test_result("duplocale", d != (locale_t)0);
+	test_result("uselocale(NULL) starts as LC_GLOBAL_LOCALE",
+		    uselocale((locale_t)0) == LC_GLOBAL_LOCALE);
+	test_result("uselocale returns the previous locale",
+		    uselocale(c) == LC_GLOBAL_LOCALE &&
+			    uselocale((locale_t)0) == c);
+	{
+		pthread_t t;
+		void *r = NULL;
+		test_result("another thread keeps the global locale",
+			    pthread_create(&t, NULL, bp_locale_thread, NULL) ==
+					    0 &&
+				    pthread_join(t, &r) == 0 && r);
+	}
+	test_result("uselocale(LC_GLOBAL_LOCALE) restores",
+		    uselocale(LC_GLOBAL_LOCALE) == c &&
+			    uselocale((locale_t)0) == LC_GLOBAL_LOCALE);
+
+	test_result("ctype *_l",
+		    isalpha_l('a', c) && !isalpha_l('1', c) &&
+			    isdigit_l('7', c) && isalnum_l('Z', c) &&
+			    isspace_l('\t', c) && isupper_l('Q', c) &&
+			    islower_l('q', c) && isprint_l(' ', c) &&
+			    iscntrl_l(0x7f, c) && isxdigit_l('f', c) &&
+			    ispunct_l('!', c) && isgraph_l('~', c) &&
+			    isblank_l(' ', c) && toupper_l('a', c) == 'A' &&
+			    tolower_l('A', c) == 'a');
+	test_result("wctype *_l",
+		    iswalpha_l(L'\u00e9', c) && iswdigit_l(L'3', c) &&
+			    iswalnum_l(L'x', c) && iswspace_l(L' ', c) &&
+			    iswblank_l(L'\t', c) && iswprint_l(L'a', c) &&
+			    iswgraph_l(L'a', c) && iswpunct_l(L'.', c) &&
+			    iswupper_l(L'A', c) && iswlower_l(L'a', c) &&
+			    iswcntrl_l(L'\n', c) && iswxdigit_l(L'B', c) &&
+			    towupper_l(L'\u00e9', c) == L'\u00c9' &&
+			    towlower_l(L'\u00c9', c) == L'\u00e9' &&
+			    iswctype_l(L'a', wctype_l("alpha", c), c) &&
+			    !iswctype_l(L'1', wctype_l("alpha", c), c) &&
+			    towctrans_l(L'a', wctrans_l("toupper", c), c) ==
+				    L'A');
+	{
+		char x[16];
+		wchar_t wx[16];
+		test_result("strcoll_l / strxfrm_l",
+			    strcoll_l("abc", "abd", c) < 0 &&
+				    strxfrm_l(x, "hello", sizeof(x), c) == 5 &&
+				    strcmp(x, "hello") == 0);
+		test_result("wcscoll_l / wcsxfrm_l",
+			    wcscoll_l(L"b", L"a", c) > 0 &&
+				    wcsxfrm_l(wx, L"hi", 16, c) == 2);
+		test_result("strcasecmp_l / strncasecmp_l / strerror_l",
+			    strcasecmp_l("HeLLo", "hello", c) == 0 &&
+				    strncasecmp_l("abX", "ABy", 2, c) == 0 &&
+				    strerror_l(ENOENT, c) != NULL);
+	}
+	{
+		char *end;
+		test_result("strtod_l / strtof_l / strtold_l use '.'",
+			    strtod_l("1.5x", &end, c) == 1.5 && *end == 'x' &&
+				    strtof_l("2.25", NULL, c) == 2.25f &&
+				    strtold_l("-0.5", NULL, c) == -0.5L);
+		test_result("strtol_l family",
+			    strtol_l("-ff", NULL, 16, c) == -255 &&
+				    strtoul_l("777", NULL, 8, c) == 511 &&
+				    strtoll_l("123456789012", NULL, 10, c) ==
+					    123456789012LL &&
+				    strtoull_l("18446744073709551615", NULL, 10,
+					       c) == 18446744073709551615ULL);
+	}
+	{
+		struct tm tm;
+		memset(&tm, 0, sizeof(tm));
+		tm.tm_year = 126;
+		tm.tm_mon = 11;
+		tm.tm_mday = 18;
+		char out[32];
+		wchar_t wout[32];
+		test_result("strftime_l",
+			    strftime_l(out, sizeof(out), "%Y-%m-%d", &tm, c) ==
+					    10 &&
+				    strcmp(out, "2026-12-18") == 0);
+		test_result("wcsftime_l",
+			    wcsftime_l(wout, 32, L"%Y", &tm, c) == 4 &&
+				    wcscmp(wout, L"2026") == 0);
+		test_result("nl_langinfo_l(CODESET) is UTF-8",
+			    strcmp(nl_langinfo_l(CODESET, c), "UTF-8") == 0);
+	}
+	freelocale(d);
+	freelocale(c);
+
+	/* The tables behind the classification functions. */
+	const unsigned short *b = *__ctype_b_loc();
+	const int *lo = *__ctype_tolower_loc();
+	const int *up = *__ctype_toupper_loc();
+	int same = 1;
+	for (int ch = -128; ch < 256; ch++) {
+		int u = ch < 0 ? 0 : ch;
+		if (ch >= 0 &&
+		    (!!(b[ch] & _ISalpha) != !!isalpha(u) ||
+		     !!(b[ch] & _ISdigit) != !!isdigit(u) ||
+		     !!(b[ch] & _ISspace) != !!isspace(u) ||
+		     !!(b[ch] & _ISupper) != !!isupper(u) ||
+		     !!(b[ch] & _ISlower) != !!islower(u) ||
+		     !!(b[ch] & _ISpunct) != !!ispunct(u) ||
+		     !!(b[ch] & _ISprint) != !!isprint(u) ||
+		     !!(b[ch] & _ISgraph) != !!isgraph(u) ||
+		     !!(b[ch] & _IScntrl) != !!iscntrl(u) ||
+		     !!(b[ch] & _ISxdigit) != !!isxdigit(u) ||
+		     !!(b[ch] & _ISblank) != !!isblank(u) ||
+		     !!(b[ch] & _ISalnum) != !!isalnum(u) ||
+		     lo[ch] != tolower(u) || up[ch] != toupper(u)))
+			same = 0;
+		/* Bytes read as signed chars map to their unsigned values,
+		 * EOF to itself -- in the tables and the functions alike. */
+		if (ch < 0 && (b[ch] != 0 ||
+			       lo[ch] != (ch == EOF ? EOF : ch + 256) ||
+			       up[ch] != (ch == EOF ? EOF : ch + 256) ||
+			       lo[ch] != tolower(ch) || up[ch] != toupper(ch)))
+			same = 0;
+	}
+	test_result("__ctype_b_loc / tolower / toupper tables match <ctype.h>",
+		    same && b[EOF] == 0 && lo['A'] == 'a' && up['z'] == 'Z');
+}
+
+/* ---- backtrace ----------------------------------------------------------- */
+
+static void *bp_frames[64];
+static int bp_nframes;
+
+static __attribute__((noinline)) int bp_bt_leaf(void)
+{
+	bp_nframes = backtrace(bp_frames, 64);
+	__asm__ volatile("" ::: "memory");
+	return bp_nframes;
+}
+
+static __attribute__((noinline)) int bp_bt_mid(void)
+{
+	int r = bp_bt_leaf();
+	__asm__ volatile("" ::: "memory");
+	return r;
+}
+
+static volatile int bp_sig_frames;
+static void bp_bt_handler(int sig)
+{
+	void *f[32];
+	(void)sig;
+	int n = backtrace(f, 32);
+	bp_sig_frames = n;
+	int fd = open("/dev/null", O_WRONLY);
+	if (fd >= 0) {
+		backtrace_symbols_fd(f, n, fd);
+		close(fd);
+	}
+}
+
+static void test_backtrace(void)
+{
+	printf("\n--- backtrace ---\n");
+	int n = bp_bt_mid();
+	test_result("backtrace() returns frames", n >= 1 && n <= 64);
+	Dl_info here, f0;
+	test_result("the first frame is in this program",
+		    n >= 1 && dladdr((void *)test_backtrace, &here) &&
+			    dladdr(bp_frames[0], &f0) &&
+			    here.dli_fbase == f0.dli_fbase);
+	char **sym = backtrace_symbols(bp_frames, n);
+	test_result("backtrace_symbols gives a line per frame",
+		    sym && sym[0] && strstr(sym[0], "[0x") != NULL &&
+			    sym[n - 1] && strstr(sym[n - 1], "]") != NULL);
+	free(sym);
+	{
+		int p[2];
+		char buf[8192];
+		if (pipe(p) == 0) {
+			backtrace_symbols_fd(bp_frames, n, p[1]);
+			close(p[1]);
+			ssize_t got = read(p[0], buf, sizeof(buf) - 1);
+			int lines = 0;
+			for (ssize_t i = 0; i < got; i++)
+				if (buf[i] == '\n')
+					lines++;
+			close(p[0]);
+			test_result("backtrace_symbols_fd writes one line each",
+				    lines == n);
+		}
+	}
+	test_result("backtrace(buf, 0) is 0", backtrace(bp_frames, 0) == 0);
+	{
+		struct sigaction sa, old;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = bp_bt_handler;
+		sigaction(SIGUSR1, &sa, &old);
+		bp_sig_frames = 0;
+		raise(SIGUSR1);
+		sigaction(SIGUSR1, &old, NULL);
+		test_result("backtrace from a signal handler",
+			    bp_sig_frames >= 1);
+	}
+	{
+		/* On the alternate signal stack, far from the thread's own:
+		 * the frame-pointer walk must follow the chain off it into
+		 * the interrupted frames without reading the gap between. */
+		struct sigaction sa, old;
+		stack_t ss, oss;
+		void *alt = mmap(NULL, 65536, PROT_READ | PROT_WRITE,
+				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+		if (alt != MAP_FAILED) {
+			ss.ss_sp = alt;
+			ss.ss_size = 65536;
+			ss.ss_flags = 0;
+			sigaltstack(&ss, &oss);
+			memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = bp_bt_handler;
+			sa.sa_flags = SA_ONSTACK;
+			sigaction(SIGUSR1, &sa, &old);
+			bp_sig_frames = 0;
+			raise(SIGUSR1);
+			sigaction(SIGUSR1, &old, NULL);
+			ss.ss_flags = SS_DISABLE;
+			sigaltstack(&ss, NULL);
+			munmap(alt, 65536);
+			test_result("backtrace from a handler on the alternate "
+				    "stack",
+				    bp_sig_frames >= 1);
+		}
+	}
+}
+
+/* ---- The allocator's own names ------------------------------------------ */
+
+static void test_libc_malloc_names(void)
+{
+	printf("\n--- __libc_malloc family ---\n");
+	void *p = __libc_malloc(100);
+	void *q = __libc_calloc(4, 25);
+	int zero = q != NULL;
+	for (int i = 0; zero && i < 100; i++)
+		if (((char *)q)[i])
+			zero = 0;
+	p = __libc_realloc(p, 4000);
+	void *a = __libc_memalign(4096, 10);
+	test_result("__libc_malloc / calloc / realloc / memalign",
+		    p && zero && a && !((unsigned long)a & 4095) &&
+			    malloc_usable_size(p) >= 4000);
+	__libc_free(p);
+	__libc_free(q);
+	__libc_free(a);
+	test_result("dlsym(RTLD_NEXT, \"malloc\") from the program",
+		    dlsym(RTLD_NEXT, "malloc") != NULL);
+	test_result("dlsym(RTLD_DEFAULT, \"malloc\") is malloc",
+		    dlsym(RTLD_DEFAULT, "malloc") == (void *)malloc);
+}
+
+/* ---- File identity, statfs types, copy_file_range, timespec_get ---------- */
+
+#include <linux/magic.h>
+#include <asm/unistd.h>
+#include <sys/eventfd.h>
+
+/* The POSIX types of the identity calls and of struct stat / statfs, at the
+ * widths of the kernel's structures. */
+_Static_assert(sizeof(uid_t) == 4 && sizeof(gid_t) == 4 && (uid_t)-1 > 0,
+	       "uid_t/gid_t are unsigned 32-bit");
+_Static_assert(sizeof(struct stat) == 112, "struct stat is the kernel's size");
+_Static_assert(__builtin_offsetof(struct stat, st_size) == 40 &&
+		       __builtin_offsetof(struct stat, st_blocks) == 56 &&
+		       __builtin_offsetof(struct stat, st_atim) == 64,
+	       "struct stat offsets are the kernel's");
+_Static_assert((__typeof__(((struct stat *)0)->st_size))-1 < 0 &&
+		       (__typeof__(((struct stat *)0)->st_blocks))-1 < 0,
+	       "st_size and st_blocks are signed");
+_Static_assert(sizeof(fsid_t) == 8 &&
+		       sizeof(((fsid_t *)0)->__val) == 2 * sizeof(int),
+	       "fsid_t is two ints");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&getuid),
+					    uid_t (*)(void)) &&
+		       __builtin_types_compatible_p(__typeof__(&getegid),
+						    gid_t (*)(void)) &&
+		       __builtin_types_compatible_p(__typeof__(&getgroups),
+						    int (*)(int, gid_t *)) &&
+		       __builtin_types_compatible_p(
+			       __typeof__(&setresuid),
+			       int (*)(uid_t, uid_t, uid_t)),
+	       "identity calls take and return uid_t/gid_t");
+
+/* "maj:min" of `dev' as mountinfo and maps print it. */
+static void bf_devstr(char *out, size_t cap, dev_t dev, int hex)
+{
+	snprintf(out, cap, hex ? "%02x:%02x" : "%u:%u", major(dev),
+		 minor(dev));
+}
+
+static void test_file_identity(void)
+{
+	printf("\n--- st_dev / st_ino identity ---\n");
+	struct stat sr, sp, ss, sd, st1, st2;
+	int ok = stat("/", &sr) == 0 && stat("/proc", &sp) == 0 &&
+		 stat("/sys", &ss) == 0 && stat("/dev", &sd) == 0;
+	test_result("every mount has its own non-zero st_dev",
+		    ok && sr.st_dev && sp.st_dev && ss.st_dev && sd.st_dev &&
+			    sr.st_dev != sp.st_dev && sr.st_dev != ss.st_dev &&
+			    sr.st_dev != sd.st_dev && sp.st_dev != ss.st_dev &&
+			    sp.st_dev != sd.st_dev && ss.st_dev != sd.st_dev);
+	{
+		struct stat sram;
+		if (stat("/ram", &sram) == 0)
+			test_result("the boot tmpfs has its own st_dev",
+				    sram.st_dev && sram.st_dev != sr.st_dev &&
+					    sram.st_dev != sd.st_dev);
+	}
+	{
+		char path[64];
+		snprintf(path, sizeof(path), "/tmp/bf_ident_%d", getpid());
+		int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+		struct stat a, b, c;
+		test_result("stat, lstat and fstat give one (st_dev, st_ino)",
+			    fd >= 0 && stat(path, &a) == 0 &&
+				    lstat(path, &b) == 0 && fstat(fd, &c) == 0 &&
+				    a.st_dev == b.st_dev &&
+				    a.st_dev == c.st_dev &&
+				    a.st_ino == b.st_ino &&
+				    a.st_ino == c.st_ino && a.st_dev != 0);
+		if (fd >= 0)
+			close(fd);
+		unlink(path);
+	}
+	{
+		/* mountinfo's maj:min of "/" is what stat("/") reports. */
+		char want[32], line[512];
+		int found = 0;
+		FILE *f = fopen("/proc/self/mountinfo", "r");
+		bf_devstr(want, sizeof(want), sr.st_dev, 0);
+		while (f && fgets(line, sizeof(line), f)) {
+			char mp[256], dv[32];
+			int id, parent;
+			if (sscanf(line, "%d %d %31s %*s %255s", &id, &parent,
+				   dv, mp) == 4 &&
+			    strcmp(mp, "/") == 0)
+				found = strcmp(dv, want) == 0 ? 1 : -1;
+		}
+		if (f)
+			fclose(f);
+		test_result("/proc/self/mountinfo shows stat(\"/\")'s st_dev",
+			    found == 1);
+	}
+	{
+		/* A mapped library's maps line carries its (dev, ino). */
+		struct stat sl;
+		char want[64], line[512];
+		int found = 0;
+		FILE *f = fopen("/proc/self/maps", "r");
+		if (stat("/lib/libc.so", &sl) == 0) {
+			bf_devstr(want, sizeof(want), sl.st_dev, 1);
+			snprintf(want + strlen(want), sizeof(want) - strlen(want),
+				 " %llu ", (unsigned long long)sl.st_ino);
+		}
+		while (f && fgets(line, sizeof(line), f)) {
+			if (!strstr(line, "/lib/libc.so"))
+				continue;
+			found = strstr(line, want) ? 1 : -1;
+			break;
+		}
+		if (f)
+			fclose(f);
+		test_result("/proc/self/maps shows a library's st_dev and st_ino",
+			    found == 1);
+	}
+	{
+		int p1[2], p2[2];
+		struct stat a, b, c;
+		ok = pipe(p1) == 0 && pipe(p2) == 0 && fstat(p1[0], &a) == 0 &&
+		     fstat(p1[1], &b) == 0 && fstat(p2[0], &c) == 0;
+		test_result("a pipe's two ends share (st_dev, st_ino), another "
+			    "pipe differs",
+			    ok && a.st_dev && a.st_dev == b.st_dev &&
+				    a.st_ino == b.st_ino && a.st_ino != 0 &&
+				    c.st_dev == a.st_dev && c.st_ino != a.st_ino &&
+				    a.st_dev != sr.st_dev);
+		close(p1[0]);
+		close(p1[1]);
+		close(p2[0]);
+		close(p2[1]);
+	}
+	{
+		int fd = open("/dev/null", O_RDONLY);
+		ok = fd >= 0 && stat("/dev/null", &st1) == 0 &&
+		     fstat(fd, &st2) == 0;
+		struct stat z;
+		test_result("/dev nodes: stat and fstat agree, two devices "
+			    "differ",
+			    ok && st1.st_dev == sd.st_dev &&
+				    st2.st_dev == st1.st_dev &&
+				    st2.st_ino == st1.st_ino && st1.st_ino != 0 &&
+				    stat("/dev/zero", &z) == 0 &&
+				    z.st_ino != st1.st_ino &&
+				    z.st_dev == st1.st_dev);
+		if (fd >= 0)
+			close(fd);
+	}
+}
+
+static void test_statfs_magic(void)
+{
+	printf("\n--- statfs f_type ---\n");
+	struct statfs f;
+	test_result("statfs(/proc) is PROC_SUPER_MAGIC",
+		    statfs("/proc", &f) == 0 &&
+			    f.f_type == (unsigned long)PROC_SUPER_MAGIC);
+	test_result("statfs(/sys) is SYSFS_MAGIC",
+		    statfs("/sys", &f) == 0 &&
+			    f.f_type == (unsigned long)SYSFS_MAGIC);
+	test_result("statfs(/dev/shm) is TMPFS_MAGIC",
+		    statfs("/dev/shm", &f) == 0 &&
+			    f.f_type == (unsigned long)TMPFS_MAGIC);
+	if (access("/ram", F_OK) == 0)
+		test_result("statfs(/ram) is TMPFS_MAGIC",
+			    statfs("/ram", &f) == 0 &&
+				    f.f_type == (unsigned long)TMPFS_MAGIC);
+	{
+		unsigned long t = 0;
+		if (statfs("/", &f) == 0)
+			t = f.f_type;
+		test_result("statfs(/) is a disk filesystem's magic",
+			    t == EXT4_SUPER_MAGIC || t == MSDOS_SUPER_MAGIC ||
+				    t == EXFAT_SUPER_MAGIC ||
+				    t == NTFS_SB_MAGIC ||
+				    t == ISOFS_SUPER_MAGIC);
+	}
+	{
+		int p[2], ok = pipe(p) == 0;
+		test_result("fstatfs of a pipe is PIPEFS_MAGIC",
+			    ok && fstatfs(p[0], &f) == 0 &&
+				    f.f_type == (unsigned long)PIPEFS_MAGIC);
+		if (ok) {
+			close(p[0]);
+			close(p[1]);
+		}
+		int s = socket(AF_UNIX, SOCK_STREAM, 0);
+		test_result("fstatfs of a socket is SOCKFS_MAGIC",
+			    s >= 0 && fstatfs(s, &f) == 0 &&
+				    f.f_type == (unsigned long)SOCKFS_MAGIC);
+		if (s >= 0)
+			close(s);
+		int e = eventfd(0, 0);
+		test_result("fstatfs of an eventfd is ANON_INODE_FS_MAGIC",
+			    e >= 0 && fstatfs(e, &f) == 0 &&
+				    f.f_type ==
+					    (unsigned long)ANON_INODE_FS_MAGIC);
+		if (e >= 0)
+			close(e);
+	}
+}
+
+static int bf_fill(const char *path, int n)
+{
+	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	if (fd < 0)
+		return -1;
+	for (int i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)(i * 7 + 3);
+		if (write(fd, &c, 1) != 1) {
+			close(fd);
+			return -1;
+		}
+	}
+	return fd;
+}
+
+static int bf_check(int fd, off_t at, int n, int src_at)
+{
+	for (int i = 0; i < n; i++) {
+		unsigned char c;
+		if (pread(fd, &c, 1, at + i) != 1 ||
+		    c != (unsigned char)((src_at + i) * 7 + 3))
+			return 0;
+	}
+	return 1;
+}
+
+static void test_copy_file_range(void)
+{
+	printf("\n--- copy_file_range ---\n");
+	test_result("SYS_copy_file_range / __NR_copy_file_range are 450",
+		    __NR_copy_file_range == 450 && SYS_copy_file_range == 450);
+	char src[64], dst[64], dst2[64];
+	int pid = getpid();
+	snprintf(src, sizeof(src), "/tmp/bf_cfr_src_%d", pid);
+	snprintf(dst, sizeof(dst), "/tmp/bf_cfr_dst_%d", pid);
+	snprintf(dst2, sizeof(dst2), "/tmp/bf_cfr_dst2_%d", pid);
+	const int N = 70000; /* more than one internal chunk */
+	int in = bf_fill(src, N);
+	int out = open(dst, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	if (in < 0 || out < 0) {
+		test_result("copy_file_range set-up", 0);
+		goto cleanup;
+	}
+	lseek(in, 10, SEEK_SET);
+	ssize_t r = copy_file_range(in, NULL, out, NULL, (size_t)N, 0);
+	test_result("NULL offsets: copies from the positions, short at EOF",
+		    r == N - 10 && lseek(in, 0, SEEK_CUR) == N &&
+			    lseek(out, 0, SEEK_CUR) == N - 10 &&
+			    bf_check(out, 0, N - 10, 10));
+	{
+		off_t oi = 100, oo = 5;
+		lseek(in, 3, SEEK_SET);
+		lseek(out, 7, SEEK_SET);
+		r = copy_file_range(in, &oi, out, &oo, 50, 0);
+		test_result("given offsets: used and advanced, positions kept",
+			    r == 50 && oi == 150 && oo == 55 &&
+				    lseek(in, 0, SEEK_CUR) == 3 &&
+				    lseek(out, 0, SEEK_CUR) == 7 &&
+				    bf_check(out, 5, 50, 100));
+		oi = N;
+		test_result("at the end of the input: 0",
+			    copy_file_range(in, &oi, out, NULL, 10, 0) == 0 &&
+				    oi == N);
+	}
+	errno = 0;
+	test_result("flags != 0 is EINVAL",
+		    copy_file_range(in, NULL, out, NULL, 1, 1) == -1 &&
+			    errno == EINVAL);
+	{
+		off_t a = 0, b = 10;
+		errno = 0;
+		test_result("overlapping ranges of one file are EINVAL",
+			    copy_file_range(in, &a, in, &b, 20, 0) == -1 &&
+				    errno == EINVAL);
+		int rw = open(src, O_RDWR);
+		a = 0;
+		b = N;
+		test_result("one file, apart ranges: copied",
+			    rw >= 0 &&
+				    copy_file_range(rw, &a, rw, &b, 20, 0) == 20 &&
+				    bf_check(rw, N, 20, 0));
+		if (rw >= 0)
+			close(rw);
+		a = -1;
+		errno = 0;
+		test_result("a negative offset is EINVAL",
+			    copy_file_range(in, &a, out, NULL, 1, 0) == -1 &&
+				    errno == EINVAL);
+	}
+	{
+		int ro = open(dst, O_RDONLY);
+		errno = 0;
+		test_result("an output not open for writing is EBADF",
+			    ro >= 0 &&
+				    copy_file_range(in, NULL, ro, NULL, 1, 0) ==
+					    -1 &&
+				    errno == EBADF);
+		if (ro >= 0)
+			close(ro);
+		int ap = open(dst, O_WRONLY | O_APPEND);
+		errno = 0;
+		test_result("an O_APPEND output is EBADF",
+			    ap >= 0 &&
+				    copy_file_range(in, NULL, ap, NULL, 1, 0) ==
+					    -1 &&
+				    errno == EBADF);
+		if (ap >= 0)
+			close(ap);
+		errno = 0;
+		test_result("a closed descriptor is EBADF",
+			    copy_file_range(-1, NULL, out, NULL, 1, 0) == -1 &&
+				    errno == EBADF);
+		int dfd = open("/tmp", O_RDONLY);
+		errno = 0;
+		test_result("a directory is EISDIR",
+			    dfd >= 0 &&
+				    copy_file_range(dfd, NULL, out, NULL, 1, 0) ==
+					    -1 &&
+				    errno == EISDIR);
+		if (dfd >= 0)
+			close(dfd);
+		int p[2];
+		errno = 0;
+		test_result("a pipe is EINVAL",
+			    pipe(p) == 0 &&
+				    copy_file_range(in, NULL, p[1], NULL, 1, 0) ==
+					    -1 &&
+				    errno == EINVAL);
+		close(p[0]);
+		close(p[1]);
+	}
+	if (access("/ram", W_OK) == 0) {
+		/* Two filesystem instances: EXDEV, unless /tmp is that tmpfs. */
+		char other[64];
+		struct stat a, b;
+		snprintf(other, sizeof(other), "/ram/bf_cfr_%d", pid);
+		int o = open(other, O_RDWR | O_CREAT | O_TRUNC, 0600);
+		int same = o >= 0 && fstat(o, &a) == 0 && fstat(in, &b) == 0 &&
+			   a.st_dev == b.st_dev;
+		off_t z = 0;
+		errno = 0;
+		r = o >= 0 ? copy_file_range(in, &z, o, NULL, 10, 0) : -2;
+		test_result("across filesystems: EXDEV",
+			    o >= 0 && (same ? r == 10 : (r == -1 && errno == EXDEV)));
+		if (o >= 0)
+			close(o);
+		unlink(other);
+	}
+	{
+		int o2 = open(dst2, O_RDWR | O_CREAT | O_TRUNC, 0600);
+		test_result("len 0 copies nothing",
+			    o2 >= 0 &&
+				    copy_file_range(in, NULL, o2, NULL, 0, 0) == 0 &&
+				    lseek(o2, 0, SEEK_END) == 0);
+		if (o2 >= 0)
+			close(o2);
+	}
+cleanup:
+	if (in >= 0)
+		close(in);
+	if (out >= 0)
+		close(out);
+	unlink(src);
+	unlink(dst);
+	unlink(dst2);
+}
+
+static void test_timespec_get_hostbyname2(void)
+{
+	printf("\n--- timespec_get / gethostbyname2 ---\n");
+	struct timespec a, b;
+	test_result("timespec_get(TIME_UTC) is CLOCK_REALTIME",
+		    timespec_get(&a, TIME_UTC) == TIME_UTC &&
+			    clock_gettime(CLOCK_REALTIME, &b) == 0 &&
+			    llabs((long long)(b.tv_sec - a.tv_sec)) <= 1 &&
+			    a.tv_nsec >= 0 && a.tv_nsec < 1000000000L);
+	test_result("timespec_get of an unknown base is 0",
+		    timespec_get(&a, 0) == 0 && timespec_get(&a, 99) == 0);
+	test_result("timespec_getres(TIME_UTC)",
+		    timespec_getres(&a, TIME_UTC) == TIME_UTC &&
+			    a.tv_sec == 0 && a.tv_nsec > 0 &&
+			    timespec_getres(&a, 7) == 0);
+	struct hostent *h = gethostbyname2("127.0.0.1", AF_INET);
+	test_result("gethostbyname2(AF_INET) resolves",
+		    h && h->h_addrtype == AF_INET && h->h_length == 4 &&
+			    h->h_addr_list[0] &&
+			    memcmp(h->h_addr_list[0], "\177\0\0\1", 4) == 0);
+	h_errno = 0;
+	test_result("gethostbyname2(AF_INET6) is NULL / NO_DATA",
+		    gethostbyname2("127.0.0.1", AF_INET6) == NULL &&
+			    h_errno == NO_DATA);
+	h_errno = 0;
+	errno = 0;
+	test_result("gethostbyname2(unknown family) is NULL / "
+		    "NETDB_INTERNAL / EAFNOSUPPORT",
+		    gethostbyname2("127.0.0.1", 12345) == NULL &&
+			    h_errno == NETDB_INTERNAL && errno == EAFNOSUPPORT);
+}
+
+/* /proc/<pid>/fd names a pipe and a socket by the inode fstat() reports; a
+ * /dev listing gives each name the inode lstat() reports; F_SETFL takes
+ * O_DIRECT and F_GETFL shows it. */
+/* shmctl(IPC_INFO) names no segment and reports the limits (as the X11
+ * shared-memory pool reads shmmax), returning the highest slot index. */
+static void test_shm_ipc_info(void)
+{
+	struct shminfo si;
+	int r, id;
+
+	printf("\n--- shmctl IPC_INFO ---\n");
+	memset(&si, 0, sizeof(si));
+	r = shmctl(0, IPC_INFO, (struct shmid_ds *)&si);
+	test_result("shmctl(IPC_INFO) succeeds without a segment", r >= 0);
+	test_result("IPC_INFO: shmmax >= 1 MiB, shmmin 1",
+		    si.shmmax >= (1ul << 20) && si.shmmin == 1);
+	test_result("IPC_INFO: shmmni/shmseg/shmall nonzero",
+		    si.shmmni && si.shmseg && si.shmall);
+	id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+	if (id >= 0) {
+		r = shmctl(0, IPC_INFO, (struct shmid_ds *)&si);
+		test_result("IPC_INFO with a segment returns a slot index",
+			    r >= 0);
+		shmctl(id, IPC_RMID, NULL);
+	}
+	errno = 0;
+	r = shmctl(0, IPC_INFO, NULL);
+	test_result("IPC_INFO into NULL fails with EFAULT",
+		    r == -1 && errno == EFAULT);
+}
+
+static volatile int tt_calls;
+static volatile int tt_value;
+static sem_t tt_sem;
+
+static void tt_notify(sigval_t v)
+{
+	tt_value = v.sival_int;
+	__atomic_add_fetch(&tt_calls, 1, __ATOMIC_SEQ_CST);
+	sem_post(&tt_sem);
+}
+
+/* Pipe O_NONBLOCK on write, timer_create(SIGEV_THREAD), tcdrain/tcflush/
+ * tcsendbreak, sem_open, shmat on a segment marked for removal. */
+static void test_posix_gaps(void)
+{
+	printf("\n--- pipe write O_NONBLOCK, SIGEV_THREAD, tcflush, sem_open, "
+	       "shmat after IPC_RMID ---\n");
+
+	/* Writes to a full pipe whose end is non-blocking fail EAGAIN, set by
+	 * pipe2(), by fcntl() or by FIONBIO. */
+	for (int how = 0; how < 3; how++) {
+		static const char *names[] = { "pipe2(O_NONBLOCK)",
+					       "fcntl(F_SETFL)", "FIONBIO" };
+		static char buf[8192];
+		int fds[2], r = -1, on = 1, ok = 0;
+		long total = 0;
+		ssize_t w;
+
+		if (how == 0)
+			r = pipe2(fds, O_NONBLOCK);
+		else
+			r = pipe(fds);
+		if (r != 0) {
+			test_fail("pipe for the O_NONBLOCK write test");
+			continue;
+		}
+		if (how == 1)
+			r = fcntl(fds[1], F_SETFL,
+				  fcntl(fds[1], F_GETFL) | O_NONBLOCK);
+		else if (how == 2)
+			r = ioctl(fds[1], FIONBIO, &on);
+		while ((w = write(fds[1], buf, 4096)) > 0 && total < (64l << 20))
+			total += w;
+		ok = r == 0 && w == -1 && errno == EAGAIN && total > 0;
+		{
+			char msg[96];
+			snprintf(msg, sizeof(msg),
+				 "a full pipe made non-blocking by %s: EAGAIN",
+				 names[how]);
+			test_result(msg, ok);
+		}
+		if (how == 0) {
+			/* Room for 100 bytes: a write of at most PIPE_BUF goes
+			 * whole or not at all; a bigger one writes what fits. */
+			char tmp[100];
+			ok = read(fds[0], tmp, sizeof(tmp)) == 100;
+			errno = 0;
+			w = write(fds[1], buf, 200);
+			test_result("a write of <= PIPE_BUF that does not fit is "
+				    "EAGAIN, not partial",
+				    ok && w == -1 && errno == EAGAIN);
+			w = write(fds[1], buf, sizeof(buf));
+			test_result("a write of > PIPE_BUF writes what fits",
+				    w == 100);
+		}
+		close(fds[0]);
+		close(fds[1]);
+	}
+
+	/* SIGEV_THREAD: the function runs, with the value, on each expiry;
+	 * timer_delete stops it. */
+	{
+		struct sigevent sev;
+		struct itimerspec its;
+		struct timespec dl;
+		timer_t tid;
+		int r, calls;
+
+		sem_init(&tt_sem, 0, 0);
+		memset(&sev, 0, sizeof(sev));
+		sev.sigev_notify = SIGEV_THREAD;
+		sev.sigev_notify_function = tt_notify;
+		sev.sigev_value.sival_int = 4711;
+		r = timer_create(CLOCK_MONOTONIC, &sev, &tid);
+		test_result("timer_create(SIGEV_THREAD) succeeds", r == 0);
+		if (r == 0) {
+			memset(&its, 0, sizeof(its));
+			its.it_value.tv_nsec = 20 * 1000000;
+			its.it_interval.tv_nsec = 20 * 1000000;
+			timer_settime(tid, 0, &its, NULL);
+			clock_gettime(CLOCK_REALTIME, &dl);
+			dl.tv_sec += 3;
+			r = sem_timedwait(&tt_sem, &dl);
+			r = r == 0 ? sem_timedwait(&tt_sem, &dl) : r;
+			test_result("SIGEV_THREAD: the function runs on each "
+				    "expiry",
+				    r == 0 && tt_calls >= 2);
+			test_result("SIGEV_THREAD: it gets sigev_value",
+				    tt_value == 4711);
+			test_result("timer_delete of a SIGEV_THREAD timer",
+				    timer_delete(tid) == 0);
+			usleep(50000);
+			calls = tt_calls;
+			usleep(100000);
+			test_result("no calls after timer_delete",
+				    tt_calls == calls);
+		}
+		/* Deleted while expiring: the helper thread must outlive the
+		 * stop signal sent to it, every time. */
+		{
+			int ok = 1;
+
+			for (int i = 0; i < 100 && ok; i++) {
+				timer_t t2;
+
+				if (timer_create(CLOCK_MONOTONIC, &sev, &t2) !=
+				    0) {
+					ok = 0;
+					break;
+				}
+				memset(&its, 0, sizeof(its));
+				its.it_value.tv_nsec = 1000000;
+				its.it_interval.tv_nsec = 1000000;
+				timer_settime(t2, 0, &its, NULL);
+				usleep(i % 4 * 1000);
+				ok = timer_delete(t2) == 0;
+			}
+			usleep(50000);
+			test_result("100 SIGEV_THREAD timers deleted while "
+				    "expiring",
+				    ok);
+		}
+		sev.sigev_notify_function = NULL;
+		errno = 0;
+		test_result("SIGEV_THREAD without a function is EINVAL",
+			    timer_create(CLOCK_MONOTONIC, &sev, &tid) == -1 &&
+				    errno == EINVAL);
+		sem_destroy(&tt_sem);
+	}
+
+	/* tcflush/tcdrain/tcsendbreak on a pty slave. */
+	{
+		int m = posix_openpt(O_RDWR | O_NOCTTY), n = -1, sl = -1;
+		char pts[32], c;
+		struct termios t;
+		int fds[2];
+
+		if (m >= 0 && ioctl(m, TIOCGPTN, &n) == 0 && n >= 0) {
+			snprintf(pts, sizeof(pts), "/dev/pts/%d", n);
+			sl = open(pts, O_RDWR | O_NOCTTY | O_NONBLOCK);
+		}
+		if (sl < 0) {
+			test_fail("pty for the tcflush test");
+		} else {
+			if (tcgetattr(sl, &t) == 0) {
+				t.c_lflag &= ~(ICANON | ECHO);
+				tcsetattr(sl, TCSANOW, &t);
+			}
+			write(m, "abc", 3);
+			usleep(20000);
+			test_result("tcflush(TCIFLUSH) succeeds",
+				    tcflush(sl, TCIFLUSH) == 0);
+			errno = 0;
+			test_result("the unread input is gone",
+				    read(sl, &c, 1) == -1 && errno == EAGAIN);
+			test_result("tcflush(TCIOFLUSH) succeeds",
+				    tcflush(sl, TCIOFLUSH) == 0);
+			errno = 0;
+			test_result("tcflush with a bad selector is EINVAL",
+				    tcflush(sl, 99) == -1 && errno == EINVAL);
+			test_result("tcdrain succeeds", tcdrain(sl) == 0);
+			test_result("tcsendbreak(0) succeeds",
+				    tcsendbreak(sl, 0) == 0);
+			test_result("tcsendbreak(500) succeeds",
+				    tcsendbreak(sl, 500) == 0);
+			/* On the master the queues are the other way round:
+			 * its input is what the slave wrote, its output what
+			 * the slave has still to read. */
+			{
+				int fl = fcntl(m, F_GETFL);
+				char k = 0;
+
+				fcntl(m, F_SETFL, fl | O_NONBLOCK);
+				write(m, "q", 1);
+				write(sl, "xyz", 3);
+				usleep(20000);
+				test_result("tcflush(TCIFLUSH) on the master",
+					    tcflush(m, TCIFLUSH) == 0);
+				errno = 0;
+				test_result("the master's unread input (the "
+					    "slave's output) is gone",
+					    read(m, &c, 1) == -1 &&
+						    errno == EAGAIN);
+				test_result("the slave's unread input stays",
+					    read(sl, &k, 1) == 1 && k == 'q');
+				write(m, "r", 1);
+				usleep(20000);
+				test_result("tcflush(TCOFLUSH) on the master",
+					    tcflush(m, TCOFLUSH) == 0);
+				errno = 0;
+				test_result("what the master wrote and the "
+					    "slave did not read is gone",
+					    read(sl, &k, 1) == -1 &&
+						    errno == EAGAIN);
+				fcntl(m, F_SETFL, fl);
+			}
+		}
+		if (pipe(fds) == 0) {
+			errno = 0;
+			test_result("tcdrain on a pipe is ENOTTY",
+				    tcdrain(fds[1]) == -1 && errno == ENOTTY);
+			close(fds[0]);
+			close(fds[1]);
+		}
+		if (sl >= 0)
+			close(sl);
+		if (m >= 0)
+			close(m);
+	}
+
+	/* Named semaphores, also between two processes. */
+	{
+		char name[64];
+		sem_t *a, *b;
+		int v = -1;
+
+		snprintf(name, sizeof(name), "/likeos-test-sem-%d",
+			 (int)getpid());
+		sem_unlink(name);
+		a = sem_open(name, O_CREAT | O_EXCL, 0600, 1);
+		test_result("sem_open(O_CREAT|O_EXCL) creates", a != SEM_FAILED);
+		b = sem_open(name, 0);
+		test_result("opening it again gives the same address", b == a);
+		errno = 0;
+		test_result("O_CREAT|O_EXCL on an existing name is EEXIST",
+			    sem_open(name, O_CREAT | O_EXCL, 0600, 0) ==
+					    SEM_FAILED &&
+				    errno == EEXIST);
+		if (a != SEM_FAILED) {
+			struct timespec dl;
+			pid_t kid;
+			int st = 0;
+
+			test_result("the initial value is there",
+				    sem_getvalue(a, &v) == 0 && v == 1);
+			test_result("sem_wait takes it", sem_wait(a) == 0);
+			kid = fork();
+			if (kid == 0) {
+				sem_t *k = sem_open(name, 0);
+				usleep(50000);
+				_exit(k != SEM_FAILED && sem_post(k) == 0 ? 0 :
+									   1);
+			}
+			clock_gettime(CLOCK_REALTIME, &dl);
+			dl.tv_sec += 3;
+			test_result("a post from another process wakes us",
+				    sem_timedwait(a, &dl) == 0);
+			if (kid > 0)
+				waitpid(kid, &st, 0);
+			test_result("the other process opened it by name",
+				    WIFEXITED(st) && WEXITSTATUS(st) == 0);
+			test_result("sem_close", sem_close(b) == 0);
+			test_result("sem_close of the last open",
+				    sem_close(a) == 0);
+		}
+		test_result("sem_unlink", sem_unlink(name) == 0);
+		errno = 0;
+		test_result("after sem_unlink the name is gone (ENOENT)",
+			    sem_open(name, 0) == SEM_FAILED && errno == ENOENT);
+		errno = 0;
+		test_result("a name with an inner slash is EINVAL",
+			    sem_open("/a/b", O_CREAT, 0600, 0) == SEM_FAILED &&
+				    errno == EINVAL);
+	}
+
+	/* A segment marked for removal still attaches by its id while it is
+	 * attached somewhere, and is gone once the last attachment is. */
+	{
+		int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+		char *p = id >= 0 ? shmat(id, NULL, 0) : (char *)-1;
+		char *q = (char *)-1;
+
+		if (p == (char *)-1) {
+			test_fail("shmget/shmat for the IPC_RMID test");
+		} else {
+			strcpy(p, "still here");
+			shmctl(id, IPC_RMID, NULL);
+			q = shmat(id, NULL, 0);
+			test_result("shmat of a segment marked for removal",
+				    q != (char *)-1);
+			test_result("it is the same memory",
+				    q != (char *)-1 &&
+					    strcmp(q, "still here") == 0);
+			if (q != (char *)-1)
+				shmdt(q);
+			shmdt(p);
+			errno = 0;
+			test_result("after the last detach the id is gone",
+				    shmat(id, NULL, 0) == (void *)-1 &&
+					    errno == EINVAL);
+		}
+	}
+
+	/* A memfd and an unlinked POSIX object share the segment table but
+	 * are no segments: no id attaches them. */
+	{
+		static const char magic[] = "likeos-not-a-segment-7c41";
+		char pname[64];
+		struct shminfo si;
+		int mfd = memfd_create("testlibc-shmat", MFD_CLOEXEC);
+		int pfd, hi, found = 0;
+
+		snprintf(pname, sizeof(pname), "/likeos-test-shmat-%d",
+			 (int)getpid());
+		pfd = shm_open(pname, O_RDWR | O_CREAT | O_EXCL, 0600);
+		if (pfd >= 0)
+			shm_unlink(pname);
+		if (mfd < 0 || pfd < 0 || ftruncate(mfd, 4096) != 0 ||
+		    ftruncate(pfd, 4096) != 0 ||
+		    pwrite(mfd, magic, sizeof(magic), 0) !=
+			    (ssize_t)sizeof(magic) ||
+		    pwrite(pfd, magic, sizeof(magic), 0) !=
+			    (ssize_t)sizeof(magic)) {
+			test_fail("memfd/shm_open for the shmat-by-id test");
+		} else {
+			memset(&si, 0, sizeof(si));
+			hi = shmctl(0, IPC_INFO, (struct shmid_ds *)&si);
+			for (int id = 1; id <= hi + 1 && id < 65536; id++) {
+				char *a = shmat(id, NULL, SHM_RDONLY);
+
+				if (a == (char *)-1)
+					continue;
+				if (memcmp(a, magic, sizeof(magic)) == 0)
+					found++;
+				shmdt(a);
+			}
+			test_result("no shmat id reaches a memfd or an unlinked "
+				    "POSIX object",
+				    hi >= 0 && found == 0);
+		}
+		if (mfd >= 0)
+			close(mfd);
+		if (pfd >= 0)
+			close(pfd);
+	}
+}
+
+/* SO_PASSCRED: every message received carries the pid of the process that
+ * SENT it -- a child forked after the socket pair was made included, which
+ * SO_PEERCRED (the pair's creator) cannot tell.  A browser's process host
+ * learns its children's real pids this way. */
+static int passcred_recv(int fd, char *buf, int len, struct ucred *who)
+{
+	union {
+		struct cmsghdr h;
+		char b[CMSG_SPACE(sizeof(struct ucred))];
+	} ctl;
+	struct iovec iov = { buf, (size_t)len };
+	struct msghdr m;
+	struct cmsghdr *c;
+	int n;
+
+	memset(&m, 0, sizeof(m));
+	m.msg_iov = &iov;
+	m.msg_iovlen = 1;
+	m.msg_control = ctl.b;
+	m.msg_controllen = sizeof(ctl.b);
+	who->pid = -1;
+	n = (int)recvmsg(fd, &m, 0);
+	for (c = CMSG_FIRSTHDR(&m); n >= 0 && c; c = CMSG_NXTHDR(&m, c))
+		if (c->cmsg_level == SOL_SOCKET &&
+		    c->cmsg_type == SCM_CREDENTIALS &&
+		    c->cmsg_len == CMSG_LEN(sizeof(struct ucred)))
+			memcpy(who, CMSG_DATA(c), sizeof(*who));
+	return n;
+}
+
+/* /proc/self/exe is the program itself: stat() and open() go through to it,
+ * exec() of it runs this program again (how a browser starts its helper
+ * processes), and readlink() names the file exec opened, not argv[0].
+ * /proc/self/task counts the threads in its link count (2 + threads). */
+static void *proc_task_idle(void *arg)
+{
+	volatile int *stop = arg;
+
+	while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE))
+		usleep(1000);
+	return NULL;
+}
+
+/* Opening /proc/self/fd/<n> of a memfd reopens the shared memory object
+ * itself, with the access asked for: what a browser does to get a read-only
+ * descriptor of a region it then hands to other processes. */
+static void test_proc_fd_reopen(void)
+{
+	char path[64], buf[8] = { 0 };
+	int mfd, rfd = -1;
+	void *p;
+
+	printf("\n--- /proc/self/fd/<n> reopen of a memfd ---\n");
+	mfd = memfd_create("testlibc-reopen", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (mfd < 0 || ftruncate(mfd, 4096) != 0 ||
+	    pwrite(mfd, "LikeOS!", 8, 0) != 8) {
+		test_fail("memfd for the reopen test");
+		if (mfd >= 0)
+			close(mfd);
+		return;
+	}
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", mfd);
+	rfd = open(path, O_RDONLY | O_CLOEXEC);
+	test_result("open(/proc/self/fd/<memfd>, O_RDONLY) succeeds", rfd >= 0);
+	test_result("the reopened descriptor is read-only (F_GETFL)",
+		    rfd >= 0 && (fcntl(rfd, F_GETFL) & O_ACCMODE) == O_RDONLY);
+	test_result("the original descriptor stays read-write",
+		    (fcntl(mfd, F_GETFL) & O_ACCMODE) == O_RDWR);
+	test_result("read() of the reopened descriptor sees the memfd's data",
+		    rfd >= 0 && pread(rfd, buf, 8, 0) == 8 &&
+			    memcmp(buf, "LikeOS!", 8) == 0);
+	p = rfd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_SHARED, rfd, 0) :
+		       MAP_FAILED;
+	test_result("mmap() of the reopened descriptor maps the same pages",
+		    p != MAP_FAILED && memcmp(p, "LikeOS!", 8) == 0);
+	if (p != MAP_FAILED) {
+		pwrite(mfd, "changed", 8, 0);
+		test_result("a write through the original shows in that mapping",
+			    memcmp(p, "changed", 8) == 0);
+		munmap(p, 4096);
+	}
+	test_result("write() on the read-only reopen fails with EBADF",
+		    rfd >= 0 && write(rfd, "x", 1) < 0 && errno == EBADF);
+	if (rfd >= 0)
+		close(rfd);
+	close(mfd);
+	rfd = open(path, O_RDONLY);
+	test_result("open(/proc/self/fd/<closed>) fails with ENOENT",
+		    rfd < 0 && errno == ENOENT);
+	if (rfd >= 0)
+		close(rfd);
+}
+
+/* /proc/<pid>/oom_score_adj belongs to the process's owner: a browser
+ * raises its tabs' values without privilege, and may lower them again down
+ * to the floor root left (0). */
+static int oom_adj_write(pid_t pid, const char *val)
+{
+	char path[64];
+	int fd, r;
+
+	snprintf(path, sizeof(path), "/proc/%d/oom_score_adj", (int)pid);
+	fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return -1;
+	r = write(fd, val, strlen(val)) == (ssize_t)strlen(val) ? 0 : -1;
+	close(fd);
+	return r;
+}
+
+static int oom_adj_read(pid_t pid)
+{
+	char path[64], buf[16] = { 0 };
+	int fd;
+
+	snprintf(path, sizeof(path), "/proc/%d/oom_score_adj", (int)pid);
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -9999;
+	if (read(fd, buf, sizeof(buf) - 1) <= 0)
+		buf[0] = 0;
+	close(fd);
+	return buf[0] ? atoi(buf) : -9999;
+}
+
+static void test_proc_oom_score_adj(void)
+{
+	struct stat st;
+	int p[2];
+	pid_t kid;
+
+	printf("\n--- /proc/<pid>/oom_score_adj owner ---\n");
+	test_result("/proc/self/oom_score_adj is owned by the process's euid",
+		    stat("/proc/self/oom_score_adj", &st) == 0 &&
+			    st.st_uid == geteuid() && st.st_gid == getegid());
+	test_result("/proc/self is owned by the process's euid",
+		    stat("/proc/self/", &st) == 0 && st.st_uid == geteuid());
+	if (pipe(p) != 0) {
+		test_fail("pipe for the oom_score_adj test");
+		return;
+	}
+	kid = fork();
+	if (kid == 0) {
+		char c;
+
+		close(p[1]);
+		while (read(p[0], &c, 1) < 0 && errno == EINTR)
+			;
+		_exit(0);
+	}
+	close(p[0]);
+	test_result("the parent raises its child's oom_score_adj to 300",
+		    kid > 0 && oom_adj_write(kid, "300") == 0 &&
+			    oom_adj_read(kid) == 300);
+	test_result("and lowers it again to the floor (0)",
+		    kid > 0 && oom_adj_write(kid, "0") == 0 &&
+			    oom_adj_read(kid) == 0);
+	if (geteuid() != 0) {
+		errno = 0;
+		test_result("below the floor takes privilege (EACCES)",
+			    kid > 0 && oom_adj_write(kid, "-1") < 0 &&
+				    errno == EACCES && oom_adj_read(kid) == 0);
+	}
+	close(p[1]);
+	if (kid > 0)
+		waitpid(kid, NULL, 0);
+}
+
+/* A system call told to write into a page the program made read-only fails
+ * with EFAULT; the process lives on.  Chromium checks its protected memory
+ * exactly this way (getrlimit into the page). */
+static void test_syscall_write_readonly_page(void)
+{
+	struct rlimit *rl;
+	unsigned char *pg;
+	int r, e;
+
+	printf("\n--- system call writing into a read-only page ---\n");
+	pg = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+		  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (pg == MAP_FAILED) {
+		test_fail("mmap for the read-only page test");
+		return;
+	}
+	memset(pg, 0x5a, 4096);
+	rl = (struct rlimit *)pg;
+	errno = 0;
+	r = mprotect(pg, 4096, PROT_READ) == 0 ?
+		    getrlimit(RLIMIT_NPROC, rl) :
+		    0;
+	e = errno;
+	test_result("getrlimit into a PROT_READ page fails with EFAULT",
+		    r == -1 && e == EFAULT);
+	test_result("and leaves the page as it was", pg[0] == 0x5a);
+	test_result("writable again, getrlimit into it succeeds",
+		    mprotect(pg, 4096, PROT_READ | PROT_WRITE) == 0 &&
+			    getrlimit(RLIMIT_NPROC, rl) == 0);
+	/* A copy-on-write page shared with a child is still the child's to
+	 * write: the system call gets its own copy, the parent keeps its. */
+	memset(pg, 0x5a, 4096);
+	{
+		int st = 0;
+		pid_t kid = fork();
+
+		if (kid == 0)
+			_exit(getrlimit(RLIMIT_NPROC, rl) == 0 ? 0 : 1);
+		test_result("a child's getrlimit into a shared copy-on-write page succeeds",
+			    kid > 0 && waitpid(kid, &st, 0) == kid &&
+				    WIFEXITED(st) && WEXITSTATUS(st) == 0);
+		test_result("and the parent's copy is untouched", pg[0] == 0x5a);
+	}
+	munmap(pg, 4096);
+}
+
+static void test_proc_self_exe(void)
+{
+	char link[4096];
+	struct stat via, direct, task;
+	ssize_t ln;
+
+	printf("\n--- /proc/self/exe, /proc/self/task, /proc/sys/fs/inotify ---\n");
+	ln = readlink("/proc/self/exe", link, sizeof(link) - 1);
+	if (ln > 0)
+		link[ln] = 0;
+	test_result("readlink(/proc/self/exe) is an absolute path",
+		    ln > 0 && link[0] == '/');
+	test_result("stat(/proc/self/exe) is the program file itself",
+		    ln > 0 && stat("/proc/self/exe", &via) == 0 &&
+			    stat(link, &direct) == 0 && S_ISREG(via.st_mode) &&
+			    via.st_ino == direct.st_ino &&
+			    via.st_dev == direct.st_dev);
+	{
+		int fd = open("/proc/self/exe", O_RDONLY);
+		char magic[4] = { 0 };
+
+		test_result("open(/proc/self/exe) reads the program's ELF header",
+			    fd >= 0 && read(fd, magic, 4) == 4 &&
+				    memcmp(magic, "\177ELF", 4) == 0);
+		if (fd >= 0)
+			close(fd);
+	}
+	{
+		int pfd[2];
+		char out[256] = { 0 };
+		int st = -1, got = 0;
+		pid_t kid;
+
+		if (pipe(pfd) != 0) {
+			test_fail("pipe for the /proc/self/exe exec test");
+		} else {
+			kid = fork();
+			if (kid == 0) {
+				dup2(pfd[1], 1);
+				close(pfd[0]);
+				close(pfd[1]);
+				execl("/proc/self/exe", "again", "__argv",
+				      (char *)NULL);
+				_exit(127);
+			}
+			close(pfd[1]);
+			while (kid > 0 && got < (int)sizeof(out) - 1) {
+				ssize_t r = read(pfd[0], out + got,
+						 sizeof(out) - 1 - (size_t)got);
+				if (r <= 0)
+					break;
+				got += (int)r;
+			}
+			close(pfd[0]);
+			if (kid > 0)
+				waitpid(kid, &st, 0);
+			test_result("exec of /proc/self/exe runs this program again",
+				    kid > 0 && WIFEXITED(st) &&
+					    WEXITSTATUS(st) == 0 &&
+					    strstr(out, "0=[again]") != NULL &&
+					    strstr(out, "1=[__argv]") != NULL);
+		}
+	}
+	{
+		pthread_t th;
+		volatile int stop = 0;
+		int one = stat("/proc/self/task", &task) == 0 &&
+			  task.st_nlink == 3;
+		int two = 0;
+
+		if (pthread_create(&th, NULL, proc_task_idle, (void *)&stop) == 0) {
+			two = stat("/proc/self/task", &task) == 0 &&
+			      task.st_nlink == 4;
+			__atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+			pthread_join(th, NULL);
+		}
+		test_result("/proc/self/task link count is 2 + threads (one)", one);
+		test_result("/proc/self/task link count is 2 + threads (two)", two);
+	}
+	{
+		FILE *f = fopen("/proc/sys/fs/inotify/max_user_watches", "r");
+		long v = 0;
+
+		test_result("/proc/sys/fs/inotify/max_user_watches reads a limit",
+			    f && fscanf(f, "%ld", &v) == 1 && v > 0);
+		if (f)
+			fclose(f);
+	}
+}
+
+static void test_passcred(void)
+{
+	static const int types[] = { SOCK_SEQPACKET, SOCK_STREAM, SOCK_DGRAM };
+	static const char *names[] = { "SEQPACKET", "stream", "datagram" };
+
+	printf("\n--- SO_PASSCRED / SCM_CREDENTIALS ---\n");
+	for (int t = 0; t < 3; t++) {
+		int sv[2], on = 1, val = 0, n;
+		socklen_t vl = sizeof(val);
+		struct ucred who;
+		char buf[16], what[96];
+		pid_t kid;
+
+		if (socketpair(AF_UNIX, types[t], 0, sv) != 0) {
+			test_fail("socketpair for SO_PASSCRED");
+			continue;
+		}
+		snprintf(what, sizeof(what), "%s: SO_PASSCRED set and read back",
+			 names[t]);
+		test_result(what,
+			    setsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &on,
+				       sizeof(on)) == 0 &&
+			    getsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &val,
+				       &vl) == 0 && val == 1);
+		/* from this process */
+		n = (int)write(sv[1], "me", 2);
+		n = n == 2 ? passcred_recv(sv[0], buf, sizeof(buf), &who) : -1;
+		snprintf(what, sizeof(what),
+			 "%s: a message carries its sender's pid and uid",
+			 names[t]);
+		test_result(what, n == 2 && who.pid == getpid() &&
+					  who.uid == geteuid() &&
+					  who.gid == getegid());
+		/* from a child forked afterwards */
+		kid = fork();
+		if (kid == 0) {
+			ssize_t w = write(sv[1], "kid", 3);
+			_exit(w == 3 ? 0 : 1);
+		}
+		n = kid > 0 ? passcred_recv(sv[0], buf, sizeof(buf), &who) : -1;
+		snprintf(what, sizeof(what),
+			 "%s: a forked child's message carries the child's pid",
+			 names[t]);
+		test_result(what, kid > 0 && n == 3 && who.pid == kid);
+		if (kid > 0)
+			waitpid(kid, NULL, 0);
+		close(sv[0]);
+		close(sv[1]);
+	}
+}
+
+static void test_net_mreqn_ethtool(void)
+{
+	printf("\n--- ip_mreqn, SIOCETHTOOL, MSG_CONFIRM, EAI_NODATA ---\n");
+	{
+		int s = socket(AF_INET, SOCK_DGRAM, 0);
+		struct ip_mreqn mrn;
+		unsigned int lo = if_nametoindex("lo");
+		int r;
+
+		memset(&mrn, 0, sizeof(mrn));
+		mrn.imr_multiaddr.s_addr = htonl(0xE00000FBu); /* 224.0.0.251 */
+		mrn.imr_ifindex = (int)lo;
+		r = s >= 0 && lo ?
+			    setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mrn,
+				       sizeof(mrn)) :
+			    -1;
+		test_result("IP_ADD_MEMBERSHIP with struct ip_mreqn joins by index",
+			    r == 0);
+		r = s >= 0 && lo ?
+			    setsockopt(s, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mrn,
+				       sizeof(mrn)) :
+			    -1;
+		test_result("IP_DROP_MEMBERSHIP with struct ip_mreqn leaves it",
+			    r == 0);
+		mrn.imr_ifindex = 0x7fff0000;
+		r = s >= 0 ? setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &mrn,
+					sizeof(mrn)) :
+			     0;
+		test_result("IP_MULTICAST_IF with an unknown index is ENODEV",
+			    r == -1 && errno == ENODEV);
+		mrn.imr_ifindex = (int)lo;
+		r = s >= 0 && lo ? setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF,
+					      &mrn, sizeof(mrn)) :
+				   -1;
+		test_result("IP_MULTICAST_IF with struct ip_mreqn by index", r == 0);
+
+		struct sockaddr_in to;
+
+		memset(&to, 0, sizeof(to));
+		to.sin_family = AF_INET;
+		to.sin_port = htons(9);
+		to.sin_addr.s_addr = htonl(0x7F000001u);
+		test_result("sendto with MSG_CONFIRM is accepted",
+			    s >= 0 && sendto(s, "x", 1, MSG_CONFIRM,
+					     (struct sockaddr *)&to,
+					     sizeof(to)) == 1);
+
+		struct ifreq ifr;
+		struct ethtool_value ev;
+		struct ethtool_cmd ec;
+
+		memset(&ifr, 0, sizeof(ifr));
+		strncpy(ifr.ifr_name, "lo", IFNAMSIZ - 1);
+		memset(&ev, 0, sizeof(ev));
+		ev.cmd = ETHTOOL_GLINK;
+		ifr.ifr_data = (char *)&ev;
+		r = s >= 0 ? ioctl(s, SIOCETHTOOL, &ifr) : -1;
+		test_result("SIOCETHTOOL ETHTOOL_GLINK answers for lo",
+			    r == 0 && ev.cmd == ETHTOOL_GLINK);
+		memset(&ec, 0, sizeof(ec));
+		ec.cmd = ETHTOOL_GSET;
+		ifr.ifr_data = (char *)&ec;
+		r = s >= 0 ? ioctl(s, SIOCETHTOOL, &ifr) : 0;
+		test_result("SIOCETHTOOL ETHTOOL_GSET on lo is EOPNOTSUPP",
+			    r == -1 && errno == EOPNOTSUPP);
+		strncpy(ifr.ifr_name, "nosuchif0", IFNAMSIZ - 1);
+		r = s >= 0 ? ioctl(s, SIOCETHTOOL, &ifr) : 0;
+		test_result("SIOCETHTOOL on an unknown interface is ENODEV",
+			    r == -1 && errno == ENODEV);
+		if (s >= 0)
+			close(s);
+	}
+	test_result("gai_strerror knows EAI_NODATA and EAI_ADDRFAMILY",
+		    strcmp(gai_strerror(EAI_NODATA), "Unknown error") != 0 &&
+			    strcmp(gai_strerror(EAI_ADDRFAMILY),
+				   "Unknown error") != 0);
+}
+
+static void test_fd_names_dev_inodes_setfl(void)
+{
+	printf("\n--- /proc fd names, /dev d_ino, F_SETFL O_DIRECT ---\n");
+	{
+		int p[2], sv[2];
+		char path[64], link[64], want[64];
+		struct stat st;
+		ssize_t n;
+		int ok;
+
+		ok = pipe(p) == 0 && fstat(p[0], &st) == 0;
+		snprintf(path, sizeof(path), "/proc/self/fd/%d", ok ? p[0] : -1);
+		snprintf(want, sizeof(want), "pipe:[%llu]",
+			 (unsigned long long)st.st_ino);
+		n = ok ? readlink(path, link, sizeof(link) - 1) : -1;
+		if (n >= 0)
+			link[n] = 0;
+		test_result("/proc/self/fd names a pipe by its fstat inode",
+			    n > 0 && strcmp(link, want) == 0);
+		if (ok) {
+			close(p[0]);
+			close(p[1]);
+		}
+
+		ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 &&
+		     fstat(sv[0], &st) == 0;
+		snprintf(path, sizeof(path), "/proc/self/fd/%d", ok ? sv[0] : -1);
+		snprintf(want, sizeof(want), "socket:[%llu]",
+			 (unsigned long long)st.st_ino);
+		n = ok ? readlink(path, link, sizeof(link) - 1) : -1;
+		if (n >= 0)
+			link[n] = 0;
+		test_result("/proc/self/fd names a socket by its fstat inode",
+			    n > 0 && strcmp(link, want) == 0);
+		if (ok) {
+			close(sv[0]);
+			close(sv[1]);
+		}
+	}
+	{
+		static const char *const dirs[] = { "/dev", "/dev/pts",
+						    "/dev/input", "/dev/fd" };
+		int entries = 0, mismatches = 0;
+
+		for (unsigned d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {
+			DIR *dp = opendir(dirs[d]);
+			struct dirent *de;
+
+			while (dp && (de = readdir(dp)) != NULL) {
+				char path[300];
+				struct stat st;
+
+				if (de->d_name[0] == '.')
+					continue;
+				snprintf(path, sizeof(path), "%s/%s", dirs[d],
+					 de->d_name);
+				if (lstat(path, &st) != 0)
+					continue; /* gone meanwhile */
+				entries++;
+				if ((unsigned long long)st.st_ino !=
+				    (unsigned long long)de->d_ino) {
+					mismatches++;
+					printf("  d_ino %llu != st_ino %llu: %s\n",
+					       (unsigned long long)de->d_ino,
+					       (unsigned long long)st.st_ino,
+					       path);
+				}
+			}
+			if (dp)
+				closedir(dp);
+		}
+		test_result("/dev listings: d_ino equals lstat's st_ino",
+			    entries > 0 && mismatches == 0);
+	}
+	{
+		char path[64];
+		int fd, fl, ok;
+
+		snprintf(path, sizeof(path), "/tmp/bf_odirect_%d", getpid());
+		fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+		fl = fd >= 0 ? fcntl(fd, F_GETFL) : -1;
+		ok = fl >= 0 && !(fl & O_DIRECT) &&
+		     fcntl(fd, F_SETFL, fl | O_DIRECT) == 0 &&
+		     (fcntl(fd, F_GETFL) & O_DIRECT) &&
+		     fcntl(fd, F_SETFL, fl) == 0 &&
+		     !(fcntl(fd, F_GETFL) & O_DIRECT);
+		test_result("F_SETFL sets and clears O_DIRECT, F_GETFL shows it",
+			    ok);
+		if (fd >= 0)
+			close(fd);
+		unlink(path);
+	}
+}
+
+/* ---- libc, header and linker-script gaps of the Rust and Chromium ports -- */
+
+static int g_gap_usr1;
+static void gap_usr1_handler(int sig)
+{
+	(void)sig;
+	g_gap_usr1 = 1;
+}
+
+struct gap_tid_arg {
+	volatile pid_t tid;
+	volatile int got;
+};
+
+static void *gap_tid_thread(void *p)
+{
+	struct gap_tid_arg *a = p;
+	sigset_t set;
+	struct timespec to = { 3, 0 };
+	siginfo_t si;
+
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR2);
+	a->tid = gettid();
+	a->got = sigtimedwait(&set, &si, &to) == SIGUSR2 &&
+		 si.si_code == SI_TIMER;
+	return NULL;
+}
+
+/* A catalog in the format catopen() reads: one set (1) with messages 1
+ * and 7, and set 3 with message 2. */
+static int gap_write_catalog(const char *path)
+{
+	static const char *strs[] = { "one", "seven", "three-two" };
+	unsigned char buf[256];
+	size_t n = 20, msgs_off, str_off, sp = 0;
+	uint32_t sets[2][3] = { { 1, 2, 0 }, { 3, 1, 2 } };
+	uint32_t msgs[3][3] = { { 1, 3, 0 }, { 7, 5, 4 }, { 2, 9, 10 } };
+	int fd;
+
+#define PUT32(p, v)                                  \
+	do {                                         \
+		(p)[0] = (unsigned char)((v) >> 24); \
+		(p)[1] = (unsigned char)((v) >> 16); \
+		(p)[2] = (unsigned char)((v) >> 8);  \
+		(p)[3] = (unsigned char)(v);         \
+	} while (0)
+	memset(buf, 0, sizeof(buf));
+	for (int i = 0; i < 2; i++, n += 12)
+		for (int k = 0; k < 3; k++)
+			PUT32(buf + n + 4 * k, sets[i][k]);
+	msgs_off = n - 20;
+	for (int i = 0; i < 3; i++, n += 12)
+		for (int k = 0; k < 3; k++)
+			PUT32(buf + n + 4 * k, msgs[i][k]);
+	str_off = n - 20;
+	for (int i = 0; i < 3; i++) {
+		size_t l = strlen(strs[i]) + 1;
+		memcpy(buf + n + sp, strs[i], l);
+		sp += l;
+	}
+	n += sp;
+	PUT32(buf, 0xff88ff89u);
+	PUT32(buf + 4, 2u);
+	PUT32(buf + 8, (uint32_t)(n - 20));
+	PUT32(buf + 12, (uint32_t)msgs_off);
+	PUT32(buf + 16, (uint32_t)str_off);
+#undef PUT32
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0)
+		return -1;
+	if (write(fd, buf, n) != (ssize_t)n) {
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
+static int gap_run(char *const argv[], int use)
+{
+	extern char **environ;
+	char *env[] = { (char *)"GAPVAR=yes", NULL };
+	pid_t pid = fork();
+	int st = -1;
+
+	if (pid == 0) {
+		if (use == 0) {
+			execvpe(argv[0], argv, env);
+		} else if (use == 1) {
+			int fd = open("/bin/sh", O_RDONLY | O_CLOEXEC);
+			fexecve(fd, argv, environ);
+		} else {
+			execle("/bin/sh", "sh", "-c", "test \"$GAPVAR\" = yes",
+			       (char *)NULL, env);
+		}
+		_exit(127);
+	}
+	if (pid < 0 || waitpid(pid, &st, 0) != pid)
+		return -1;
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static void test_libc_gaps(void)
+{
+	char buf[256];
+
+	printf("\n--- libc gaps (Rust target, Chromium toolchain) ---\n");
+
+	/* strings, errors */
+	test_result("bcmp compares", bcmp("abc", "abd", 3) != 0 &&
+					     bcmp("abc", "abc", 3) == 0);
+	{
+		int __xpg_strerror_r(int, char *, size_t);
+		test_result("__xpg_strerror_r is the int-returning strerror_r",
+			    __xpg_strerror_r(ENOENT, buf, sizeof(buf)) == 0 &&
+				    strcmp(buf, strerror(ENOENT)) == 0);
+	}
+	test_result("new errno values have their own text",
+		    EHWPOISON == 133 && ENOTUNIQ == 76 &&
+			    strcmp(strerror(EBADFD), strerror(99999)) != 0);
+
+	/* constants and types visible where they belong */
+	test_result("si_code, SHN_LORESERVE, NZERO, MAJOR/MINOR",
+		    SEGV_BNDERR == 3 && BUS_MCEERR_AO == 5 &&
+			    FPE_FLTSUB == 8 && SHN_LORESERVE == 0xff00 &&
+			    NZERO == 20 && MAJOR(MKDEV(8, 3)) == 8 &&
+			    MINOR(MKDEV(8, 3)) == 3 && NL_SETD == 1 &&
+			    SYS_splice == 451 && __NR_vmsplice == 453);
+	{
+		ucontext_t uc;
+		test_result("ucontext_t/greg_t from <signal.h>",
+			    sizeof(uc.uc_mcontext.gregs[0]) == sizeof(greg_t) &&
+				    sizeof(greg_t) == 8);
+	}
+
+	/* constructors in priority order */
+	test_result("constructor(N) run lowest first, before the plain ones",
+		    strcmp(g_ctor_order, "bcz") == 0);
+
+	/* struct tm with tm_gmtoff / tm_zone */
+	{
+		struct tm tm;
+		time_t t = 86400 * 365;
+		test_result("struct tm has tm_gmtoff and tm_zone",
+			    sizeof(struct tm) == 56);
+		memset(&tm, 0x55, sizeof(tm));
+		gmtime_r(&t, &tm);
+		test_result("gmtime_r: tm_gmtoff 0, tm_zone GMT",
+			    tm.tm_gmtoff == 0 && tm.tm_zone &&
+				    strcmp(tm.tm_zone, "GMT") == 0);
+		memset(&tm, 0x55, sizeof(tm));
+		localtime_r(&t, &tm);
+		test_result("localtime_r: tm_zone set, tm_gmtoff in range",
+			    tm.tm_zone != NULL && tm.tm_gmtoff > -86400 &&
+				    tm.tm_gmtoff < 86400);
+		tm.tm_gmtoff = 5400;
+		tm.tm_zone = "XYZ";
+		strftime(buf, sizeof(buf), "%z %Z", &tm);
+		test_result("strftime %z/%Z read tm_gmtoff/tm_zone",
+			    strcmp(buf, "+0130 XYZ") == 0);
+		memset(&tm, 0, sizeof(tm));
+		test_result("strptime %z stores tm_gmtoff",
+			    strptime("2026-01-02 -02:30", "%Y-%m-%d %z", &tm) &&
+				    tm.tm_gmtoff == -9000);
+		tm.tm_isdst = -1;
+		tm.tm_zone = NULL;
+		mktime(&tm);
+		test_result("mktime fills tm_zone", tm.tm_zone != NULL);
+	}
+	{
+		/* A program built with the nine-field struct calls the plain
+		 * names: nothing past its 36 bytes may be touched. */
+		struct {
+			int f[9];
+			int canary[6];
+		} old;
+		typedef void *(*gm_fn)(const time_t *, void *);
+		typedef size_t (*sf_fn)(char *, size_t, const char *,
+					const void *);
+		gm_fn gm = (gm_fn)dlsym(RTLD_DEFAULT, "gmtime_r");
+		sf_fn sf = (sf_fn)dlsym(RTLD_DEFAULT, "strftime");
+		time_t t = 86400;
+		for (int i = 0; i < 6; i++)
+			old.canary[i] = 0x5a5a5a5a;
+		test_result("nine-field gmtime_r/strftime stay in 36 bytes",
+			    gm && sf && gm(&t, &old) == &old &&
+				    old.f[3] == 2 /* Jan 2nd */ &&
+				    sf(buf, sizeof(buf), "%Y-%m-%d", &old) == 10 &&
+				    strcmp(buf, "1970-01-02") == 0 &&
+				    old.canary[0] == 0x5a5a5a5a &&
+				    old.canary[5] == 0x5a5a5a5a);
+	}
+
+	/* sigaction: the padding half of the flags word */
+	{
+		struct sigaction sa, old;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = gap_usr1_handler;
+		sa.__sa_flags_hi = 0x7777;
+		sa.sa_flags = SA_RESTART;
+		test_result("sigaction ignores the padding half",
+			    sigaction(SIGUSR1, &sa, &old) == 0 &&
+				    sigaction(SIGUSR1, NULL, &old) == 0 &&
+				    old.__sa_flags_hi == 0 &&
+				    (old.sa_flags & SA_RESTART));
+		signal(SIGUSR1, SIG_DFL);
+	}
+
+	/* CPU sets of any size */
+	{
+		cpu_set_t *cs = CPU_ALLOC(200);
+		size_t sz = CPU_ALLOC_SIZE(200);
+		int ok = cs != NULL && sz == 32;
+		if (cs) {
+			CPU_ZERO_S(sz, cs);
+			CPU_SET_S(150, sz, cs);
+			CPU_SET_S(9999, sz, cs); /* past the end: ignored */
+			ok = ok && CPU_COUNT_S(sz, cs) == 1 &&
+			     CPU_ISSET_S(150, sz, cs) &&
+			     !CPU_ISSET_S(9999, sz, cs) &&
+			     CPU_EQUAL_S(sz, cs, cs);
+			CPU_FREE(cs);
+		}
+		test_result("CPU_ALLOC/CPU_*_S", ok);
+	}
+
+	/* configuration */
+	{
+		size_t n = confstr(_CS_PATH, buf, sizeof(buf));
+		int e;
+		test_result("confstr(_CS_PATH)",
+			    n == strlen(buf) + 1 && strstr(buf, "/bin") != NULL);
+		errno = 0;
+		test_result("confstr: unknown name EINVAL",
+			    confstr(-5, buf, sizeof(buf)) == 0 &&
+				    errno == EINVAL);
+		test_result("sysconf limits",
+			    sysconf(_SC_MQ_PRIO_MAX) == MQ_PRIO_MAX &&
+				    sysconf(_SC_LOGIN_NAME_MAX) == 256 &&
+				    sysconf(_SC_THREAD_KEYS_MAX) > 0 &&
+				    sysconf(_SC_MESSAGE_PASSING) == 200809L);
+		errno = 0;
+		e = (int)sysconf(_SC_SEMAPHORES);
+		test_result("sysconf: absent option -1, errno untouched",
+			    e == -1 && errno == 0);
+		test_result("fpathconf(_PC_FILESIZEBITS) 64",
+			    fpathconf(0, _PC_FILESIZEBITS) == 64);
+	}
+
+	/* exec variants */
+	{
+		char *a1[] = { (char *)"sh", (char *)"-c",
+			       (char *)"test \"$GAPVAR\" = yes", NULL };
+		char *a2[] = { (char *)"sh", (char *)"-c", (char *)"exit 7",
+			       NULL };
+		test_result("execvpe: PATH search, given environment",
+			    gap_run(a1, 0) == 0);
+		test_result("fexecve runs the program open on the descriptor",
+			    gap_run(a2, 1) == 7);
+		test_result("execle passes its environment", gap_run(a1, 2) == 0);
+		errno = 0;
+		test_result("eaccess/euidaccess",
+			    eaccess("/", R_OK) == 0 &&
+				    euidaccess("/nonexistent-gap", F_OK) == -1 &&
+				    errno == ENOENT);
+	}
+
+	/* groups */
+	{
+		gid_t g[64];
+		int n = 64, n0 = 0;
+		test_result("getgrouplist: primary group first",
+			    getgrouplist("root", 0, g, &n) >= 1 && n >= 1 &&
+				    g[0] == 0);
+		test_result("getgrouplist: too small says how many",
+			    getgrouplist("root", 0, g, &n0) == -1 && n0 == n);
+	}
+
+	/* time */
+	{
+		clockid_t c = -1;
+		struct timespec ts = { 0, 2000000000L };
+		test_result("clock_getcpuclockid: own clock",
+			    clock_getcpuclockid(0, &c) == 0 &&
+				    c == CLOCK_PROCESS_CPUTIME_ID &&
+				    clock_gettime(c, &ts) == 0);
+		test_result("clock_getcpuclockid: other process EPERM/ESRCH",
+			    clock_getcpuclockid(getppid(), &c) == EPERM &&
+				    clock_getcpuclockid(0x3ffffff0, &c) == ESRCH);
+		ts.tv_sec = 0;
+		ts.tv_nsec = 2000000000L;
+		errno = 0;
+		test_result("clock_settime: bad clock / bad time EINVAL",
+			    clock_settime(CLOCK_MONOTONIC, &ts) == -1 &&
+				    errno == EINVAL &&
+				    clock_settime(CLOCK_REALTIME, &ts) == -1 &&
+				    errno == EINVAL);
+	}
+
+	/* not on this system */
+	errno = 0;
+	test_result("acct/quotactl/fanotify_init: ENOSYS",
+		    acct(NULL) == -1 && errno == ENOSYS &&
+			    quotactl(QCMD(Q_GETQUOTA, 0), "/", 0, NULL) == -1 &&
+			    errno == ENOSYS && fanotify_init(0, 0) == -1 &&
+			    errno == ENOSYS);
+	errno = 0;
+	test_result("personality: native query, others EINVAL",
+		    personality(0xffffffffUL) == PER_LINUX &&
+			    personality(PER_LINUX32) == -1 && errno == EINVAL);
+	test_result("setfsuid/setfsgid change nothing",
+		    setfsuid(4321) == (int)geteuid() &&
+			    setfsgid(4321) == (int)getegid() &&
+			    setfsuid((uid_t)-1) == (int)geteuid());
+
+	/* advice */
+	{
+		int p[2];
+		int ok = pipe(p) == 0;
+		ok = ok && posix_fadvise(0x7fff, 0, 0, POSIX_FADV_NORMAL) == EBADF;
+		ok = ok && posix_fadvise(p[0], 0, 0, POSIX_FADV_NORMAL) == ESPIPE;
+		ok = ok && posix_fadvise(p[0], 0, 0, 99) == EINVAL;
+		close(p[0]);
+		close(p[1]);
+		test_result("posix_fadvise checks its arguments", ok);
+		test_result("posix_madvise", posix_madvise(buf - ((uintptr_t)buf & 4095), 1, POSIX_MADV_WILLNEED) == 0 &&
+			    posix_madvise(buf, 1, 77) == EINVAL);
+	}
+
+	/* another process's memory */
+	{
+		long secret = 0x1234567890L, got = 0;
+		struct iovec l = { &got, sizeof(got) }, r = { &secret,
+							       sizeof(secret) };
+		errno = 0;
+		test_result("process_vm_readv reads through /proc/<pid>/mem",
+			    process_vm_readv(getpid(), &l, 1, &r, 1, 0) ==
+					    (ssize_t)sizeof(got) &&
+				    got == secret);
+		test_result("process_vm_readv: flags EINVAL, writev ENOSYS",
+			    process_vm_readv(getpid(), &l, 1, &r, 1, 1) == -1 &&
+				    errno == EINVAL &&
+				    process_vm_writev(getpid(), &l, 1, &r, 1, 0) ==
+					    -1 &&
+				    errno == ENOSYS);
+	}
+
+	/* futimes / lutimes */
+	{
+		char f[64], lnk[64];
+		struct timeval tv[2] = { { 1000000, 0 }, { 2000000, 0 } };
+		struct stat st, lst;
+		int fd;
+		snprintf(f, sizeof(f), "/tmp/gap_ut_%d", getpid());
+		snprintf(lnk, sizeof(lnk), "/tmp/gap_utl_%d", getpid());
+		fd = open(f, O_RDWR | O_CREAT | O_TRUNC, 0600);
+		unlink(lnk);
+		test_result("futimes sets the times",
+			    fd >= 0 && futimes(fd, tv) == 0 && fstat(fd, &st) == 0 &&
+				    st.st_mtime == 2000000);
+		tv[1].tv_sec = 3000000;
+		test_result("lutimes sets the link's times, not the target's",
+			    symlink(f, lnk) == 0 && lutimes(lnk, tv) == 0 &&
+				    lstat(lnk, &lst) == 0 &&
+				    lst.st_mtime == 3000000 && stat(f, &st) == 0 &&
+				    st.st_mtime == 2000000);
+		if (fd >= 0)
+			close(fd);
+		unlink(lnk);
+		unlink(f);
+	}
+
+	/* splice, tee, vmsplice, pipe sizes */
+	{
+		int a[2], b[2], fd;
+		char f[64], rb[64];
+		off_t off;
+		struct iovec iv[2] = { { (void *)"vm", 2 }, { (void *)"splice", 6 } };
+		snprintf(f, sizeof(f), "/tmp/gap_sp_%d", getpid());
+		fd = open(f, O_RDWR | O_CREAT | O_TRUNC, 0600);
+		if (pipe(a) != 0 || pipe(b) != 0 || fd < 0) {
+			test_result("splice set-up", 0);
+		} else {
+			test_result("F_GETPIPE_SZ 64 KiB",
+				    fcntl(a[0], F_GETPIPE_SZ) == 65536);
+			test_result("vmsplice into a pipe",
+				    vmsplice(a[1], iv, 2, 0) == 8);
+			test_result("tee copies without consuming",
+				    tee(a[0], b[1], 100, 0) == 8);
+			test_result("splice pipe -> pipe moves",
+				    splice(a[0], NULL, b[1], NULL, 3, 0) == 3);
+			memset(rb, 0, sizeof(rb));
+			test_result("both copies arrive in order",
+				    read(b[0], rb, sizeof(rb)) == 11 &&
+					    memcmp(rb, "vmsplicevms", 11) == 0);
+			errno = 0;
+			test_result("SPLICE_F_NONBLOCK on an empty pipe EAGAIN",
+				    splice(b[0], NULL, a[1], NULL, 5,
+					   SPLICE_F_NONBLOCK) == -1 &&
+					    errno == EAGAIN);
+			/* the rest of a ("plice") into the file at offset 4 */
+			off = 4;
+			test_result("splice pipe -> file at an offset",
+				    splice(a[0], NULL, fd, &off, 100, 0) == 5 &&
+					    off == 9 && pread(fd, rb, 5, 4) == 5 &&
+					    memcmp(rb, "plice", 5) == 0 &&
+					    lseek(fd, 0, SEEK_CUR) == 0);
+			off = 4;
+			test_result("splice file -> pipe from an offset",
+				    splice(fd, &off, a[1], NULL, 3, 0) == 3 &&
+					    off == 7 && read(a[0], rb, 3) == 3 &&
+					    memcmp(rb, "pli", 3) == 0);
+			errno = 0;
+			test_result("splice: no pipe EINVAL, offset on a pipe ESPIPE",
+				    splice(fd, NULL, fd, NULL, 1, 0) == -1 &&
+					    errno == EINVAL &&
+					    splice(a[0], &off, fd, NULL, 1, 0) ==
+						    -1 &&
+					    errno == ESPIPE);
+			if (write(a[1], "keep", 4) != 4)
+				test_result("pipe write", 0);
+			test_result("F_SETPIPE_SZ rounds up and keeps the data",
+				    fcntl(a[1], F_SETPIPE_SZ, 100000) == 131072 &&
+					    fcntl(a[0], F_GETPIPE_SZ) == 131072 &&
+					    read(a[0], rb, 4) == 4 &&
+					    memcmp(rb, "keep", 4) == 0);
+			close(a[0]);
+			close(a[1]);
+			close(b[0]);
+			close(b[1]);
+		}
+		if (fd >= 0)
+			close(fd);
+		unlink(f);
+	}
+
+	/* O_PATH, SEEK_DATA/SEEK_HOLE, MAP_HUGETLB */
+	{
+		char f[64];
+		int fd, pfd, dfd, ok;
+		struct stat st;
+		snprintf(f, sizeof(f), "/tmp/gap_op_%d", getpid());
+		fd = open(f, O_RDWR | O_CREAT | O_TRUNC, 0600);
+		ok = fd >= 0 && write(fd, buf, 100) == 100;
+		test_result("SEEK_DATA / SEEK_HOLE: all data, a hole at the end",
+			    ok && lseek(fd, 10, SEEK_DATA) == 10 &&
+				    lseek(fd, 10, SEEK_HOLE) == 100 &&
+				    lseek(fd, 100, SEEK_DATA) == -1 &&
+				    errno == ENXIO);
+		pfd = open(f, O_PATH | O_CLOEXEC);
+		errno = 0;
+		test_result("O_PATH: fstat works, read/write/fchmod EBADF",
+			    pfd >= 0 && fstat(pfd, &st) == 0 && st.st_size == 100 &&
+				    read(pfd, buf, 1) == -1 && errno == EBADF &&
+				    write(pfd, buf, 1) == -1 && errno == EBADF &&
+				    fchmod(pfd, 0644) == -1 && errno == EBADF);
+		dfd = open("/tmp", O_PATH | O_DIRECTORY);
+		test_result("O_PATH directory serves openat()",
+			    dfd >= 0 && fstatat(dfd, f + 5, &st, 0) == 0);
+		if (pfd >= 0)
+			close(pfd);
+		if (dfd >= 0)
+			close(dfd);
+		if (fd >= 0)
+			close(fd);
+		unlink(f);
+		errno = 0;
+		test_result("MAP_HUGETLB: no pool, ENOMEM",
+			    mmap(NULL, 1 << 21, PROT_READ | PROT_WRITE,
+				 MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1,
+				 0) == MAP_FAILED &&
+				    errno == ENOMEM);
+	}
+
+	/* SIGEV_THREAD_ID */
+	{
+		struct gap_tid_arg arg = { 0, 0 };
+		pthread_t th;
+		sigset_t set, oldset;
+		struct sigevent sev;
+		struct itimerspec its;
+		timer_t tm;
+		int made = 0;
+
+		sigemptyset(&set);
+		sigaddset(&set, SIGUSR2);
+		pthread_sigmask(SIG_BLOCK, &set, &oldset);
+		memset(&sev, 0, sizeof(sev));
+		sev.sigev_notify = SIGEV_THREAD_ID;
+		sev.sigev_signo = SIGUSR2;
+		sev.sigev_notify_thread_id = 0x3ffffff0;
+		errno = 0;
+		test_result("SIGEV_THREAD_ID: a thread not of this process EINVAL",
+			    timer_create(CLOCK_MONOTONIC, &sev, &tm) == -1 &&
+				    errno == EINVAL);
+		if (pthread_create(&th, NULL, gap_tid_thread, &arg) == 0) {
+			while (!arg.tid)
+				sched_yield();
+			sev.sigev_notify_thread_id = arg.tid;
+			memset(&its, 0, sizeof(its));
+			its.it_value.tv_nsec = 50000000;
+			made = timer_create(CLOCK_MONOTONIC, &sev, &tm) == 0 &&
+			       timer_settime(tm, 0, &its, NULL) == 0;
+			pthread_join(th, NULL);
+			if (made)
+				timer_delete(tm);
+		}
+		pthread_sigmask(SIG_SETMASK, &oldset, NULL);
+		test_result("SIGEV_THREAD_ID: the named thread gets the signal",
+			    made && arg.got);
+	}
+
+	/* message queues */
+	{
+		char name[64];
+		struct mq_attr at = { 0, 4, 16, 0, { 0 } }, got;
+		mqd_t q, r;
+		unsigned prio = 0;
+		struct timespec past = { 1, 0 };
+		struct sigevent sev;
+
+		snprintf(name, sizeof(name), "/gapq%d", getpid());
+		mq_unlink(name);
+		q = mq_open(name, O_RDWR | O_CREAT | O_EXCL, 0600, &at);
+		test_result("mq_open creates a queue", q != (mqd_t)-1);
+		if (q != (mqd_t)-1) {
+			int ok = mq_send(q, "low", 4, 1) == 0 &&
+				 mq_send(q, "hi-a", 5, 5) == 0 &&
+				 mq_send(q, "hi-b", 5, 5) == 0 &&
+				 mq_send(q, "mid", 4, 3) == 0;
+			test_result("mq_send x4", ok);
+			test_result("mq_getattr",
+				    mq_getattr(q, &got) == 0 && got.mq_maxmsg == 4 &&
+					    got.mq_msgsize == 16 &&
+					    got.mq_curmsgs == 4 && got.mq_flags == 0);
+			at.mq_flags = O_NONBLOCK;
+			errno = 0;
+			test_result("full queue, O_NONBLOCK: EAGAIN",
+				    mq_setattr(q, &at, NULL) == 0 &&
+					    mq_send(q, "x", 1, 0) == -1 &&
+					    errno == EAGAIN);
+			at.mq_flags = 0;
+			mq_setattr(q, &at, NULL);
+			errno = 0;
+			test_result("receive buffer smaller than mq_msgsize: EMSGSIZE",
+				    mq_receive(q, buf, 8, &prio) == -1 &&
+					    errno == EMSGSIZE);
+			ok = mq_receive(q, buf, sizeof(buf), &prio) == 5 &&
+			     prio == 5 && strcmp(buf, "hi-a") == 0;
+			ok = ok && mq_receive(q, buf, sizeof(buf), &prio) == 5 &&
+			     prio == 5 && strcmp(buf, "hi-b") == 0;
+			ok = ok && mq_receive(q, buf, sizeof(buf), &prio) == 4 &&
+			     prio == 3 && strcmp(buf, "mid") == 0;
+			ok = ok && mq_receive(q, buf, sizeof(buf), &prio) == 4 &&
+			     prio == 1 && strcmp(buf, "low") == 0;
+			test_result("highest priority first, FIFO within one", ok);
+			errno = 0;
+			test_result("mq_timedreceive on an empty queue: ETIMEDOUT",
+				    mq_timedreceive(q, buf, sizeof(buf), NULL,
+						    &past) == -1 &&
+					    errno == ETIMEDOUT);
+			r = mq_open(name, O_WRONLY);
+			errno = 0;
+			test_result("O_WRONLY descriptor: mq_receive EBADF",
+				    r != (mqd_t)-1 &&
+					    mq_receive(r, buf, sizeof(buf), NULL) ==
+						    -1 &&
+					    errno == EBADF);
+			/* another process sends; this one is blocked meanwhile */
+			{
+				pid_t pid = fork();
+				int st = -1;
+				if (pid == 0) {
+					mqd_t c = mq_open(name, O_WRONLY);
+					usleep(100000);
+					_exit(c != (mqd_t)-1 &&
+							      mq_send(c, "child", 6, 9) == 0 ?
+						      0 :
+						      1);
+				}
+				ok = mq_receive(q, buf, sizeof(buf), &prio) == 6 &&
+				     prio == 9 && strcmp(buf, "child") == 0;
+				waitpid(pid, &st, 0);
+				test_result("blocked receive woken by another process",
+					    ok && WIFEXITED(st) &&
+						    WEXITSTATUS(st) == 0);
+			}
+			/* notification */
+			signal(SIGUSR1, gap_usr1_handler);
+			g_gap_usr1 = 0;
+			memset(&sev, 0, sizeof(sev));
+			sev.sigev_notify = SIGEV_SIGNAL;
+			sev.sigev_signo = SIGUSR1;
+			ok = mq_notify(q, &sev) == 0;
+			errno = 0;
+			ok = ok && mq_notify(q, &sev) == -1 && errno == EBUSY;
+			ok = ok && mq_send(r, "n", 2, 0) == 0;
+			for (int i = 0; i < 100 && !g_gap_usr1; i++)
+				usleep(1000);
+			test_result("mq_notify signals a message on an empty queue",
+				    ok && g_gap_usr1);
+			mq_receive(q, buf, sizeof(buf), NULL);
+			signal(SIGUSR1, SIG_DFL);
+			if (r != (mqd_t)-1)
+				mq_close(r);
+			test_result("mq_close / mq_unlink",
+				    mq_close(q) == 0 && mq_unlink(name) == 0);
+		}
+		errno = 0;
+		test_result("mq_open: no such queue ENOENT, bad name EINVAL",
+			    mq_open(name, O_RDONLY) == (mqd_t)-1 &&
+				    errno == ENOENT &&
+				    mq_open("noslash", O_RDONLY) == (mqd_t)-1 &&
+				    errno == EINVAL);
+	}
+
+	/* message catalogs */
+	{
+		char cat[64];
+		nl_catd c;
+		snprintf(cat, sizeof(cat), "/tmp/gapcat%d.cat", getpid());
+		if (gap_write_catalog(cat) != 0) {
+			test_result("catalog set-up", 0);
+		} else {
+			c = catopen(cat, 0);
+			errno = 0;
+			test_result("catopen/catgets",
+				    c != (nl_catd)-1 &&
+					    strcmp(catgets(c, 1, 7, "d"), "seven") == 0 &&
+					    strcmp(catgets(c, 3, 2, "d"), "three-two") == 0 &&
+					    strcmp(catgets(c, 1, 2, "dflt"), "dflt") == 0 &&
+					    errno == ENOMSG);
+			if (c != (nl_catd)-1)
+				catclose(c);
+			setenv("NLSPATH", "/tmp/%N.cat", 1);
+			snprintf(cat, sizeof(cat), "gapcat%d", getpid());
+			c = catopen(cat, NL_CAT_LOCALE);
+			test_result("catopen along NLSPATH",
+				    c != (nl_catd)-1 &&
+					    strcmp(catgets(c, 1, 1, "d"), "one") == 0);
+			if (c != (nl_catd)-1)
+				catclose(c);
+			unsetenv("NLSPATH");
+			snprintf(cat, sizeof(cat), "/tmp/gapcat%d.cat", getpid());
+			unlink(cat);
+		}
+		test_result("catopen: no catalog",
+			    catopen("/nonexistent/x.cat", 0) == (nl_catd)-1);
+	}
+
+	/* syslog: into a socket standing in for the daemon */
+	{
+		int s = -1, saved;
+		struct sockaddr_un sa;
+		struct stat st;
+		int have_log = stat(_PATH_LOG, &st) == 0;
+
+		errno = EDOM;
+		openlog("gaptest", LOG_PID, LOG_LOCAL1);
+		syslog(LOG_INFO, "nobody may listen %d", 1);
+		saved = errno;
+		test_result("syslog keeps errno and never fails",
+			    saved == EDOM);
+		if (!have_log && geteuid() == 0) {
+			s = socket(AF_UNIX, SOCK_DGRAM, 0);
+			memset(&sa, 0, sizeof(sa));
+			sa.sun_family = AF_UNIX;
+			strcpy(sa.sun_path, _PATH_LOG);
+			if (s >= 0 &&
+			    bind(s, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+				close(s);
+				s = -1;
+			}
+		}
+		if (s >= 0) {
+			char expect[64];
+			ssize_t n;
+			closelog();
+			openlog("gaptest", LOG_PID | LOG_NDELAY, LOG_LOCAL1);
+			errno = ENOENT;
+			syslog(LOG_WARNING, "x=%d %m", 5);
+			n = recv(s, buf, sizeof(buf) - 1, MSG_DONTWAIT);
+			if (n > 0)
+				buf[n] = '\0';
+			snprintf(expect, sizeof(expect), "gaptest[%d]: x=5 %s",
+				 (int)getpid(), strerror(ENOENT));
+			test_result("syslog: <pri>, ident[pid], %m",
+				    n > 0 && strncmp(buf, "<140>", 5) == 0 &&
+					    strstr(buf, expect) != NULL);
+			setlogmask(LOG_UPTO(LOG_ERR));
+			syslog(LOG_INFO, "masked");
+			test_result("setlogmask filters",
+				    recv(s, buf, sizeof(buf), MSG_DONTWAIT) < 0);
+			setlogmask(0xff);
+			close(s);
+			unlink(_PATH_LOG);
+		} else {
+			printf("  [SKIP] syslog to /dev/log: a log socket exists or cannot be made\n");
+		}
+		closelog();
+	}
+}
+
+/* ============================================================================
+ * The kernel-interface headers and flags a browser's sandbox and allocator
+ * name: <asm/prctl.h>, <linux/net.h>, <asm/ptrace-abi.h>, <linux/ioctl.h>,
+ * <linux/kcmp.h>, <linux/mman.h>, the FS_IOC_* requests, O_ASYNC/O_NOATIME,
+ * MAP_DENYWRITE/MAP_LOCKED, RUSAGE_THREAD, the SIGSYS siginfo fields,
+ * PTRACE_GETREGSET, CMSG_* as functions, glob() (GLOB_TILDE, directory
+ * wildcards, sorting, GLOB_MARK/ONLYDIR/APPEND/DOOFFS), SIOCGIWNAME, and
+ * <linux/unistd.h>/<linux/random.h>.  <sys/syscall.h> is included first:
+ * <linux/net.h>'s socketcall numbers must not collide with it.
+ * ========================================================================= */
+#include <sys/syscall.h>
+#include <linux/net.h>
+#include <linux/kcmp.h>
+#include <linux/ioctl.h>
+#include <linux/mman.h>
+#include <linux/fs.h>
+#include <asm/prctl.h>
+#include <asm/ptrace-abi.h>
+#include <glob.h>
+#include <linux/wireless.h>
+#include <linux/unistd.h>
+#include <linux/random.h>
+
+/* glob(): the directory tree built by test_glob_patterns, relative to it. */
+static int glob_is(int r, glob_t *g, size_t n, const char *const *want)
+{
+	if (r != 0 || g->gl_pathc != n)
+		return 0;
+	for (size_t i = 0; i < n; i++)
+		if (!g->gl_pathv[g->gl_offs + i] ||
+		    strcmp(g->gl_pathv[g->gl_offs + i], want[i]) != 0)
+			return 0;
+	return g->gl_pathv[g->gl_offs + n] == NULL;
+}
+
+static int glob_errfunc_calls;
+
+static int glob_count_error(const char *path, int err)
+{
+	(void)path;
+	(void)err;
+	glob_errfunc_calls++;
+	return 0;
+}
+
+/* A missing directory, sorting, wildcards in directory components,
+ * GLOB_MARK, GLOB_ONLYDIR, GLOB_APPEND and GLOB_DOOFFS, in a scratch
+ * directory entered for the purpose. */
+static void test_glob_patterns(void)
+{
+	const char *top = tmpp("sbh_glob");
+	char cwd[512];
+	glob_t g;
+	int r;
+
+	mkdir(top, 0700);
+	if (!getcwd(cwd, sizeof(cwd)) || chdir(top) != 0) {
+		test_fail("glob: scratch directory");
+		return;
+	}
+	mkdir("d2", 0700);
+	mkdir("d1", 0700);
+	mkdir("d1/sub", 0700);
+	close(open("d1/b.c", O_WRONLY | O_CREAT, 0600));
+	close(open("d1/a.c", O_WRONLY | O_CREAT, 0600));
+	close(open("d1/sub/x.c", O_WRONLY | O_CREAT, 0600));
+	close(open("d2/z.c", O_WRONLY | O_CREAT, 0600));
+	close(open("f.c", O_WRONLY | O_CREAT, 0600));
+
+	r = glob("nosuchdir/*", 0, NULL, &g);
+	test_result("glob: a missing directory is GLOB_NOMATCH",
+		    r == GLOB_NOMATCH);
+	glob_errfunc_calls = 0;
+	r = glob("nosuchdir/*", 0, glob_count_error, &g);
+	test_result("glob: errfunc told of it, still GLOB_NOMATCH",
+		    r == GLOB_NOMATCH && glob_errfunc_calls == 1);
+	r = glob("nosuchdir/*", GLOB_ERR, NULL, &g);
+	test_result("glob: with GLOB_ERR it is GLOB_ABORTED",
+		    r == GLOB_ABORTED);
+	r = glob("d1/*.c", 0, NULL, &g);
+	{
+		static const char *const w[] = { "d1/a.c", "d1/b.c" };
+
+		test_result("glob: results sorted", glob_is(r, &g, 2, w));
+	}
+	if (r == 0)
+		globfree(&g);
+	r = glob("d*/*.c", 0, NULL, &g);
+	{
+		static const char *const w[] = { "d1/a.c", "d1/b.c",
+						 "d2/z.c" };
+
+		test_result("glob: wildcard in a directory component",
+			    glob_is(r, &g, 3, w));
+	}
+	if (r == 0)
+		globfree(&g);
+	r = glob("d?/s*/x.c", 0, NULL, &g);
+	{
+		static const char *const w[] = { "d1/sub/x.c" };
+
+		test_result("glob: two wildcard directories, literal name",
+			    glob_is(r, &g, 1, w));
+	}
+	if (r == 0)
+		globfree(&g);
+	r = glob("d1/*", GLOB_MARK, NULL, &g);
+	{
+		static const char *const w[] = { "d1/a.c", "d1/b.c",
+						 "d1/sub/" };
+
+		test_result("glob: GLOB_MARK marks directories",
+			    glob_is(r, &g, 3, w));
+	}
+	if (r == 0)
+		globfree(&g);
+	r = glob("*", GLOB_ONLYDIR, NULL, &g);
+	{
+		static const char *const w[] = { "d1", "d2" };
+
+		test_result("glob: GLOB_ONLYDIR", glob_is(r, &g, 2, w));
+	}
+	if (r == 0)
+		globfree(&g);
+	g.gl_offs = 1;
+	r = glob("f.c", GLOB_DOOFFS, NULL, &g);
+	if (r == 0) {
+		r = glob("d2/*", GLOB_DOOFFS | GLOB_APPEND, NULL, &g);
+		{
+			static const char *const w[] = { "f.c", "d2/z.c" };
+
+			test_result("glob: GLOB_DOOFFS + GLOB_APPEND",
+				    glob_is(r, &g, 2, w) && g.gl_offs == 1 &&
+					    g.gl_pathv[0] == NULL);
+		}
+		globfree(&g);
+	} else {
+		test_fail("glob: GLOB_DOOFFS");
+	}
+
+	unlink("d1/sub/x.c");
+	rmdir("d1/sub");
+	unlink("d1/a.c");
+	unlink("d1/b.c");
+	unlink("d2/z.c");
+	unlink("f.c");
+	rmdir("d1");
+	rmdir("d2");
+	if (chdir(cwd) != 0)
+		test_fail("glob: back to the working directory");
+	rmdir(top);
+}
+
+static void test_sandbox_headers(void)
+{
+	printf("\n--- sandbox headers and flags ---\n");
+
+	test_result("<linux/net.h> socketcall numbers beside <sys/syscall.h>",
+		    SYS_SOCKET == 1 && SYS_SEND == 9 && SYS_SENDMMSG == 20 &&
+			    SYS_socket == 340 && SS_CONNECTED == 3 &&
+			    NPROTO == AF_MAX);
+	test_result("<linux/kcmp.h>",
+		    KCMP_FILE == 0 && KCMP_EPOLL_TFD == 7 && KCMP_TYPES == 8 &&
+			    sizeof(struct kcmp_epoll_slot) == 12);
+	test_result("<linux/ioctl.h> encoding",
+		    _IOR('f', 1, long) == 0x80086601UL &&
+			    _IOC_NR(_IOW('X', 32, struct fsxattr)) == 32 &&
+			    _IOC_SIZE(FS_IOC_GETFSLABEL) == FSLABEL_MAX);
+	test_result("<linux/mman.h> carries <sys/mman.h>'s flags",
+		    MAP_SHARED == 1 && MREMAP_MAYMOVE == 1 &&
+			    OVERCOMMIT_NEVER == 2);
+	test_result("FS_IOC_* and FS_*_FL",
+		    FS_IOC_GETFLAGS == 0x80086601UL &&
+			    FS_IOC_SETFLAGS == 0x40086602UL &&
+			    FS_IMMUTABLE_FL == 0x10 && FS_APPEND_FL == 0x20);
+	{
+		const char *path = tmpp("sbh_flags");
+		int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+		long fl = 0;
+
+		errno = 0;
+		test_result("FS_IOC_GETFLAGS: ENOTTY (no attribute flags)",
+			    fd >= 0 && ioctl(fd, FS_IOC_GETFLAGS, &fl) == -1 &&
+				    errno == ENOTTY);
+		if (fd >= 0)
+			close(fd);
+
+		test_result("O_ASYNC / O_NOATIME / FASYNC values",
+			    O_ASYNC == 0x2000 && FASYNC == O_ASYNC &&
+				    O_NOATIME == 0x40000);
+		fd = open(path, O_RDONLY | O_ASYNC);
+		test_result("open(O_ASYNC): F_GETFL does not report it",
+			    fd >= 0 && (fcntl(fd, F_GETFL) & O_ASYNC) == 0);
+		if (fd >= 0)
+			close(fd);
+		fd = open(path, O_RDONLY | O_NOATIME);
+		test_result("open() takes O_NOATIME", fd >= 0);
+		if (fd >= 0) {
+			int before = fcntl(fd, F_GETFL);
+
+			test_result("F_SETFL leaves O_ASYNC alone (no SIGIO)",
+				    before >= 0 &&
+					    fcntl(fd, F_SETFL,
+						  before | O_ASYNC) == 0 &&
+					    (fcntl(fd, F_GETFL) & O_ASYNC) == 0);
+			close(fd);
+		}
+		unlink(path);
+	}
+	{
+		void *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+			       MAP_PRIVATE | MAP_ANONYMOUS | MAP_DENYWRITE |
+				       MAP_LOCKED,
+			       -1, 0);
+
+		test_result("MAP_DENYWRITE / MAP_LOCKED values",
+			    MAP_DENYWRITE == 0x800 && MAP_LOCKED == 0x2000);
+		test_result("mmap() accepts MAP_DENYWRITE | MAP_LOCKED",
+			    p != MAP_FAILED && ((volatile char *)p)[4096] == 0);
+		if (p != MAP_FAILED)
+			munmap(p, 8192);
+	}
+	{
+		/* The thread's own time: it grows while this thread spins,
+		 * and stays within the process's. */
+		struct rusage t0, t1, self;
+		struct timespec a, b;
+		long long t0us, t1us, selfus;
+		int ok0, ok1;
+
+		ok0 = getrusage(RUSAGE_THREAD, &t0) == 0;
+		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
+		do {
+			clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
+		} while ((b.tv_sec - a.tv_sec) * 1000000000LL +
+				 (b.tv_nsec - a.tv_nsec) <
+			 50000000LL);
+		ok1 = getrusage(RUSAGE_THREAD, &t1) == 0 &&
+		      getrusage(RUSAGE_SELF, &self) == 0;
+		t0us = (t0.ru_utime.tv_sec + t0.ru_stime.tv_sec) * 1000000LL +
+		       t0.ru_utime.tv_usec + t0.ru_stime.tv_usec;
+		t1us = (t1.ru_utime.tv_sec + t1.ru_stime.tv_sec) * 1000000LL +
+		       t1.ru_utime.tv_usec + t1.ru_stime.tv_usec;
+		selfus = (self.ru_utime.tv_sec + self.ru_stime.tv_sec) *
+				 1000000LL +
+			 self.ru_utime.tv_usec + self.ru_stime.tv_usec;
+		test_result("getrusage(RUSAGE_THREAD): the thread's own time",
+			    RUSAGE_THREAD == 1 && ok0 && ok1 &&
+				    t1us - t0us >= 40000 && t1us <= selfus);
+	}
+	{
+		unsigned long mask = 0, fs = 0;
+
+		errno = 0;
+		test_result("<asm/prctl.h>: ARCH_GET_UNTAG_MASK is EINVAL",
+			    ARCH_GET_UNTAG_MASK == 0x4001 &&
+				    syscall(SYS_arch_prctl, ARCH_GET_UNTAG_MASK,
+					    &mask) == -1 &&
+				    errno == EINVAL);
+		test_result("<asm/prctl.h>: ARCH_GET_FS works",
+			    syscall(SYS_arch_prctl, ARCH_GET_FS, &fs) == 0 &&
+				    fs != 0);
+	}
+	test_result("SIGSYS siginfo fields",
+		    offsetof(siginfo_t, si_call_addr) == 16 &&
+			    offsetof(siginfo_t, si_syscall) == 24 &&
+			    offsetof(siginfo_t, si_arch) == 28 &&
+			    sizeof(siginfo_t) == 128 && SYS_SECCOMP == 1);
+	{
+		/* The thread-area requests are numbered apart from every
+		 * request the kernel takes, and it refuses them. */
+		test_result("PTRACE_GETREGSET / GET_THREAD_AREA numbers",
+			    PTRACE_GETREGSET == 0x4204 &&
+				    PTRACE_GET_THREAD_AREA != PTRACE_GETEVENT &&
+				    PTRACE_SET_THREAD_AREA !=
+					    PTRACE_GETEXECPATH);
+		pid_t pid = fork();
+
+		if (pid == 0) {
+			if (ptrace(PTRACE_TRACEME, 0, NULL, 0) != 0)
+				_exit(42);
+			raise(SIGSTOP);
+			_exit(0);
+		}
+		int st = 0;
+
+		if (pid > 0 && waitpid(pid, &st, 0) == pid && WIFSTOPPED(st)) {
+			struct iovec iov;
+			struct user_regs_struct regs, viaset;
+			struct user_fpregs_struct fp, viafp;
+			char area[16];
+			long r1, r2;
+			int e1, e2, ok;
+
+			/* NT_PRSTATUS: the PTRACE_GETREGS set, the length
+			 * written back. */
+			memset(&viaset, 0xa5, sizeof(viaset));
+			iov.iov_base = &viaset;
+			iov.iov_len = sizeof(viaset) + 64;
+			ok = ptrace(PTRACE_GETREGS, pid, &regs, 0) == 0 &&
+			     ptrace(PTRACE_GETREGSET, pid, (void *)NT_PRSTATUS,
+				    (long)&iov) == 0;
+			test_result("PTRACE_GETREGSET NT_PRSTATUS = GETREGS",
+				    ok && iov.iov_len == sizeof(viaset) &&
+					    memcmp(&regs, &viaset,
+						   sizeof(regs)) == 0);
+			/* A partial write: the first registers only. */
+			viaset.r15 = 0x1234567890ULL;
+			iov.iov_base = &viaset;
+			iov.iov_len = 8;
+			ok = ptrace(PTRACE_SETREGSET, pid, (void *)NT_PRSTATUS,
+				    (long)&iov) == 0 &&
+			     iov.iov_len == 8 &&
+			     ptrace(PTRACE_GETREGS, pid, &viaset, 0) == 0;
+			test_result("PTRACE_SETREGSET NT_PRSTATUS, partial",
+				    ok && viaset.r15 == 0x1234567890ULL &&
+					    viaset.rip == regs.rip &&
+					    viaset.rsp == regs.rsp);
+			iov.iov_base = &regs;
+			iov.iov_len = sizeof(regs);
+			ptrace(PTRACE_SETREGSET, pid, (void *)NT_PRSTATUS,
+			       (long)&iov);
+			/* NT_PRFPREG: the PTRACE_GETFPREGS image. */
+			iov.iov_base = &viafp;
+			iov.iov_len = sizeof(viafp);
+			ok = ptrace(PTRACE_GETFPREGS, pid, &fp, 0) == 0 &&
+			     ptrace(PTRACE_GETREGSET, pid, (void *)NT_PRFPREG,
+				    (long)&iov) == 0;
+			test_result("PTRACE_GETREGSET NT_PRFPREG = GETFPREGS",
+				    ok && iov.iov_len == 512 &&
+					    memcmp(&fp, &viafp, sizeof(fp)) ==
+						    0);
+			/* Written back: an XMM register and a reserved MXCSR
+			 * bit, which is dropped instead of faulting. */
+			viafp.xmm_space[0] = 0xfeedf00d;
+			viafp.mxcsr |= 0x80000000u;
+			ok = ptrace(PTRACE_SETREGSET, pid, (void *)NT_PRFPREG,
+				    (long)&iov) == 0 &&
+			     ptrace(PTRACE_GETFPREGS, pid, &viafp, 0) == 0;
+			test_result("PTRACE_SETREGSET NT_PRFPREG",
+				    ok && viafp.xmm_space[0] == 0xfeedf00d &&
+					    !(viafp.mxcsr & 0x80000000u));
+			iov.iov_base = &fp;
+			iov.iov_len = sizeof(fp);
+			ptrace(PTRACE_SETREGSET, pid, (void *)NT_PRFPREG,
+			       (long)&iov);
+
+			iov.iov_base = area;
+			iov.iov_len = sizeof(area);
+			errno = 0;
+			r1 = ptrace(PTRACE_GETREGSET, pid,
+				    (void *)NT_X86_XSTATE, (long)&iov);
+			e1 = errno;
+			errno = 0;
+			r2 = ptrace(PTRACE_GETREGSET, pid, (void *)NT_PRSTATUS,
+				    (long)&iov);
+			iov.iov_len = 12;
+			r2 = r2 == 0 ? ptrace(PTRACE_GETREGSET, pid,
+					      (void *)NT_PRSTATUS, (long)&iov) :
+				       0;
+			e2 = errno;
+			test_result("PTRACE_GETREGSET: other sets, odd lengths "
+				    "EINVAL",
+				    r1 == -1 && e1 == EINVAL && r2 == -1 &&
+					    e2 == EINVAL);
+			errno = 0;
+			r2 = ptrace(PTRACE_GET_THREAD_AREA, pid, NULL,
+				    (long)area);
+			e2 = errno;
+			test_result("PTRACE_GET_THREAD_AREA is EINVAL",
+				    r2 == -1 && e2 == EINVAL);
+			ptrace(PTRACE_CONT, pid, NULL, 0);
+			waitpid(pid, &st, 0);
+		} else {
+			test_fail("ptrace: the child did not stop");
+			if (pid > 0) {
+				kill(pid, SIGKILL);
+				waitpid(pid, &st, 0);
+			}
+		}
+	}
+	{
+		/* A record through a socket pair, and a buffer of three built
+		 * here, walked with the functions. */
+		int sv[2], fds[2] = { -1, -1 };
+		union {
+			struct cmsghdr h;
+			char buf[3 * CMSG_SPACE(sizeof(long))];
+		} u;
+		struct msghdr m;
+		struct iovec iov;
+		struct cmsghdr *h;
+		char c = 'x';
+		int ok = 0, seen_fd = -1, n = 0, good = 1;
+
+		memset(&u, 0, sizeof(u));
+		memset(&m, 0, sizeof(m));
+		m.msg_control = u.buf;
+		m.msg_controllen = sizeof(u.buf);
+		h = CMSG_FIRSTHDR(&m);
+		for (long i = 0; i < 3 && h; i++) {
+			h->cmsg_level = SOL_SOCKET;
+			h->cmsg_type = (int)i + 100;
+			h->cmsg_len = CMSG_LEN(sizeof(long));
+			memcpy(CMSG_DATA(h), &i, sizeof(i));
+			h = CMSG_NXTHDR(&m, h);
+		}
+		test_result("CMSG_NXTHDR: NULL after the last of three records",
+			    h == NULL);
+		for (h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+			long v = -1;
+
+			memcpy(&v, CMSG_DATA(h), sizeof(v));
+			if (v != n || h->cmsg_type != n + 100 ||
+			    CMSG_DATA(h) != (unsigned char *)h +
+						    CMSG_LEN(0))
+				good = 0;
+			n++;
+		}
+		test_result("CMSG_FIRSTHDR/NXTHDR/DATA walk three records",
+			    n == 3 && good);
+		/* A record whose length is shorter than its header ends the
+		 * walk instead of repeating it. */
+		h = CMSG_FIRSTHDR(&m);
+		h->cmsg_len = 0;
+		test_result("CMSG_NXTHDR: a zero cmsg_len ends the walk",
+			    CMSG_NXTHDR(&m, h) == NULL);
+
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 &&
+		    pipe(fds) == 0) {
+			memset(&u, 0, sizeof(u));
+			iov.iov_base = &c;
+			iov.iov_len = 1;
+			m.msg_iov = &iov;
+			m.msg_iovlen = 1;
+			m.msg_control = u.buf;
+			m.msg_controllen = CMSG_SPACE(sizeof(int));
+			h = CMSG_FIRSTHDR(&m);
+			h->cmsg_level = SOL_SOCKET;
+			h->cmsg_type = SCM_RIGHTS;
+			h->cmsg_len = CMSG_LEN(sizeof(int));
+			memcpy(CMSG_DATA(h), &fds[0], sizeof(int));
+			if (sendmsg(sv[0], &m, 0) == 1) {
+				memset(&u, 0, sizeof(u));
+				m.msg_control = u.buf;
+				m.msg_controllen = sizeof(u.buf);
+				if (recvmsg(sv[1], &m, 0) == 1)
+					ok = 1;
+			}
+			n = 0;
+			for (h = ok ? CMSG_FIRSTHDR(&m) : NULL; h;
+			     h = CMSG_NXTHDR(&m, h)) {
+				n++;
+				if (h->cmsg_level == SOL_SOCKET &&
+				    h->cmsg_type == SCM_RIGHTS)
+					memcpy(&seen_fd, CMSG_DATA(h),
+					       sizeof(int));
+			}
+			test_result("CMSG_* walk a received SCM_RIGHTS record",
+				    ok && n == 1 && seen_fd >= 0);
+			if (seen_fd >= 0)
+				close(seen_fd);
+			close(sv[0]);
+			close(sv[1]);
+			close(fds[0]);
+			close(fds[1]);
+		} else {
+			test_fail("CMSG: socketpair/pipe failed");
+		}
+	}
+	{
+		/* GLOB_TILDE with HOME pointed at a directory of our own. */
+		const char *dir = tmpp("sbh_home");
+		char path[512], pat[64], *old = getenv("HOME");
+		char saved[512];
+		glob_t g;
+		int r;
+
+		saved[0] = '\0';
+		if (old)
+			snprintf(saved, sizeof(saved), "%s", old);
+		mkdir(dir, 0700);
+		snprintf(path, sizeof(path), "%s/tilde_a.txt", dir);
+		close(open(path, O_WRONLY | O_CREAT, 0600));
+		setenv("HOME", dir, 1);
+		r = glob("~/tilde_*.txt", GLOB_TILDE, NULL, &g);
+		test_result("GLOB_TILDE expands ~ to $HOME",
+			    r == 0 && g.gl_pathc == 1 &&
+				    strcmp(g.gl_pathv[0], path) == 0);
+		if (r == 0)
+			globfree(&g);
+		r = glob("~/tilde_*.txt", 0, NULL, &g);
+		test_result("without GLOB_TILDE ~ is not expanded", r != 0);
+		if (r == 0)
+			globfree(&g);
+		snprintf(pat, sizeof(pat), "~nosuchuser%d/x", (int)getpid());
+		r = glob(pat, GLOB_TILDE_CHECK, NULL, &g);
+		test_result("GLOB_TILDE_CHECK: unknown user is GLOB_NOMATCH",
+			    r == GLOB_NOMATCH);
+		r = glob(pat, GLOB_TILDE | GLOB_NOCHECK, NULL, &g);
+		test_result("GLOB_TILDE + NOCHECK: unknown user, the pattern",
+			    r == 0 && g.gl_pathc == 1 &&
+				    strcmp(g.gl_pathv[0], pat) == 0);
+		if (r == 0)
+			globfree(&g);
+		{
+			struct passwd *pw = getpwuid(0);
+			struct stat st;
+
+			/* A pattern without wildcards names a file that
+			 * has to exist. */
+			if (pw && stat(pw->pw_dir, &st) == 0) {
+				r = glob("~root", GLOB_TILDE, NULL, &g);
+				test_result("GLOB_TILDE: ~root is root's home",
+					    r == 0 && g.gl_pathc == 1 &&
+						    strcmp(g.gl_pathv[0],
+							   pw->pw_dir) == 0);
+				if (r == 0)
+					globfree(&g);
+			}
+		}
+		if (old)
+			setenv("HOME", saved, 1);
+		else
+			unsetenv("HOME");
+		unlink(path);
+		rmdir(dir);
+	}
+	test_glob_patterns();
+	{
+		/* SIOCGIWNAME: loopback is no wireless interface, an unknown
+		 * name no interface; the rest of the range is EOPNOTSUPP. */
+		int s = socket(AF_INET, SOCK_DGRAM, 0);
+		struct iwreq w;
+		int r1, e1, r2, e2, r3, e3;
+
+		memset(&w, 0, sizeof(w));
+		snprintf(w.ifr_name, sizeof(w.ifr_name), "lo");
+		errno = 0;
+		r1 = ioctl(s, SIOCGIWNAME, &w);
+		e1 = errno;
+		snprintf(w.ifr_name, sizeof(w.ifr_name), "nosuchif9");
+		errno = 0;
+		r2 = ioctl(s, SIOCGIWNAME, &w);
+		e2 = errno;
+		snprintf(w.ifr_name, sizeof(w.ifr_name), "lo");
+		errno = 0;
+		r3 = ioctl(s, SIOCGIWESSID, &w);
+		e3 = errno;
+		test_result("SIOCGIWNAME: lo is not wireless (EOPNOTSUPP)",
+			    s >= 0 && r1 == -1 && e1 == EOPNOTSUPP);
+		test_result("SIOCGIWNAME: unknown interface ENODEV",
+			    r2 == -1 && e2 == ENODEV);
+		test_result("SIOCGIWESSID: EOPNOTSUPP",
+			    r3 == -1 && e3 == EOPNOTSUPP);
+		/* Every wireless interface answers with its protocol. */
+		struct if_nameindex *ni = if_nameindex();
+		int wl = 0, good = 1;
+
+		for (struct if_nameindex *i = ni; i && i->if_index; i++) {
+			memset(&w, 0, sizeof(w));
+			snprintf(w.ifr_name, sizeof(w.ifr_name), "%s",
+				 i->if_name);
+			if (ioctl(s, SIOCGIWNAME, &w) == 0) {
+				wl++;
+				if (strcmp(w.u.name, "IEEE 802.11") != 0)
+					good = 0;
+			}
+		}
+		if (ni)
+			if_freenameindex(ni);
+		printf("  (%d wireless interface(s))\n", wl);
+		test_result("SIOCGIWNAME: \"IEEE 802.11\" where it answers",
+			    good);
+		if (s >= 0)
+			close(s);
+	}
+	test_result("<linux/unistd.h>, <linux/random.h>",
+		    __NR_getrandom == SYS_getrandom && GRND_NONBLOCK == 1 &&
+			    RNDGETENTCNT == 0x80045200UL);
+}
+
+static void test_browser_platform(void)
+{
+	test_headers_compat();
+	test_pipe2_flags_kernel();
+	test_rlimits();
+	test_close_range_unshare();
+	test_waitid();
+	test_cpu_signals_fds();
+	test_vdso_clocks();
+	test_tsd_many_keys();
+	test_xlocale();
+	test_backtrace();
+	test_libc_malloc_names();
+	test_file_identity();
+	test_statfs_magic();
+	test_copy_file_range();
+	test_timespec_get_hostbyname2();
+	test_fd_names_dev_inodes_setfl();
+	test_net_mreqn_ethtool();
+	test_shm_ipc_info();
+	test_posix_gaps();
+	test_passcred();
+	test_proc_self_exe();
+	test_proc_fd_reopen();
+	test_proc_oom_score_adj();
+	test_syscall_write_readonly_page();
+	test_libc_gaps();
+	test_sandbox_headers();
+}
+
 int main(int argc, char **argv)
 {
 	g_ctor_saw_main_before = g_ctor_ran; /* constructors must precede main */
@@ -30058,7 +33689,7 @@ int main(int argc, char **argv)
 
 			test_result("IPC_STAT reports our uid and mode",
 				    shmctl(rid, IPC_STAT, &ds) == 0 &&
-					    ds.shm_perm.uid == getuid() &&
+					    ds.shm_perm.uid == (unsigned)getuid() &&
 					    (ds.shm_perm.mode & 0777) == 0044);
 
 			/* Non-root: the "other" triple applies -- read yes,
@@ -32172,8 +35803,9 @@ int main(int argc, char **argv)
 						count++;
 					}
 					// Write result to pipe
-					write(pipe_fds[i][1], &count,
-					      sizeof(count));
+					unsigned long out = count;
+					write(pipe_fds[i][1], &out,
+					      sizeof(out));
 					close(pipe_fds[i][1]);
 					_exit(0);
 				}
@@ -34287,7 +37919,7 @@ int main(int argc, char **argv)
 	printf("========================================\n");
 	{
 		/* Reset getopt state */
-		extern int optind, opterr, optopt;
+		extern int optind, opterr;
 		extern char *optarg;
 		optind = 1;
 		opterr = 0;
@@ -35308,6 +38940,7 @@ int main(int argc, char **argv)
 	// ========================================
 	test_dev_nodes();
 	test_pipe2_prctl();
+	test_browser_platform();
 	test_drm_i915();
 	test_fbdev();
 	test_audio();
@@ -39427,14 +43060,14 @@ network_section:
 				expect += (off_t)sizeof(chunk);
 				/* Visible through the open handle at once. */
 				if (fstat(fd, &st) != 0 ||
-				    st.st_size != expect) {
+				    (off_t)st.st_size != expect) {
 					ok = 0;
 					break;
 				}
 				/* And by name, which is a different route to
 				 * the same inode. */
 				if (stat(path, &st) != 0 ||
-				    st.st_size != expect) {
+				    (off_t)st.st_size != expect) {
 					ok = 0;
 					break;
 				}
@@ -39451,7 +43084,7 @@ network_section:
 			memset(&st, 0, sizeof(st));
 			test_result("deferred size: the length is right after a close and stat",
 				    stat(path, &st) == 0 &&
-					    st.st_size == expect);
+					    (off_t)st.st_size == expect);
 
 			fd = open(path, O_RDONLY);
 			if (fd < 0) {

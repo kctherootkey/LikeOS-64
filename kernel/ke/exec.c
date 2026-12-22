@@ -11,6 +11,7 @@
 #include <kernel/ke/uaccess.h>
 #include <kernel/fs/namei.h>
 #include <kernel/fs/pathbuf.h>
+#include <kernel/fs/mount.h>
 #include <kernel/ke/task_path.h>
 
 // SYS_EXECVE - execute a new program, replacing current process image
@@ -175,6 +176,7 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 	cred_t newcred;
 	int have_newcred = 0;
 	int new_dumpable = 1;
+	int gained_ids = 0;
 	{
 		task_t *cur = sched_current();
 		if (cur) {
@@ -241,6 +243,8 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 			     newcred.egid != old_egid) &&
 			    task_fs_shared_outside(cur) && !capable())
 				newcred = cur->cred;
+			gained_ids = newcred.euid != old_euid ||
+				     newcred.egid != old_egid;
 
 			/* An image that gained ids here can read what its new
 			 * identity reaches and its owner's could not, so it
@@ -299,6 +303,14 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 			       -EINVAL;
 
 		task_path_put(cwd);
+		/* And with every link on the way followed: the program's own
+		 * name, not the link it was started through.  A program that
+		 * runs itself again through /proc/self/exe -- a browser
+		 * starting its helper processes -- would otherwise record
+		 * "/proc/self/exe" as its image, a link to itself.  (Kept as
+		 * it is if it cannot be resolved; the file was opened above.) */
+		if (nr == 0)
+			(void)vfs_resolve(full, 1, full);
 		if (nr == 0) {
 			new_exe = task_path_new(full);
 			if (!new_exe) {
@@ -354,6 +366,13 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 		if (cur && have_newcred) {
 			cur->cred = newcred;
 			task_set_dumpable(cur, new_dumpable);
+			/* A parent-death signal is kept across exec, but not
+			 * into an image that gained ids: the old program must
+			 * not get to send a signal of its choosing to the
+			 * privileged one. */
+			if (gained_ids)
+				__atomic_store_n(&cur->pdeath_signal, 0,
+						 __ATOMIC_RELAXED);
 		}
 	}
 

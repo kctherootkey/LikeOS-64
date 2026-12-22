@@ -25,6 +25,8 @@ typedef signed long        ssize_t;
 #define __NR_open       2
 #define __NR_close      3
 #define __NR_lseek      8
+#define __NR_fstat      202
+#define __NR_rt_sigprocmask 251
 #define __NR_mmap       9
 #define __NR_munmap     11
 #define __NR_mprotect   329
@@ -33,6 +35,9 @@ typedef signed long        ssize_t;
 #define __NR_gettid     313
 #define __NR_futex      315
 #define __NR_arch_prctl 318
+#define __NR_sched_yield 24
+#define __NR_getcwd     205
+#define __NR_readlink   237
 
 // futex operations (see kernel/ke/futex.h)
 #define FUTEX_WAIT          0
@@ -49,6 +54,9 @@ typedef signed long        ssize_t;
 #define MAP_PRIVATE   0x02
 #define MAP_FIXED     0x10
 #define MAP_ANONYMOUS 0x20
+#define MAP_NORESERVE 0x4000
+// MAP_FIXED that fails with EEXIST instead of replacing what is there.
+#define MAP_FIXED_NOREPLACE 0x100000
 #define MAP_FAILED    ((void*)-1)
 
 // open flags
@@ -127,6 +135,30 @@ __attribute__((noreturn)) static inline void rtld_exit(int code) {
 }
 static inline int rtld_arch_prctl(int code, unsigned long addr) {
     return (int)__syscall2(__NR_arch_prctl, code, (long)addr);
+}
+// Raw result: a negative errno, or the mapping's address.  The library
+// placement code needs to tell EEXIST (address taken) from other failures.
+static inline long rtld_mmap_raw(void* addr, size_t len, int prot, int flags, int fd, long off) {
+    return __syscall6(__NR_mmap, (long)addr, (long)len, prot, flags, fd, off);
+}
+static inline long rtld_getcwd(char* buf, size_t size) {
+    return __syscall2(__NR_getcwd, (long)buf, (long)size);
+}
+static inline long rtld_readlink(const char* path, char* buf, size_t size) {
+    return __syscall3(__NR_readlink, (long)path, (long)buf, (long)size);
+}
+static inline int rtld_fstat(int fd, void* st) {
+    return (int)__syscall2(__NR_fstat, fd, (long)st);
+}
+// Block (SIG_BLOCK 0) or restore (SIG_SETMASK 2) the calling thread's
+// signals; the set is one 64-bit word.
+#define RTLD_SIG_BLOCK   0
+#define RTLD_SIG_SETMASK 2
+static inline void rtld_sigprocmask(int how, const uint64_t* set, uint64_t* old) {
+    __syscall6(__NR_rt_sigprocmask, how, (long)set, (long)old, 8, 0, 0);
+}
+static inline void rtld_yield(void) {
+    __syscall0(__NR_sched_yield);
 }
 
 // The loader's own lock needs a thread identity and a way to block.  Both are

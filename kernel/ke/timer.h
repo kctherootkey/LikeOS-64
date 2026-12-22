@@ -55,6 +55,8 @@ void timer_set_boot_epoch(
 			  uint64_t epoch); // Set boot epoch from UEFI bootloader
 void timer_set_time(
 		    uint64_t epoch); // Set wall-clock time (adjusts epoch, syncs CMOS)
+/* Publish the clock's current parameters to the vDSO's page. */
+void timer_vvar_refresh(void);
 uint64_t timer_get_tsc_at_tick(void); // (legacy, returns 0)
 uint64_t timer_get_ticks_at_cpu_tick(void); // Same as timer_ticks()
 uint64_t

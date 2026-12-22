@@ -10,6 +10,7 @@
 
 #include <pthread.h>
 #include <errno.h>
+#include <sys/mman.h>
 #include "pthread_internal.h"
 
 
@@ -18,7 +19,8 @@
 // ============================================================================
 
 // Maximum number of keys (must match PTHREAD_KEYS_MAX in pthread.h)
-#define MAX_KEYS 128
+#define MAX_KEYS TSD_KEYS_TOTAL
+_Static_assert(MAX_KEYS == PTHREAD_KEYS_MAX, "PTHREAD_KEYS_MAX");
 
 // Key state
 static struct {
@@ -60,6 +62,32 @@ static inline struct __pthread *__get_tcb(void)
 	struct __pthread *tcb;
 	__asm__ volatile("mov %%fs:0, %0" : "=r"(tcb));
 	return tcb;
+}
+
+/* Bytes of a thread's extension block (values of keys MAX_TSD_KEYS and up),
+ * whole pages: it is mapped directly, not taken from malloc, which may be a
+ * replacement allocator that keeps thread-specific data of its own. */
+#define TSD_EXT_BYTES \
+	((TSD_EXT_KEYS * sizeof(void *) + 4095) & ~(size_t)4095)
+
+/* Where the value of `key' lives in this thread, or NULL when it is an
+ * extension key and the block is not there (and `create' is 0 or it cannot
+ * be mapped). */
+static void **__tsd_slot(struct __pthread *tcb, pthread_key_t key, int create)
+{
+	if (key < MAX_TSD_KEYS)
+		return &tcb->tsd_values[key];
+	if (!tcb->tsd_ext) {
+		if (!create)
+			return (void **)0;
+		void *m = mmap((void *)0, TSD_EXT_BYTES,
+			       PROT_READ | PROT_WRITE,
+			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (m == MAP_FAILED)
+			return (void **)0;
+		tcb->tsd_ext = (void **)m;
+	}
+	return &tcb->tsd_ext[key - MAX_TSD_KEYS];
 }
 
 // ============================================================================
@@ -135,7 +163,10 @@ int pthread_setspecific(pthread_key_t key, const void *value)
 		return EINVAL;
 	}
 
-	tcb->tsd_values[key] = (void *)value;
+	void **slot = __tsd_slot(tcb, key, value != (void *)0);
+	if (!slot)
+		return value ? ENOMEM : 0;
+	*slot = (void *)value;
 	return 0;
 }
 
@@ -149,7 +180,8 @@ void *pthread_getspecific(pthread_key_t key)
 		return (void *)0;
 	}
 
-	return tcb->tsd_values[key];
+	void **slot = __tsd_slot(tcb, key, 0);
+	return slot ? *slot : (void *)0;
 }
 
 // ============================================================================
@@ -174,15 +206,18 @@ void __pthread_tsd_run_destructors(void)
 		int any_called = 0;
 
 		for (unsigned int key = 0; key < MAX_KEYS; key++) {
+			void **slot = __tsd_slot(tcb, key, 0);
+			if (!slot)
+				break; /* no extension block: no more values */
 			// Get value and destructor atomically-ish
 			// (there's an inherent race with pthread_key_delete, but POSIX allows it)
-			void *value = tcb->tsd_values[key];
+			void *value = *slot;
 			void (*destructor)(void *) = __tsd_keys[key].destructor;
 			int in_use = __tsd_keys[key].in_use;
 
 			if (value && destructor && in_use) {
 				// Clear value before calling destructor
-				tcb->tsd_values[key] = (void *)0;
+				*slot = (void *)0;
 
 				// Call destructor
 				destructor(value);
@@ -193,5 +228,14 @@ void __pthread_tsd_run_destructors(void)
 		// If no destructors were called, we're done
 		if (!any_called)
 			break;
+	}
+
+	/* The thread stores no more values: give the extension block back.
+	 * Unhooked first, so a late pthread_getspecific() (an atexit handler
+	 * run on this thread) reads NULL instead of unmapped memory. */
+	void **ext = tcb->tsd_ext;
+	if (ext) {
+		tcb->tsd_ext = (void **)0;
+		munmap(ext, TSD_EXT_BYTES);
 	}
 }

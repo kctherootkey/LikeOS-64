@@ -1,0 +1,32 @@
+gpu: VMware and VirtualBox with 3D (Mesa SVGA3D) are not blocklisted
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/gpu/config/software_rendering_list.json
++++ b/gpu/config/software_rendering_list.json
+@@ -913,6 +913,12 @@
+       },
+       "vendor_id": "0x80ee",
+       "device_id": ["0xbeef"],
++      "exceptions": [
++        {
++          "driver_vendor": "Mesa",
++          "gl_renderer": ".*SVGA3D.*"
++        }
++      ],
+       "features": [
+         "all"
+       ]
+@@ -1355,6 +1361,12 @@
+         "type": "linux"
+       },
+       "vendor_id": "0x15ad",
++      "exceptions": [
++        {
++          "driver_vendor": "Mesa",
++          "gl_renderer": ".*SVGA3D.*"
++        }
++      ],
+       "features": [
+         "all"
+       ]

@@ -15,6 +15,7 @@ struct ludev_paths ludev_paths = {
 	.dev_input = "/dev/input",
 	.devevents = "/dev/devevents",
 	.sys = "/sys",
+	.dev = "/dev",
 };
 
 #ifdef LUDEV_TESTING
@@ -32,6 +33,11 @@ void ludev_test_set_paths(const char *proc_input_devices, const char *dev_input,
 		ludev_paths.devevents = devevents;
 	if (sys)
 		ludev_paths.sys = sys;
+}
+
+void ludev_test_set_dev(const char *dev)
+{
+	ludev_paths.dev = dev;
 }
 #endif
 

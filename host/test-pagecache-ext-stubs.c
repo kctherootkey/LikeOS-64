@@ -156,6 +156,14 @@ uint16_t mm_get_page_refcount(uint64_t phys)
 	return (uint16_t)(1 + (i >= 0 ? tref[i].extra : 0));
 }
 
+/* A 1 GiB machine: the page cache sizes its hash table from this. */
+void mm_get_memory_stats(memory_stats_t *stats)
+{
+	*stats = (memory_stats_t){ 0 };
+	stats->total_pages = (1UL << 30) / 4096;
+	stats->total_memory = 1UL << 30;
+}
+
 uint64_t mm_get_free_pages(void)
 {
 	return 1UL << 20; /* plenty: reclaim never runs on its own */

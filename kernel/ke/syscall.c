@@ -399,6 +399,28 @@ static int64_t syscall_handler_inner(uint64_t num, uint64_t a1, uint64_t a2,
 		return sys_prctl(a1, a2, a3, a4, a5);
 	case SYS_FLOCK:
 		return sys_flock(a1, a2);
+	case SYS_PIPE2:
+		return sys_pipe2(a1, a2);
+	case SYS_PRLIMIT64:
+		return sys_prlimit64(a1, a2, a3, a4);
+	case SYS_WAITID:
+		return sys_waitid(a1, a2, a3, a4, a5);
+	case SYS_GETCPU:
+		return sys_getcpu(a1, a2, a3);
+	case SYS_CLOSE_RANGE:
+		return sys_close_range(a1, a2, a3);
+	case SYS_UNSHARE:
+		return sys_unshare(a1);
+	case SYS_SETNS:
+		return sys_setns(a1, a2);
+	case SYS_COPY_FILE_RANGE:
+		return sys_copy_file_range(a1, a2, a3, a4, a5, a6);
+	case SYS_SPLICE:
+		return sys_splice(a1, a2, a3, a4, a5, a6);
+	case SYS_TEE:
+		return sys_tee(a1, a2, a3, a4);
+	case SYS_VMSPLICE:
+		return sys_vmsplice(a1, a2, a3, a4);
 	case SYS_EVENTFD2:
 		return sys_eventfd2(a1, a2);
 	case SYS_TIMERFD_CREATE:

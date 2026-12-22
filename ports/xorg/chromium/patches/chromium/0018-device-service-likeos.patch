@@ -1,0 +1,131 @@
+Device service on LikeOS without udev: an HID service with no devices (navigator.hid answered, not a browser crash), serial port requests dropped instead of NOTREACHED
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/services/device/hid/BUILD.gn
++++ b/services/device/hid/BUILD.gn
+@@ -57,6 +57,14 @@
+     deps += [ "//device/udev_linux" ]
+   }
+ 
++  # LikeOS without udev: a service that offers no devices.
++  if (is_likeos && !use_udev) {
++    sources += [
++      "hid_service_likeos.cc",
++      "hid_service_likeos.h",
++    ]
++  }
++
+   if (is_chromeos) {
+     deps += [ "//chromeos/dbus/permission_broker" ]
+   }
+--- a/services/device/hid/hid_service.cc
++++ b/services/device/hid/hid_service.cc
+@@ -26,6 +26,8 @@
+ #include "services/device/hid/hid_service_mac.h"
+ #elif BUILDFLAG(IS_WIN)
+ #include "services/device/hid/hid_service_win.h"
++#elif BUILDFLAG(IS_LIKEOS)
++#include "services/device/hid/hid_service_likeos.h"
+ #elif BUILDFLAG(IS_FUCHSIA)
+ #include "services/device/hid/hid_service_fuchsia.h"
+ #elif BUILDFLAG(IS_ANDROID)
+@@ -76,6 +78,8 @@
+   return std::make_unique<HidServiceMac>();
+ #elif BUILDFLAG(IS_WIN)
+   return std::make_unique<HidServiceWin>();
++#elif BUILDFLAG(IS_LIKEOS)
++  return std::make_unique<HidServiceLikeOS>();
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return std::make_unique<HidServiceFuchsia>();
+ #elif BUILDFLAG(IS_ANDROID)
+--- /dev/null
++++ b/services/device/hid/hid_service_likeos.h
+@@ -0,0 +1,40 @@
++// HID devices on LikeOS: none are offered to web pages.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#ifndef SERVICES_DEVICE_HID_HID_SERVICE_LIKEOS_H_
++#define SERVICES_DEVICE_HID_HID_SERVICE_LIKEOS_H_
++
++#include <string>
++
++#include "base/memory/weak_ptr.h"
++#include "services/device/hid/hid_service.h"
++
++namespace device {
++
++// LikeOS has no device-enumeration service the HID backend could use, so
++// the list of devices is complete, and empty, from the start: a page that
++// asks (navigator.hid) is told there is nothing, and a connection attempt
++// fails.
++class HidServiceLikeOS : public HidService {
++ public:
++  HidServiceLikeOS();
++  ~HidServiceLikeOS() override;
++
++  HidServiceLikeOS(const HidServiceLikeOS&) = delete;
++  HidServiceLikeOS& operator=(const HidServiceLikeOS&) = delete;
++
++ private:
++  // HidService implementation.
++  void Connect(const std::string& device_id,
++               bool allow_protected_reports,
++               bool allow_fido_reports,
++               ConnectCallback callback) override;
++  base::WeakPtr<HidService> GetWeakPtr() override;
++
++  base::WeakPtrFactory<HidServiceLikeOS> weak_factory_{this};
++};
++
++}  // namespace device
++
++#endif  // SERVICES_DEVICE_HID_HID_SERVICE_LIKEOS_H_
+--- /dev/null
++++ b/services/device/hid/hid_service_likeos.cc
+@@ -0,0 +1,32 @@
++// HID devices on LikeOS: none are offered to web pages.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#include "services/device/hid/hid_service_likeos.h"
++
++#include <utility>
++
++#include "services/device/hid/hid_connection.h"
++
++namespace device {
++
++HidServiceLikeOS::HidServiceLikeOS() {
++  // Nothing to enumerate: requests for the device list are answered (with
++  // an empty one) instead of waiting for an enumeration that never comes.
++  FirstEnumerationComplete();
++}
++
++HidServiceLikeOS::~HidServiceLikeOS() = default;
++
++void HidServiceLikeOS::Connect(const std::string& device_id,
++                               bool allow_protected_reports,
++                               bool allow_fido_reports,
++                               ConnectCallback callback) {
++  std::move(callback).Run(nullptr);
++}
++
++base::WeakPtr<HidService> HidServiceLikeOS::GetWeakPtr() {
++  return weak_factory_.GetWeakPtr();
++}
++
++}  // namespace device
+--- a/services/device/device_service.cc
++++ b/services/device/device_service.cc
+@@ -313,6 +313,9 @@
+ #if defined(IS_SERIAL_ENABLED_PLATFORM)
+   serial_port_manager_.AsyncCall(&SerialPortManagerImpl::Bind, FROM_HERE)
+       .WithArgs(std::move(receiver));
++#elif BUILDFLAG(IS_LIKEOS)
++  // No serial port enumeration on LikeOS: the request is dropped, so the
++  // browser sees the port manager disconnect and offers no ports.
+ #else   // defined(IS_SERIAL_ENABLED_PLATFORM)
+   NOTREACHED() << "Serial devices not supported on this platform.";
+ #endif  // defined(IS_SERIAL_ENABLED_PLATFORM)

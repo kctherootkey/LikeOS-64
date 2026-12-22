@@ -11,16 +11,20 @@
 #include <kernel/fs/pseudofs.h>
 #include <kernel/fs/pathbuf.h>
 #include <kernel/ke/task_path.h>
+#include <kernel/fs/fsnotify.h>
 #include <kernel/fs/chrdev.h>
 #include <kernel/mm/rwsem.h>
 #include <kernel/fs/vfs.h>
 #include <kernel/fs/file.h>
 #include <kernel/fs/devfs.h>
+#include <kernel/fs/kdev_t.h>
+#include <kernel/ke/vdso.h>
 #include <kernel/ke/sched.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/ke/timer.h>
 #include <kernel/ke/cred.h>
 #include <kernel/mm/memory.h>
+#include <kernel/mm/reserve.h>
 #include <kernel/fs/icache.h>
 #include <kernel/fs/dcache.h>
 #include <kernel/net/net.h>
@@ -278,48 +282,125 @@ static long store_loginuid(struct pfs_node *n, const char *buf, long len)
 	return len;
 }
 
+/* A file mapped into an address space, with the device and inode number its
+ * fstat reports.  Looked up once per file and outside the address-space
+ * lock: fstat may wait on its filesystem, which must never happen with that
+ * lock held.  The hold taken on it keeps the file -- and so its address, the
+ * key -- alive until the listing is done. */
+struct maps_file_id {
+	vfs_file_t *f;
+	uint64_t dev, ino;
+};
+#define MAPS_FILES_MAX 512
+
+static void maps_file_identify(struct maps_file_id *id)
+{
+	struct kstat st;
+	int ok;
+
+	mm_memset(&st, 0, sizeof(st));
+	if (devfs_is_devfile(id->f))
+		ok = devfs_fstat(id->f, &st) == 0;
+	else
+		ok = vfs_fstat(id->f, &st) == ST_OK;
+	id->dev = ok ? st.st_dev : 0;
+	id->ino = ok ? st.st_ino : 0;
+}
+
+/* The mapped files of `mm', each once, each held.  Returns how
+ * many (at most MAPS_FILES_MAX; any beyond show no device or inode). */
+static int maps_collect_files(task_t *t, struct maps_file_id *ids)
+{
+	task_t *mm = task_mm_owner(t);
+	int n = 0;
+
+	if (!mm)
+		return 0;
+	mm_owner_relock(t, &mm, false);
+	for (uint32_t i = 0; mm->mmap_regions && i < mm->mmap_capacity; i++) {
+		mmap_region_t *r = &mm->mmap_regions[i];
+		int k;
+
+		if (!r->in_use || !r->file)
+			continue;
+		for (k = 0; k < n && ids[k].f != r->file; k++)
+			;
+		if (k < n || n == MAPS_FILES_MAX)
+			continue;
+		vfs_incref(r->file);
+		ids[n].f = r->file;
+		n++;
+	}
+	mm_read_unlock(&mm->mmap_lock);
+	for (int k = 0; k < n; k++)
+		maps_file_identify(&ids[k]);
+	return n;
+}
+
 static long show_maps(struct pfs_node *n, char *buf, long cap)
 {
 	PROC_TASK(t) = proc_task((int)n->arg2);
 	long p = 0;
 	uint64_t gen;
+	struct maps_file_id *ids;
+	int nids;
 
 	if (!t)
 		return 0;
 	gen = proc_exec_gen(t);
 	if (proc_may_access(t, ACCESS_READ_MEM) != 0)
 		return 0;
+	ids = kalloc(sizeof(*ids) * MAPS_FILES_MAX);
+	nids = ids ? maps_collect_files(t, ids) : 0;
 	task_t *mm = task_mm_owner(t);
 	if (!mm)
-		return 0;
+		goto out;
 	/* Under the address space's lock: the table is reallocated -- moved
 	 * -- when it grows, and its records change, under the write side. */
 	mm_owner_relock(t, &mm, false);
 	if (!mm->mmap_regions) {
 		mm_read_unlock(&mm->mmap_lock);
-		return 0;
+		goto out;
 	}
 	for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
 		mmap_region_t *r = &mm->mmap_regions[i];
+		uint64_t dev = 0, ino = 0;
 
 		if (!r->in_use)
 			continue;
 		char path[160] = "";
+		const char *special =
+			r->device ? vdso_region_name(r->dev_obj, r->start) : NULL;
 		if (r->file && r->file->at_path)
 			ksnprintf(path, sizeof(path), "%s", r->file->at_path);
-		p = pfs_printf(buf, cap, p, "%012llx-%012llx %c%c%c%c %08llx 00:00 0 %s\n",
+		else if (special)
+			ksnprintf(path, sizeof(path), "%s", special);
+		for (int k = 0; r->file && k < nids; k++) {
+			if (ids[k].f == r->file) {
+				dev = ids[k].dev;
+				ino = ids[k].ino;
+				break;
+			}
+		}
+		p = pfs_printf(buf, cap, p, "%012llx-%012llx %c%c%c%c %08llx %02x:%02x %llu %s\n",
 			       (unsigned long long)r->start,
 			       (unsigned long long)(r->start + r->length),
 			       (r->prot & PROT_READ) ? 'r' : '-',
 			       (r->prot & PROT_WRITE) ? 'w' : '-',
 			       (r->prot & PROT_EXEC) ? 'x' : '-',
 			       (r->flags & MAP_SHARED) ? 's' : 'p',
-			       (unsigned long long)r->offset, path);
+			       special ? 0ULL : (unsigned long long)r->offset,
+			       kdev_major(dev), kdev_minor(dev),
+			       (unsigned long long)ino, path);
 	}
 	mm_read_unlock(&mm->mmap_lock);
 	/* The layout of an image the check was not about: none of it. */
 	if (proc_exec_gen(t) != gen)
-		return 0;
+		p = 0;
+out:
+	for (int k = 0; k < nids; k++)
+		vfs_close(ids[k].f);
+	kfree(ids);
 	return p;
 }
 
@@ -481,6 +562,29 @@ static long show_mem(struct pfs_node *n, uint64_t off, char *buf, long cap)
 	return done ? done : -EIO;
 }
 
+/* A process's files under /proc/<pid> belong to its effective user and
+ * group, so the process's owner may write those meant for it (oom_score_adj)
+ * and read those private to it by their mode (mem, auxv) -- each still gated
+ * on its own check besides.  A process that is not dumpable (it changed
+ * credentials, or asked not to be) keeps them root's, as they were for every
+ * process: no one but root reaches them by their mode. */
+static void proc_set_owner(struct pfs_node *n, task_t *t)
+{
+	if (!n || !t || !task_dumpable(t))
+		return;
+	n->uid = t->cred.euid;
+	n->gid = t->cred.egid;
+}
+
+/* A node made inside a process's directory: owned as the directory is. */
+static void proc_inherit_owner(struct pfs_node *n, const struct pfs_node *dir)
+{
+	if (!n || !dir)
+		return;
+	n->uid = dir->uid;
+	n->gid = dir->gid;
+}
+
 /* /proc/<pid>/fd/<n>: symlink to what the descriptor refers to.  False when
  * the descriptor is not open: the file is looked at only through the
  * hold taken on it here, so a descriptor closed since it was listed -- by
@@ -499,11 +603,13 @@ static bool fd_target(task_t *t, int fd, char *out, size_t cap)
 	if (mk >= 1 && mk <= 3) {
 		ksnprintf(out, cap, "/dev/console");
 	} else if (IS_SOCKET_FD(f) || unix_sock_is(f)) {
-		ksnprintf(out, cap, "socket:[%d]", fd);
+		ksnprintf(out, cap, "socket:[%llu]",
+			  (unsigned long long)vfs_special_file_ino(f));
 	} else if (IS_EPOLL_FD(f)) {
 		ksnprintf(out, cap, "anon_inode:[eventpoll]");
 	} else if (pipe_is_end(f)) {
-		ksnprintf(out, cap, "pipe:[%d]", fd);
+		ksnprintf(out, cap, "pipe:[%llu]",
+			  (unsigned long long)vfs_special_file_ino(f));
 	} else if (devfs_fpath(f, out, cap) >= 0) {
 		/* a /dev node or an anonymous device file */
 	} else if (f->at_path) {
@@ -525,13 +631,18 @@ static int fd_list(struct pfs_node *dir, unsigned *cursor, char *name,
 		return 0;
 	/* Keyed by the descriptor number. */
 	for (int fd = (int)*cursor; fd < TASK_MAX_FDS; fd++) {
-		bool open_fd;
+		bool open_fd, past_end;
 
 		/* Another task's table, read without its lock: it may be let
-		 * go meanwhile, and is freed only after a grace period. */
+		 * go meanwhile, and is freed only after a grace period (its
+		 * extra chunks with it). */
 		rcu_read_lock();
-		open_fd = task_fds(t)[fd] || task_fd_is_console(t, fd);
+		past_end = (unsigned)fd >= task_fd_span(t);
+		open_fd = !past_end && (task_fd_get(t, (unsigned)fd) ||
+					task_fd_is_console(t, fd));
 		rcu_read_unlock();
+		if (past_end)
+			break;
 		if (!open_fd)
 			continue;
 		ksnprintf(name, (size_t)cap, "%d", fd);
@@ -540,6 +651,27 @@ static int fd_list(struct pfs_node *dir, unsigned *cursor, char *name,
 		return 1;
 	}
 	return 0;
+}
+
+/* open() of /proc/<pid>/fd/<n> whose link names no path (a memfd, a shared
+ * memory object whose name is gone, a pipe, a socket): a new open of the
+ * object the descriptor refers to, where the object allows one (devfs_reopen).
+ * The descriptor is looked up again here, as at the lookup: it may have been
+ * closed in between. */
+static int fd_open_target(struct pfs_node *n, int flags, vfs_file_t **out)
+{
+	PROC_TASK(t) = proc_task((int)n->arg2);
+	vfs_file_t *f;
+	int r;
+
+	if (!t || proc_may_access(t, ACCESS_READ_MEM) != 0)
+		return ST_NOT_FOUND;
+	f = fdget(t, (int)(uintptr_t)n->arg);
+	if (!f)
+		return ST_NOT_FOUND;
+	r = (uintptr_t)f <= 3 ? ST_NXIO : devfs_reopen(f, flags, out);
+	fdput(f);
+	return r;
 }
 
 static struct pfs_node *fd_lookup(struct pfs_node *dir, const char *name)
@@ -571,6 +703,11 @@ static struct pfs_node *fd_lookup(struct pfs_node *dir, const char *name)
 	if (pfs_set_link(n, target) != ST_OK) {
 		pfs_node_put(n);
 		n = NULL;
+	} else {
+		n->arg2 = dir->arg2;
+		n->arg = (void *)(uintptr_t)fd;
+		n->open_target = fd_open_target;
+		proc_inherit_owner(n, dir);
 	}
 	pathbuf_put(target);
 	return n;
@@ -578,6 +715,311 @@ static struct pfs_node *fd_lookup(struct pfs_node *dir, const char *name)
 
 static long show_mounts(struct pfs_node *n, char *buf, long cap);
 static long show_mountinfo(struct pfs_node *n, char *buf, long cap);
+
+/* /proc/<pid>/oom_score_adj: how much more (or less) the process is to be
+ * preferred when memory runs out, -1000..1000.  Stored for the process and
+ * reported back; readable by anyone, as status is.  Its owner (or root) may
+ * write it -- a browser raises its tabs' values, so that running out of
+ * memory costs a tab and not the browser.  Below the floor a privileged
+ * writer left (oom_score_adj_min, 0 until one does) only privilege goes;
+ * a privileged write sets that floor to the value written. */
+static long show_oom_score_adj(struct pfs_node *n, char *buf, long cap)
+{
+	PROC_TASK(t) = proc_task((int)n->arg2);
+
+	if (!t)
+		return 0;
+	return pfs_printf(buf, cap, 0, "%d\n",
+			  __atomic_load_n(&t->oom_score_adj, __ATOMIC_RELAXED));
+}
+
+static long store_oom_score_adj(struct pfs_node *n, const char *buf, long len)
+{
+	task_t *cur = sched_current();
+	PROC_TASK(t) = proc_task((int)n->arg2);
+	int64_t v = 0;
+	int neg = 0;
+	long i = 0;
+	bool priv = capable();
+	uint64_t fl;
+	task_t *w, *leader;
+
+	if (!cur || !t)
+		return -ESRCH;
+	if (len <= 0)
+		return -EINVAL;
+	if (buf[0] == '-' || buf[0] == '+') {
+		neg = buf[0] == '-';
+		i = 1;
+	}
+	if (i >= len || buf[i] < '0' || buf[i] > '9')
+		return -EINVAL;
+	for (; i < len && buf[i] >= '0' && buf[i] <= '9'; i++) {
+		v = v * 10 + (buf[i] - '0');
+		if (v > 1000)
+			return -EINVAL;
+	}
+	for (; i < len; i++)
+		if (buf[i] != '\n' && buf[i] != ' ')
+			return -EINVAL;
+	if (neg)
+		v = -v;
+	if (!priv && t->cred.uid != cur->cred.euid &&
+	    t->cred.euid != cur->cred.euid)
+		return -EPERM;
+	if (!priv &&
+	    v < __atomic_load_n(&t->oom_score_adj_min, __ATOMIC_RELAXED))
+		return -EACCES;
+	/* The process's value: every thread of it. */
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	leader = t->group_leader ? t->group_leader : t;
+	if (task_ptr_ok(leader)) {
+		for_each_thread(leader, w) {
+			__atomic_store_n(&w->oom_score_adj, (int)v,
+					 __ATOMIC_RELAXED);
+			if (priv)
+				__atomic_store_n(&w->oom_score_adj_min,
+						 (int16_t)v, __ATOMIC_RELAXED);
+		}
+	}
+	__atomic_store_n(&t->oom_score_adj, (int)v, __ATOMIC_RELAXED);
+	if (priv)
+		__atomic_store_n(&t->oom_score_adj_min, (int16_t)v,
+				 __ATOMIC_RELAXED);
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	return len;
+}
+
+/* /proc/<pid>/smaps_rollup: the process's memory summed over all its
+ * mappings, counted from its page tables (see mm_rollup_count): shared or
+ * private by how many hold each frame, clean or dirty by the entries' dirty
+ * bits, anonymous or file by the mapping.  There is no swap, no huge-page
+ * accounting and no locking of pages; those read as zero. */
+static long show_smaps_rollup(struct pfs_node *n, char *buf, long cap)
+{
+	PROC_TASK(t) = proc_task((int)n->arg2);
+	struct mm_rollup ro;
+	uint64_t lo = ~0ULL, hi = 0;
+	long p = 0;
+	uint64_t gen;
+
+	if (!t)
+		return 0;
+	gen = proc_exec_gen(t);
+	if (proc_may_access(t, ACCESS_READ_MEM) != 0)
+		return 0;
+	task_t *mm = task_mm_owner(t);
+	if (!mm)
+		return 0;
+	mm_owner_relock(t, &mm, false);
+	if (mm->mmap_regions) {
+		for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
+			mmap_region_t *r = &mm->mmap_regions[i];
+
+			if (!r->in_use)
+				continue;
+			if (r->start < lo)
+				lo = r->start;
+			if (r->start + r->length > hi)
+				hi = r->start + r->length;
+		}
+	}
+	mm_rollup_count(mm, &ro);
+	mm_read_unlock(&mm->mmap_lock);
+	if (proc_exec_gen(t) != gen)
+		return 0;
+	if (lo > hi)
+		lo = hi = 0;
+#define ROLLUP_KB(b) ((unsigned long long)((b) / 1024))
+#define ROLLUP_PSS_KB(b) ((unsigned long long)(((b) >> MM_PSS_SHIFT) / 1024))
+	p = pfs_printf(buf, cap, p,
+		       "%012llx-%012llx ---p 00000000 00:00 0                          [rollup]\n",
+		       (unsigned long long)lo, (unsigned long long)hi);
+	p = pfs_printf(buf, cap, p, "Rss:            %8llu kB\n",
+		       ROLLUP_KB(ro.rss));
+	p = pfs_printf(buf, cap, p, "Pss:            %8llu kB\n",
+		       ROLLUP_PSS_KB(ro.pss));
+	p = pfs_printf(buf, cap, p, "Pss_Dirty:      %8llu kB\n",
+		       ROLLUP_PSS_KB(ro.pss_dirty));
+	p = pfs_printf(buf, cap, p, "Pss_Anon:       %8llu kB\n",
+		       ROLLUP_PSS_KB(ro.pss_anon));
+	p = pfs_printf(buf, cap, p, "Pss_File:       %8llu kB\n",
+		       ROLLUP_PSS_KB(ro.pss_file));
+	p = pfs_printf(buf, cap, p, "Pss_Shmem:             0 kB\n");
+	p = pfs_printf(buf, cap, p, "Shared_Clean:   %8llu kB\n",
+		       ROLLUP_KB(ro.shared_clean));
+	p = pfs_printf(buf, cap, p, "Shared_Dirty:   %8llu kB\n",
+		       ROLLUP_KB(ro.shared_dirty));
+	p = pfs_printf(buf, cap, p, "Private_Clean:  %8llu kB\n",
+		       ROLLUP_KB(ro.private_clean));
+	p = pfs_printf(buf, cap, p, "Private_Dirty:  %8llu kB\n",
+		       ROLLUP_KB(ro.private_dirty));
+	p = pfs_printf(buf, cap, p, "Referenced:     %8llu kB\n",
+		       ROLLUP_KB(ro.accessed));
+	p = pfs_printf(buf, cap, p, "Anonymous:      %8llu kB\n",
+		       ROLLUP_KB(ro.anonymous));
+#undef ROLLUP_KB
+#undef ROLLUP_PSS_KB
+	p = pfs_printf(buf, cap, p, "LazyFree:              0 kB\n");
+	p = pfs_printf(buf, cap, p, "AnonHugePages:         0 kB\n");
+	p = pfs_printf(buf, cap, p, "ShmemPmdMapped:        0 kB\n");
+	p = pfs_printf(buf, cap, p, "FilePmdMapped:         0 kB\n");
+	p = pfs_printf(buf, cap, p, "Shared_Hugetlb:        0 kB\n");
+	p = pfs_printf(buf, cap, p, "Private_Hugetlb:       0 kB\n");
+	p = pfs_printf(buf, cap, p, "Swap:                  0 kB\n");
+	p = pfs_printf(buf, cap, p, "SwapPss:               0 kB\n");
+	p = pfs_printf(buf, cap, p, "Locked:                0 kB\n");
+	return p;
+}
+
+/* /proc/<pid>/task/<tid>/stat: the thread's own line -- its own times, and
+ * its own id in the first field. */
+static long show_tid_stat(struct pfs_node *n, char *buf, long cap)
+{
+	PROC_TASK(t) = proc_task((int)n->arg2);
+
+	if (!t)
+		return 0;
+	return pfs_printf(buf, cap, 0,
+			  "%d (%s) %s %d %d %d 0 -1 0 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu 0 0\n",
+			  t->id, t->comm, state_letter(t), sched_get_ppid(t),
+			  t->pgid, t->sid,
+			  (unsigned long long)timer_us_to_user_hz(t->utime_us),
+			  (unsigned long long)timer_us_to_user_hz(t->stime_us),
+			  t->group_leader ? t->group_leader->nr_threads : 1,
+			  (unsigned long long)timer_ticks_to_user_hz(t->start_tick));
+}
+
+/* The thread `tid' if it belongs to process `pid' (which is the id of its
+ * group leader), pinned like proc_task()'s. */
+static task_t *proc_thread(int pid, int tid)
+{
+	task_t *t = proc_task(tid);
+
+	if (t && t->tgid != pid) {
+		sched_task_unpin(t);
+		t = NULL;
+	}
+	return t;
+}
+
+/* /proc/<pid>/task/<tid>: what a thread has of its own. */
+static int tid_list(struct pfs_node *dir, unsigned *cursor, char *name,
+		    long cap, int *type)
+{
+	static const char *const names[] = { "comm", "stat", "status" };
+	unsigned index = *cursor;
+
+	(void)dir;
+	if (index >= sizeof(names) / sizeof(names[0]))
+		return 0;
+	ksnprintf(name, (size_t)cap, "%s", names[index]);
+	*type = DT_REG;
+	*cursor = index + 1;
+	return 1;
+}
+
+static struct pfs_node *tid_lookup(struct pfs_node *dir, const char *name)
+{
+	struct pfs_node *n;
+	pfs_show_t show;
+
+	if (kstrcmp(name, "comm") == 0)
+		show = show_comm;
+	else if (kstrcmp(name, "stat") == 0)
+		show = show_tid_stat;
+	else if (kstrcmp(name, "status") == 0)
+		show = show_status;
+	else
+		return NULL;
+	n = pfs_node_new(dir->fs, dir, name, PFS_FILE);
+	if (n) {
+		n->show = show;
+		n->arg2 = dir->arg2; /* the thread's id */
+		proc_inherit_owner(n, dir);
+	}
+	return n;
+}
+
+/* /proc/<pid>/task: one directory per thread of the process, keyed by the
+ * thread id -- the lowest id at or past the cursor, found in one walk of
+ * the thread group under the task list's lock. */
+static int task_dir_list(struct pfs_node *dir, unsigned *cursor, char *name,
+			 long cap, int *type)
+{
+	PROC_TASK(t) = proc_task((int)dir->arg2);
+	unsigned best = 0;
+	uint64_t fl;
+	task_t *w, *leader;
+
+	if (!t)
+		return 0;
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	leader = t->group_leader ? t->group_leader : t;
+	if (task_ptr_ok(leader)) {
+		for_each_thread(leader, w) {
+			unsigned id = (unsigned)w->id;
+
+			if (id >= *cursor && (!best || id < best) &&
+			    !sched_task_released(w))
+				best = id;
+		}
+	}
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	if (!best)
+		return 0;
+	ksnprintf(name, (size_t)cap, "%u", best);
+	*type = DT_DIR;
+	*cursor = best + 1;
+	return 1;
+}
+
+/* /proc/<pid>/task's link count: two (itself and "."), and one for the ".."
+ * of each thread's directory -- the count a program reads to learn how many
+ * threads it has without listing them (a process host making sure it is
+ * single-threaded before it forks). */
+static unsigned long task_dir_nlink(struct pfs_node *dir)
+{
+	PROC_TASK(t) = proc_task((int)dir->arg2);
+	unsigned long n = 2;
+	uint64_t fl;
+	task_t *w, *leader;
+
+	if (!t)
+		return n;
+	spin_lock_irqsave(&g_task_list_lock, &fl);
+	leader = t->group_leader ? t->group_leader : t;
+	if (task_ptr_ok(leader)) {
+		for_each_thread(leader, w) {
+			if (!sched_task_released(w))
+				n++;
+		}
+	}
+	spin_unlock_irqrestore(&g_task_list_lock, fl);
+	return n;
+}
+
+static struct pfs_node *task_dir_lookup(struct pfs_node *dir, const char *name)
+{
+	int tid;
+	struct pfs_node *n;
+
+	if (!parse_pid(name, &tid))
+		return NULL;
+	{
+		PROC_TASK(t) = proc_thread((int)dir->arg2, tid);
+
+		if (!t)
+			return NULL;
+	}
+	n = pfs_node_new(dir->fs, dir, name, PFS_DIR);
+	if (!n)
+		return NULL;
+	n->arg2 = (uint64_t)tid;
+	pfs_set_dynamic(n, tid_list, tid_lookup);
+	proc_inherit_owner(n, dir);
+	return n;
+}
 
 /* /proc/<pid>: a transient directory with static-looking children made
  * on lookup. */
@@ -588,15 +1030,18 @@ static int pid_list(struct pfs_node *dir, unsigned *cursor, char *name,
 					     "status",	  "maps",  "mem",
 					     "auxv",	  "exe",   "cwd",
 					     "fd",	  "statm", "loginuid",
-					     "sessionid", "mounts", "mountinfo" };
+					     "sessionid", "mounts", "mountinfo",
+					     "task", "oom_score_adj",
+					     "smaps_rollup" };
 	unsigned index = *cursor; /* a fixed set: its place is its key */
 
 	(void)dir;
 	if (index >= sizeof(names) / sizeof(names[0]))
 		return 0;
 	ksnprintf(name, (size_t)cap, "%s", names[index]);
-	*type = index == 9 ? DT_DIR :
-			     (index >= 7 && index <= 8 ? DT_LNK : DT_REG);
+	*type = (index == 9 || index == 15) ?
+			DT_DIR :
+			(index >= 7 && index <= 8 ? DT_LNK : DT_REG);
 	*cursor = index + 1;
 	return 1;
 }
@@ -614,12 +1059,32 @@ static struct pfs_node *pid_lookup(struct pfs_node *dir, const char *name)
 		n = pfs_node_new(dir->fs, dir, name, PFS_FILE);
 		if (n)
 			n->show = name[5] ? show_mountinfo : show_mounts;
+		proc_set_owner(n, t);
 		return n;
 	}
 	if (kstrcmp(name, "fd") == 0) {
 		n = pfs_node_new(dir->fs, dir, name, PFS_DIR);
 		if (n)
 			pfs_set_dynamic(n, fd_list, fd_lookup);
+	} else if (kstrcmp(name, "task") == 0) {
+		n = pfs_node_new(dir->fs, dir, name, PFS_DIR);
+		if (n) {
+			pfs_set_dynamic(n, task_dir_list, task_dir_lookup);
+			n->nlink = task_dir_nlink;
+		}
+	} else if (kstrcmp(name, "oom_score_adj") == 0) {
+		n = pfs_node_new(dir->fs, dir, name, PFS_FILE);
+		if (n) {
+			n->show = show_oom_score_adj;
+			n->store = store_oom_score_adj;
+			n->mode = 0644;
+		}
+	} else if (kstrcmp(name, "smaps_rollup") == 0) {
+		n = pfs_node_new(dir->fs, dir, name, PFS_FILE);
+		if (n) {
+			n->show = show_smaps_rollup;
+			n->mode = 0444;
+		}
 	} else if (kstrcmp(name, "exe") == 0 || kstrcmp(name, "cwd") == 0) {
 		/* Where a process runs from and what it runs: private, like
 		 * its memory, and only for those who may read that. */
@@ -640,14 +1105,25 @@ static struct pfs_node *pid_lookup(struct pfs_node *dir, const char *name)
 			ksnprintf(target, PATHBUF_SIZE, "%s", cp ? cp->s : "/");
 			task_path_put(cp);
 		} else if (n) {
-			/* argv[0] is the best record of the image there is. */
-			size_t k = 0;
-			while (t->cmdline[k] && t->cmdline[k] != ' ' &&
-			       k < PATHBUF_SIZE - 1) {
-				target[k] = t->cmdline[k];
-				k++;
+			/* The program exec opened, as it recorded it: absolute,
+			 * every link on the way followed.  argv[0] -- which
+			 * the caller chose, and may be anything -- only for a
+			 * task that has no such record (the first process). */
+			struct task_path *ep = task_path_ref(t, TASK_PATH_EXE);
+
+			if (ep && ep->s[0]) {
+				ksnprintf(target, PATHBUF_SIZE, "%s", ep->s);
+			} else {
+				size_t k = 0;
+
+				while (t->cmdline[k] && t->cmdline[k] != ' ' &&
+				       k < PATHBUF_SIZE - 1) {
+					target[k] = t->cmdline[k];
+					k++;
+				}
+				target[k] = 0;
 			}
-			target[k] = 0;
+			task_path_put(ep);
 		}
 		if (n && pfs_set_link(n, target) != ST_OK) {
 			pfs_node_put(n);
@@ -713,6 +1189,7 @@ static struct pfs_node *pid_lookup(struct pfs_node *dir, const char *name)
 	}
 	if (n)
 		n->arg2 = (uint64_t)pid;
+	proc_set_owner(n, t);
 	return n;
 }
 
@@ -762,17 +1239,16 @@ static struct pfs_node *root_lookup(struct pfs_node *dir, const char *name)
 	}
 	if (!parse_pid(name, &pid))
 		return NULL;
-	{
-		PROC_TASK(t) = proc_task(pid);
+	PROC_TASK(t) = proc_task(pid);
 
-		if (!t)
-			return NULL;
-	}
+	if (!t)
+		return NULL;
 	struct pfs_node *n = pfs_node_new(dir->fs, dir, name, PFS_DIR);
 	if (!n)
 		return NULL;
 	n->arg2 = (uint64_t)pid;
 	pfs_set_dynamic(n, pid_list, pid_lookup);
+	proc_set_owner(n, t);
 	return n;
 }
 
@@ -787,6 +1263,12 @@ static long show_uptime(struct pfs_node *n, char *buf, long cap)
 			  (unsigned long long)((us / 10000) % 100),
 			  (unsigned long long)(us / 1000000),
 			  (unsigned long long)((us / 10000) % 100));
+}
+
+/* A read-only number: one of the limits under /proc/sys (arg2). */
+static long show_sys_limit(struct pfs_node *n, char *buf, long cap)
+{
+	return pfs_printf(buf, cap, 0, "%llu\n", (unsigned long long)n->arg2);
 }
 
 static long show_version(struct pfs_node *n, char *buf, long cap)
@@ -912,9 +1394,18 @@ static long show_boot_cmdline(struct pfs_node *n, char *buf, long cap)
 void procfs_init(void)
 {
 	pfs_init(&g_procfs, "/proc");
+	g_procfs.magic = 0x9fa0UL; /* PROC_SUPER_MAGIC */
 	pfs_set_dynamic(&g_procfs.root, root_list, root_lookup);
 	pfs_add_file(&g_procfs, "uptime", show_uptime, NULL, 0);
 	pfs_add_file(&g_procfs, "version", show_version, NULL, 0);
+	/* inotify's limits, for the programs that size their watching by
+	 * them.  Per instance, as the limits here are kept. */
+	pfs_add_file(&g_procfs, "sys/fs/inotify/max_user_watches",
+		     show_sys_limit, NULL, INOTIFY_MAX_WATCHES);
+	pfs_add_file(&g_procfs, "sys/fs/inotify/max_user_instances",
+		     show_sys_limit, NULL, INOTIFY_MAX_INSTANCES);
+	pfs_add_file(&g_procfs, "sys/fs/inotify/max_queued_events",
+		     show_sys_limit, NULL, INOTIFY_MAX_QUEUED);
 	pfs_add_file(&g_procfs, "meminfo", show_meminfo, NULL, 0);
 	pfs_add_file(&g_procfs, "cpuinfo", show_cpuinfo, NULL, 0);
 	pfs_add_file(&g_procfs, "mounts", show_mounts, NULL, 0);

@@ -397,11 +397,13 @@ struct vfs_mount {
 	unsigned long flags; /* VFS_MS_* (VFS_MS_PERMANENT bits only)     */
 	char options[VFS_MOUNT_OPTS_MAX]; /* filesystem option string   */
 	const char *show_flags; /* fixed option text for /proc/mounts, or NULL */
-	/* Device number: shown in mountinfo, and -- with dev_override -- the
-	 * st_dev every stat on the mount reports (unique per mount, so tools
-	 * comparing st_dev see where one filesystem ends). */
+	/* Device number: shown in mountinfo and reported as st_dev by every
+	 * stat on the mount.  Unique per live instance, so (st_dev, st_ino)
+	 * names one file across all mounts and tools comparing st_dev see
+	 * where one filesystem ends.  dev_anon: an anonymous number
+	 * (vfs_anon_dev_get), given back when the slot is freed. */
 	uint64_t dev;
-	int dev_override;
+	int dev_anon;
 	/* --- the instance --- */
 	const vfs_ops_t *ops;
 	const vfs_fstype_t *type; /* NULL for a boot-time pseudo mount     */
@@ -420,10 +422,22 @@ struct vfs_mount {
  * O_RDONLY or O_RDWR, write with O_WRONLY or O_RDWR.  Access mode 3 is for
  * ioctls and gives neither; O_APPEND is where a write goes, not leave to
  * write.  The open checked exactly this much (vfs_open_common()). */
+#ifndef O_PATH
+#define O_PATH 0x200000
+#endif
+
+/* O_PATH: a descriptor that only names the file, and gives neither. */
+static inline int file_is_path_only(const struct vfs_file *f)
+{
+	return (f->flags & O_PATH) != 0;
+}
+
 static inline int file_may_read(const struct vfs_file *f)
 {
 	int acc = f->flags & 3;
 
+	if (file_is_path_only(f))
+		return 0;
 	return acc == 0 /* O_RDONLY */ || acc == 2 /* O_RDWR */;
 }
 
@@ -431,11 +445,15 @@ static inline int file_may_write(const struct vfs_file *f)
 {
 	int acc = f->flags & 3;
 
+	if (file_is_path_only(f))
+		return 0;
 	return acc == 1 /* O_WRONLY */ || acc == 2 /* O_RDWR */;
 }
 
-// File descriptor flags
-#define FD_CLOEXEC 0x1
+// File descriptor flags (also in kernel/ke/syscall.h; one definition wins)
+#ifndef FD_CLOEXEC
+#define FD_CLOEXEC 1
+#endif
 
 int vfs_init(void);
 /* The root filesystem, mounted by the storage bootstrap: `fs_data' is its
@@ -486,6 +504,19 @@ unsigned long vfs_path_mount_flags(const char *path);
 unsigned long vfs_file_mount_flags(vfs_file_t *f);
 /* A path's st_dev as stat() reports it (the mount's device number). */
 int vfs_path_dev(const char *path, uint64_t *dev);
+/* Anonymous device numbers (major 0) for filesystem instances without a
+ * block device: ST_OK with the number in *dev, or ST_NOMEM. */
+int vfs_anon_dev_get(uint64_t *dev);
+void vfs_anon_dev_put(uint64_t dev);
+/* The devfs instance's device number (0 before devfs is registered). */
+uint64_t vfs_devfs_dev(void);
+/* The fixed st_dev of the objects that live on no mounted filesystem:
+ * 0:1 pipes, 0:2 sockets, 0:3 anonymous files (epoll, eventfd, timerfd,
+ * signalfd, inotify, DRM objects).  Major 0 with a minor below 256 packs to
+ * the minor itself (kernel/fs/kdev_t.h). */
+#define VFS_DEV_PIPES 1ULL
+#define VFS_DEV_SOCKETS 2ULL
+#define VFS_DEV_ANON_FILES 3ULL
 int vfs_open(const char *path, int flags, vfs_file_t **out);
 /* open() with the creation mode for O_CREAT.  `mode` is the FINAL mode -- the
  * caller has already applied its umask, matching the convention vfs_mknod()

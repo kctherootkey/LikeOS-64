@@ -142,7 +142,7 @@ static int print_identity(const char *user, enum only mode)
 		euid = geteuid();
 		rgid = getgid();
 		egid = getegid();
-		int n = getgroups(NGROUPS_MAX, (int *)groups);
+		int n = getgroups(NGROUPS_MAX, groups);
 		if (n < 0)
 			n = 0;
 		ngroups = n;

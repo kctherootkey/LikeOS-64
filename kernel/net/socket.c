@@ -323,6 +323,10 @@ static int sock_family_send(net_socket_t *s, const void *buf, size_t len,
 	struct iovec iov = { .iov_base = (void *)buf, .iov_len = len };
 	struct msghdr m;
 
+	/* Every byte must be one the process can reach (no PROT_NONE page,
+	 * no hole): the family copies it without asking again. */
+	if (len && mm_prefault_user_range((uint64_t)buf, len, 0) != len)
+		return -EFAULT;
 	mm_memset(&m, 0, sizeof(m));
 	m.msg_iov = &iov;
 	m.msg_iovlen = 1;
@@ -334,6 +338,8 @@ static int sock_family_recv(net_socket_t *s, void *buf, size_t len, int flags)
 	struct iovec iov = { .iov_base = buf, .iov_len = len };
 	struct msghdr m;
 
+	if (len && mm_prefault_user_range((uint64_t)buf, len, 1) != len)
+		return -EFAULT; // see sock_family_send
 	mm_memset(&m, 0, sizeof(m));
 	m.msg_iov = &iov;
 	m.msg_iovlen = 1;
@@ -1172,7 +1178,10 @@ int sock_sendto(int sockfd, const void *buf, size_t len, int flags,
 {
 	(void)flags;
 	(void)addrlen;
-	mm_prefault_user_range((uint64_t)buf, len, 0); // see sock_send
+	/* See sock_send.  A datagram goes whole or not at all: every byte of
+	 * it must be one the process can reach. */
+	if (len && mm_prefault_user_range((uint64_t)buf, len, 0) != len)
+		return -EFAULT;
 	if (sockfd < 0 || sockfd >= NET_MAX_SOCKETS)
 		return -EBADF;
 	net_socket_t *s = &sockets[sockfd];
@@ -1358,7 +1367,12 @@ static int sock_recvfrom_ex(int sockfd, void *buf, size_t len, int flags,
 			    struct sockaddr_in *src_addr, socklen_t *addrlen,
 			    struct sock_dgram_meta *meta)
 {
-	mm_prefault_user_range((uint64_t)buf, len, 1); // see sock_recv
+	/* See sock_recv: a stream receives no further than the process can
+	 * reach; a datagram buffer must be reachable as a whole. */
+	uint64_t reach = len ? mm_prefault_user_range((uint64_t)buf, len, 1) : 0;
+
+	if (len && !reach)
+		return -EFAULT;
 	if (sockfd < 0 || sockfd >= NET_MAX_SOCKETS)
 		return -EBADF;
 	net_socket_t *s = &sockets[sockfd];
@@ -1367,9 +1381,12 @@ static int sock_recvfrom_ex(int sockfd, void *buf, size_t len, int flags,
 	if (s->pops)
 		return sock_family_recv(s, buf, len, flags);
 
-	if (s->type == SOCK_DGRAM || s->type == SOCK_RAW)
+	if (s->type == SOCK_DGRAM || s->type == SOCK_RAW) {
+		if (len && reach != len)
+			return -EFAULT;
 		return sock_dgram_recv(s, buf, len, flags, src_addr, addrlen,
 				       meta);
+	}
 
 	// TCP recvfrom
 	return sock_recv(sockfd, buf, len, flags);
@@ -1423,8 +1440,14 @@ static int sock_send_impl(int sockfd, const void *buf, size_t len, int flags)
 	might_sleep();
 	BUG_ON(buf == NULL && len > 0);
 	/* Demand paging shield: the copy below runs under conn->lock with
-	 * IRQs off — fault-in the source buffer first. */
-	mm_prefault_user_range((uint64_t)buf, len, 0);
+	 * IRQs off — fault-in the source buffer first.  A stream sends no
+	 * further than the process can reach (a PROT_NONE page, a hole):
+	 * short, or -EFAULT when that is the first byte.  A datagram goes
+	 * whole or not at all (sock_sendto checks it). */
+	uint64_t reach = len ? mm_prefault_user_range((uint64_t)buf, len, 0) : 0;
+
+	if (len && !reach)
+		return -EFAULT;
 	if (sockfd < 0 || sockfd >= NET_MAX_SOCKETS)
 		return -EBADF;
 	net_socket_t *s = &sockets[sockfd];
@@ -1432,6 +1455,8 @@ static int sock_send_impl(int sockfd, const void *buf, size_t len, int flags)
 		return -EBADF;
 
 	if (s->type == SOCK_STREAM) {
+		if (len)
+			len = (size_t)reach;
 		tcp_conn_t *pc = sock_tcp_get(s);
 
 		if (!pc)
@@ -1636,8 +1661,15 @@ int sock_recv(int sockfd, void *buf, size_t len, int flags)
 	might_sleep();
 	BUG_ON(buf == NULL && len > 0);
 	/* Demand paging shield: destination copy runs under conn->lock —
-	 * fault-in (and COW-resolve) the buffer first. */
-	mm_prefault_user_range((uint64_t)buf, len, 1);
+	 * fault-in (and COW-resolve) the buffer first.  Received no further
+	 * than the process can reach (see sock_send_impl). */
+	if (len) {
+		uint64_t ok = mm_prefault_user_range((uint64_t)buf, len, 1);
+
+		if (!ok)
+			return -EFAULT;
+		len = (size_t)ok;
+	}
 	if (sockfd < 0 || sockfd >= NET_MAX_SOCKETS)
 		return -EBADF;
 	net_socket_t *s = &sockets[sockfd];
@@ -2412,6 +2444,19 @@ int sock_setsockopt(int sockfd, int level, int optname, const void *optval,
 
 			if (optlen < sizeof(uint32_t))
 				return -EINVAL;
+			/* struct ip_mreqn with an interface index: that
+			 * interface, whatever the address says */
+			if (optlen >= sizeof(struct ip_mreqn) &&
+			    ((const struct ip_mreqn *)optval)->imr_ifindex) {
+				int idx = ((const struct ip_mreqn *)optval)
+						  ->imr_ifindex;
+
+				if (!ip_dev_by_index(idx))
+					return -ENODEV;
+				s->mcast_ifindex = idx;
+				s->mcast_if = 0;
+				return 0;
+			}
 			/* struct in_addr, or struct ip_mreq(n) whose second
 			 * field is the interface address */
 			a = net_ntohl(((const uint32_t *)optval)[
@@ -2419,6 +2464,7 @@ int sock_setsockopt(int sockfd, int level, int optname, const void *optval,
 			if (a && !ip_dev_by_addr(a))
 				return -EADDRNOTAVAIL;
 			s->mcast_if = a;
+			s->mcast_ifindex = 0;
 			return 0;
 		}
 		case IP_ADD_MEMBERSHIP: {
@@ -2428,15 +2474,27 @@ int sock_setsockopt(int sockfd, int level, int optname, const void *optval,
 				(const struct ip_mreq *)optval;
 			uint32_t group = net_ntohl(mr->imr_multiaddr.s_addr);
 			uint32_t ifa = net_ntohl(mr->imr_interface.s_addr);
+			int idx = optlen >= sizeof(struct ip_mreqn) ?
+					  ((const struct ip_mreqn *)optval)
+						  ->imr_ifindex :
+					  0;
 			net_device_t *dev;
 			int rc;
 
 			if ((group >> 28) != 0xE)
 				return -EINVAL;
-			/* the interface with that address, or the one the
+			/* the interface the index names (struct ip_mreqn),
+			 * else the one with that address, or the one the
 			 * group is routed through (the loopback device on a
 			 * machine without any) */
-			dev = ifa ? ip_dev_by_addr(ifa) : ip_route_dev(group);
+			if (idx) {
+				dev = ip_dev_by_index(idx);
+				if (!dev)
+					return -ENODEV;
+			} else {
+				dev = ifa ? ip_dev_by_addr(ifa) :
+					    ip_route_dev(group);
+			}
 			if (!dev && !ifa)
 				dev = net_get_loopback();
 			if (!dev)
@@ -2466,7 +2524,15 @@ int sock_setsockopt(int sockfd, int level, int optname, const void *optval,
 				(const struct ip_mreq *)optval;
 			uint32_t group = net_ntohl(mr->imr_multiaddr.s_addr);
 			uint32_t ifa = net_ntohl(mr->imr_interface.s_addr);
-			net_device_t *want = ifa ? ip_dev_by_addr(ifa) : NULL;
+			int idx = optlen >= sizeof(struct ip_mreqn) ?
+					  ((const struct ip_mreqn *)optval)
+						  ->imr_ifindex :
+					  0;
+			net_device_t *want = idx ? ip_dev_by_index(idx) :
+					     ifa ? ip_dev_by_addr(ifa) : NULL;
+
+			if (idx && !want)
+				return -ENODEV;
 
 			for (int i = 0; i < NET_MAX_MCAST_GROUPS; i++) {
 				if (s->mcast_groups[i] == group &&
@@ -4299,7 +4365,82 @@ int net_ioctl(unsigned long request, void *argp)
 	case SIOCSIFVLAN:
 		return -EOPNOTSUPP;
 
+	/* Wireless extensions.  The protocol name is the one question they
+	 * answer here: whether the interface is a wireless one (programs
+	 * tell Wi-Fi from Ethernet by it).  Configuration and status go
+	 * through nl80211; every other request of the range is EOPNOTSUPP,
+	 * an unknown interface ENODEV. */
+	case SIOCGIWNAME: {
+		static const char proto[] = "IEEE 802.11";
+		struct ifreq *ifr = (struct ifreq *)argp;
+		char name[IFNAMSIZ];
+		int wireless;
+
+		_Static_assert(sizeof(struct ifreq) == 2 * IFNAMSIZ,
+			       "struct iwreq is an ifreq-sized request");
+		sock_ifr_name(ifr, name);
+		net_device_t *dev = dev_get_by_name(name);
+		if (!dev)
+			return -ENODEV;
+		wireless = netdev_is_wireless(dev);
+		dev_put(dev);
+		if (!wireless)
+			return -EOPNOTSUPP;
+		/* The name goes where the request's union starts, right
+		 * after the interface name. */
+		for (int j = 0; j < IFNAMSIZ; j++)
+			ifr->ifr_newname[j] =
+				j < (int)sizeof(proto) ? proto[j] : 0;
+		return 0;
+	}
+
+	case SIOCETHTOOL: {
+		struct ifreq *ifr = (struct ifreq *)argp;
+		char name[IFNAMSIZ];
+		uint64_t uptr;
+		uint32_t cmd;
+		int ether, up;
+
+		sock_ifr_name(ifr, name);
+		/* The record's address is the pointer at the start of the
+		 * union, after the interface name. */
+		if (copy_from_user(&uptr, (const char *)ifr + IFNAMSIZ,
+				   sizeof(uptr)))
+			return -EFAULT;
+		if (copy_from_user(&cmd, (const void *)uptr, sizeof(cmd)))
+			return -EFAULT;
+		net_device_t *dev = dev_get_by_name(name);
+		if (!dev)
+			return -ENODEV;
+		ether = dev->type == ARPHRD_ETHER && !netdev_is_wireless(dev);
+		up = netif_carrier_ok(dev);
+		dev_put(dev);
+		if (cmd == ETHTOOL_GLINK) {
+			struct ethtool_value_rec v = { ETHTOOL_GLINK,
+						       up ? 1u : 0u };
+
+			return copy_to_user((void *)uptr, &v, sizeof(v)) ?
+				       -EFAULT :
+				       0;
+		}
+		if (cmd != ETHTOOL_GSET || !ether)
+			return -EOPNOTSUPP;
+		/* The drivers keep the negotiated rate to themselves: the
+		 * record says Ethernet, with speed and duplex unknown. */
+		struct ethtool_cmd_rec r;
+
+		mm_memset(&r, 0, sizeof(r));
+		r.cmd = ETHTOOL_GSET;
+		r.speed = (uint16_t)ETHTOOL_SPEED_UNKNOWN;
+		r.speed_hi = (uint16_t)(ETHTOOL_SPEED_UNKNOWN >> 16);
+		r.duplex = ETHTOOL_DUPLEX_UNKNOWN;
+		r.port = ETHTOOL_PORT_OTHER;
+		return copy_to_user((void *)uptr, &r, sizeof(r)) ? -EFAULT : 0;
+	}
+
 	default:
+		if (request >= SIOCIWFIRST && request <= SIOCIWLAST)
+			return -EOPNOTSUPP;
 		return -EINVAL;
 	}
 }
@@ -4526,7 +4667,10 @@ int sock_sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 					err = -EPIPE;
 					break;
 				}
-				size_t space = pp->size - pp->used;
+				/* A splice filling the pipe (wr_busy) owns
+				 * the free space until it is done. */
+				size_t space = pp->wr_busy ? 0 :
+							     pp->size - pp->used;
 				size_t todo = (size_t)nread - written;
 				if (todo > space)
 					todo = space;

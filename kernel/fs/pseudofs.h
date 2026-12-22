@@ -104,12 +104,21 @@ struct pfs_node {
 	/* Called on a transient node just before it is freed, for a callback
 	 * that hung private data on `arg'. */
 	void (*release)(struct pfs_node *n);
+	/* For a link whose target names nothing a path can reach (an open
+	 * descriptor's object under /proc/<pid>/fd): open() following the link
+	 * opens what it refers to through this -- a new open of that object,
+	 * with the caller's flags -- instead of failing with ENOENT as any
+	 * other unresolvable link does.  An ST_* status. */
+	int (*open_target)(struct pfs_node *n, int flags, vfs_file_t **out);
 	/* The most one write() hands `store'.  0: PFS_STORE_MAX, and a longer
 	 * write is cut to it (attribute files take one short value).  Set: a
 	 * write up to this many bytes reaches `store' whole, a longer one
 	 * fails with EFBIG -- for files whose contents are one record that
 	 * must arrive in a single write. */
 	long store_max;
+	/* The link count stat() reports, when set; 1 otherwise ("not
+	 * counted", which is what every other node here says). */
+	unsigned long (*nlink)(struct pfs_node *n);
 	/* nodes made by a lookup callback are freed when released */
 	int transient;
 	/* A static node taken out of the tree (pfs_remove): lookups and
@@ -123,6 +132,8 @@ struct pfs {
 	struct pfs_node root;
 	vfs_ops_t ops;
 	uint64_t next_ino;
+	/* statfs() f_type, set by the owner after pfs_init(). */
+	unsigned long magic;
 };
 
 /* A link node's target. */

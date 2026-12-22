@@ -240,12 +240,10 @@ pc_page_t *ext4_cache_page_impl(vfs_file_t *f, unsigned long idx)
 	if (idx > (~0UL / PAGE_SIZE) - 1)
 		return NULL;
 	ext4_ilock_shared(fs, ino);
-	ext4_meta_rlock(fs);
 	unsigned long size = ext4_file_size(ef);
 
 	if ((idx + 1) * PAGE_SIZE <= size)
 		pg = pagecache_get_held(chain_id, idx, size, &fs->sb, chain_id);
-	ext4_meta_runlock(fs);
 	ext4_iunlock_shared(fs, ino);
 	if (pg && !pg->data) {
 		pagecache_put(pg);
@@ -259,20 +257,20 @@ pc_page_t *ext4_cache_page_impl(vfs_file_t *f, unsigned long idx)
 
 /* Read `bytes' at `pos' into `buf' (user memory, or a kernel page for
  * demand paging).  User memory is never touched with a filesystem lock held
- * (see ext4_rwsem_t): under the inode lock and the metadata lock, both
- * shared, up to EXT4_RBATCH pages are looked up / read in and HELD, the
- * locks are dropped, then the bytes are copied out of the held pages (a page
- * truncated meanwhile is detached but keeps its frame until put), and the
- * next batch follows.
+ * (see ext4_rwsem_t): under the inode lock, shared, up to EXT4_RBATCH pages
+ * are looked up / read in and HELD, the lock is dropped, then the bytes are
+ * copied out of the held pages (a page truncated meanwhile is detached but
+ * keeps its frame until put), and the next batch follows.
  *
- * The metadata lock is held while the pages are looked up because filling
- * one maps the file's blocks (the inode, extent blocks), and the read-your-
- * writes lookups behind that need it at least shared: it keeps the
- * transaction and checkpoint sets stable while they are consulted and
- * serialises the metadata block cache against a writer (without it, a
- * reader could insert a stale copy of a block over the one a concurrent
- * checkpoint just refreshed).  The inode lock keeps the file's blocks from
- * being freed or rewritten under the transfer.
+ * The metadata lock is NOT held across the lookups.  Filling a page maps
+ * the file's blocks (the inode, extent blocks), and the read-your-writes
+ * lookups behind that need the metadata lock at least shared -- the page
+ * cache takes it itself for exactly that, around the mapping only
+ * (vfs_sb_ops_t.lock_map), and reads the data with no filesystem lock.
+ * Holding it across the device reads as well made every writer of the
+ * filesystem wait for them, and every reader queued behind such a writer.
+ * The inode lock keeps the file's blocks from being freed or rewritten
+ * under the transfer.
  *
  * Called with no lock held, at an offset the CALLER names: demand paging
  * has no descriptor position and must not touch one (a mapping's handle is
@@ -307,7 +305,6 @@ long ext4_read_at_impl(vfs_file_t *f, void *buf, long bytes,
 		unsigned long size;
 
 		ext4_ilock_shared(fs, ino);
-		ext4_meta_rlock(fs);
 		size = ext4_file_size(ef);
 		if (at < size && want > size - at)
 			want = size - at;
@@ -335,7 +332,6 @@ long ext4_read_at_impl(vfs_file_t *f, void *buf, long bytes,
 			at += chunk;
 			want -= chunk;
 		}
-		ext4_meta_runlock(fs);
 		ext4_iunlock_shared(fs, ino);
 		if (n == 0)
 			break;
@@ -952,11 +948,150 @@ long ext4_write_impl_at(vfs_file_t *f, const void *buf, long bytes,
 	(void)write_start;
 	icache_chain_invalidate(&fs->sb, EXT4_BID_ENC(ef->ino, 0));
 
-	/* Having produced dirty pages, take a turn at storing them if too many
-	 * are waiting.  Charged to the writer deliberately: it is what makes a
-	 * program writing faster than the device can absorb slow down, instead
-	 * of the machine filling with data it is not allowed to discard. */
-	pagecache_balance_dirty(&fs->sb);
+	/* The turn at storing dirty pages a writer takes when too many are
+	 * waiting (pagecache_balance_dirty) is the caller's, after it let go of
+	 * the locks: taken here it stored a megabyte with the filesystem's
+	 * metadata lock held exclusively, and everybody else waited for it. */
 	ext4_flush_meta(fs); /* batch the deferred GDT/superblock writeback */
+	return (long)written;
+}
+
+/* A write that changes no block mapping: every block it lands on is the
+ * file's already and it starts inside the file.  Such a write changes only
+ * page cache contents, the size and the timestamps, so it runs under the
+ * inode lock alone (held exclusive by the caller) -- the metadata lock is
+ * taken shared, briefly, to look at the inode and the block map and to
+ * record the new size -- and other programs' lookups, reads and writes of
+ * other files go on meanwhile.  Every other write sets *slow and does
+ * nothing: it allocates, or leaves a gap to clear, and is done by
+ * ext4_write_impl_at under the exclusive lock. */
+long ext4_write_inplace(vfs_file_t *f, const void *buf, long bytes,
+			unsigned long *posp, int append, int *slow)
+{
+	ext4_file_t *ef = f ? (ext4_file_t *)f->fs_private : 0;
+
+	*slow = 1;
+	if (!ef || !ef->fs || ef->is_dir || !buf || bytes <= 0)
+		return 0;
+	ext4_fs_t *fs = ef->fs;
+	unsigned long ino = ef->ino;
+	unsigned long bs = fs->block_size;
+	ext4_inode in;
+
+	if (fs->read_only || bs == 0)
+		return 0;
+
+	/* 1. Is it such a write?  The inode lock keeps the answer: whatever
+	 * changes this file's size or blocks holds it exclusive. */
+	ext4_meta_rlock(fs);
+	if (ext4_read_inode_loc(fs, ino, &in, 0, 0) != ST_OK) {
+		ext4_meta_runlock(fs);
+		return 0;
+	}
+	unsigned long cur_size = ext4_inode_size(&in);
+	unsigned long wpos = append ? cur_size : *posp;
+	unsigned long end = wpos + (unsigned long)bytes;
+
+	if (wpos > cur_size || end < wpos) {
+		ext4_meta_runlock(fs);
+		return 0; /* a gap to clear behind it */
+	}
+	for (unsigned long lb = wpos / bs; lb <= (end - 1) / bs; lb++) {
+		unsigned long pbn = 0;
+		int mrc = ext4_map_blk(fs, ino, lb, &pbn);
+
+		if (mrc != ST_OK) {
+			/* A damaged map (reported): the write fails, as it
+			 * does in ext4_write_impl_at. */
+			ext4_meta_runlock(fs);
+			*slow = 0;
+			return mrc;
+		}
+		if (pbn == 0) {
+			ext4_meta_runlock(fs);
+			return 0; /* allocates */
+		}
+	}
+	ext4_meta_runlock(fs);
+	*slow = 0;
+
+	/* 2. The data, into the page cache, with no filesystem-wide lock.  A
+	 * page not wholly replaced is read first; the page cache maps it under
+	 * the shared mapping lock. */
+	unsigned long chain_id = EXT4_BID_ENC(ino, 0);
+	const uint8_t *src = (const uint8_t *)buf;
+	unsigned long pos = wpos, written = 0;
+	unsigned long remaining = (unsigned long)bytes;
+
+	while (remaining) {
+		unsigned long page_idx = pos / PAGE_SIZE;
+		unsigned page_off = (unsigned)(pos % PAGE_SIZE);
+		unsigned avail = PAGE_SIZE - page_off;
+		unsigned chunk = (remaining < avail) ? (unsigned)remaining :
+						       avail;
+		int full_page = (page_off == 0 && chunk == PAGE_SIZE);
+		pc_page_t *pg = pagecache_get_for_write(chain_id, page_idx,
+							cur_size, &fs->sb,
+							chain_id, full_page);
+
+		if (!pg || !pg->data)
+			break;
+		BUG_ON(page_off + chunk > PAGE_SIZE);
+		mm_memcpy(pg->data + page_off, src + written, chunk);
+		pagecache_write_end(pg);
+		pos += chunk;
+		written += chunk;
+		remaining -= chunk;
+	}
+	if (written == 0)
+		return ST_IO;
+
+	/* 3. Size and times.  Recorded on top of the inode as it is now (not
+	 * the copy read above: a chmod or a link may have changed it since),
+	 * and the data is owed to the next commit before its metadata
+	 * (ext4_ordered_add -- after the pages are dirty, so a commit's
+	 * ordered store cannot pass them by unrecorded). */
+	unsigned long newend = wpos + written;
+	unsigned long newsize = newend > cur_size ? newend : cur_size;
+	uint64_t now = timer_get_epoch();
+	int recorded = 0;
+
+	ext4_meta_rlock(fs);
+	if (ext4_read_inode_loc(fs, ino, &in, 0, 0) == ST_OK) {
+		in.i_size_lo = (uint32_t)newsize;
+		if ((in.i_mode & S_IFMT) == S_IFREG)
+			in.i_size_high = (uint32_t)(newsize >> 32);
+		ext4_stamp(fs, &in, EXT4_T_MTIME | EXT4_T_CTIME,
+			   (int64_t)now, 0);
+		ext4_inode_cache_update(fs, ino, &in);
+		recorded = ext4_di_record(fs, ino, newsize, in.i_mtime,
+					  in.i_ctime);
+	}
+	ext4_ordered_add(fs, ino);
+	ext4_meta_runlock(fs);
+	if (!recorded) {
+		/* No room to record it: stored the old way. */
+		ext4_io_lock(fs);
+		if (ext4_read_inode_loc(fs, ino, &in, 0, 0) == ST_OK) {
+			unsigned long sz = ext4_inode_size(&in);
+
+			if (newsize > sz) {
+				in.i_size_lo = (uint32_t)newsize;
+				if ((in.i_mode & S_IFMT) == S_IFREG)
+					in.i_size_high =
+						(uint32_t)(newsize >> 32);
+			}
+			ext4_stamp(fs, &in, EXT4_T_MTIME | EXT4_T_CTIME,
+				   (int64_t)now, 0);
+			ext4_write_inode_struct(fs, ino, &in);
+			ext4_inode_cache_update(fs, ino, &in);
+		}
+		ext4_io_unlock(fs);
+	}
+
+	*posp = newend;
+	ef->size = newsize;
+	if (ef->inode)
+		icache_update_size((ic_inode_t *)ef->inode, ef->size);
 	return (long)written;
 }

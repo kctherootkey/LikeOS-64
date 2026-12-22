@@ -171,6 +171,11 @@ int hrtimer_cancel(hrtimer_t *t)
 	return 0;
 }
 
+int hrtimer_cancel_sync(hrtimer_t *t)
+{
+	return hrtimer_cancel(t);
+}
+
 int hrtimer_is_highres(void)
 {
 	return 1;

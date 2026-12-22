@@ -33,6 +33,13 @@ struct timespec {
 #define CLOCK_REALTIME_COARSE    5
 #define CLOCK_MONOTONIC_COARSE   6
 #define CLOCK_BOOTTIME           7
+/* Clocks the system does not have: there is no wake-up alarm hardware
+ * support, no SGI cycle counter and no TAI offset.  clock_gettime() and the
+ * timer calls fail with EINVAL on these. */
+#define CLOCK_REALTIME_ALARM     8
+#define CLOCK_BOOTTIME_ALARM     9
+#define CLOCK_SGI_CYCLE          10
+#define CLOCK_TAI                11
 /* clock_nanosleep() flag: the request is an absolute time on the clock. */
 #define TIMER_ABSTIME            1
 /* Per-thread CPU clocks for OTHER threads: pthread_getcpuclockid() encodes
@@ -82,7 +89,27 @@ clock_t clock(void);
 time_t time(time_t* tloc);
 int clock_gettime(clockid_t clk_id, struct timespec* tp);
 int clock_getres(clockid_t clk_id, struct timespec* res);
+/* Set a clock.  Only CLOCK_REALTIME can be set, only with privilege (EPERM
+ * otherwise), and the system clock keeps whole seconds: tv_nsec is
+ * validated and then dropped. */
+int clock_settime(clockid_t clk_id, const struct timespec* tp);
+/* The CPU-time clock of process `pid' (0 = the caller).  Only the caller's
+ * own clock can be read here; another process's gives EPERM. */
+int clock_getcpuclockid(pid_t pid, clockid_t* clock_id);
 
+/* C11 timespec_get / C23 timespec_getres: the calendar time (TIME_UTC, the
+ * only base) and its resolution.  Return `base', or 0 for another base. */
+#define TIME_UTC 1
+int timespec_get(struct timespec* ts, int base);
+int timespec_getres(struct timespec* res, int base);
+
+/* Broken-down time.  tm_gmtoff and tm_zone came later than the first nine
+ * fields: programs built before them hold a 36-byte struct tm.  The library
+ * keeps those working by exporting every function that writes or reads a
+ * whole struct tm twice -- under its plain name with the nine-field layout,
+ * and under a __tmz_ name with this layout -- and the declarations below
+ * bind new code to the __tmz_ names.  gmtime() and localtime() return their
+ * own static buffer, so they need no second name. */
 struct tm {
     int tm_sec;     /* seconds (0-60) */
     int tm_min;     /* minutes (0-59) */
@@ -93,16 +120,33 @@ struct tm {
     int tm_wday;    /* day of the week (0-6, Sunday = 0) */
     int tm_yday;    /* day in the year (0-365) */
     int tm_isdst;   /* daylight saving time */
+    long tm_gmtoff; /* seconds east of UTC */
+    const char *tm_zone; /* zone abbreviation, static storage */
 };
+#define __tm_gmtoff tm_gmtoff
+#define __tm_zone tm_zone
+
+#ifndef __TM_REDIR
+#define __TM_REDIR(name) __asm__("__tmz_" #name)
+#endif
 
 struct tm *gmtime(const time_t *timep);
-struct tm *gmtime_r(const time_t *timep, struct tm *result);
+struct tm *gmtime_r(const time_t *timep, struct tm *result) __TM_REDIR(gmtime_r);
 struct tm *localtime(const time_t *timep);
-struct tm *localtime_r(const time_t *timep, struct tm *result);
-time_t mktime(struct tm *tm);
-/* mktime with the fields taken as UTC; here the same operation (no timezones). */
-time_t timegm(struct tm* tm);
-size_t strftime(char *s, size_t max, const char *format, const struct tm *tm);
+struct tm *localtime_r(const time_t *timep, struct tm *result)
+	__TM_REDIR(localtime_r);
+/* mktime() also normalises the fields and fills tm_gmtoff and tm_zone. */
+time_t mktime(struct tm *tm) __TM_REDIR(mktime);
+/* mktime with the fields taken as UTC. */
+time_t timegm(struct tm* tm) __TM_REDIR(timegm);
+/* %z prints tm_gmtoff and %Z tm_zone (the current zone's name for tm_isdst
+ * when tm_zone is NULL). */
+size_t strftime(char *s, size_t max, const char *format, const struct tm *tm)
+	__TM_REDIR(strftime);
+/* The same in a given locale; there is one locale here. */
+#include <bits/locale_t.h>
+size_t strftime_l(char *s, size_t max, const char *format,
+		  const struct tm *tm, locale_t loc) __TM_REDIR(strftime_l);
 
 /* difftime(): seconds between two times, as a double (ISO C). */
 double difftime(time_t time1, time_t time0);
@@ -111,7 +155,8 @@ double difftime(time_t time1, time_t time0);
  * character, or NULL if the input does not match the format.  Fields the
  * format does not mention are left untouched, so several calls can build up
  * one struct tm. */
-char *strptime(const char *s, const char *format, struct tm *tm);
+char *strptime(const char *s, const char *format, struct tm *tm)
+	__TM_REDIR(strptime);
 
 int nanosleep(const struct timespec *req, struct timespec *rem);
 /* Sleep on a named clock, relative or (TIMER_ABSTIME) to an absolute

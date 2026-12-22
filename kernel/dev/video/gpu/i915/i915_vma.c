@@ -117,16 +117,14 @@ unsigned i915_vm_vma_claim(struct i915_vm *vm, struct i915_vma *v,
 	return n;
 }
 
-/* `v' gives its range up.  Returns 1 if it still owned it, in which
- * case the caller clears the translations; 0 if another binding has
- * taken the range and the translations are that binding's now. */
-int i915_vm_vma_release(struct i915_vm *vm, struct i915_vma *v)
+/* `v' gives its range up without its translations being touched: for a
+ * binding that failed part way (i915_vm_vma_unbind() is the way to undo one
+ * that was made). */
+void i915_vm_vma_release(struct i915_vm *vm, struct i915_vma *v)
 {
 	uint64_t fl;
-	int owned;
 
 	spin_lock_irqsave(&vm->lock, &fl);
-	owned = i915_vma_list_detach(&vm->vmas, v);
+	(void)i915_vma_list_detach(&vm->vmas, v);
 	spin_unlock_irqrestore(&vm->lock, fl);
-	return owned;
 }

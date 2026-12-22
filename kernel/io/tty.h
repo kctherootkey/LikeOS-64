@@ -48,12 +48,19 @@ typedef unsigned int speed_t;
 #define TCSETS 0x5402
 #define TCSETSW 0x5403
 #define TCSETSF 0x5404
+#define TCSBRK 0x5409
+#define TCFLSH 0x540B
 #define TIOCSCTTY 0x540E
 #define TIOCGPGRP 0x540F
 #define TIOCSPGRP 0x5410
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
+#define TCSBRKP 0x5425
 #define TIOCGPTN 0x80045430
+/* TCFLSH arguments. */
+#define TCIFLUSH 0
+#define TCOFLUSH 1
+#define TCIOFLUSH 2
 /* LikeOS-private: arm the shell's console prompt guard.  Deliberately
  * outside the conventional 0x54xx tty range — it previously sat on
  * 0x5420, which is TIOCPKT (pty packet mode), so any program enabling

@@ -54,17 +54,32 @@ typedef unsigned long sigset_t;
  * $_siginfo and in the message it prints when the inferior stops. */
 #define SEGV_MAPERR 1 /* address not mapped */
 #define SEGV_ACCERR 2 /* mapped, but the access was not permitted */
+#define SEGV_BNDERR 3 /* failed address bound checks */
+#define SEGV_PKUERR 4 /* failed protection key checks */
 #define ILL_ILLOPC 1 /* illegal opcode */
 #define ILL_ILLOPN 2 /* illegal operand */
+#define ILL_ILLADR 3 /* illegal addressing mode */
+#define ILL_ILLTRP 4 /* illegal trap */
 #define ILL_PRVOPC 5 /* privileged opcode */
+#define ILL_PRVREG 6 /* privileged register */
+#define ILL_COPROC 7 /* coprocessor error */
+#define ILL_BADSTK 8 /* internal stack error */
 #define FPE_INTDIV 1 /* integer divide by zero */
 #define FPE_INTOVF 2 /* integer overflow */
 #define FPE_FLTDIV 3 /* floating-point divide by zero */
+#define FPE_FLTOVF 4 /* floating-point overflow */
+#define FPE_FLTUND 5 /* floating-point underflow */
+#define FPE_FLTRES 6 /* floating-point inexact result */
 #define FPE_FLTINV 7 /* invalid floating-point operation */
+#define FPE_FLTSUB 8 /* subscript out of range */
 #define BUS_ADRALN 1 /* invalid address alignment */
 #define BUS_ADRERR 2 /* non-existent physical address */
+#define BUS_OBJERR 3 /* object-specific hardware error */
+#define BUS_MCEERR_AR 4 /* hardware memory error, action required */
+#define BUS_MCEERR_AO 5 /* hardware memory error, action optional */
 #define TRAP_BRKPT 1 /* process breakpoint */
 #define TRAP_TRACE 2 /* process trace trap */
+#define TRAP_BRANCH 3 /* process taken branch trap */
 #define TRAP_HWBKPT 4 /* hardware breakpoint or watchpoint */
 
 #define SIGPIPE  13
@@ -143,6 +158,9 @@ typedef unsigned long sigset_t;
 #define SIGEV_SIGNAL  0
 #define SIGEV_NONE    1
 #define SIGEV_THREAD  2
+/* timer_create(): the signal goes to one thread, sigev_notify_thread_id,
+ * which must be a thread of the calling process. */
+#define SIGEV_THREAD_ID 4
 
 // Timer flags
 #define TIMER_ABSTIME 1
@@ -207,6 +225,12 @@ typedef struct {
             long si_band;
             int  si_fd;
         } _sigpoll;
+
+        struct {                /* SIGSYS from a system call filter */
+            void    *_call_addr; /* the address of the system call */
+            int      _syscall;   /* its number */
+            unsigned _arch;      /* its AUDIT_ARCH_* */
+        } _sigsys;
     } _sifields;
 } siginfo_t;
 
@@ -224,20 +248,33 @@ typedef struct {
 #define si_addr_lsb _sifields._sigfault.si_addr_lsb
 #define si_band    _sifields._sigpoll.si_band
 #define si_fd      _sifields._sigpoll.si_fd
+/* SIGSYS with si_code SYS_SECCOMP.  LikeOS has no system call filter and
+ * never sends one; the fields are there for the code that handles it. */
+#define si_call_addr _sifields._sigsys._call_addr
+#define si_syscall   _sifields._sigsys._syscall
+#define si_arch      _sifields._sigsys._arch
+#define SYS_SECCOMP  1
 
 // union sigval
-typedef union {
+typedef union sigval {
     int   sival_int;
     void* sival_ptr;
 } sigval_t;
 
-// sigaction structure (extended for SA_SIGINFO)
+/* sigaction structure (extended for SA_SIGINFO).
+ *
+ * sa_flags is an int, as POSIX has it -- the SA_* values are int constants
+ * and code assigns them without casts.  The kernel's record has a 64-bit
+ * flags word in the same place; __sa_flags_hi is its upper half, which
+ * sigaction() always hands to the kernel as zero, whatever the caller left
+ * in it.  The layout is the kernel's byte for byte. */
 struct sigaction {
     union {
         sighandler_t sa_handler;
         void (*sa_sigaction)(int, siginfo_t*, void*);
     };
-    unsigned long sa_flags;
+    int sa_flags;
+    int __sa_flags_hi;
     void (*sa_restorer)(void);
     sigset_t sa_mask;
 };
@@ -282,14 +319,24 @@ struct itimerspec {
 };
 #endif
 
-// sigevent structure
+/* sigevent structure.  The thread-notification members share their place
+ * with the target thread of SIGEV_THREAD_ID, which is where the kernel reads
+ * it; the macros below name each as a member of its own. */
 struct sigevent {
     sigval_t sigev_value;
     int      sigev_signo;
     int      sigev_notify;
-    void   (*sigev_notify_function)(sigval_t);
-    void*    sigev_notify_attributes;
+    union {
+        struct {
+            void (*_function)(sigval_t);
+            void*  _attribute;
+        } _sigev_thread;
+        pid_t _tid;
+    } _sigev_un;
 };
+#define sigev_notify_function   _sigev_un._sigev_thread._function
+#define sigev_notify_attributes _sigev_un._sigev_thread._attribute
+#define sigev_notify_thread_id  _sigev_un._tid
 
 // Timer ID type.  Also defined in <time.h>, which is where POSIX puts both;
 // the guards let a translation unit include either header, or both.
@@ -322,6 +369,8 @@ int sigqueue(pid_t pid, int sig, const sigval_t value);
 
 // Process signals
 int kill(pid_t pid, int sig);
+/* Send `sig' to thread `tid' of process `tgid'. */
+int tgkill(pid_t tgid, pid_t tid, int sig);
 int killpg(pid_t pgrp, int sig);
 
 // Alternate stack
@@ -348,5 +397,10 @@ int usleep(unsigned int usec);
 #ifdef __cplusplus
 }
 #endif
+
+/* ucontext_t, mcontext_t and greg_t: the third argument of an SA_SIGINFO
+ * handler.  Included last: <sys/ucontext.h> needs stack_t and sigset_t from
+ * above. */
+#include <sys/ucontext.h>
 
 #endif

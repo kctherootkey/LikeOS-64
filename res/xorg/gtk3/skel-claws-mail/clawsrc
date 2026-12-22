@@ -19,6 +19,8 @@
 # skips everything up to the "[Common]" line and stops at the next '[', so a
 # key placed outside that block is never read at all.  Every setting below,
 # up to the plugin block, must stay inside it.
+#
+# Copyright (C) 2026 The LikeOS Project
 
 [Common]
 message_font_gtk2=DejaVu Sans Mono 10
@@ -46,14 +48,12 @@ promote_html_part=1
 
 # The programs Claws hands things off to.
 #
-# Upstream's defaults are firefox, gedit and xdg-open -- reasonable on the
-# distributions Claws is packaged for, none of which exist here.  Left alone,
-# clicking a link in a message spawns a browser that is not installed and the
-# link simply never opens, with the failure reported nowhere the user is
-# looking.  luakit is the browser this image ships, and there is no
-# desktop-file database for an xdg-open to consult, so an attachment is better
-# handed to the browser -- which reads HTML, text and images -- than to nothing
-# at all.
+# Claws' built-in defaults are firefox, gedit and xdg-open.  A link goes to
+# xdg-open here, which asks the desktop's associations (mimeapps.list) and so
+# opens it in the default browser: Chromium, or luakit on an image built
+# without Chromium.  An attachment with no /etc/mailcap rule goes to xdg-open
+# as well: the program the desktop opens its type with (a web page in the
+# default browser, a picture in the image viewer, text in the editor).
 #
 # The editor is a terminal one, so it is given a terminal: Claws spawns this
 # command directly, not through a shell and not in a console, so a bare `nano'
@@ -61,8 +61,8 @@ promote_html_part=1
 #
 # The quoting matters: Claws substitutes the path or URI into the one %s, and
 # the single quotes keep a URI containing shell metacharacters as one word.
-uri_open_command=luakit '%s'
-mime_open_command=luakit '%s'
+uri_open_command=xdg-open '%s'
+mime_open_command=xdg-open '%s'
 ext_editor_command=xterm -e nano %s
 
 # Plugins loaded at startup.  The block label is what src/common/plugin.c

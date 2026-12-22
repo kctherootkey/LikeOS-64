@@ -7,9 +7,10 @@
 // saved image is the template every later context on the engine starts
 // from, patched with its own ring and page directory.
 //
-// Copyright (C) 2026 The LikeOS Project
 // SPDX-License-Identifier for the portions derived from Intel's code: MIT
 // Portions Copyright (C) 2019-2024 Intel Corporation
+//
+// Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/video/gpu/i915/i915_drv.h>
 #include <kernel/dev/video/gpu/i915/i915_reg.h>
@@ -68,6 +69,7 @@ struct i915_gem_context *i915_context_create(struct i915_device *i915,
 	ctx->refs = 1;
 	ctx->i915 = i915;
 	ctx->fp = fp;
+	ctx->file_id = fp ? fp->file_id : 0;
 	if (vm) {
 		i915_vm_get(vm);
 		ctx->vm = vm;

@@ -35,6 +35,35 @@ void kfree(void *p)
 	h_free(p);
 }
 
+/* As the kernel's: zeroed; a product that does not fit is refused here
+ * (where the kernel warns) rather than handed out too small. */
+void *kcalloc(size_t count, size_t size)
+{
+	if (size && count > (size_t)-1 / size)
+		return NULL;
+	return kalloc(count * size);
+}
+
+/* How much of [addr, addr + len) the process can reach.  The "user" buffers
+ * are the harness's own memory, all of it reachable, except that nothing
+ * maps the first page (a NULL buffer, which the copies refuse too); a range
+ * running past the top of the user half ends there. */
+uint64_t mm_prefault_user_range(uint64_t addr, uint64_t len, int for_write)
+{
+	const uint64_t top = 0x0000800000000000ULL;
+
+	(void)for_write;
+	if (!len)
+		return 0;
+	if (addr >= top)
+		return len; /* a kernel buffer: not this check's to judge */
+	if (addr < 4096)
+		return 0;
+	if (len > top - addr)
+		len = top - addr;
+	return len;
+}
+
 void mm_memset(void *d, int v, size_t n)
 {
 	__builtin_memset(d, v, n);
@@ -161,6 +190,12 @@ void uk_register_task(void)
 			break;
 		}
 	h_unlock();
+}
+
+/* The kernel's wait-channel table: these wakes search by channel without it. */
+void sched_wc_link(task_t *t)
+{
+	(void)t;
 }
 
 void sched_wake_channel(void *ch)

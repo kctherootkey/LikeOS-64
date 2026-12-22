@@ -80,6 +80,10 @@ void ext4_pf_release(ext4_fs_t *fs, unsigned upto)
 		upto = st->pf_n;
 	if (upto == 0)
 		return;
+	/* Writeback maps a page and then writes it with no filesystem lock
+	 * held: one mapped before these blocks were freed may still be on its
+	 * way to them.  Not handed out again before it has landed. */
+	pagecache_wait_wb_transfers(&fs->sb);
 	for (unsigned i = upto; i < st->pf_n; i++)
 		st->pf[i - upto] = st->pf[i];
 	st->pf_n -= upto;
@@ -144,6 +148,11 @@ static int ext4_free_run(ext4_fs_t *fs, unsigned long start,
 		return ST_INVALID;
 	}
 	ext4_pf_add(fs, start, len);
+	/* Without a journal a freed block can be allocated again at once: a
+	 * writeback transfer mapped to it before the free must have landed
+	 * first (see ext4_pf_release). */
+	if (!fs->j_enabled)
+		pagecache_wait_wb_transfers(&fs->sb);
 	/* If the run being freed overlaps the write-back buffer, flush it first so the
      * buffer never holds data for now-free (and possibly soon-reallocated) blocks. */
 	if (fs->st->wb_len > 0 && start < fs->st->wb_pbn + fs->st->wb_len &&

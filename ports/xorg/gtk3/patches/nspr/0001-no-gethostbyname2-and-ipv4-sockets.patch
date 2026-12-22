@@ -1,0 +1,36 @@
+Name resolution without gethostbyname2(), and IPv6 through NSPR's own layer.
+
+NSPR's platform header assumes that every C library which is not an old
+glibc has gethostbyname2() and native IPv6 sockets.  This system's C library
+has neither gethostbyname2() nor an IPv6 socket family: the kernel speaks
+IPv4.  Left as it is, prnetdb.c calls gethostbyname2() through an implicit
+declaration -- the returned pointer is truncated to an int -- and
+libnspr4.so is left needing a symbol nothing provides.
+
+On this system NSPR is configured the way it is for a platform without
+native IPv6: no _PR_INET6, so PR_AF_INET6 sockets go through the IPv6-on-
+IPv4 layer in pripv6.c, and PR_GetIPNodeByName() and PR_GetAddrInfoByName()
+resolve through gethostbyname() (NSPR reaches getaddrinfo() only together
+with native IPv6 or its run-time IPv6 probe).  inet_ntop() is used as
+before.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/nspr/pr/include/md/_linux.h	2026-12-18 20:03:48.003787422 +0100
++++ b/nspr/pr/include/md/_linux.h	2026-12-18 20:03:48.005132945 +0100
+@@ -343,7 +343,14 @@
+ #else
+ #define _PR_NO_LARGE_FILES
+ #endif
+-#if !defined(__GLIBC__) || (__GLIBC__ > 2) || \
++#if defined(__LIKEOS__)
++/*
++ * IPv4 sockets only, and no gethostbyname2() in the C library: IPv6
++ * addresses are handled by NSPR's own IPv6-on-IPv4 layer (pripv6.c), and
++ * names are resolved through gethostbyname().
++ */
++#define _PR_HAVE_INET_NTOP
++#elif !defined(__GLIBC__) || (__GLIBC__ > 2) || \
+     (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 1)
+ #define _PR_INET6
+ #define _PR_HAVE_INET_NTOP

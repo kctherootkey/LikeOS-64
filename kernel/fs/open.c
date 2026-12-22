@@ -52,6 +52,17 @@ static int64_t open_resolved_canon(task_t *cur, const char *path,
 {
 	vfs_file_t *file = NULL;
 
+	/* O_ASYNC is not kept: there is no SIGIO delivery, and F_SETFL does
+	 * not take it either, so F_GETFL never reports it. */
+	flags &= ~(uint64_t)O_ASYNC;
+
+	/* O_PATH keeps only the flags about finding the file; a terminal
+	 * opened this way never becomes the controlling one. */
+	if (flags & O_PATH)
+		flags = (flags & (O_PATH | O_CLOEXEC | 0x10000 /* O_DIRECTORY */ |
+				  0x20000 /* O_NOFOLLOW */)) |
+			O_NOCTTY;
+
 	/* /dev/fd/N and friends: open == duplicate the caller's descriptor */
 	int devfd = devfs_fd_alias_target(path);
 	if (devfd >= 0)
@@ -246,7 +257,7 @@ int64_t sys_close(uint64_t fd)
 
 		fds_lock(cur, &glflags);
 		{
-			vfs_file_t *e = task_fds(cur)[fd];
+			vfs_file_t *e = task_fd_get(cur, (unsigned)fd);
 
 			if (e && !IS_SOCKET_FD(e) && !unix_sock_is(e) &&
 			    !IS_EPOLL_FD(e) && !pipe_is_end(e) &&
@@ -265,9 +276,10 @@ int64_t sys_close(uint64_t fd)
 
 	uint64_t lflags = 0;
 	fds_lock(cur, &lflags);
-	vfs_file_t *file = task_fds(cur)[fd];
+	vfs_file_t **slot = task_fd_slot(cur, (unsigned)fd);
+	vfs_file_t *file = slot ? *slot : NULL;
 	if (file) {
-		task_fds(cur)[fd] = NULL;
+		*slot = NULL;
 		/* The slot is about to become free: drop its FD_CLOEXEC bit
 		 * with it.  A stale bit left behind is inherited by whatever
 		 * lands there next and makes that descriptor vanish across the
@@ -752,6 +764,8 @@ static int64_t fchmod_held(task_t *cur, vfs_file_t *f, uint64_t mode)
 {
 	if (fd_is_special(f))
 		return 0; /* no perms to change */
+	if (file_is_path_only(f))
+		return -EBADF;
 	unsigned new_mode = (unsigned)mode;
 	/* Only the owner (or root) may chmod, and a non-root caller not in the
      * file's group cannot set the set-group-ID bit.  Permissive if the fs can't
@@ -905,6 +919,8 @@ static int64_t fchown_held(task_t *cur, vfs_file_t *f, uint64_t owner, uint64_t 
 {
 	if (fd_is_special(f))
 		return 0; /* no ownership to change */
+	if (file_is_path_only(f))
+		return -EBADF;
 	int new_uid = (int)owner, new_gid = (int)group;
 	/* Owner change is root-only; a non-root owner may regroup to one of
      * their groups (same rule as path chown).  Permissive if owner unknown. */

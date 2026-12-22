@@ -225,8 +225,28 @@ int mm_dirty_clean_mappings(struct mm_dirty_walk *w);
  * fire inside a lock-holding copy loop.  Anonymous zero-fill faults are
  * safe from any context, so this shield only *needs* to run where the
  * buffer might overlap a file-backed lazy mapping — but it is cheap and
- * called unconditionally from the read/write/send/recv entry points. */
-void mm_prefault_user_range(uint64_t addr, uint64_t len, int for_write);
+ * called unconditionally from the read/write/send/recv entry points.
+ *
+ * Returns how much of the range, from its start, the kernel may touch for
+ * the process: `len', or less where a page that cannot be reached begins
+ * -- a PROT_NONE page, or one no mapping provides.  The entry points
+ * transfer no more than that (and fail with -EFAULT when it is 0). */
+uint64_t mm_prefault_user_range(uint64_t addr, uint64_t len, int for_write);
+/* How much of the current task's [addr, addr + len), from its start, the
+ * kernel may read or write on the task's behalf: up to the first PROT_NONE
+ * page (resident or not) or page nothing maps.  With `resolve', pages not
+ * yet resident are faulted in on the way (interrupts on only), which is
+ * what tells a lazy mapping from a hole; without it they are taken as
+ * reachable and left to the access.  An exact-length copy asks with
+ * `resolve' and fails unless the answer is `len'. */
+uint64_t mm_user_access_prefix(uint64_t addr, uint64_t len, int resolve);
+/* Can the kernel write all of [addr, addr + len) for the current task, as
+ * the task itself could?  A resident page that is not writable is resolved
+ * the way the task's own write fault would be (copy-on-write); false when
+ * one cannot be -- a page the program made read-only -- so the caller
+ * reports EFAULT instead of faulting.  With interrupts off nothing can be
+ * resolved, and the range is left to the access. */
+bool mm_user_make_writable(uint64_t addr, uint64_t len);
 bool mm_user_write_ready(uint64_t addr, uint64_t len);
 
 /* Map `file' into the calling process from kernel context (a driver
@@ -786,6 +806,11 @@ int64_t mm_msync(uint64_t start, uint64_t end, int flags);
 /* Pages this address space actually has resident -- the real resident set,
  * as opposed to how much address space has been reserved. */
 uint64_t mm_count_resident_pages(uint64_t *pml4);
+/* /proc/<pid>/smaps_rollup's figures for the address space of mm owner
+ * `mm' (struct mm_rollup, kernel/mm/reserve.h).  Under its mmap_lock
+ * (read). */
+struct mm_rollup;
+void mm_rollup_count(struct task *mm, struct mm_rollup *ro);
 
 /* Physical page reference counting.
  *

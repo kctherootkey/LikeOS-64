@@ -1,0 +1,11 @@
+# Chromium port manifest.  Same format as ../packages.list:
+#
+#   <section>  <name>  <version>  [explicit-URL]
+#
+# The official source release tarball, which carries every third_party
+# dependency (ffmpeg, libvpx, dav1d, opus, ANGLE, SwiftShader, ...) and the
+# pinned toolchain scripts.  The version is the Stable channel release for
+# Linux desktops chosen on 2026-12-18.
+#
+# Copyright (C) 2026 The LikeOS Project
+-	chromium	159.0.8154.112	https://commondatastorage.googleapis.com/chromium-browser-official/chromium-%VERSION%.tar.xz

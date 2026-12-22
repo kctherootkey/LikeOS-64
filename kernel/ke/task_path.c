@@ -256,6 +256,39 @@ void task_fs_exit(struct task *t)
 	fs_struct_put(fs);
 }
 
+void task_fs_unshare(struct task *t)
+{
+	struct task_path *c, *r, *oc, *or_;
+	struct fs_struct *fs;
+	uint64_t fl;
+
+	if (!t)
+		return;
+	spin_lock_irqsave(&g_task_path_lock, &fl);
+	fs = t->fs;
+	if (!fs) {
+		spin_unlock_irqrestore(&g_task_path_lock, fl);
+		return;
+	}
+	c = fs->cwd;
+	r = fs->root;
+	task_path_get(c);
+	task_path_get(r);
+	/* Unused while the context was shared (task_fs_prepare() moved them
+	 * into it); dropped below should anything have been left. */
+	oc = t->fs_cwd;
+	or_ = t->fs_root;
+	t->umask = fs->umask & 0777;
+	__atomic_store_n(&t->fs_cwd, c, __ATOMIC_RELEASE);
+	__atomic_store_n(&t->fs_root, r, __ATOMIC_RELEASE);
+	__atomic_store_n(&t->fs, NULL, __ATOMIC_RELEASE);
+	spin_unlock_irqrestore(&g_task_path_lock, fl);
+	WARN_ON_ONCE(oc || or_);
+	task_path_put(oc);
+	task_path_put(or_);
+	fs_struct_put(fs);
+}
+
 void task_paths_release(struct task *t)
 {
 	struct task_path *e;

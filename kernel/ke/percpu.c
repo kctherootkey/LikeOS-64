@@ -3,6 +3,7 @@
 //
 // Copyright (C) 2026 The LikeOS Project
 
+#include <kernel/ke/vdso.h>
 #include <kernel/ke/percpu.h>
 #include <kernel/io/console.h>
 #include <kernel/mm/memory.h>
@@ -58,6 +59,8 @@ __no_stack_protector void percpu_init(void)
 
 	g_percpu_ptrs[0] = &g_bsp_percpu;
 	g_cpus_online = 1;
+	/* The processor number the vDSO's getcpu() reads. */
+	vdso_cpu_init(0);
 	__atomic_store_n(&g_percpu_ready, 1, __ATOMIC_RELEASE);
 
 	smp_dbg("PERCPU: BSP per-CPU data at 0x%lx\n", (uint64_t)&g_bsp_percpu);
@@ -95,6 +98,8 @@ __no_stack_protector void percpu_init_cpu(uint32_t cpu_id, uint32_t apic_id)
 	write_gs_base((uint64_t)percpu);
 	percpu->cpu_id = cpu_id;
 	percpu->apic_id = apic_id;
+	/* The processor number the vDSO's getcpu() reads. */
+	vdso_cpu_init(cpu_id);
 	percpu->current_task = NULL;
 	percpu->idle_task = NULL;
 	percpu->preempt_count = 0;

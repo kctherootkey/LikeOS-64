@@ -1,0 +1,7 @@
+/*
+ * Version script for the symbol-version test library whose vf is outside
+ * every named version (ver_lib.c, BAS).
+ *
+ * Copyright (C) 2026 The LikeOS Project
+ */
+V1 { global: vother; };

@@ -27,8 +27,14 @@
 #include <kernel/ke/uaccess.h>
 #include <kernel/ke/syscalls.h>
 #include <kernel/fs/file.h>
+#include <kernel/fs/devfs.h>
 
-static shm_object_t g_shm[SHM_MAX_OBJECTS];
+/* The object table: chunks of SHM_CHUNK descriptors, the first
+ * g_shm_nchunks of them published (in order, under g_shm_lock), never
+ * freed -- so a descriptor pointer stays valid, and an id (index + 1) names
+ * the same slot, for good. */
+static shm_object_t *g_shm_chunks[SHM_MAX_OBJECTS / SHM_CHUNK];
+static int g_shm_nchunks;
 static spinlock_t g_shm_lock;
 static int g_shm_ready;
 static unsigned long g_shm_next_ino = 1;
@@ -38,9 +44,54 @@ void shm_init(void)
 	if (g_shm_ready)
 		return;
 	spinlock_init(&g_shm_lock, "shm");
-	for (int i = 0; i < SHM_MAX_OBJECTS; i++)
-		g_shm[i].in_use = 0;
 	g_shm_ready = 1;
+}
+
+unsigned long shm_max_pages(void)
+{
+	unsigned long ram = (unsigned long)mm_get_usable_pages();
+	unsigned long cap = (unsigned long)(SHM_MAX_BYTES / PAGE_SIZE);
+
+	return ram && ram < cap ? ram : cap;
+}
+
+/* Descriptors there are to look at. */
+static int shm_nslots(void)
+{
+	return __atomic_load_n(&g_shm_nchunks, __ATOMIC_ACQUIRE) * SHM_CHUNK;
+}
+
+/* Descriptor `i' (below shm_nslots()). */
+static shm_object_t *shm_slot(int i)
+{
+	shm_object_t *c = __atomic_load_n(&g_shm_chunks[i / SHM_CHUNK],
+					  __ATOMIC_ACQUIRE);
+
+	return &c[i % SHM_CHUNK];
+}
+
+/* Another chunk of descriptors, allocated with no lock held and published
+ * under it.  0 when there is room now, -ENOMEM when there is none. */
+static int shm_table_grow(void)
+{
+	int seen = shm_nslots() / SHM_CHUNK;
+	shm_object_t *c;
+	uint64_t f;
+
+	if (seen >= SHM_MAX_OBJECTS / SHM_CHUNK)
+		return -ENOMEM;
+	c = (shm_object_t *)kcalloc(SHM_CHUNK, sizeof(*c));
+	if (!c)
+		return -ENOMEM;
+	spin_lock_irqsave(&g_shm_lock, &f);
+	if (g_shm_nchunks == seen) {
+		__atomic_store_n(&g_shm_chunks[seen], c, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_shm_nchunks, seen + 1, __ATOMIC_RELEASE);
+		c = NULL;
+	}
+	spin_unlock_irqrestore(&g_shm_lock, f);
+	kfree(c); /* NULL, or somebody else grew it first */
+	return 0;
 }
 
 static int shm_name_eq(const shm_object_t *o, const char *name)
@@ -56,8 +107,10 @@ static int shm_name_eq(const shm_object_t *o, const char *name)
 /* Caller holds g_shm_lock. */
 static shm_object_t *shm_find_locked(const char *name)
 {
-	for (int i = 0; i < SHM_MAX_OBJECTS; i++) {
-		shm_object_t *o = &g_shm[i];
+	int n = shm_nslots();
+
+	for (int i = 0; i < n; i++) {
+		shm_object_t *o = shm_slot(i);
 		if (o->in_use && !o->unlinked && shm_name_eq(o, name))
 			return o;
 	}
@@ -120,20 +173,27 @@ shm_object_t *shm_create_get(const char *name, unsigned mode)
 	if (!name || !*name)
 		return NULL;
 	shm_init();
-	spin_lock_irqsave(&g_shm_lock, &f);
-	if (shm_find_locked(name)) {
-		spin_unlock_irqrestore(&g_shm_lock, f);
-		return NULL; /* caller reports EEXIST */
-	}
-	for (int i = 0; i < SHM_MAX_OBJECTS; i++) {
-		if (!g_shm[i].in_use) {
-			o = &g_shm[i];
-			break;
+	for (;;) {
+		int slots;
+
+		spin_lock_irqsave(&g_shm_lock, &f);
+		if (shm_find_locked(name)) {
+			spin_unlock_irqrestore(&g_shm_lock, f);
+			return NULL; /* caller reports EEXIST */
 		}
-	}
-	if (!o) {
+		slots = shm_nslots();
+		for (int i = 0; i < slots; i++) {
+			if (!shm_slot(i)->in_use) {
+				o = shm_slot(i);
+				break;
+			}
+		}
+		if (o)
+			break;
 		spin_unlock_irqrestore(&g_shm_lock, f);
-		return NULL; /* table full */
+		/* Full: more descriptors, made with no lock held. */
+		if (shm_table_grow() < 0)
+			return NULL; /* table full */
 	}
 
 	n = 0;
@@ -142,6 +202,10 @@ shm_object_t *shm_create_get(const char *name, unsigned mode)
 		n++;
 	}
 	o->name[n] = '\0';
+	/* Decided with the name, under the same lock: a memfd or a POSIX
+	 * object is never one. */
+	o->sysv = n > 5 && o->name[0] == 's' && o->name[1] == 'y' &&
+		  o->name[2] == 's' && o->name[3] == 'v' && o->name[4] == '.';
 	o->in_use = 1;
 	o->unlinked = 0;
 	o->resizing = 0;
@@ -173,6 +237,17 @@ void shm_put(shm_object_t *obj)
 		dead = shm_detach_locked(obj, &dead_n);
 	spin_unlock_irqrestore(&g_shm_lock, f);
 	shm_free_detached(dead, dead_n);
+}
+
+void shm_get(shm_object_t *obj)
+{
+	uint64_t f;
+
+	if (!obj)
+		return;
+	spin_lock_irqsave(&g_shm_lock, &f);
+	obj->refs++;
+	spin_unlock_irqrestore(&g_shm_lock, f);
 }
 
 int shm_unlink_name(const char *name)
@@ -213,8 +288,10 @@ int shm_set_size(shm_object_t *obj, unsigned long size)
 
 	if (!obj)
 		return -EINVAL;
+	if (size > SHM_MAX_BYTES)
+		return -ENOMEM;
 	want = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-	if (want > SHM_MAX_PAGES)
+	if (want > shm_max_pages())
 		return -ENOMEM;
 
 	spin_lock_irqsave(&g_shm_lock, &f);
@@ -364,8 +441,10 @@ int shm_enumerate(unsigned idx, char *name, size_t cap)
 		return 0;
 	shm_init();
 	spin_lock_irqsave(&g_shm_lock, &f);
-	for (int i = 0; i < SHM_MAX_OBJECTS; i++) {
-		shm_object_t *o = &g_shm[i];
+	int slots = shm_nslots();
+
+	for (int i = 0; i < slots; i++) {
+		shm_object_t *o = shm_slot(i);
 		if (!o->in_use || o->unlinked)
 			continue;
 		if (seen == idx) {
@@ -409,10 +488,20 @@ static void shm_sysv_name(int key, char *out, size_t cap)
 
 int shm_id_of(const shm_object_t *obj)
 {
-	if (!obj || obj < &g_shm[0] || obj >= &g_shm[SHM_MAX_OBJECTS])
+	int chunks = __atomic_load_n(&g_shm_nchunks, __ATOMIC_ACQUIRE);
+
+	if (!obj)
 		return -1;
-	/* Identifiers start at 1 so 0 is never a valid segment. */
-	return (int)(obj - &g_shm[0]) + 1;
+	for (int c = 0; c < chunks; c++) {
+		shm_object_t *base = __atomic_load_n(&g_shm_chunks[c],
+						     __ATOMIC_ACQUIRE);
+
+		if (obj >= base && obj < base + SHM_CHUNK)
+			/* Identifiers start at 1 so 0 is never a valid
+			 * segment. */
+			return c * SHM_CHUNK + (int)(obj - base) + 1;
+	}
+	return -1;
 }
 
 shm_object_t *shm_by_id_get(int id)
@@ -420,11 +509,11 @@ shm_object_t *shm_by_id_get(int id)
 	shm_object_t *o;
 	uint64_t f;
 
-	if (id < 1 || id > SHM_MAX_OBJECTS)
+	if (id < 1 || id > shm_nslots())
 		return NULL;
 	shm_init();
 	spin_lock_irqsave(&g_shm_lock, &f);
-	o = &g_shm[id - 1];
+	o = shm_slot(id - 1);
 	if (!o->in_use) {
 		spin_unlock_irqrestore(&g_shm_lock, f);
 		return NULL;
@@ -561,7 +650,8 @@ int64_t sys_shmget(uint64_t key, uint64_t size, uint64_t shmflg)
 	int create = (shmflg & IPC_CREAT) != 0;
 	int excl = (shmflg & IPC_EXCL) != 0;
 
-	if (size > (unsigned long)SHM_MAX_PAGES * PAGE_SIZE)
+	if (size > SHM_MAX_BYTES ||
+	    (size + PAGE_SIZE - 1) / PAGE_SIZE > shm_max_pages())
 		return -EINVAL;
 
 	int existed = 0;
@@ -598,20 +688,32 @@ int64_t sys_shmat(uint64_t shmid, uint64_t shmaddr, uint64_t shmflg)
 	char path[SHM_NAME_MAX + 16];
 	unsigned long size;
 	int prot;
+	int removed;
 	int64_t r;
 
 	if (!o)
 		return -EINVAL;
-	if (shm_name_of(o, name, sizeof(name)) != 0) {
-		/* Marked for removal: the name is gone, so it can no longer be
-		 * attached — existing attachments are unaffected. */
+	/* A segment marked for removal (IPC_RMID) has no name any more but
+	 * still exists while it is attached, and its id still attaches it:
+	 * that is how a segment is handed to another process after the
+	 * creator removed it so nothing is left behind (MIT-SHM does this).
+	 * Then the object itself is opened below, keeping this reference. */
+	removed = shm_name_of(o, name, sizeof(name)) != 0;
+	size = o->size;
+	if (!removed)
+		shm_put(o);
+	/* Without a name only a System V segment is reachable by id: a memfd
+	 * or an unlinked POSIX object shares the table but is no segment, and
+	 * stays the business of whoever holds a descriptor for it. */
+	if (removed && !o->sysv) {
 		shm_put(o);
 		return -EINVAL;
 	}
-	size = o->size;
-	shm_put(o);
-	if (size == 0)
+	if (size == 0) {
+		if (removed)
+			shm_put(o);
 		return -EINVAL;
+	}
 
 	{
 		static const char pfx[] = "/dev/shm/";
@@ -636,8 +738,11 @@ int64_t sys_shmat(uint64_t shmid, uint64_t shmaddr, uint64_t shmflg)
 		int ok = ipc_perm_ok(co, sched_current(), want);
 		if (co)
 			shm_put(co);
-		if (!ok)
+		if (!ok) {
+			if (removed)
+				shm_put(o);
 			return -EACCES;
+		}
 	}
 
 	/* Open the object and map it.  sys_mmap takes the descriptor route, so
@@ -650,7 +755,10 @@ int64_t sys_shmat(uint64_t shmid, uint64_t shmaddr, uint64_t shmflg)
 		 * so a legitimate read-only attach to a segment the caller may
 		 * only read was refused by the VFS permission check. */
 		int oflags = (shmflg & SHM_RDONLY) ? O_RDONLY : O_RDWR;
-		if (vfs_open(path, oflags, &f) != ST_OK || !f)
+		if (removed) {
+			if (devfs_shm_handle(o, oflags, &f) != 0 || !f)
+				return -ENOMEM;
+		} else if (vfs_open(path, oflags, &f) != ST_OK || !f)
 			return -EINVAL;
 		fd = fd_install(sched_current(), f);
 		if (fd < 0) {
@@ -681,6 +789,25 @@ int64_t sys_shmdt(uint64_t shmaddr)
 
 int64_t sys_shmctl(uint64_t shmid, uint64_t cmd, uint64_t buf)
 {
+	/* The limits name no segment: the largest one shmget() accepts,
+	 * how many there may be (in the whole system and in one process --
+	 * the same table), and the total in pages.  The result is the
+	 * highest slot the table has now. */
+	if (cmd == IPC_INFO) {
+		struct k_shminfo si;
+		int n = shm_nslots();
+
+		mm_memset(&si, 0, sizeof(si));
+		si.shmmax = (uint64_t)shm_max_pages() * PAGE_SIZE;
+		si.shmmin = 1;
+		si.shmmni = SHM_MAX_OBJECTS;
+		si.shmseg = SHM_MAX_OBJECTS;
+		si.shmall = (uint64_t)mm_get_usable_pages();
+		if (!buf || copy_to_user((void *)buf, &si, sizeof(si)))
+			return -EFAULT;
+		return n > 0 ? n - 1 : 0;
+	}
+
 	shm_object_t *o = shm_by_id_get((int)shmid);
 	char name[SHM_NAME_MAX];
 	int rc = 0;

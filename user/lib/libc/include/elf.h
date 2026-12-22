@@ -137,9 +137,18 @@ typedef struct {
 #define SHT_DYNSYM   11
 
 /* Special section indices */
-#define SHN_UNDEF  0
-#define SHN_ABS    0xfff1
-#define SHN_COMMON 0xfff2
+#define SHN_UNDEF     0
+#define SHN_LORESERVE 0xff00
+#define SHN_LOPROC    0xff00
+#define SHN_BEFORE    0xff00
+#define SHN_AFTER     0xff01
+#define SHN_HIPROC    0xff1f
+#define SHN_LOOS      0xff20
+#define SHN_HIOS      0xff3f
+#define SHN_ABS       0xfff1
+#define SHN_COMMON    0xfff2
+#define SHN_XINDEX    0xffff
+#define SHN_HIRESERVE 0xffff
 
 /* sh_flags */
 #define SHF_WRITE     0x1
@@ -259,9 +268,35 @@ typedef struct {
 #define DT_FINI_ARRAYSZ    28
 #define DT_RUNPATH         29
 #define DT_FLAGS           30
+#define DT_PREINIT_ARRAY   32
+#define DT_PREINIT_ARRAYSZ 33
 #define DT_GNU_HASH        0x6ffffef5
+#define DT_VERSYM          0x6ffffff0
 #define DT_RELACOUNT       0x6ffffff9
 #define DT_FLAGS_1         0x6ffffffb
+#define DT_VERDEF          0x6ffffffc
+#define DT_VERDEFNUM       0x6ffffffd
+#define DT_VERNEED         0x6ffffffe
+#define DT_VERNEEDNUM      0x6fffffff
+
+/* Symbol versions: a definition (DT_VERDEF chain) and its names. */
+typedef struct {
+    Elf64_Half vd_version;   /* 1 */
+    Elf64_Half vd_flags;
+    Elf64_Half vd_ndx;       /* the index DT_VERSYM entries use */
+    Elf64_Half vd_cnt;       /* number of Elf64_Verdaux */
+    Elf64_Word vd_hash;
+    Elf64_Word vd_aux;       /* offset of the first Elf64_Verdaux */
+    Elf64_Word vd_next;      /* offset of the next Elf64_Verdef, 0 at the end */
+} Elf64_Verdef;
+
+typedef struct {
+    Elf64_Word vda_name;     /* string table offset */
+    Elf64_Word vda_next;
+} Elf64_Verdaux;
+
+#define VER_FLG_BASE 0x1
+#define VERSYM_HIDDEN 0x8000
 
 #define DF_ORIGIN     0x1
 #define DF_SYMBOLIC   0x2
@@ -303,6 +338,11 @@ typedef struct {
 #define AT_HWCAP2 26
 #define AT_EXECFN 31
 #define AT_RANDOM 25
+#define AT_SYSINFO_EHDR 33   /* where the kernel mapped the vDSO image */
+/* The smallest signal stack the kernel needs.  Not supplied by this
+ * kernel: getauxval() answers 0, and MINSIGSTKSZ of <signal.h> is the
+ * figure to use. */
+#define AT_MINSIGSTKSZ 51
 
 /* Note header, as found in PT_NOTE segments. */
 typedef struct {
@@ -317,6 +357,21 @@ typedef struct {
  * bytecode cache, a debugger's symbol lookup) recognises it. */
 #define NT_GNU_ABI_TAG   1
 #define NT_GNU_BUILD_ID  3
+
+/* Core-file note types, which also name the register sets of
+ * PTRACE_GETREGSET/PTRACE_SETREGSET.  The kernel takes NT_PRSTATUS (struct
+ * user_regs_struct of <sys/user.h>) and NT_PRFPREG (struct
+ * user_fpregs_struct); any other set is EINVAL. */
+#define NT_PRSTATUS      1
+#define NT_PRFPREG       2
+#define NT_FPREGSET      2
+#define NT_PRPSINFO      3
+#define NT_TASKSTRUCT    4
+#define NT_AUXV          6
+#define NT_SIGINFO       0x53494749
+#define NT_FILE          0x46494c45
+#define NT_PRXFPREG      0x46e62b7f
+#define NT_X86_XSTATE    0x202
 
 #ifdef __cplusplus
 }

@@ -1195,43 +1195,54 @@ void ext4_ordered_add(ext4_fs_t *fs, unsigned long ino)
 	if (ino == 0)
 		return;
 
-	spin_lock_irqsave(&fs->st->ord_lock, &fl);
-	for (unsigned i = 0; i < fs->st->ord_n; i++) {
-		if (fs->st->ord_ino[i] == ino) {
-			spin_unlock_irqrestore(&fs->st->ord_lock, fl);
-			return; /* already recorded */
+	for (;;) {
+		spin_lock_irqsave(&fs->st->ord_lock, &fl);
+		for (unsigned i = 0; i < fs->st->ord_n; i++) {
+			if (fs->st->ord_ino[i] == ino) {
+				spin_unlock_irqrestore(&fs->st->ord_lock, fl);
+				return; /* already recorded */
+			}
 		}
-	}
-	if (fs->st->ord_n < fs->st->ord_cap) {
-		fs->st->ord_ino[fs->st->ord_n++] = ino;
+		if (fs->st->ord_n < fs->st->ord_cap) {
+			fs->st->ord_ino[fs->st->ord_n++] = ino;
+			spin_unlock_irqrestore(&fs->st->ord_lock, fl);
+			return;
+		}
+		unsigned cap = fs->st->ord_cap;
 		spin_unlock_irqrestore(&fs->st->ord_lock, fl);
-		return;
-	}
-	spin_unlock_irqrestore(&fs->st->ord_lock, fl);
 
-	/* Grown outside the spinlock (allocation may sleep).  Nothing else
-	 * adds meanwhile: every writer holds the I/O lock exclusively. */
-	unsigned ncap = fs->st->ord_cap ? fs->st->ord_cap * 2 : EXT4_ORDERED_INIT_CAP;
-	unsigned long *n = (unsigned long *)kalloc(ncap * sizeof(unsigned long));
-	unsigned long *old;
+		/* Grown outside the spinlock (allocation may sleep).  A write
+		 * that changes no block map adds with the metadata lock only
+		 * shared, so another may grow the array meanwhile: then this
+		 * copy is thrown away and the add tried again. */
+		unsigned ncap = cap ? cap * 2 : EXT4_ORDERED_INIT_CAP;
+		unsigned long *n =
+			(unsigned long *)kalloc(ncap * sizeof(unsigned long));
+		unsigned long *old;
 
-	if (!n) {
-		/* Cannot record it, so the set no longer describes the
-		 * transaction.  Say so; the commit will store everything
-		 * rather than miss this inode. */
-		fs->st->ord_overflow = 1;
-		return;
+		if (!n) {
+			/* Cannot record it, so the set no longer describes
+			 * the transaction.  Say so; the commit will store
+			 * everything rather than miss this inode. */
+			fs->st->ord_overflow = 1;
+			return;
+		}
+		spin_lock_irqsave(&fs->st->ord_lock, &fl);
+		if (fs->st->ord_cap != cap) {
+			spin_unlock_irqrestore(&fs->st->ord_lock, fl);
+			kfree(n);
+			continue;
+		}
+		for (unsigned i = 0; i < fs->st->ord_n; i++)
+			n[i] = fs->st->ord_ino[i];
+		old = fs->st->ord_ino;
+		fs->st->ord_ino = n;
+		fs->st->ord_cap = ncap;
+		spin_unlock_irqrestore(&fs->st->ord_lock, fl);
+		if (old)
+			kfree(old);
+		/* the add itself: the loop again, now with room */
 	}
-	spin_lock_irqsave(&fs->st->ord_lock, &fl);
-	for (unsigned i = 0; i < fs->st->ord_n; i++)
-		n[i] = fs->st->ord_ino[i];
-	old = fs->st->ord_ino;
-	fs->st->ord_ino = n;
-	fs->st->ord_cap = ncap;
-	fs->st->ord_ino[fs->st->ord_n++] = ino;
-	spin_unlock_irqrestore(&fs->st->ord_lock, fl);
-	if (old)
-		kfree(old);
 }
 
 /* The set as it stands, as cache ids, in a fresh array the caller frees;
@@ -1556,7 +1567,7 @@ static int ext4_jlog_txn_write(ext4_fs_t *fs, unsigned lo, unsigned hi,
  * are written to their final homes (checkpoint), which is itself durable
  * before the log is emptied (s_start=0).  Between flushes the on-disk log is
  * empty, so a crash outside the brief flush window replays nothing. */
-void ext4_journal_flush(ext4_fs_t *fs)
+static void ext4_journal_flush_mode(ext4_fs_t *fs, int readers)
 {
 	if (!fs || !fs->j_enabled || !fs->j_sb_buf || ext4_journal_aborted(fs))
 		return;
@@ -1577,6 +1588,14 @@ void ext4_journal_flush(ext4_fs_t *fs)
 
 		if (fs->st->wb_len > 0) {
 			ext4_wb_flush(fs);
+			data_written++;
+		}
+		/* Pages another writeback took before this commit are being
+		 * written with no filesystem lock held; they are this
+		 * transaction's data too.  (The lock this holds keeps new
+		 * ones from starting.) */
+		if (__atomic_load_n(&fs->sb.pc_wb_xfer, __ATOMIC_SEQ_CST)) {
+			pagecache_wait_wb_transfers(&fs->sb);
 			data_written++;
 		}
 		if (data_written > 0)
@@ -1663,6 +1682,18 @@ void ext4_journal_flush(ext4_fs_t *fs)
 		n = fs->st->ckpt.n;
 	}
 
+	/* The log writes, the device flushes and the checkpoint only read the
+	 * batch and the metadata the lock protects: readers -- lookups, stat,
+	 * exec, page-ins -- go on beside them instead of waiting for the
+	 * device.  Writers still wait; the lock is exclusive again before the
+	 * batch is closed.  Not while a resize is changing the geometry, and
+	 * not in the middle of an operation (`readers' clear): what it has
+	 * changed so far is in neither the batch nor on the disk, and a reader
+	 * let in would keep what it found there instead. */
+	int down = readers && !fs->st->resizing && !fs->st->rs_window &&
+		   !fs->st->sb_journal && !fs->st->sb_held &&
+		   ext4_meta_downgrade(fs);
+
 	/* 2. transaction(s), each committed and then checkpointed. */
 	for (unsigned lo = 0; lo < n;) {
 		unsigned long most = ext4_jtxn_max(fs);
@@ -1695,14 +1726,26 @@ void ext4_journal_flush(ext4_fs_t *fs)
 			break;
 		lo += cnt;
 		if (lo == n) {
+			if (down) {
+				ext4_meta_upgrade(fs);
+				down = 0;
+			}
 			fs->st->ckpt.n = 0; /* batch closed */
 			fs->st->epoch_open = 0;
 			fs->st->sb_journal = 0;
 			ext4_pf_release(fs, pf_upto);
 		}
 	}
+	if (down)
+		ext4_meta_upgrade(fs);
 	ext4_bput(fs, db);
 	ext4_bput(fs, cpy);
+}
+
+void ext4_journal_flush(ext4_fs_t *fs)
+{
+	ext4_journal_flush_mode(fs, !fs || !fs->st->txn.active ||
+					    fs->st->txn.n == 0);
 }
 
 /* Per-operation commit (outermost ext4_io_unlock): merge this op's captured
@@ -1735,7 +1778,7 @@ void ext4_txn_flush(ext4_fs_t *fs)
 	 * two transactions (only one larger than the whole log can be). */
 	if (fs->st->ckpt.n &&
 	    (unsigned long)fs->st->ckpt.n + n > ext4_jtxn_max(fs))
-		ext4_journal_flush(fs);
+		ext4_journal_flush_mode(fs, 0);
 
 	for (unsigned i = 0; i < n;
 	     i++) /* accumulate into the batch (in memory) */

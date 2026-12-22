@@ -7,12 +7,9 @@
  * primitive for a producer/consumer queue.  libetpan uses one to bound its
  * connection pool.
  *
- * Only UNNAMED semaphores -- sem_init() on memory the caller provides -- are
- * implemented.  The named ones (sem_open, sem_close, sem_unlink) are declared
- * but return ENOSYS: they live in a filesystem namespace shared between
- * processes, and nothing here provides one.  Declaring them keeps a program
- * that references them compiling and linking, and tells it the truth at the
- * point it actually asks.
+ * Unnamed semaphores live in memory the caller provides (sem_init).  Named
+ * ones (sem_open, sem_close, sem_unlink) live in the shared memory namespace,
+ * as /dev/shm/sem.NAME, and are shared by every process that opens the name.
  *
  * pshared is accepted and must be 0.  A semaphore shared between PROCESSES
  * would have to live in shared memory and be woken across address spaces;
@@ -81,7 +78,8 @@ int sem_post(sem_t *sem);
  * why POSIX says this is for diagnostics rather than for deciding anything. */
 int sem_getvalue(sem_t *sem, int *sval);
 
-/* Named semaphores: declared, and ENOSYS.  See the note at the top. */
+/* Named semaphores, shared between processes by name.  See the note at the
+ * top. */
 sem_t *sem_open(const char *name, int oflag, ...);
 int sem_close(sem_t *sem);
 int sem_unlink(const char *name);

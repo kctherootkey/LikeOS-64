@@ -148,7 +148,8 @@ pkg_opts() {
 		      --disable-malloc0returnsnull"
 		;;
 	libXext | libXrender | libXfixes | libXdamage | libXcomposite | \
-		libXrandr | libXcursor | libXi | libXtst | libXmu)
+		libXrandr | libXcursor | libXi | libXtst | libXmu | \
+		libXScrnSaver)
 		echo "--disable-specs --without-xmlto --without-fop \
 		      --disable-malloc0returnsnull"
 		;;
@@ -880,7 +881,34 @@ meson_opts() {
 		      -Dtests=false -Dinstalled_tests=false \
 		      -Dgio_sniffing=false -Ddocumentation=false"
 		;;
-	atk) echo "-Dintrospection=false -Ddocs=false" ;;
+	atk)
+		# ATK alone, out of the at-spi2-core release (see the atk line
+		# in gtk3/packages.list).  X11 only matters to the AT-SPI half,
+		# which this build leaves out.
+		echo "-Datk_only=true -Dx11=disabled -Dintrospection=disabled \
+		      -Ddocs=false"
+		;;
+	at-spi2-core)
+		# The rest of the release: libatspi, the ATK bridge
+		# (libatk-bridge-2.0, which Chromium initialises when
+		# accessibility is turned on), and the accessibility bus --
+		# at-spi-bus-launcher, started by the session bus through
+		# org.a11y.Bus.service, which runs a private dbus-daemon with
+		# accessibility.conf, and at-spi2-registryd on that bus.
+		#
+		# The bus is dbus-daemon at the path the image has it; the
+		# launcher would otherwise compile in whatever the BUILD HOST's
+		# search turned up.  dbus-broker and systemd user units have
+		# nothing to run under here.  The GTK 2 module is for GTK 2
+		# programs loading the bridge as a GTK module, which nothing
+		# here does.  X11 stays on: the launcher publishes the bus
+		# address on the root window, and registryd's device events
+		# come from the X input and XTEST extensions.
+		echo "-Dx11=enabled -Duse_systemd=false \
+		      -Ddefault_bus=dbus-daemon -Ddbus_daemon=/usr/bin/dbus-daemon \
+		      -Dgtk2_atk_adaptor=false -Ddbus_glib=disabled \
+		      -Dintrospection=disabled -Ddocs=false"
+		;;
 	libepoxy)
 		# GLX stays ON even though there is no OpenGL on this system.
 		#
@@ -1458,6 +1486,21 @@ post_install() {
 				      "$SYSROOT/usr/lib/gio/modules/${other%.so}.la"
 			fi
 		fi
+		;;
+	atk | at-spi2-core)
+		# One ATK in the sysroot.  ATK's library file carries its
+		# version in the name (libatk-1.0.so.0.<age>.<n>), so an ATK of
+		# another release -- the standalone atk 2.38 this replaced --
+		# stays behind beside the new one, and stage.sh copies every
+		# *.so.* it finds.  Whatever libatk-1.0.so.0 no longer points
+		# at goes, and so do the standalone release's translations
+		# (atk10.mo), which nothing reads any more.
+		cur=$(readlink "$SYSROOT/usr/lib/libatk-1.0.so.0") || return 1
+		for f in "$SYSROOT"/usr/lib/libatk-1.0.so.0.*; do
+			[ -e "$f" ] || continue
+			[ "$(basename "$f")" = "$cur" ] || rm -f "$f"
+		done
+		rm -f "$SYSROOT"/usr/share/locale/*/LC_MESSAGES/atk10.mo
 		;;
 	libxklavier)
 		# The .pc file is generated at the top level, as for libXpm
@@ -2757,6 +2800,138 @@ build_one() {
 				--enable-shared --disable-static &&
 			make -j"$(nproc)" &&
 			make install DESTDIR="$SYSROOT" &&
+			post_install "$name"
+		) >"$log" 2>&1
+	elif [ "$name" = nspr ]; then
+		# NSPR, the runtime NSS is written against.  Mozilla's own
+		# configure, one level down in nspr/, and not libtool.
+		#
+		# It picks its platform layer from the TARGET triple, from a
+		# fixed list of system names.  The one for this system is the
+		# layer it selects for the x86_64-pc-*-gnu triple below: POSIX
+		# threads, poll(), dlopen and an ELF/GNU toolchain, with its
+		# headers already covering a C library that is not glibc
+		# (__GLIBC__ undefined selects the same code a musl system
+		# builds).  So the target is named that way while the HOST
+		# stays this system's triple, which is what makes configure
+		# treat the build as a cross build:
+		# its two build-time helpers (nsinstall, now) are compiled with
+		# HOST_CC, and nothing compiled for the target is run.
+		#
+		# --enable-64bit selects the x86-64 code (the atomic operations
+		# are assembler).  The headers go to /usr/include/nspr, where
+		# nspr.pc says they are.  HAVE_SOCKLEN_T is the one answer
+		# configure does not work out itself: with it the socket calls
+		# are passed socklen_t lengths, which this C library has, rather
+		# than ints.  Name resolution and IPv6: patches/nspr/0001.
+		(
+			cd "$dir/nspr" || exit 1
+			[ -f config.status ] && make distclean >/dev/null 2>&1
+			cp -f "$here/toolchain/config.sub" build/autoconf/config.sub
+			cp -f "$here/toolchain/config.guess" build/autoconf/config.guess
+			CC="$here/toolchain/likeos-cc" \
+			CXX="$here/toolchain/likeos-c++" \
+			HOST_CC=gcc AR=ar RANLIB=ranlib STRIP=strip \
+			CFLAGS="-DHAVE_SOCKLEN_T" \
+			./configure \
+				--build="$(gcc -dumpmachine)" \
+				--host=x86_64-unknown-likeos \
+				--target=x86_64-pc-linux-gnu \
+				--prefix=/usr --libdir=/usr/lib \
+				--includedir=/usr/include/nspr \
+				--enable-64bit --enable-optimize=-O2 \
+				--disable-debug &&
+			make -j"$(nproc)" &&
+			make install DESTDIR="$SYSROOT" &&
+			post_install "$name"
+		) >"$log" 2>&1
+	elif [ "$name" = nss ]; then
+		# NSS, Chromium's certificate store and client-certificate
+		# library.  Built with its make-based build ("coreconf"), the
+		# one distributions use: no gyp or ninja on the build host, and
+		# every setting is a make variable on the command line.
+		#
+		# coreconf describes the BUILD host (uname), so it selects the
+		# configuration it keeps for that system type: a GNU toolchain
+		# producing ELF shared objects, POSIX threads, /dev/urandom,
+		# which is what this system is too.  CROSS_COMPILE=1 is what keeps it from running
+		# anything it builds: the one program it would run is shlibsign,
+		# which writes the .chk files that softoken verifies only in
+		# FIPS mode -- they are not produced, and FIPS mode is not used.
+		# The one host-side helper, nsinstall, is compiled with
+		# NATIVE_CC.
+		#
+		# NSPR, SQLite and zlib are the sysroot's.  The legacy Berkeley
+		# DB store (libnssdbm3) is left out: Chromium opens its
+		# databases as sql:, the format NSS has defaulted to for years.
+		# The unit tests (gtests) are C++ test programs for the target
+		# and are not run here.  Warnings are not errors (NSS's own
+		# default for a release build); the log is read for them.
+		#
+		# __USE_SYSTEM_ENDIAN_H__ is the switch the bundled verified-
+		# crypto headers (HACL*, libcrux) offer for taking the byte-
+		# order macros from the C library's <endian.h>, which this one
+		# has in full.  Without it they recognise only a list of
+		# systems, and their generic fallback has no 16-bit macros, so
+		# le16toh() is used undeclared.
+		#
+		# There is no install target.  The build lands in ../dist, and
+		# what Chromium links against is copied from there: the public
+		# headers to /usr/include/nss, the libraries, and an nss.pc
+		# made from NSS's own template, as distributions do.
+		(
+			cd "$dir/nss" || exit 1
+			rm -rf ../dist
+			find . -type d -name '*.OBJ' -prune -exec rm -rf {} +
+			# The compilers through the ENVIRONMENT, not the
+			# command line: nsinstall's makefile sets CC to
+			# NATIVE_CC, and a command-line CC would override that
+			# and build the host helper for the target.
+			CC="$here/toolchain/likeos-cc"
+			CCC="$here/toolchain/likeos-c++"
+			export CC CCC
+			set -- BUILD_OPT=1 USE_64=1 CROSS_COMPILE=1 \
+				NATIVE_CC=gcc \
+				NSPR_INCLUDE_DIR="$SYSROOT/usr/include/nspr" \
+				NSPR_LIB_DIR="$SYSROOT/usr/lib" \
+				NSS_USE_SYSTEM_SQLITE=1 \
+				USE_SYSTEM_ZLIB=1 ZLIB_LIBS=-lz \
+				NSS_DISABLE_DBM=1 NSS_DISABLE_GTESTS=1 \
+				NSS_ENABLE_WERROR=0 NSDISTMODE=copy \
+				XCFLAGS=-D__USE_SYSTEM_ENDIAN_H__
+			# One job: the shared libraries collect their objects
+			# from sibling directories through $(shell $(MAKE)
+			# get_objs), and under a parallel make that sub-make's
+			# output is mixed into the object list ("multiple target
+			# patterns").
+			make -j1 "$@" all || exit 1
+
+			obj=$(find ../dist -maxdepth 1 -type d -name '*.OBJ' |
+				head -1)
+			[ -n "$obj" ] || exit 1
+			mkdir -p "$SYSROOT/usr/include/nss" \
+				"$SYSROOT/usr/lib/pkgconfig" || exit 1
+			cp -f ../dist/public/nss/*.h "$SYSROOT/usr/include/nss/" ||
+				exit 1
+			for l in nss3 nssutil3 smime3 ssl3 softokn3 freebl3 \
+				freeblpriv3 nssckbi nsssysinit; do
+				cp -f "$obj/lib/lib$l.so" "$SYSROOT/usr/lib/" ||
+					exit 1
+			done
+
+			nssver=$(sed -n 's/^#define NSS_VERSION "\([0-9.]*\).*/\1/p' \
+				lib/nss/nss.h)
+			nsprver=$("$here/toolchain/likeos-pkg-config" \
+				--modversion nspr)
+			[ -n "$nssver" ] && [ -n "$nsprver" ] || exit 1
+			sed -e 's|%prefix%|/usr|' \
+				-e 's|%exec_prefix%|${prefix}|' \
+				-e 's|%libdir%|${exec_prefix}/lib|' \
+				-e 's|%includedir%|${prefix}/include/nss|' \
+				-e "s|%NSS_VERSION%|$nssver|" \
+				-e "s|%NSPR_VERSION%|$nsprver|" \
+				pkg/pkg-config/nss.pc.in \
+				>"$SYSROOT/usr/lib/pkgconfig/nss.pc" &&
 			post_install "$name"
 		) >"$log" 2>&1
 	elif [ "$name" = lua ]; then

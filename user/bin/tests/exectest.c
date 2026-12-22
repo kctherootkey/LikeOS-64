@@ -72,19 +72,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef SYS_set_tid_address
-#define SYS_set_tid_address SYS_SET_TID_ADDRESS
-#endif
-#ifndef SYS_tgkill
-#define SYS_tgkill SYS_TGKILL
-#endif
-#ifndef SYS_exit_group
-#define SYS_exit_group SYS_EXIT_GROUP
-#endif
-#ifndef SYS_exit
-#define SYS_exit SYS_EXIT
-#endif
-
 static int g_pass, g_fail;
 static const char *g_argv0;
 static char g_lockpath[512];

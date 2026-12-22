@@ -1,0 +1,1570 @@
+Sandbox on LikeOS: system call names from the C library, every call LikeOS lacks numbered above all LikeOS calls (no duplicate case labels, ENOSYS when called)
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/sandbox/linux/system_headers/linux_syscalls.h
++++ b/sandbox/linux/system_headers/linux_syscalls.h
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ // This header will be kept up to date so that we can compile system-call
+ // policies even when system headers are old.
+@@ -20,7 +22,9 @@
+ 
+ #include "build/build_config.h"
+ 
+-#if defined(__x86_64__)
++#if defined(__x86_64__) && defined(__LIKEOS__)
++#include "sandbox/linux/system_headers/x86_64_likeos_syscalls.h"
++#elif defined(__x86_64__)
+ #include "sandbox/linux/system_headers/x86_64_linux_syscalls.h"
+ #endif
+ 
+--- /dev/null
++++ b/sandbox/linux/system_headers/x86_64_likeos_syscalls.h
+@@ -0,0 +1,1522 @@
++// Copyright 2012 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++// System call names for LikeOS on x86-64.
++#ifndef SANDBOX_LINUX_SYSTEM_HEADERS_X86_64_LIKEOS_SYSCALLS_H_
++#define SANDBOX_LINUX_SYSTEM_HEADERS_X86_64_LIKEOS_SYSCALLS_H_
++
++#if !defined(__x86_64__) || !defined(__LIKEOS__)
++#error "Including header on wrong architecture"
++#endif
++
++// LikeOS numbers its system calls itself, and <sys/syscall.h> names exactly
++// the calls it has.  Every other name gets a number above all LikeOS calls
++// and above the range a seccomp filter covers: the policies still compile,
++// no case label of theirs can stand for a LikeOS call by accident, and a
++// direct call of a missing one fails with ENOSYS.
++#define SANDBOX_LIKEOS_MISSING_SYSCALL(n) (4096 + (n))
++
++#if !defined(__NR_read)
++#define __NR_read SANDBOX_LIKEOS_MISSING_SYSCALL(0)
++#endif
++
++#if !defined(__NR_write)
++#define __NR_write SANDBOX_LIKEOS_MISSING_SYSCALL(1)
++#endif
++
++#if !defined(__NR_open)
++#define __NR_open SANDBOX_LIKEOS_MISSING_SYSCALL(2)
++#endif
++
++#if !defined(__NR_close)
++#define __NR_close SANDBOX_LIKEOS_MISSING_SYSCALL(3)
++#endif
++
++#if !defined(__NR_stat)
++#define __NR_stat SANDBOX_LIKEOS_MISSING_SYSCALL(4)
++#endif
++
++#if !defined(__NR_fstat)
++#define __NR_fstat SANDBOX_LIKEOS_MISSING_SYSCALL(5)
++#endif
++
++#if !defined(__NR_lstat)
++#define __NR_lstat SANDBOX_LIKEOS_MISSING_SYSCALL(6)
++#endif
++
++#if !defined(__NR_poll)
++#define __NR_poll SANDBOX_LIKEOS_MISSING_SYSCALL(7)
++#endif
++
++#if !defined(__NR_lseek)
++#define __NR_lseek SANDBOX_LIKEOS_MISSING_SYSCALL(8)
++#endif
++
++#if !defined(__NR_mmap)
++#define __NR_mmap SANDBOX_LIKEOS_MISSING_SYSCALL(9)
++#endif
++
++#if !defined(__NR_mprotect)
++#define __NR_mprotect SANDBOX_LIKEOS_MISSING_SYSCALL(10)
++#endif
++
++#if !defined(__NR_munmap)
++#define __NR_munmap SANDBOX_LIKEOS_MISSING_SYSCALL(11)
++#endif
++
++#if !defined(__NR_brk)
++#define __NR_brk SANDBOX_LIKEOS_MISSING_SYSCALL(12)
++#endif
++
++#if !defined(__NR_rt_sigaction)
++#define __NR_rt_sigaction SANDBOX_LIKEOS_MISSING_SYSCALL(13)
++#endif
++
++#if !defined(__NR_rt_sigprocmask)
++#define __NR_rt_sigprocmask SANDBOX_LIKEOS_MISSING_SYSCALL(14)
++#endif
++
++#if !defined(__NR_rt_sigreturn)
++#define __NR_rt_sigreturn SANDBOX_LIKEOS_MISSING_SYSCALL(15)
++#endif
++
++#if !defined(__NR_ioctl)
++#define __NR_ioctl SANDBOX_LIKEOS_MISSING_SYSCALL(16)
++#endif
++
++#if !defined(__NR_pread64)
++#define __NR_pread64 SANDBOX_LIKEOS_MISSING_SYSCALL(17)
++#endif
++
++#if !defined(__NR_pwrite64)
++#define __NR_pwrite64 SANDBOX_LIKEOS_MISSING_SYSCALL(18)
++#endif
++
++#if !defined(__NR_readv)
++#define __NR_readv SANDBOX_LIKEOS_MISSING_SYSCALL(19)
++#endif
++
++#if !defined(__NR_writev)
++#define __NR_writev SANDBOX_LIKEOS_MISSING_SYSCALL(20)
++#endif
++
++#if !defined(__NR_access)
++#define __NR_access SANDBOX_LIKEOS_MISSING_SYSCALL(21)
++#endif
++
++#if !defined(__NR_pipe)
++#define __NR_pipe SANDBOX_LIKEOS_MISSING_SYSCALL(22)
++#endif
++
++#if !defined(__NR_select)
++#define __NR_select SANDBOX_LIKEOS_MISSING_SYSCALL(23)
++#endif
++
++#if !defined(__NR_sched_yield)
++#define __NR_sched_yield SANDBOX_LIKEOS_MISSING_SYSCALL(24)
++#endif
++
++#if !defined(__NR_mremap)
++#define __NR_mremap SANDBOX_LIKEOS_MISSING_SYSCALL(25)
++#endif
++
++#if !defined(__NR_msync)
++#define __NR_msync SANDBOX_LIKEOS_MISSING_SYSCALL(26)
++#endif
++
++#if !defined(__NR_mincore)
++#define __NR_mincore SANDBOX_LIKEOS_MISSING_SYSCALL(27)
++#endif
++
++#if !defined(__NR_madvise)
++#define __NR_madvise SANDBOX_LIKEOS_MISSING_SYSCALL(28)
++#endif
++
++#if !defined(__NR_shmget)
++#define __NR_shmget SANDBOX_LIKEOS_MISSING_SYSCALL(29)
++#endif
++
++#if !defined(__NR_shmat)
++#define __NR_shmat SANDBOX_LIKEOS_MISSING_SYSCALL(30)
++#endif
++
++#if !defined(__NR_shmctl)
++#define __NR_shmctl SANDBOX_LIKEOS_MISSING_SYSCALL(31)
++#endif
++
++#if !defined(__NR_dup)
++#define __NR_dup SANDBOX_LIKEOS_MISSING_SYSCALL(32)
++#endif
++
++#if !defined(__NR_dup2)
++#define __NR_dup2 SANDBOX_LIKEOS_MISSING_SYSCALL(33)
++#endif
++
++#if !defined(__NR_pause)
++#define __NR_pause SANDBOX_LIKEOS_MISSING_SYSCALL(34)
++#endif
++
++#if !defined(__NR_nanosleep)
++#define __NR_nanosleep SANDBOX_LIKEOS_MISSING_SYSCALL(35)
++#endif
++
++#if !defined(__NR_getitimer)
++#define __NR_getitimer SANDBOX_LIKEOS_MISSING_SYSCALL(36)
++#endif
++
++#if !defined(__NR_alarm)
++#define __NR_alarm SANDBOX_LIKEOS_MISSING_SYSCALL(37)
++#endif
++
++#if !defined(__NR_setitimer)
++#define __NR_setitimer SANDBOX_LIKEOS_MISSING_SYSCALL(38)
++#endif
++
++#if !defined(__NR_getpid)
++#define __NR_getpid SANDBOX_LIKEOS_MISSING_SYSCALL(39)
++#endif
++
++#if !defined(__NR_sendfile)
++#define __NR_sendfile SANDBOX_LIKEOS_MISSING_SYSCALL(40)
++#endif
++
++#if !defined(__NR_socket)
++#define __NR_socket SANDBOX_LIKEOS_MISSING_SYSCALL(41)
++#endif
++
++#if !defined(__NR_connect)
++#define __NR_connect SANDBOX_LIKEOS_MISSING_SYSCALL(42)
++#endif
++
++#if !defined(__NR_accept)
++#define __NR_accept SANDBOX_LIKEOS_MISSING_SYSCALL(43)
++#endif
++
++#if !defined(__NR_sendto)
++#define __NR_sendto SANDBOX_LIKEOS_MISSING_SYSCALL(44)
++#endif
++
++#if !defined(__NR_recvfrom)
++#define __NR_recvfrom SANDBOX_LIKEOS_MISSING_SYSCALL(45)
++#endif
++
++#if !defined(__NR_sendmsg)
++#define __NR_sendmsg SANDBOX_LIKEOS_MISSING_SYSCALL(46)
++#endif
++
++#if !defined(__NR_recvmsg)
++#define __NR_recvmsg SANDBOX_LIKEOS_MISSING_SYSCALL(47)
++#endif
++
++#if !defined(__NR_shutdown)
++#define __NR_shutdown SANDBOX_LIKEOS_MISSING_SYSCALL(48)
++#endif
++
++#if !defined(__NR_bind)
++#define __NR_bind SANDBOX_LIKEOS_MISSING_SYSCALL(49)
++#endif
++
++#if !defined(__NR_listen)
++#define __NR_listen SANDBOX_LIKEOS_MISSING_SYSCALL(50)
++#endif
++
++#if !defined(__NR_getsockname)
++#define __NR_getsockname SANDBOX_LIKEOS_MISSING_SYSCALL(51)
++#endif
++
++#if !defined(__NR_getpeername)
++#define __NR_getpeername SANDBOX_LIKEOS_MISSING_SYSCALL(52)
++#endif
++
++#if !defined(__NR_socketpair)
++#define __NR_socketpair SANDBOX_LIKEOS_MISSING_SYSCALL(53)
++#endif
++
++#if !defined(__NR_setsockopt)
++#define __NR_setsockopt SANDBOX_LIKEOS_MISSING_SYSCALL(54)
++#endif
++
++#if !defined(__NR_getsockopt)
++#define __NR_getsockopt SANDBOX_LIKEOS_MISSING_SYSCALL(55)
++#endif
++
++#if !defined(__NR_clone)
++#define __NR_clone SANDBOX_LIKEOS_MISSING_SYSCALL(56)
++#endif
++
++#if !defined(__NR_fork)
++#define __NR_fork SANDBOX_LIKEOS_MISSING_SYSCALL(57)
++#endif
++
++#if !defined(__NR_vfork)
++#define __NR_vfork SANDBOX_LIKEOS_MISSING_SYSCALL(58)
++#endif
++
++#if !defined(__NR_execve)
++#define __NR_execve SANDBOX_LIKEOS_MISSING_SYSCALL(59)
++#endif
++
++#if !defined(__NR_exit)
++#define __NR_exit SANDBOX_LIKEOS_MISSING_SYSCALL(60)
++#endif
++
++#if !defined(__NR_wait4)
++#define __NR_wait4 SANDBOX_LIKEOS_MISSING_SYSCALL(61)
++#endif
++
++#if !defined(__NR_kill)
++#define __NR_kill SANDBOX_LIKEOS_MISSING_SYSCALL(62)
++#endif
++
++#if !defined(__NR_uname)
++#define __NR_uname SANDBOX_LIKEOS_MISSING_SYSCALL(63)
++#endif
++
++#if !defined(__NR_semget)
++#define __NR_semget SANDBOX_LIKEOS_MISSING_SYSCALL(64)
++#endif
++
++#if !defined(__NR_semop)
++#define __NR_semop SANDBOX_LIKEOS_MISSING_SYSCALL(65)
++#endif
++
++#if !defined(__NR_semctl)
++#define __NR_semctl SANDBOX_LIKEOS_MISSING_SYSCALL(66)
++#endif
++
++#if !defined(__NR_shmdt)
++#define __NR_shmdt SANDBOX_LIKEOS_MISSING_SYSCALL(67)
++#endif
++
++#if !defined(__NR_msgget)
++#define __NR_msgget SANDBOX_LIKEOS_MISSING_SYSCALL(68)
++#endif
++
++#if !defined(__NR_msgsnd)
++#define __NR_msgsnd SANDBOX_LIKEOS_MISSING_SYSCALL(69)
++#endif
++
++#if !defined(__NR_msgrcv)
++#define __NR_msgrcv SANDBOX_LIKEOS_MISSING_SYSCALL(70)
++#endif
++
++#if !defined(__NR_msgctl)
++#define __NR_msgctl SANDBOX_LIKEOS_MISSING_SYSCALL(71)
++#endif
++
++#if !defined(__NR_fcntl)
++#define __NR_fcntl SANDBOX_LIKEOS_MISSING_SYSCALL(72)
++#endif
++
++#if !defined(__NR_flock)
++#define __NR_flock SANDBOX_LIKEOS_MISSING_SYSCALL(73)
++#endif
++
++#if !defined(__NR_fsync)
++#define __NR_fsync SANDBOX_LIKEOS_MISSING_SYSCALL(74)
++#endif
++
++#if !defined(__NR_fdatasync)
++#define __NR_fdatasync SANDBOX_LIKEOS_MISSING_SYSCALL(75)
++#endif
++
++#if !defined(__NR_truncate)
++#define __NR_truncate SANDBOX_LIKEOS_MISSING_SYSCALL(76)
++#endif
++
++#if !defined(__NR_ftruncate)
++#define __NR_ftruncate SANDBOX_LIKEOS_MISSING_SYSCALL(77)
++#endif
++
++#if !defined(__NR_getdents)
++#define __NR_getdents SANDBOX_LIKEOS_MISSING_SYSCALL(78)
++#endif
++
++#if !defined(__NR_getcwd)
++#define __NR_getcwd SANDBOX_LIKEOS_MISSING_SYSCALL(79)
++#endif
++
++#if !defined(__NR_chdir)
++#define __NR_chdir SANDBOX_LIKEOS_MISSING_SYSCALL(80)
++#endif
++
++#if !defined(__NR_fchdir)
++#define __NR_fchdir SANDBOX_LIKEOS_MISSING_SYSCALL(81)
++#endif
++
++#if !defined(__NR_rename)
++#define __NR_rename SANDBOX_LIKEOS_MISSING_SYSCALL(82)
++#endif
++
++#if !defined(__NR_mkdir)
++#define __NR_mkdir SANDBOX_LIKEOS_MISSING_SYSCALL(83)
++#endif
++
++#if !defined(__NR_rmdir)
++#define __NR_rmdir SANDBOX_LIKEOS_MISSING_SYSCALL(84)
++#endif
++
++#if !defined(__NR_creat)
++#define __NR_creat SANDBOX_LIKEOS_MISSING_SYSCALL(85)
++#endif
++
++#if !defined(__NR_link)
++#define __NR_link SANDBOX_LIKEOS_MISSING_SYSCALL(86)
++#endif
++
++#if !defined(__NR_unlink)
++#define __NR_unlink SANDBOX_LIKEOS_MISSING_SYSCALL(87)
++#endif
++
++#if !defined(__NR_symlink)
++#define __NR_symlink SANDBOX_LIKEOS_MISSING_SYSCALL(88)
++#endif
++
++#if !defined(__NR_readlink)
++#define __NR_readlink SANDBOX_LIKEOS_MISSING_SYSCALL(89)
++#endif
++
++#if !defined(__NR_chmod)
++#define __NR_chmod SANDBOX_LIKEOS_MISSING_SYSCALL(90)
++#endif
++
++#if !defined(__NR_fchmod)
++#define __NR_fchmod SANDBOX_LIKEOS_MISSING_SYSCALL(91)
++#endif
++
++#if !defined(__NR_chown)
++#define __NR_chown SANDBOX_LIKEOS_MISSING_SYSCALL(92)
++#endif
++
++#if !defined(__NR_fchown)
++#define __NR_fchown SANDBOX_LIKEOS_MISSING_SYSCALL(93)
++#endif
++
++#if !defined(__NR_lchown)
++#define __NR_lchown SANDBOX_LIKEOS_MISSING_SYSCALL(94)
++#endif
++
++#if !defined(__NR_umask)
++#define __NR_umask SANDBOX_LIKEOS_MISSING_SYSCALL(95)
++#endif
++
++#if !defined(__NR_gettimeofday)
++#define __NR_gettimeofday SANDBOX_LIKEOS_MISSING_SYSCALL(96)
++#endif
++
++#if !defined(__NR_getrlimit)
++#define __NR_getrlimit SANDBOX_LIKEOS_MISSING_SYSCALL(97)
++#endif
++
++#if !defined(__NR_getrusage)
++#define __NR_getrusage SANDBOX_LIKEOS_MISSING_SYSCALL(98)
++#endif
++
++#if !defined(__NR_sysinfo)
++#define __NR_sysinfo SANDBOX_LIKEOS_MISSING_SYSCALL(99)
++#endif
++
++#if !defined(__NR_times)
++#define __NR_times SANDBOX_LIKEOS_MISSING_SYSCALL(100)
++#endif
++
++#if !defined(__NR_ptrace)
++#define __NR_ptrace SANDBOX_LIKEOS_MISSING_SYSCALL(101)
++#endif
++
++#if !defined(__NR_getuid)
++#define __NR_getuid SANDBOX_LIKEOS_MISSING_SYSCALL(102)
++#endif
++
++#if !defined(__NR_syslog)
++#define __NR_syslog SANDBOX_LIKEOS_MISSING_SYSCALL(103)
++#endif
++
++#if !defined(__NR_getgid)
++#define __NR_getgid SANDBOX_LIKEOS_MISSING_SYSCALL(104)
++#endif
++
++#if !defined(__NR_setuid)
++#define __NR_setuid SANDBOX_LIKEOS_MISSING_SYSCALL(105)
++#endif
++
++#if !defined(__NR_setgid)
++#define __NR_setgid SANDBOX_LIKEOS_MISSING_SYSCALL(106)
++#endif
++
++#if !defined(__NR_geteuid)
++#define __NR_geteuid SANDBOX_LIKEOS_MISSING_SYSCALL(107)
++#endif
++
++#if !defined(__NR_getegid)
++#define __NR_getegid SANDBOX_LIKEOS_MISSING_SYSCALL(108)
++#endif
++
++#if !defined(__NR_setpgid)
++#define __NR_setpgid SANDBOX_LIKEOS_MISSING_SYSCALL(109)
++#endif
++
++#if !defined(__NR_getppid)
++#define __NR_getppid SANDBOX_LIKEOS_MISSING_SYSCALL(110)
++#endif
++
++#if !defined(__NR_getpgrp)
++#define __NR_getpgrp SANDBOX_LIKEOS_MISSING_SYSCALL(111)
++#endif
++
++#if !defined(__NR_setsid)
++#define __NR_setsid SANDBOX_LIKEOS_MISSING_SYSCALL(112)
++#endif
++
++#if !defined(__NR_setreuid)
++#define __NR_setreuid SANDBOX_LIKEOS_MISSING_SYSCALL(113)
++#endif
++
++#if !defined(__NR_setregid)
++#define __NR_setregid SANDBOX_LIKEOS_MISSING_SYSCALL(114)
++#endif
++
++#if !defined(__NR_getgroups)
++#define __NR_getgroups SANDBOX_LIKEOS_MISSING_SYSCALL(115)
++#endif
++
++#if !defined(__NR_setgroups)
++#define __NR_setgroups SANDBOX_LIKEOS_MISSING_SYSCALL(116)
++#endif
++
++#if !defined(__NR_setresuid)
++#define __NR_setresuid SANDBOX_LIKEOS_MISSING_SYSCALL(117)
++#endif
++
++#if !defined(__NR_getresuid)
++#define __NR_getresuid SANDBOX_LIKEOS_MISSING_SYSCALL(118)
++#endif
++
++#if !defined(__NR_setresgid)
++#define __NR_setresgid SANDBOX_LIKEOS_MISSING_SYSCALL(119)
++#endif
++
++#if !defined(__NR_getresgid)
++#define __NR_getresgid SANDBOX_LIKEOS_MISSING_SYSCALL(120)
++#endif
++
++#if !defined(__NR_getpgid)
++#define __NR_getpgid SANDBOX_LIKEOS_MISSING_SYSCALL(121)
++#endif
++
++#if !defined(__NR_setfsuid)
++#define __NR_setfsuid SANDBOX_LIKEOS_MISSING_SYSCALL(122)
++#endif
++
++#if !defined(__NR_setfsgid)
++#define __NR_setfsgid SANDBOX_LIKEOS_MISSING_SYSCALL(123)
++#endif
++
++#if !defined(__NR_getsid)
++#define __NR_getsid SANDBOX_LIKEOS_MISSING_SYSCALL(124)
++#endif
++
++#if !defined(__NR_capget)
++#define __NR_capget SANDBOX_LIKEOS_MISSING_SYSCALL(125)
++#endif
++
++#if !defined(__NR_capset)
++#define __NR_capset SANDBOX_LIKEOS_MISSING_SYSCALL(126)
++#endif
++
++#if !defined(__NR_rt_sigpending)
++#define __NR_rt_sigpending SANDBOX_LIKEOS_MISSING_SYSCALL(127)
++#endif
++
++#if !defined(__NR_rt_sigtimedwait)
++#define __NR_rt_sigtimedwait SANDBOX_LIKEOS_MISSING_SYSCALL(128)
++#endif
++
++#if !defined(__NR_rt_sigqueueinfo)
++#define __NR_rt_sigqueueinfo SANDBOX_LIKEOS_MISSING_SYSCALL(129)
++#endif
++
++#if !defined(__NR_rt_sigsuspend)
++#define __NR_rt_sigsuspend SANDBOX_LIKEOS_MISSING_SYSCALL(130)
++#endif
++
++#if !defined(__NR_sigaltstack)
++#define __NR_sigaltstack SANDBOX_LIKEOS_MISSING_SYSCALL(131)
++#endif
++
++#if !defined(__NR_utime)
++#define __NR_utime SANDBOX_LIKEOS_MISSING_SYSCALL(132)
++#endif
++
++#if !defined(__NR_mknod)
++#define __NR_mknod SANDBOX_LIKEOS_MISSING_SYSCALL(133)
++#endif
++
++#if !defined(__NR_uselib)
++#define __NR_uselib SANDBOX_LIKEOS_MISSING_SYSCALL(134)
++#endif
++
++#if !defined(__NR_personality)
++#define __NR_personality SANDBOX_LIKEOS_MISSING_SYSCALL(135)
++#endif
++
++#if !defined(__NR_ustat)
++#define __NR_ustat SANDBOX_LIKEOS_MISSING_SYSCALL(136)
++#endif
++
++#if !defined(__NR_statfs)
++#define __NR_statfs SANDBOX_LIKEOS_MISSING_SYSCALL(137)
++#endif
++
++#if !defined(__NR_fstatfs)
++#define __NR_fstatfs SANDBOX_LIKEOS_MISSING_SYSCALL(138)
++#endif
++
++#if !defined(__NR_sysfs)
++#define __NR_sysfs SANDBOX_LIKEOS_MISSING_SYSCALL(139)
++#endif
++
++#if !defined(__NR_getpriority)
++#define __NR_getpriority SANDBOX_LIKEOS_MISSING_SYSCALL(140)
++#endif
++
++#if !defined(__NR_setpriority)
++#define __NR_setpriority SANDBOX_LIKEOS_MISSING_SYSCALL(141)
++#endif
++
++#if !defined(__NR_sched_setparam)
++#define __NR_sched_setparam SANDBOX_LIKEOS_MISSING_SYSCALL(142)
++#endif
++
++#if !defined(__NR_sched_getparam)
++#define __NR_sched_getparam SANDBOX_LIKEOS_MISSING_SYSCALL(143)
++#endif
++
++#if !defined(__NR_sched_setscheduler)
++#define __NR_sched_setscheduler SANDBOX_LIKEOS_MISSING_SYSCALL(144)
++#endif
++
++#if !defined(__NR_sched_getscheduler)
++#define __NR_sched_getscheduler SANDBOX_LIKEOS_MISSING_SYSCALL(145)
++#endif
++
++#if !defined(__NR_sched_get_priority_max)
++#define __NR_sched_get_priority_max SANDBOX_LIKEOS_MISSING_SYSCALL(146)
++#endif
++
++#if !defined(__NR_sched_get_priority_min)
++#define __NR_sched_get_priority_min SANDBOX_LIKEOS_MISSING_SYSCALL(147)
++#endif
++
++#if !defined(__NR_sched_rr_get_interval)
++#define __NR_sched_rr_get_interval SANDBOX_LIKEOS_MISSING_SYSCALL(148)
++#endif
++
++#if !defined(__NR_mlock)
++#define __NR_mlock SANDBOX_LIKEOS_MISSING_SYSCALL(149)
++#endif
++
++#if !defined(__NR_munlock)
++#define __NR_munlock SANDBOX_LIKEOS_MISSING_SYSCALL(150)
++#endif
++
++#if !defined(__NR_mlockall)
++#define __NR_mlockall SANDBOX_LIKEOS_MISSING_SYSCALL(151)
++#endif
++
++#if !defined(__NR_munlockall)
++#define __NR_munlockall SANDBOX_LIKEOS_MISSING_SYSCALL(152)
++#endif
++
++#if !defined(__NR_vhangup)
++#define __NR_vhangup SANDBOX_LIKEOS_MISSING_SYSCALL(153)
++#endif
++
++#if !defined(__NR_modify_ldt)
++#define __NR_modify_ldt SANDBOX_LIKEOS_MISSING_SYSCALL(154)
++#endif
++
++#if !defined(__NR_pivot_root)
++#define __NR_pivot_root SANDBOX_LIKEOS_MISSING_SYSCALL(155)
++#endif
++
++#if !defined(__NR__sysctl)
++#define __NR__sysctl SANDBOX_LIKEOS_MISSING_SYSCALL(156)
++#endif
++
++#if !defined(__NR_prctl)
++#define __NR_prctl SANDBOX_LIKEOS_MISSING_SYSCALL(157)
++#endif
++
++#if !defined(__NR_arch_prctl)
++#define __NR_arch_prctl SANDBOX_LIKEOS_MISSING_SYSCALL(158)
++#endif
++
++#if !defined(__NR_adjtimex)
++#define __NR_adjtimex SANDBOX_LIKEOS_MISSING_SYSCALL(159)
++#endif
++
++#if !defined(__NR_setrlimit)
++#define __NR_setrlimit SANDBOX_LIKEOS_MISSING_SYSCALL(160)
++#endif
++
++#if !defined(__NR_chroot)
++#define __NR_chroot SANDBOX_LIKEOS_MISSING_SYSCALL(161)
++#endif
++
++#if !defined(__NR_sync)
++#define __NR_sync SANDBOX_LIKEOS_MISSING_SYSCALL(162)
++#endif
++
++#if !defined(__NR_acct)
++#define __NR_acct SANDBOX_LIKEOS_MISSING_SYSCALL(163)
++#endif
++
++#if !defined(__NR_settimeofday)
++#define __NR_settimeofday SANDBOX_LIKEOS_MISSING_SYSCALL(164)
++#endif
++
++#if !defined(__NR_mount)
++#define __NR_mount SANDBOX_LIKEOS_MISSING_SYSCALL(165)
++#endif
++
++#if !defined(__NR_umount2)
++#define __NR_umount2 SANDBOX_LIKEOS_MISSING_SYSCALL(166)
++#endif
++
++#if !defined(__NR_swapon)
++#define __NR_swapon SANDBOX_LIKEOS_MISSING_SYSCALL(167)
++#endif
++
++#if !defined(__NR_swapoff)
++#define __NR_swapoff SANDBOX_LIKEOS_MISSING_SYSCALL(168)
++#endif
++
++#if !defined(__NR_reboot)
++#define __NR_reboot SANDBOX_LIKEOS_MISSING_SYSCALL(169)
++#endif
++
++#if !defined(__NR_sethostname)
++#define __NR_sethostname SANDBOX_LIKEOS_MISSING_SYSCALL(170)
++#endif
++
++#if !defined(__NR_setdomainname)
++#define __NR_setdomainname SANDBOX_LIKEOS_MISSING_SYSCALL(171)
++#endif
++
++#if !defined(__NR_iopl)
++#define __NR_iopl SANDBOX_LIKEOS_MISSING_SYSCALL(172)
++#endif
++
++#if !defined(__NR_ioperm)
++#define __NR_ioperm SANDBOX_LIKEOS_MISSING_SYSCALL(173)
++#endif
++
++#if !defined(__NR_create_module)
++#define __NR_create_module SANDBOX_LIKEOS_MISSING_SYSCALL(174)
++#endif
++
++#if !defined(__NR_init_module)
++#define __NR_init_module SANDBOX_LIKEOS_MISSING_SYSCALL(175)
++#endif
++
++#if !defined(__NR_delete_module)
++#define __NR_delete_module SANDBOX_LIKEOS_MISSING_SYSCALL(176)
++#endif
++
++#if !defined(__NR_get_kernel_syms)
++#define __NR_get_kernel_syms SANDBOX_LIKEOS_MISSING_SYSCALL(177)
++#endif
++
++#if !defined(__NR_query_module)
++#define __NR_query_module SANDBOX_LIKEOS_MISSING_SYSCALL(178)
++#endif
++
++#if !defined(__NR_quotactl)
++#define __NR_quotactl SANDBOX_LIKEOS_MISSING_SYSCALL(179)
++#endif
++
++#if !defined(__NR_nfsservctl)
++#define __NR_nfsservctl SANDBOX_LIKEOS_MISSING_SYSCALL(180)
++#endif
++
++#if !defined(__NR_getpmsg)
++#define __NR_getpmsg SANDBOX_LIKEOS_MISSING_SYSCALL(181)
++#endif
++
++#if !defined(__NR_putpmsg)
++#define __NR_putpmsg SANDBOX_LIKEOS_MISSING_SYSCALL(182)
++#endif
++
++#if !defined(__NR_afs_syscall)
++#define __NR_afs_syscall SANDBOX_LIKEOS_MISSING_SYSCALL(183)
++#endif
++
++#if !defined(__NR_tuxcall)
++#define __NR_tuxcall SANDBOX_LIKEOS_MISSING_SYSCALL(184)
++#endif
++
++#if !defined(__NR_security)
++#define __NR_security SANDBOX_LIKEOS_MISSING_SYSCALL(185)
++#endif
++
++#if !defined(__NR_gettid)
++#define __NR_gettid SANDBOX_LIKEOS_MISSING_SYSCALL(186)
++#endif
++
++#if !defined(__NR_readahead)
++#define __NR_readahead SANDBOX_LIKEOS_MISSING_SYSCALL(187)
++#endif
++
++#if !defined(__NR_setxattr)
++#define __NR_setxattr SANDBOX_LIKEOS_MISSING_SYSCALL(188)
++#endif
++
++#if !defined(__NR_lsetxattr)
++#define __NR_lsetxattr SANDBOX_LIKEOS_MISSING_SYSCALL(189)
++#endif
++
++#if !defined(__NR_fsetxattr)
++#define __NR_fsetxattr SANDBOX_LIKEOS_MISSING_SYSCALL(190)
++#endif
++
++#if !defined(__NR_getxattr)
++#define __NR_getxattr SANDBOX_LIKEOS_MISSING_SYSCALL(191)
++#endif
++
++#if !defined(__NR_lgetxattr)
++#define __NR_lgetxattr SANDBOX_LIKEOS_MISSING_SYSCALL(192)
++#endif
++
++#if !defined(__NR_fgetxattr)
++#define __NR_fgetxattr SANDBOX_LIKEOS_MISSING_SYSCALL(193)
++#endif
++
++#if !defined(__NR_listxattr)
++#define __NR_listxattr SANDBOX_LIKEOS_MISSING_SYSCALL(194)
++#endif
++
++#if !defined(__NR_llistxattr)
++#define __NR_llistxattr SANDBOX_LIKEOS_MISSING_SYSCALL(195)
++#endif
++
++#if !defined(__NR_flistxattr)
++#define __NR_flistxattr SANDBOX_LIKEOS_MISSING_SYSCALL(196)
++#endif
++
++#if !defined(__NR_removexattr)
++#define __NR_removexattr SANDBOX_LIKEOS_MISSING_SYSCALL(197)
++#endif
++
++#if !defined(__NR_lremovexattr)
++#define __NR_lremovexattr SANDBOX_LIKEOS_MISSING_SYSCALL(198)
++#endif
++
++#if !defined(__NR_fremovexattr)
++#define __NR_fremovexattr SANDBOX_LIKEOS_MISSING_SYSCALL(199)
++#endif
++
++#if !defined(__NR_tkill)
++#define __NR_tkill SANDBOX_LIKEOS_MISSING_SYSCALL(200)
++#endif
++
++#if !defined(__NR_time)
++#define __NR_time SANDBOX_LIKEOS_MISSING_SYSCALL(201)
++#endif
++
++#if !defined(__NR_futex)
++#define __NR_futex SANDBOX_LIKEOS_MISSING_SYSCALL(202)
++#endif
++
++#if !defined(__NR_sched_setaffinity)
++#define __NR_sched_setaffinity SANDBOX_LIKEOS_MISSING_SYSCALL(203)
++#endif
++
++#if !defined(__NR_sched_getaffinity)
++#define __NR_sched_getaffinity SANDBOX_LIKEOS_MISSING_SYSCALL(204)
++#endif
++
++#if !defined(__NR_set_thread_area)
++#define __NR_set_thread_area SANDBOX_LIKEOS_MISSING_SYSCALL(205)
++#endif
++
++#if !defined(__NR_io_setup)
++#define __NR_io_setup SANDBOX_LIKEOS_MISSING_SYSCALL(206)
++#endif
++
++#if !defined(__NR_io_destroy)
++#define __NR_io_destroy SANDBOX_LIKEOS_MISSING_SYSCALL(207)
++#endif
++
++#if !defined(__NR_io_getevents)
++#define __NR_io_getevents SANDBOX_LIKEOS_MISSING_SYSCALL(208)
++#endif
++
++#if !defined(__NR_io_submit)
++#define __NR_io_submit SANDBOX_LIKEOS_MISSING_SYSCALL(209)
++#endif
++
++#if !defined(__NR_io_cancel)
++#define __NR_io_cancel SANDBOX_LIKEOS_MISSING_SYSCALL(210)
++#endif
++
++#if !defined(__NR_get_thread_area)
++#define __NR_get_thread_area SANDBOX_LIKEOS_MISSING_SYSCALL(211)
++#endif
++
++#if !defined(__NR_lookup_dcookie)
++#define __NR_lookup_dcookie SANDBOX_LIKEOS_MISSING_SYSCALL(212)
++#endif
++
++#if !defined(__NR_epoll_create)
++#define __NR_epoll_create SANDBOX_LIKEOS_MISSING_SYSCALL(213)
++#endif
++
++#if !defined(__NR_epoll_ctl_old)
++#define __NR_epoll_ctl_old SANDBOX_LIKEOS_MISSING_SYSCALL(214)
++#endif
++
++#if !defined(__NR_epoll_wait_old)
++#define __NR_epoll_wait_old SANDBOX_LIKEOS_MISSING_SYSCALL(215)
++#endif
++
++#if !defined(__NR_remap_file_pages)
++#define __NR_remap_file_pages SANDBOX_LIKEOS_MISSING_SYSCALL(216)
++#endif
++
++#if !defined(__NR_getdents64)
++#define __NR_getdents64 SANDBOX_LIKEOS_MISSING_SYSCALL(217)
++#endif
++
++#if !defined(__NR_set_tid_address)
++#define __NR_set_tid_address SANDBOX_LIKEOS_MISSING_SYSCALL(218)
++#endif
++
++#if !defined(__NR_restart_syscall)
++#define __NR_restart_syscall SANDBOX_LIKEOS_MISSING_SYSCALL(219)
++#endif
++
++#if !defined(__NR_semtimedop)
++#define __NR_semtimedop SANDBOX_LIKEOS_MISSING_SYSCALL(220)
++#endif
++
++#if !defined(__NR_fadvise64)
++#define __NR_fadvise64 SANDBOX_LIKEOS_MISSING_SYSCALL(221)
++#endif
++
++#if !defined(__NR_timer_create)
++#define __NR_timer_create SANDBOX_LIKEOS_MISSING_SYSCALL(222)
++#endif
++
++#if !defined(__NR_timer_settime)
++#define __NR_timer_settime SANDBOX_LIKEOS_MISSING_SYSCALL(223)
++#endif
++
++#if !defined(__NR_timer_gettime)
++#define __NR_timer_gettime SANDBOX_LIKEOS_MISSING_SYSCALL(224)
++#endif
++
++#if !defined(__NR_timer_getoverrun)
++#define __NR_timer_getoverrun SANDBOX_LIKEOS_MISSING_SYSCALL(225)
++#endif
++
++#if !defined(__NR_timer_delete)
++#define __NR_timer_delete SANDBOX_LIKEOS_MISSING_SYSCALL(226)
++#endif
++
++#if !defined(__NR_clock_settime)
++#define __NR_clock_settime SANDBOX_LIKEOS_MISSING_SYSCALL(227)
++#endif
++
++#if !defined(__NR_clock_gettime)
++#define __NR_clock_gettime SANDBOX_LIKEOS_MISSING_SYSCALL(228)
++#endif
++
++#if !defined(__NR_clock_getres)
++#define __NR_clock_getres SANDBOX_LIKEOS_MISSING_SYSCALL(229)
++#endif
++
++#if !defined(__NR_clock_nanosleep)
++#define __NR_clock_nanosleep SANDBOX_LIKEOS_MISSING_SYSCALL(230)
++#endif
++
++#if !defined(__NR_exit_group)
++#define __NR_exit_group SANDBOX_LIKEOS_MISSING_SYSCALL(231)
++#endif
++
++#if !defined(__NR_epoll_wait)
++#define __NR_epoll_wait SANDBOX_LIKEOS_MISSING_SYSCALL(232)
++#endif
++
++#if !defined(__NR_epoll_ctl)
++#define __NR_epoll_ctl SANDBOX_LIKEOS_MISSING_SYSCALL(233)
++#endif
++
++#if !defined(__NR_tgkill)
++#define __NR_tgkill SANDBOX_LIKEOS_MISSING_SYSCALL(234)
++#endif
++
++#if !defined(__NR_utimes)
++#define __NR_utimes SANDBOX_LIKEOS_MISSING_SYSCALL(235)
++#endif
++
++#if !defined(__NR_vserver)
++#define __NR_vserver SANDBOX_LIKEOS_MISSING_SYSCALL(236)
++#endif
++
++#if !defined(__NR_mbind)
++#define __NR_mbind SANDBOX_LIKEOS_MISSING_SYSCALL(237)
++#endif
++
++#if !defined(__NR_set_mempolicy)
++#define __NR_set_mempolicy SANDBOX_LIKEOS_MISSING_SYSCALL(238)
++#endif
++
++#if !defined(__NR_get_mempolicy)
++#define __NR_get_mempolicy SANDBOX_LIKEOS_MISSING_SYSCALL(239)
++#endif
++
++#if !defined(__NR_mq_open)
++#define __NR_mq_open SANDBOX_LIKEOS_MISSING_SYSCALL(240)
++#endif
++
++#if !defined(__NR_mq_unlink)
++#define __NR_mq_unlink SANDBOX_LIKEOS_MISSING_SYSCALL(241)
++#endif
++
++#if !defined(__NR_mq_timedsend)
++#define __NR_mq_timedsend SANDBOX_LIKEOS_MISSING_SYSCALL(242)
++#endif
++
++#if !defined(__NR_mq_timedreceive)
++#define __NR_mq_timedreceive SANDBOX_LIKEOS_MISSING_SYSCALL(243)
++#endif
++
++#if !defined(__NR_mq_notify)
++#define __NR_mq_notify SANDBOX_LIKEOS_MISSING_SYSCALL(244)
++#endif
++
++#if !defined(__NR_mq_getsetattr)
++#define __NR_mq_getsetattr SANDBOX_LIKEOS_MISSING_SYSCALL(245)
++#endif
++
++#if !defined(__NR_kexec_load)
++#define __NR_kexec_load SANDBOX_LIKEOS_MISSING_SYSCALL(246)
++#endif
++
++#if !defined(__NR_waitid)
++#define __NR_waitid SANDBOX_LIKEOS_MISSING_SYSCALL(247)
++#endif
++
++#if !defined(__NR_add_key)
++#define __NR_add_key SANDBOX_LIKEOS_MISSING_SYSCALL(248)
++#endif
++
++#if !defined(__NR_request_key)
++#define __NR_request_key SANDBOX_LIKEOS_MISSING_SYSCALL(249)
++#endif
++
++#if !defined(__NR_keyctl)
++#define __NR_keyctl SANDBOX_LIKEOS_MISSING_SYSCALL(250)
++#endif
++
++#if !defined(__NR_ioprio_set)
++#define __NR_ioprio_set SANDBOX_LIKEOS_MISSING_SYSCALL(251)
++#endif
++
++#if !defined(__NR_ioprio_get)
++#define __NR_ioprio_get SANDBOX_LIKEOS_MISSING_SYSCALL(252)
++#endif
++
++#if !defined(__NR_inotify_init)
++#define __NR_inotify_init SANDBOX_LIKEOS_MISSING_SYSCALL(253)
++#endif
++
++#if !defined(__NR_inotify_add_watch)
++#define __NR_inotify_add_watch SANDBOX_LIKEOS_MISSING_SYSCALL(254)
++#endif
++
++#if !defined(__NR_inotify_rm_watch)
++#define __NR_inotify_rm_watch SANDBOX_LIKEOS_MISSING_SYSCALL(255)
++#endif
++
++#if !defined(__NR_migrate_pages)
++#define __NR_migrate_pages SANDBOX_LIKEOS_MISSING_SYSCALL(256)
++#endif
++
++#if !defined(__NR_openat)
++#define __NR_openat SANDBOX_LIKEOS_MISSING_SYSCALL(257)
++#endif
++
++#if !defined(__NR_mkdirat)
++#define __NR_mkdirat SANDBOX_LIKEOS_MISSING_SYSCALL(258)
++#endif
++
++#if !defined(__NR_mknodat)
++#define __NR_mknodat SANDBOX_LIKEOS_MISSING_SYSCALL(259)
++#endif
++
++#if !defined(__NR_fchownat)
++#define __NR_fchownat SANDBOX_LIKEOS_MISSING_SYSCALL(260)
++#endif
++
++#if !defined(__NR_futimesat)
++#define __NR_futimesat SANDBOX_LIKEOS_MISSING_SYSCALL(261)
++#endif
++
++#if !defined(__NR_newfstatat)
++#define __NR_newfstatat SANDBOX_LIKEOS_MISSING_SYSCALL(262)
++#endif
++
++#if !defined(__NR_unlinkat)
++#define __NR_unlinkat SANDBOX_LIKEOS_MISSING_SYSCALL(263)
++#endif
++
++#if !defined(__NR_renameat)
++#define __NR_renameat SANDBOX_LIKEOS_MISSING_SYSCALL(264)
++#endif
++
++#if !defined(__NR_linkat)
++#define __NR_linkat SANDBOX_LIKEOS_MISSING_SYSCALL(265)
++#endif
++
++#if !defined(__NR_symlinkat)
++#define __NR_symlinkat SANDBOX_LIKEOS_MISSING_SYSCALL(266)
++#endif
++
++#if !defined(__NR_readlinkat)
++#define __NR_readlinkat SANDBOX_LIKEOS_MISSING_SYSCALL(267)
++#endif
++
++#if !defined(__NR_fchmodat)
++#define __NR_fchmodat SANDBOX_LIKEOS_MISSING_SYSCALL(268)
++#endif
++
++#if !defined(__NR_faccessat)
++#define __NR_faccessat SANDBOX_LIKEOS_MISSING_SYSCALL(269)
++#endif
++
++#if !defined(__NR_pselect6)
++#define __NR_pselect6 SANDBOX_LIKEOS_MISSING_SYSCALL(270)
++#endif
++
++#if !defined(__NR_ppoll)
++#define __NR_ppoll SANDBOX_LIKEOS_MISSING_SYSCALL(271)
++#endif
++
++#if !defined(__NR_unshare)
++#define __NR_unshare SANDBOX_LIKEOS_MISSING_SYSCALL(272)
++#endif
++
++#if !defined(__NR_set_robust_list)
++#define __NR_set_robust_list SANDBOX_LIKEOS_MISSING_SYSCALL(273)
++#endif
++
++#if !defined(__NR_get_robust_list)
++#define __NR_get_robust_list SANDBOX_LIKEOS_MISSING_SYSCALL(274)
++#endif
++
++#if !defined(__NR_splice)
++#define __NR_splice SANDBOX_LIKEOS_MISSING_SYSCALL(275)
++#endif
++
++#if !defined(__NR_tee)
++#define __NR_tee SANDBOX_LIKEOS_MISSING_SYSCALL(276)
++#endif
++
++#if !defined(__NR_sync_file_range)
++#define __NR_sync_file_range SANDBOX_LIKEOS_MISSING_SYSCALL(277)
++#endif
++
++#if !defined(__NR_vmsplice)
++#define __NR_vmsplice SANDBOX_LIKEOS_MISSING_SYSCALL(278)
++#endif
++
++#if !defined(__NR_move_pages)
++#define __NR_move_pages SANDBOX_LIKEOS_MISSING_SYSCALL(279)
++#endif
++
++#if !defined(__NR_utimensat)
++#define __NR_utimensat SANDBOX_LIKEOS_MISSING_SYSCALL(280)
++#endif
++
++#if !defined(__NR_epoll_pwait)
++#define __NR_epoll_pwait SANDBOX_LIKEOS_MISSING_SYSCALL(281)
++#endif
++
++#if !defined(__NR_signalfd)
++#define __NR_signalfd SANDBOX_LIKEOS_MISSING_SYSCALL(282)
++#endif
++
++#if !defined(__NR_timerfd_create)
++#define __NR_timerfd_create SANDBOX_LIKEOS_MISSING_SYSCALL(283)
++#endif
++
++#if !defined(__NR_eventfd)
++#define __NR_eventfd SANDBOX_LIKEOS_MISSING_SYSCALL(284)
++#endif
++
++#if !defined(__NR_fallocate)
++#define __NR_fallocate SANDBOX_LIKEOS_MISSING_SYSCALL(285)
++#endif
++
++#if !defined(__NR_timerfd_settime)
++#define __NR_timerfd_settime SANDBOX_LIKEOS_MISSING_SYSCALL(286)
++#endif
++
++#if !defined(__NR_timerfd_gettime)
++#define __NR_timerfd_gettime SANDBOX_LIKEOS_MISSING_SYSCALL(287)
++#endif
++
++#if !defined(__NR_accept4)
++#define __NR_accept4 SANDBOX_LIKEOS_MISSING_SYSCALL(288)
++#endif
++
++#if !defined(__NR_signalfd4)
++#define __NR_signalfd4 SANDBOX_LIKEOS_MISSING_SYSCALL(289)
++#endif
++
++#if !defined(__NR_eventfd2)
++#define __NR_eventfd2 SANDBOX_LIKEOS_MISSING_SYSCALL(290)
++#endif
++
++#if !defined(__NR_epoll_create1)
++#define __NR_epoll_create1 SANDBOX_LIKEOS_MISSING_SYSCALL(291)
++#endif
++
++#if !defined(__NR_dup3)
++#define __NR_dup3 SANDBOX_LIKEOS_MISSING_SYSCALL(292)
++#endif
++
++#if !defined(__NR_pipe2)
++#define __NR_pipe2 SANDBOX_LIKEOS_MISSING_SYSCALL(293)
++#endif
++
++#if !defined(__NR_inotify_init1)
++#define __NR_inotify_init1 SANDBOX_LIKEOS_MISSING_SYSCALL(294)
++#endif
++
++#if !defined(__NR_preadv)
++#define __NR_preadv SANDBOX_LIKEOS_MISSING_SYSCALL(295)
++#endif
++
++#if !defined(__NR_pwritev)
++#define __NR_pwritev SANDBOX_LIKEOS_MISSING_SYSCALL(296)
++#endif
++
++#if !defined(__NR_rt_tgsigqueueinfo)
++#define __NR_rt_tgsigqueueinfo SANDBOX_LIKEOS_MISSING_SYSCALL(297)
++#endif
++
++#if !defined(__NR_perf_event_open)
++#define __NR_perf_event_open SANDBOX_LIKEOS_MISSING_SYSCALL(298)
++#endif
++
++#if !defined(__NR_recvmmsg)
++#define __NR_recvmmsg SANDBOX_LIKEOS_MISSING_SYSCALL(299)
++#endif
++
++#if !defined(__NR_fanotify_init)
++#define __NR_fanotify_init SANDBOX_LIKEOS_MISSING_SYSCALL(300)
++#endif
++
++#if !defined(__NR_fanotify_mark)
++#define __NR_fanotify_mark SANDBOX_LIKEOS_MISSING_SYSCALL(301)
++#endif
++
++#if !defined(__NR_prlimit64)
++#define __NR_prlimit64 SANDBOX_LIKEOS_MISSING_SYSCALL(302)
++#endif
++
++#if !defined(__NR_name_to_handle_at)
++#define __NR_name_to_handle_at SANDBOX_LIKEOS_MISSING_SYSCALL(303)
++#endif
++
++#if !defined(__NR_open_by_handle_at)
++#define __NR_open_by_handle_at SANDBOX_LIKEOS_MISSING_SYSCALL(304)
++#endif
++
++#if !defined(__NR_clock_adjtime)
++#define __NR_clock_adjtime SANDBOX_LIKEOS_MISSING_SYSCALL(305)
++#endif
++
++#if !defined(__NR_syncfs)
++#define __NR_syncfs SANDBOX_LIKEOS_MISSING_SYSCALL(306)
++#endif
++
++#if !defined(__NR_sendmmsg)
++#define __NR_sendmmsg SANDBOX_LIKEOS_MISSING_SYSCALL(307)
++#endif
++
++#if !defined(__NR_setns)
++#define __NR_setns SANDBOX_LIKEOS_MISSING_SYSCALL(308)
++#endif
++
++#if !defined(__NR_getcpu)
++#define __NR_getcpu SANDBOX_LIKEOS_MISSING_SYSCALL(309)
++#endif
++
++#if !defined(__NR_process_vm_readv)
++#define __NR_process_vm_readv SANDBOX_LIKEOS_MISSING_SYSCALL(310)
++#endif
++
++#if !defined(__NR_process_vm_writev)
++#define __NR_process_vm_writev SANDBOX_LIKEOS_MISSING_SYSCALL(311)
++#endif
++
++#if !defined(__NR_kcmp)
++#define __NR_kcmp SANDBOX_LIKEOS_MISSING_SYSCALL(312)
++#endif
++
++#if !defined(__NR_finit_module)
++#define __NR_finit_module SANDBOX_LIKEOS_MISSING_SYSCALL(313)
++#endif
++
++#if !defined(__NR_sched_setattr)
++#define __NR_sched_setattr SANDBOX_LIKEOS_MISSING_SYSCALL(314)
++#endif
++
++#if !defined(__NR_sched_getattr)
++#define __NR_sched_getattr SANDBOX_LIKEOS_MISSING_SYSCALL(315)
++#endif
++
++#if !defined(__NR_renameat2)
++#define __NR_renameat2 SANDBOX_LIKEOS_MISSING_SYSCALL(316)
++#endif
++
++#if !defined(__NR_seccomp)
++#define __NR_seccomp SANDBOX_LIKEOS_MISSING_SYSCALL(317)
++#endif
++
++#if !defined(__NR_getrandom)
++#define __NR_getrandom SANDBOX_LIKEOS_MISSING_SYSCALL(318)
++#endif
++
++#if !defined(__NR_memfd_create)
++#define __NR_memfd_create SANDBOX_LIKEOS_MISSING_SYSCALL(319)
++#endif
++
++#if !defined(__NR_kexec_file_load)
++#define __NR_kexec_file_load SANDBOX_LIKEOS_MISSING_SYSCALL(320)
++#endif
++
++#if !defined(__NR_bpf)
++#define __NR_bpf SANDBOX_LIKEOS_MISSING_SYSCALL(321)
++#endif
++
++#if !defined(__NR_execveat)
++#define __NR_execveat SANDBOX_LIKEOS_MISSING_SYSCALL(322)
++#endif
++
++#if !defined(__NR_userfaultfd)
++#define __NR_userfaultfd SANDBOX_LIKEOS_MISSING_SYSCALL(323)
++#endif
++
++#if !defined(__NR_membarrier)
++#define __NR_membarrier SANDBOX_LIKEOS_MISSING_SYSCALL(324)
++#endif
++
++#if !defined(__NR_mlock2)
++#define __NR_mlock2 SANDBOX_LIKEOS_MISSING_SYSCALL(325)
++#endif
++
++#if !defined(__NR_copy_file_range)
++#define __NR_copy_file_range SANDBOX_LIKEOS_MISSING_SYSCALL(326)
++#endif
++
++#if !defined(__NR_preadv2)
++#define __NR_preadv2 SANDBOX_LIKEOS_MISSING_SYSCALL(327)
++#endif
++
++#if !defined(__NR_pwritev2)
++#define __NR_pwritev2 SANDBOX_LIKEOS_MISSING_SYSCALL(328)
++#endif
++
++#if !defined(__NR_pkey_mprotect)
++#define __NR_pkey_mprotect SANDBOX_LIKEOS_MISSING_SYSCALL(329)
++#endif
++
++#if !defined(__NR_pkey_alloc)
++#define __NR_pkey_alloc SANDBOX_LIKEOS_MISSING_SYSCALL(330)
++#endif
++
++#if !defined(__NR_pkey_free)
++#define __NR_pkey_free SANDBOX_LIKEOS_MISSING_SYSCALL(331)
++#endif
++
++#if !defined(__NR_statx)
++#define __NR_statx SANDBOX_LIKEOS_MISSING_SYSCALL(332)
++#endif
++
++#if !defined(__NR_io_pgetevents)
++#define __NR_io_pgetevents SANDBOX_LIKEOS_MISSING_SYSCALL(333)
++#endif
++
++#if !defined(__NR_rseq)
++#define __NR_rseq SANDBOX_LIKEOS_MISSING_SYSCALL(334)
++#endif
++
++#if !defined(__NR_uretprobe)
++#define __NR_uretprobe SANDBOX_LIKEOS_MISSING_SYSCALL(335)
++#endif
++
++#if !defined(__NR_uprobe)
++#define __NR_uprobe SANDBOX_LIKEOS_MISSING_SYSCALL(336)
++#endif
++
++#if !defined(__NR_pidfd_send_signal)
++#define __NR_pidfd_send_signal SANDBOX_LIKEOS_MISSING_SYSCALL(424)
++#endif
++
++#if !defined(__NR_io_uring_setup)
++#define __NR_io_uring_setup SANDBOX_LIKEOS_MISSING_SYSCALL(425)
++#endif
++
++#if !defined(__NR_io_uring_enter)
++#define __NR_io_uring_enter SANDBOX_LIKEOS_MISSING_SYSCALL(426)
++#endif
++
++#if !defined(__NR_io_uring_register)
++#define __NR_io_uring_register SANDBOX_LIKEOS_MISSING_SYSCALL(427)
++#endif
++
++#if !defined(__NR_open_tree)
++#define __NR_open_tree SANDBOX_LIKEOS_MISSING_SYSCALL(428)
++#endif
++
++#if !defined(__NR_move_mount)
++#define __NR_move_mount SANDBOX_LIKEOS_MISSING_SYSCALL(429)
++#endif
++
++#if !defined(__NR_fsopen)
++#define __NR_fsopen SANDBOX_LIKEOS_MISSING_SYSCALL(430)
++#endif
++
++#if !defined(__NR_fsconfig)
++#define __NR_fsconfig SANDBOX_LIKEOS_MISSING_SYSCALL(431)
++#endif
++
++#if !defined(__NR_fsmount)
++#define __NR_fsmount SANDBOX_LIKEOS_MISSING_SYSCALL(432)
++#endif
++
++#if !defined(__NR_fspick)
++#define __NR_fspick SANDBOX_LIKEOS_MISSING_SYSCALL(433)
++#endif
++
++#if !defined(__NR_pidfd_open)
++#define __NR_pidfd_open SANDBOX_LIKEOS_MISSING_SYSCALL(434)
++#endif
++
++#if !defined(__NR_clone3)
++#define __NR_clone3 SANDBOX_LIKEOS_MISSING_SYSCALL(435)
++#endif
++
++#if !defined(__NR_close_range)
++#define __NR_close_range SANDBOX_LIKEOS_MISSING_SYSCALL(436)
++#endif
++
++#if !defined(__NR_openat2)
++#define __NR_openat2 SANDBOX_LIKEOS_MISSING_SYSCALL(437)
++#endif
++
++#if !defined(__NR_pidfd_getfd)
++#define __NR_pidfd_getfd SANDBOX_LIKEOS_MISSING_SYSCALL(438)
++#endif
++
++#if !defined(__NR_faccessat2)
++#define __NR_faccessat2 SANDBOX_LIKEOS_MISSING_SYSCALL(439)
++#endif
++
++#if !defined(__NR_process_madvise)
++#define __NR_process_madvise SANDBOX_LIKEOS_MISSING_SYSCALL(440)
++#endif
++
++#if !defined(__NR_epoll_pwait2)
++#define __NR_epoll_pwait2 SANDBOX_LIKEOS_MISSING_SYSCALL(441)
++#endif
++
++#if !defined(__NR_mount_setattr)
++#define __NR_mount_setattr SANDBOX_LIKEOS_MISSING_SYSCALL(442)
++#endif
++
++#if !defined(__NR_landlock_create_ruleset)
++#define __NR_landlock_create_ruleset SANDBOX_LIKEOS_MISSING_SYSCALL(444)
++#endif
++
++#if !defined(__NR_landlock_add_rule)
++#define __NR_landlock_add_rule SANDBOX_LIKEOS_MISSING_SYSCALL(445)
++#endif
++
++#if !defined(__NR_landlock_restrict_self)
++#define __NR_landlock_restrict_self SANDBOX_LIKEOS_MISSING_SYSCALL(446)
++#endif
++
++#if !defined(__NR_memfd_secret)
++#define __NR_memfd_secret SANDBOX_LIKEOS_MISSING_SYSCALL(447)
++#endif
++
++#if !defined(__NR_process_mrelease)
++#define __NR_process_mrelease SANDBOX_LIKEOS_MISSING_SYSCALL(448)
++#endif
++
++#if !defined(__NR_futex_waitv)
++#define __NR_futex_waitv SANDBOX_LIKEOS_MISSING_SYSCALL(449)
++#endif
++
++#if !defined(__NR_set_mempolicy_home_node)
++#define __NR_set_mempolicy_home_node SANDBOX_LIKEOS_MISSING_SYSCALL(450)
++#endif
++
++#if !defined(__NR_cachestat)
++#define __NR_cachestat SANDBOX_LIKEOS_MISSING_SYSCALL(451)
++#endif
++
++#if !defined(__NR_fchmodat2)
++#define __NR_fchmodat2 SANDBOX_LIKEOS_MISSING_SYSCALL(452)
++#endif
++
++#if !defined(__NR_map_shadow_stack)
++#define __NR_map_shadow_stack SANDBOX_LIKEOS_MISSING_SYSCALL(453)
++#endif
++
++#if !defined(__NR_futex_wake)
++#define __NR_futex_wake SANDBOX_LIKEOS_MISSING_SYSCALL(454)
++#endif
++
++#if !defined(__NR_futex_wait)
++#define __NR_futex_wait SANDBOX_LIKEOS_MISSING_SYSCALL(455)
++#endif
++
++#if !defined(__NR_futex_requeue)
++#define __NR_futex_requeue SANDBOX_LIKEOS_MISSING_SYSCALL(456)
++#endif
++
++#if !defined(__NR_statmount)
++#define __NR_statmount SANDBOX_LIKEOS_MISSING_SYSCALL(457)
++#endif
++
++#if !defined(__NR_listmount)
++#define __NR_listmount SANDBOX_LIKEOS_MISSING_SYSCALL(458)
++#endif
++
++#if !defined(__NR_lsm_get_self_attr)
++#define __NR_lsm_get_self_attr SANDBOX_LIKEOS_MISSING_SYSCALL(459)
++#endif
++
++#if !defined(__NR_lsm_set_self_attr)
++#define __NR_lsm_set_self_attr SANDBOX_LIKEOS_MISSING_SYSCALL(460)
++#endif
++
++#if !defined(__NR_lsm_list_modules)
++#define __NR_lsm_list_modules SANDBOX_LIKEOS_MISSING_SYSCALL(461)
++#endif
++
++#if !defined(__NR_mseal)
++#define __NR_mseal SANDBOX_LIKEOS_MISSING_SYSCALL(462)
++#endif
++
++#endif  // SANDBOX_LINUX_SYSTEM_HEADERS_X86_64_LIKEOS_SYSCALLS_H_
+--- a/sandbox/linux/BUILD.gn
++++ b/sandbox/linux/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//sandbox/features.gni")
+ import("//testing/test.gni")
+@@ -399,6 +401,7 @@
+     "system_headers/mips64_linux_syscalls.h",
+     "system_headers/mips_linux_syscalls.h",
+     "system_headers/x86_32_linux_syscalls.h",
++    "system_headers/x86_64_likeos_syscalls.h",
+     "system_headers/x86_64_linux_syscalls.h",
+   ]
+ }

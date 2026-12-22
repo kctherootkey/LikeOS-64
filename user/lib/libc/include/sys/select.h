@@ -46,6 +46,12 @@ typedef struct {
 #define FD_CLR(fd,s) ((s)->fds_bits[(fd)/(8*sizeof(unsigned long))] &= ~(1UL << ((fd) % (8*sizeof(unsigned long)))))
 #define FD_ISSET(fd,s) (((s)->fds_bits[(fd)/(8*sizeof(unsigned long))] & (1UL << ((fd) % (8*sizeof(unsigned long))))) != 0)
 
+/* Declared at file scope first: <sys/types.h> includes this header before
+ * <time.h> has defined them, and a struct first named inside a parameter
+ * list would be a different type from the real one. */
+struct timeval;
+struct timespec;
+
 int select(int nfds, fd_set *readfds, fd_set *writefds,
            fd_set *exceptfds, struct timeval *timeout);
 int pselect(int nfds, fd_set *readfds, fd_set *writefds,

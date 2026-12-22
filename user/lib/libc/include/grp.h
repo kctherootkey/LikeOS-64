@@ -38,6 +38,11 @@ struct group *fgetgrent(FILE *stream);
 /* Supplementary groups: build the list for `user` from /etc/group (plus the
  * primary `group`) and install it with setgroups(). */
 int initgroups(const char *user, gid_t group);
+/* The groups `user' belongs to according to the group database, with
+ * `group' first.  At most *ngroups are stored in `groups'; *ngroups is set
+ * to the full count either way, and the return value is that count, or -1
+ * when it did not fit. */
+int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups);
 
 #ifdef __cplusplus
 }

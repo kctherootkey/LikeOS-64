@@ -16,6 +16,24 @@
 #include <kernel/fs/pathbuf.h>
 #include <kernel/ke/task_path.h>
 
+/* The inode number fstat() reports for a socket or a pipe end, which have no
+ * filesystem: a socket's comes from its own id (UNIX sockets count up from 1,
+ * IP sockets take their table index in a range of their own), a pipe's is
+ * unique among the pipes made since boot.  /proc/<pid>/fd names them by the
+ * same number.  0 for anything else. */
+uint64_t vfs_special_file_ino(vfs_file_t *file)
+{
+	if (IS_SOCKET_FD(file))
+		return (1ULL << 48) | (uint64_t)SOCKET_FD_IDX(file);
+	if (IS_EPOLL_FD(file))
+		return 0;
+	if (unix_sock_is(file))
+		return (unsigned long)((unix_socket_t *)file)->id;
+	if (pipe_is_end(file))
+		return ((pipe_end_t *)file)->pipe->ino;
+	return 0;
+}
+
 /* The text a /dev/fd/N symlink resolves to.  A descriptor carries no pathname
  * here, so anything that is not a named file gets the conventional
  * "kind:[id]" form and a regular file is identified by inode.  Returns the
@@ -212,6 +230,7 @@ static int64_t lstat_kpath(task_t *cur, const char *p, uint64_t stat_buf)
 		lst.st_nlink = 1;
 		lst.st_size = tlen;
 		lst.st_blksize = 4096;
+		devfs_stat_ids(&lst, p);
 		if (copy_to_user((void *)stat_buf, &lst, sizeof(lst)) != 0)
 			return -EFAULT;
 		return 0;
@@ -264,6 +283,7 @@ int64_t sys_fstat(uint64_t fd, uint64_t stat_buf)
 		 * (5:1): ttyname() names a descriptor by matching the two. */
 		st.st_rdev = ((uint64_t)5 << 8) | 1;
 		st.st_size = 0;
+		devfs_stat_ids(&st, "/dev/console");
 		// Security: Use SMAP-aware copy to user
 		ret = copy_to_user((void *)stat_buf, &st, sizeof(st));
 		goto out;
@@ -293,17 +313,19 @@ int64_t sys_fstat(uint64_t fd, uint64_t stat_buf)
 					S_IROTH | S_IWOTH);
 		st.st_rdev = ((uint64_t)5 << 8) | (marker - 1);
 		st.st_size = 0;
+		devfs_stat_ids(&st, "/dev/console");
 		ret = copy_to_user((void *)stat_buf, &st, sizeof(st));
 		goto out;
 	}
 	if (IS_SOCKET_FD(file) || unix_sock_is(file)) {
 		st.st_mode = S_IFSOCK | (S_IRUSR | S_IWUSR);
 		/* A UNIX socket descriptor is a kernel pointer now, so the
-		 * inode number comes from the socket's own small id.  The
-		 * value goes to userspace; the address must not. */
-		st.st_ino = unix_sock_is(file) ?
-				    (unsigned long)((unix_socket_t *)file)->id :
-				    marker;
+		 * inode number comes from the socket's own id.  The value goes
+		 * to userspace; the address must not.  An IP socket's is its
+		 * table index in a range of its own, apart from the UNIX ids
+		 * (which count up from 1). */
+		st.st_dev = VFS_DEV_SOCKETS;
+		st.st_ino = vfs_special_file_ino(file);
 		st.st_size = 0;
 		st.st_blksize = 4096;
 		ret = copy_to_user((void *)stat_buf, &st, sizeof(st));
@@ -314,6 +336,7 @@ int64_t sys_fstat(uint64_t fd, uint64_t stat_buf)
 		 * the conventional interface does -- a regular file the caller
 		 * can neither read nor write through ordinary calls. */
 		st.st_mode = S_IFREG | (S_IRUSR | S_IWUSR);
+		st.st_dev = VFS_DEV_ANON_FILES;
 		st.st_ino = marker;
 		st.st_size = 0;
 		ret = copy_to_user((void *)stat_buf, &st, sizeof(st));
@@ -324,6 +347,8 @@ int64_t sys_fstat(uint64_t fd, uint64_t stat_buf)
 		st.st_mode = S_IFIFO | (S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP |
 					S_IROTH | S_IWOTH);
 		st.st_size = 0;
+		st.st_dev = VFS_DEV_PIPES;
+		st.st_ino = vfs_special_file_ino(file);
 		// Security: Use SMAP-aware copy to user
 		ret = copy_to_user((void *)stat_buf, &st, sizeof(st));
 		goto out;
@@ -345,6 +370,7 @@ int64_t sys_fstat(uint64_t fd, uint64_t stat_buf)
 	}
 	/* Filesystem cannot report fd metadata: sane regular-file default. */
 	st.st_mode = S_IFREG | (S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+	st.st_dev = file->mnt ? file->mnt->dev : 0;
 	st.st_size = vfs_size(file);
 	// Security: Use SMAP-aware copy to user
 	ret = copy_to_user((void *)stat_buf, &st, sizeof(st));
@@ -696,8 +722,29 @@ int64_t sys_fstatfs(uint64_t fd, uint64_t u_buf)
 
 	if (!file)
 		return -EBADF;
-	r = fd_is_special(file) ? vfs_statfs("/", &vsf) :
-				  vfs_fstatfs(file, &vsf);
+	/* The objects on no mounted filesystem report the type of the
+	 * internal one they would live on elsewhere; a /dev handle, devfs's
+	 * whether or not it was opened through a path. */
+	uint64_t marker = (uint64_t)file;
+
+	if (marker >= 1 && marker <= 3) {
+		r = vfs_statfs("/dev", &vsf);
+	} else if (IS_SOCKET_FD(file) || unix_sock_is(file) ||
+		   IS_EPOLL_FD(file) || pipe_is_end(file) ||
+		   devfs_file_is_anon(file)) {
+		vsf.f_type = pipe_is_end(file) ? 0x50495045UL : /* PIPEFS_MAGIC */
+			     IS_EPOLL_FD(file) || devfs_file_is_anon(file) ?
+					     0x09041934UL : /* ANON_INODE_FS_MAGIC */
+					     0x534f434bUL; /* SOCKFS_MAGIC */
+		vsf.f_bsize = PAGE_SIZE;
+		vsf.f_frsize = PAGE_SIZE;
+		vsf.f_namelen = VFS_NAME_MAX;
+		r = ST_OK;
+	} else if (devfs_is_devfile(file)) {
+		r = vfs_statfs("/dev", &vsf);
+	} else {
+		r = vfs_fstatfs(file, &vsf);
+	}
 	/* Nothing below touches the file, only the statistics copied out of
 	 * it, so the hold ends here. */
 	fdput(file);

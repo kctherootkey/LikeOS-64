@@ -426,6 +426,10 @@ int64_t sys_flock(uint64_t fd, uint64_t cmd)
 	f = fdget(cur, (int)(unsigned int)fd);
 	if (!f)
 		return task_fd_is_console(cur, (unsigned int)fd) ? 0 : -EBADF;
+	if (!fd_is_special(f) && file_is_path_only(f)) {
+		fdput(f);
+		return -EBADF;
+	}
 	if (fd_is_special(f) || flock_file_id(f, &dev, &ino) != 0) {
 		fdput(f);
 		return 0;

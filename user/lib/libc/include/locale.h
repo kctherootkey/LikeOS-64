@@ -69,8 +69,8 @@ struct lconv *localeconv(void);
 /* Per-thread locale objects.  There is one locale here, so a locale_t is a
  * token; the interface exists because software uses it to make formatting
  * independent of the global locale -- which it already is. */
+#include <bits/locale_t.h>
 struct __locale_struct { int __unused_field; };
-typedef struct __locale_struct *locale_t;
 
 #define LC_GLOBAL_LOCALE ((locale_t)-1)
 

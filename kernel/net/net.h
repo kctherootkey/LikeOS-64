@@ -1039,6 +1039,15 @@ struct ip_mreq {
 	struct in_addr_fwd imr_interface; // local interface address (any = 0)
 };
 
+/* The longer form the membership and IP_MULTICAST_IF options also take:
+ * a non-zero interface index names the interface and wins over the
+ * address. */
+struct ip_mreqn {
+	struct in_addr_fwd imr_multiaddr; // multicast group address
+	struct in_addr_fwd imr_address;   // local interface address (any = 0)
+	int imr_ifindex;                  // interface index (any = 0)
+};
+
 struct in_pktinfo {
 	int ipi_ifindex;
 	struct in_addr_fwd ipi_spec_dst;
@@ -1070,6 +1079,8 @@ struct in_pktinfo {
 #define MSG_MORE 0x8000
 #define MSG_EOR 0x80
 #define MSG_WAITFORONE 0x10000 /* recvmmsg: block for the first only */
+/* recvmsg: every descriptor received with SCM_RIGHTS is close-on-exec. */
+#define MSG_CMSG_CLOEXEC 0x40000000
 
 /* SCM_RIGHTS — passing of open file descriptors via sendmsg/recvmsg
  * SOL_SOCKET-level ancillary data.  Userspace defines the same value
@@ -1237,6 +1248,7 @@ typedef struct net_socket {
 	uint8_t mcast_ttl;
 	uint8_t mcast_loop;
 	uint32_t mcast_if;
+	int mcast_ifindex; // IP_MULTICAST_IF by index (struct ip_mreqn), 0 = none
 #define NET_MAX_MCAST_GROUPS 8
 	uint32_t mcast_groups
 		[NET_MAX_MCAST_GROUPS]; // host byte order; 0 = empty slot
@@ -1606,13 +1618,11 @@ void net_housekeeping_kick(void); // run the housekeeping softirq soon
  * unix_accept -> -ENOMEM plus the waiting client's error), but for a GTK
  * program that surfaces as an unexplained failure to reach the display.
  *
- * A slot is 656 bytes, so 1024 of them is ~670 KB.  It used to be ~8.6 KB
- * because the 8 KB data ring was inlined into every slot whether the socket
- * existed or not; the ring became a pointer allocated on first use, which made
- * the table an order of magnitude cheaper to widen than the old note here
- * claimed.  Bounded by the fd encoding: UNIX_SOCKET_FD_BASE ranges are 0x10000
- * apart, so anything up to 65536 is representable. */
-#define MAX_UNIX_SOCKETS 1024
+ * The table grows in chunks of UNIX_SOCK_CHUNK slots as sockets are made,
+ * each published once and never freed: a stale pointer to a slot stays a
+ * pointer to a slot (the magic tells whether a socket still lives there). */
+#define MAX_UNIX_SOCKETS 65536
+#define UNIX_SOCK_CHUNK 64
 
 #define IS_SOCKET_FD(ptr)                      \
 	((uintptr_t)(ptr) >= SOCKET_FD_BASE && \
@@ -1793,6 +1803,46 @@ struct epoll_event {
 #define SIOCGIFVLAN 0x8982
 #define SIOCSIFVLAN 0x8983
 
+// Wireless extensions: the whole range is reserved for them; only the
+// protocol-name query (is this a wireless interface) is answered
+#define SIOCIWFIRST 0x8B00
+#define SIOCGIWNAME 0x8B01
+#define SIOCIWLAST 0x8BFF
+
+/* SIOCETHTOOL: the ifreq's union holds a user pointer to a command
+ * record whose first word is the command.  Answered: the link settings
+ * (ETHTOOL_GSET, telling an Ethernet interface from the rest) and the
+ * link state (ETHTOOL_GLINK); every other command is EOPNOTSUPP. */
+#define SIOCETHTOOL 0x8946
+#define ETHTOOL_GSET 0x00000001
+#define ETHTOOL_GLINK 0x0000000a
+#define ETHTOOL_SPEED_UNKNOWN 0xffffffffu
+#define ETHTOOL_DUPLEX_UNKNOWN 0xff
+#define ETHTOOL_PORT_OTHER 0xff
+struct ethtool_cmd_rec {
+	uint32_t cmd;
+	uint32_t supported;
+	uint32_t advertising;
+	uint16_t speed;
+	uint8_t duplex;
+	uint8_t port;
+	uint8_t phy_address;
+	uint8_t transceiver;
+	uint8_t autoneg;
+	uint8_t mdio_support;
+	uint32_t maxtxpkt;
+	uint32_t maxrxpkt;
+	uint16_t speed_hi;
+	uint8_t eth_tp_mdix;
+	uint8_t eth_tp_mdix_ctrl;
+	uint32_t lp_advertising;
+	uint32_t reserved[2];
+};
+struct ethtool_value_rec {
+	uint32_t cmd;
+	uint32_t data;
+};
+
 // Interface flags (for SIOCGIFFLAGS / SIOCSIFFLAGS)
 #define IFF_UP 0x0001
 #define IFF_BROADCAST 0x0002
@@ -1930,12 +1980,23 @@ void loopback_process_pending(void);
 // ============================================================================
 #define UNIX_PATH_MAX 108
 
-/* Capacity of the in-band descriptor queue (SCM_RIGHTS in flight per socket).
- * The table below holds MAX_UNIX_SOCKETS of these statically, so the size is
- * a compromise: big enough that a burst of descriptor-carrying SEQPACKET
- * messages does not bounce with EAGAIN, small enough not to double the
- * table.  See the field's comment in unix_socket. */
-#define UNIX_PENDING_FDS 32
+/* Capacity of the in-band descriptor queue (SCM_RIGHTS in flight per socket),
+ * which holds one fewer than this.  Allocated with the first descriptor a
+ * socket is sent (struct unix_fd_ring), so a socket that never carries one
+ * pays nothing for it.  Room for a whole message of SCM_MAX_FD and then
+ * some, so a burst of descriptor-carrying messages does not bounce with
+ * EAGAIN.  See the field's comment in unix_socket. */
+#define UNIX_PENDING_FDS 256
+/* Descriptors one SCM_RIGHTS message (one sendmsg) may carry; more is
+ * EINVAL. */
+#define SCM_MAX_FD 253
+
+/* The in-band descriptor queue: each entry and the byte offset it rides
+ * with.  Under the socket's lock; freed with the socket. */
+struct unix_fd_ring {
+	void *fds[UNIX_PENDING_FDS];
+	uint64_t off[UNIX_PENDING_FDS];
+};
 
 struct sockaddr_un {
 	sa_family_t sun_family; // AF_UNIX
@@ -2065,8 +2126,9 @@ typedef struct unix_socket {
 	// burst of messages can leave several dozen queued before the reader
 	// drains them.  tmux, the original user, sends at most one per imsg.
 	// Over-flow returns -EAGAIN to the caller.
-	void *pending_fds[UNIX_PENDING_FDS];
-	uint64_t pending_fd_off[UNIX_PENDING_FDS];
+	// The queue itself is allocated with the first descriptor sent to the
+	// socket (unix_fdq_ensure()); while it is NULL head == tail.
+	struct unix_fd_ring *fdq;
 	int pending_fd_head;
 	int pending_fd_tail;
 	uint64_t bytes_written; /* total bytes ever pushed into recv ring */
@@ -2116,6 +2178,17 @@ typedef struct unix_socket {
 	struct ucred self_cred;
 	struct ucred peer_cred;
 	int has_peer_cred;
+
+	/* SO_PASSCRED: every message received carries the credentials of the
+	 * process that sent it (SCM_CREDENTIALS).  `credq' keeps them for the
+	 * data still in the ring as change points -- who wrote from byte
+	 * offset N on, one entry each time the writer changes -- under `lock'.
+	 * Allocated when the option is first set; see unix_socket.c, "Sender
+	 * credentials". */
+	int passcred;
+	struct unix_cred_ring *credq;
+	int cred_head;
+	int cred_count;
 } unix_socket_t;
 
 // UNIX domain socket API
@@ -2167,8 +2240,11 @@ struct unix_dgram_rx {
 	socklen_t fromlen; // 0: the sender had none
 	int msg_flags; // MSG_TRUNC
 	int nfds; // descriptor entries, now the caller's
-	void *fds[UNIX_PENDING_FDS];
+	void **fds; // kalloc'd; unix_dgram_rx_free() when done
+	struct ucred cred; // who sent it, for SCM_CREDENTIALS
 };
+/* Let go of the array a datagram receive handed over (not its entries). */
+void unix_dgram_rx_free(struct unix_dgram_rx *rx);
 /* One datagram into the USER buffers; the length copied (the datagram's
  * length with MSG_TRUNC in flags), 0 after SHUT_RD, or -errno. */
 int unix_dgram_recv(unix_socket_t *us, const struct iovec *iov, int iovcnt,
@@ -2176,6 +2252,7 @@ int unix_dgram_recv(unix_socket_t *us, const struct iovec *iov, int iovcnt,
 /* FIONREAD and TIOCOUTQ of a datagram socket: the next datagram's length,
  * the bytes sent and not yet read (-ENOTTY: not a datagram socket). */
 int unix_dgram_ioctl(unix_socket_t *us, unsigned long req, int *val);
+int unix_stream_inq(unix_socket_t *us, int *val);
 /* Take one more DESCRIPTOR reference on an already-referenced socket: what
  * dup() and every fork() inheriting the table owe it.  Both counters move
  * together, under the socket's lock, so a close running at the same moment
@@ -2203,13 +2280,21 @@ int unix_send_fd(unix_socket_t *us, void *entry);
  * insert -- see unix_send_record in unix_socket.c for why the two must
  * never be queued separately. */
 int unix_send_record_msg(unix_socket_t *us, const void *buf, size_t len,
-			 void **fd_entries, int nfds);
+			 int flags, void **fd_entries, int nfds);
 int unix_pop_fd(unix_socket_t *sock, void **out_entry);
 /* Peek the byte offset associated with the head of the pending-fd queue,
  * if any.  Returns 0 on success and stores the absolute byte offset (in
  * the receiver's bytes_read coordinate system) into *out_off; returns
  * -EAGAIN when the queue is empty. */
 int unix_peek_fd_offset(unix_socket_t *sock, uint64_t *out_off);
+/* SO_PASSCRED on a connected (stream or SEQPACKET) socket.  unix_cred_at:
+ * 1 with `*out' set to the credentials of whoever sent the data starting at
+ * receive offset `start' when the option is on, 0 when it is off.
+ * unix_cred_next: 1 with `*off' set to the first offset after `start' at
+ * which the sender changes, 0 when there is none queued -- a stream read
+ * stops there, so one read never mixes two senders' bytes. */
+int unix_cred_at(unix_socket_t *us, uint64_t start, struct ucred *out);
+int unix_cred_next(unix_socket_t *us, uint64_t start, uint64_t *off);
 
 // ============================================================================
 // DNS Resolver

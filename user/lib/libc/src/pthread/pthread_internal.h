@@ -13,8 +13,12 @@
 #include "../../include/pthread.h"
 #include "../../include/sched.h"
 
-// Maximum number of TSD keys (must match PTHREAD_KEYS_MAX)
+/* Thread-specific data: PTHREAD_KEYS_MAX keys in all.  The values of the
+ * first MAX_TSD_KEYS live in the TCB; the rest in an extension block the
+ * thread maps the first time it stores one of them (tsd_ext). */
 #define MAX_TSD_KEYS 128
+#define TSD_KEYS_TOTAL 1024
+#define TSD_EXT_KEYS (TSD_KEYS_TOTAL - MAX_TSD_KEYS)
 
 /* Bytes the dynamic loader reserves at and above the thread pointer for this
  * structure.  The TCB lives INSIDE the TLS allocation so that %fs:0 is both
@@ -124,6 +128,14 @@ struct __pthread {
 	 * has not yet removed, innermost first; pthread_exit() runs them.  Each
 	 * record lives in the frame of the block that pushed it. */
 	struct __ptcb *cleanup;
+
+	/* Values of keys MAX_TSD_KEYS .. TSD_KEYS_TOTAL-1, TSD_EXT_KEYS of
+	 * them, or NULL until one is stored (pthread_tsd.c). */
+	void **tsd_ext;
+
+	/* The thread's locale from uselocale(), NULL for the global one
+	 * (src/locale/locale.c). */
+	void *locale;
 };
 
 /* The calling thread's kernel id, from its TCB.

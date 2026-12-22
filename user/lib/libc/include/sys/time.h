@@ -30,6 +30,10 @@ struct timezone {
 int gettimeofday(struct timeval* tv, void* tz);
 int settimeofday(const struct timeval* tv, const void* tz);
 int utimes(const char *path, const struct timeval tv[2]);
+/* utimes() on an open descriptor, and on a symbolic link itself rather
+ * than what it points at.  A NULL tv means "now" for both times. */
+int futimes(int fd, const struct timeval tv[2]);
+int lutimes(const char *path, const struct timeval tv[2]);
 
 /* Convenience timeval arithmetic - BSD legacy macros. */
 #define timerisset(tvp)         ((tvp)->tv_sec || (tvp)->tv_usec)

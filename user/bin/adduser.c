@@ -52,9 +52,52 @@
 #define DEF_DIR_MODE     0755
 #define USERS_GID        100
 
+/* From /etc/adduser.conf (or --conf FILE), as Debian's adduser has them:
+ * ADD_EXTRA_GROUPS=1 puts every new non-system account into the groups
+ * EXTRA_GROUPS lists, as --add-extra-groups does for one account. */
+#define DEF_CONF         "/etc/adduser.conf"
+static int conf_add_extra;
+static char conf_extra_groups[256] = "users audio";
+
 static int opt_verbose = 1;   /* info messages on by default */
 static int opt_quiet;
 static int is_addgroup;       /* invoked as addgroup */
+
+/* KEY=VALUE lines, '#' comments, values optionally in quotes.  A missing
+ * file leaves the defaults. */
+static void read_conf(const char *path)
+{
+	FILE *f = fopen(path, "r");
+	char line[512];
+
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		char *k = line, *v, *e;
+
+		while (*k == ' ' || *k == '\t')
+			k++;
+		if (*k == '#' || !(v = strchr(k, '=')))
+			continue;
+		*v++ = '\0';
+		e = v + strlen(v);
+		while (e > v && (e[-1] == '\n' || e[-1] == '\r' ||
+		                 e[-1] == ' ' || e[-1] == '\t'))
+			*--e = '\0';
+		if ((*v == '"' || *v == '\'') && e > v + 1 && e[-1] == *v) {
+			e[-1] = '\0';
+			v++;
+		}
+		for (e = k + strlen(k); e > k && (e[-1] == ' ' || e[-1] == '\t');)
+			*--e = '\0';
+		if (!strcmp(k, "ADD_EXTRA_GROUPS"))
+			conf_add_extra = atoi(v) != 0;
+		else if (!strcmp(k, "EXTRA_GROUPS"))
+			snprintf(conf_extra_groups, sizeof(conf_extra_groups),
+			         "%s", v);
+	}
+	fclose(f);
+}
 
 static void info(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void info(const char *fmt, ...)
@@ -400,6 +443,7 @@ int main(int argc, char **argv)
 	long firstgid = FIRST_GID, lastgid = LAST_GID;
 	const char *opt_home = NULL, *opt_shell = NULL, *opt_comment = NULL;
 	const char *opt_ingroup = NULL;
+	const char *conf_path = DEF_CONF;
 	int c;
 
 	enum {
@@ -468,7 +512,8 @@ int main(int argc, char **argv)
 		case O_QUIET: opt_quiet = 1; break;
 		case O_DEBUG:
 		case O_VERBOSE: opt_verbose = 1; break;
-		case O_CONF: case O_MSGLEVEL: case O_ENCHOME: break; /* accepted */
+		case O_CONF: conf_path = optarg; break;
+		case O_MSGLEVEL: case O_ENCHOME: break; /* accepted */
 		case O_HELP: usage(0);
 		case O_VERSION: printf("%s\n", VERSION_STRING); return 0;
 		default: usage(1);
@@ -479,6 +524,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "%s: Only root may add users or groups.\n", prog);
 		return 1;
 	}
+	read_conf(conf_path);
+	if (conf_add_extra && !system)
+		add_extra = 1;
 
 	int nargs = argc - optind;
 
@@ -643,12 +691,17 @@ int main(int argc, char **argv)
 
 	/* extra groups */
 	if (add_extra) {
-		/* `audio' lets the account use the sound devices directly (most
-		 * programs play through the audio service and do not need it). */
-		const char *extras[] = { "users", "audio", NULL };
-		for (int i = 0; extras[i]; i++)
-			if (getgrnam(extras[i]))
-				add_member(extras[i], name);
+		/* EXTRA_GROUPS, "users audio" unless the configuration says
+		 * otherwise.  `audio' is what lets the account record from the
+		 * microphone through the audio service, and use the sound
+		 * devices directly. */
+		char list[sizeof(conf_extra_groups)], *save = NULL, *g;
+
+		snprintf(list, sizeof(list), "%s", conf_extra_groups);
+		for (g = strtok_r(list, " \t,", &save); g;
+		     g = strtok_r(NULL, " \t,", &save))
+			if (getgrnam(g))
+				add_member(g, name);
 	}
 
 	/* Set the password interactively for a normal, non-disabled account. */

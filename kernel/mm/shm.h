@@ -41,13 +41,21 @@
  * limit and rendered the same page perfectly.  That difference is the whole
  * bug; it had nothing to do with WebKit configuration.
  *
- * 1024 entries cost sizeof(shm_object_t) each in .bss and nothing else --
- * the table is an array of descriptors, not of memory.  Pages are still only
- * pinned by segments that actually exist, which is what the note below is
- * about, and SHM_MAX_PAGES still caps each one. */
-#define SHM_MAX_OBJECTS 1024
+ * The table grows as objects are made, SHM_CHUNK descriptors at a time, each
+ * chunk published once and never freed, up to SHM_MAX_OBJECTS -- an array of
+ * descriptors, not of memory.  Pages are only pinned by segments that
+ * actually exist, which is what the note below is about.
+ *
+ * One object may be as large as the machine's RAM, up to SHM_MAX_BYTES: its
+ * pages are only allocated as they are touched, and what sizing it costs up
+ * front is its page array (8 bytes a page). */
+#define SHM_MAX_OBJECTS 65536
+#define SHM_CHUNK 256
 #define SHM_NAME_MAX 64
-#define SHM_MAX_PAGES 16384 /* 64 MB per object */
+#define SHM_MAX_BYTES (4ULL << 30)
+
+/* The largest object, in pages: RAM, at most SHM_MAX_BYTES. */
+unsigned long shm_max_pages(void);
 
 typedef struct shm_object {
 	char name[SHM_NAME_MAX]; /* without any leading '/' */
@@ -72,6 +80,9 @@ typedef struct shm_object {
 	 * memfd created without MFD_ALLOW_SEALING. */
 	unsigned seals;
 	int sealable;
+	/* A System V segment ("sysv." name, from shmget()): the only kind
+	 * shmat() may reach by id once its name is gone. */
+	int sysv;
 } shm_object_t;
 
 void shm_init(void);
@@ -83,6 +94,8 @@ shm_object_t *shm_create_get(const char *name, unsigned mode);
 /* Drop a reference; frees the pages when the last one goes on an unlinked
  * object. */
 void shm_put(shm_object_t *obj);
+/* Take another reference on an object the caller already holds one on. */
+void shm_get(shm_object_t *obj);
 /* Remove the name.  Open handles keep working. */
 int shm_unlink_name(const char *name);
 

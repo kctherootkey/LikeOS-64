@@ -18,7 +18,9 @@ int64_t sys_fsync(uint64_t fd)
 
 	if (!file)
 		return -EBADF;
-	if (!fd_is_special(file)) {
+	if (!fd_is_special(file) && file_is_path_only(file)) {
+		ret = -EBADF;
+	} else if (!fd_is_special(file)) {
 		/* Dispatch to the file's own filesystem; a filesystem with
 		 * nothing to flush leaves the op NULL and fsync is a no-op. */
 		if (file->ops && file->ops->fsync)

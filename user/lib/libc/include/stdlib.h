@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 #include <stddef.h>
+#include <bits/throw.h>
 /* alloca() is available after <stdlib.h>, as it is on the BSDs and on
  * GNU systems: decades of ported code (Mesa's c99_alloca.h among them)
  * relies on exactly that and never includes <alloca.h> itself. */
@@ -30,12 +31,12 @@ extern "C" {
 #include <bits/multibyte.h>
 
 // Memory allocation
-void* malloc(size_t size);
-void* calloc(size_t nmemb, size_t size);
-void* realloc(void* ptr, size_t size);
-void free(void* ptr);
-void* aligned_alloc(size_t alignment, size_t size);
-int posix_memalign(void** memptr, size_t alignment, size_t size);
+void* malloc(size_t size) __THROW;
+void* calloc(size_t nmemb, size_t size) __THROW;
+void* realloc(void* ptr, size_t size) __THROW;
+void free(void* ptr) __THROW;
+void* aligned_alloc(size_t alignment, size_t size) __THROW;
+int posix_memalign(void** memptr, size_t alignment, size_t size) __THROW;
 
 // String conversion
 int atoi(const char* nptr);
@@ -51,10 +52,15 @@ long double strtold(const char* nptr, char** endptr);
 /* The same in a given locale (<locale.h>'s locale_t, spelled as the struct
  * so this header need not pull <locale.h> in).  Every locale here has '.'
  * as its radix character. */
-struct __locale_struct;
-double strtod_l(const char* nptr, char** endptr, struct __locale_struct* loc);
-float strtof_l(const char* nptr, char** endptr, struct __locale_struct* loc);
-long double strtold_l(const char* nptr, char** endptr, struct __locale_struct* loc);
+#include <bits/locale_t.h>
+double strtod_l(const char* nptr, char** endptr, locale_t loc);
+float strtof_l(const char* nptr, char** endptr, locale_t loc);
+long double strtold_l(const char* nptr, char** endptr, locale_t loc);
+long strtol_l(const char* nptr, char** endptr, int base, locale_t loc);
+unsigned long strtoul_l(const char* nptr, char** endptr, int base, locale_t loc);
+long long strtoll_l(const char* nptr, char** endptr, int base, locale_t loc);
+unsigned long long strtoull_l(const char* nptr, char** endptr, int base,
+                              locale_t loc);
 double atof(const char* nptr);
 
 // Process control
@@ -73,7 +79,7 @@ char* getenv(const char* name);
 /* getenv() that answers NULL in a set-user-ID/set-group-ID process. */
 char* secure_getenv(const char* name);
 /* realloc(ptr, nmemb * size) with the multiplication checked for overflow. */
-void* reallocarray(void* ptr, size_t nmemb, size_t size);
+void* reallocarray(void* ptr, size_t nmemb, size_t size) __THROW;
 int system(const char *command);
 int setenv(const char* name, const char* value, int overwrite);
 int unsetenv(const char* name);

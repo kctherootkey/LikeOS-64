@@ -110,6 +110,10 @@ int wcscasecmp(const wchar_t *a, const wchar_t *b);
 int wcsncasecmp(const wchar_t *a, const wchar_t *b, size_t n);
 int wcscoll(const wchar_t *a, const wchar_t *b);
 size_t wcsxfrm(wchar_t *d, const wchar_t *s, size_t n);
+/* The same in a given locale; there is one locale here. */
+#include <bits/locale_t.h>
+int wcscoll_l(const wchar_t *a, const wchar_t *b, locale_t loc);
+size_t wcsxfrm_l(wchar_t *d, const wchar_t *s, size_t n, locale_t loc);
 wchar_t *wcschr(const wchar_t *s, wchar_t c);
 wchar_t *wcsrchr(const wchar_t *s, wchar_t c);
 wchar_t *wcsstr(const wchar_t *h, const wchar_t *needle);
@@ -156,8 +160,14 @@ int vswprintf(wchar_t *s, size_t n, const wchar_t *format, va_list ap);
 
 /* ---- Time ------------------------------------------------------------- */
 struct tm;
+/* Bound to __tmz_ names like strftime(): see <time.h>. */
+#ifndef __TM_REDIR
+#define __TM_REDIR(name) __asm__("__tmz_" #name)
+#endif
 size_t wcsftime(wchar_t *s, size_t n, const wchar_t *format,
-		const struct tm *tm);
+		const struct tm *tm) __TM_REDIR(wcsftime);
+size_t wcsftime_l(wchar_t *s, size_t n, const wchar_t *format,
+		  const struct tm *tm, locale_t loc) __TM_REDIR(wcsftime_l);
 
 #ifdef __cplusplus
 }

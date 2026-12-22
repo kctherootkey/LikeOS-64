@@ -8,6 +8,9 @@
 #include <kernel/hal/pci.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/ke/sched.h>
+#include <kernel/ke/smp.h>
+#include <kernel/ke/percpu.h>
+#include <kernel/hal/lapic.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/uapi/dirent.h>
@@ -599,6 +602,63 @@ static struct pfs_node *sysfs_hwmon_lookup(struct pfs_node *dir,
 	return n;
 }
 
+/* /sys/devices/system/cpu: the processor lists and each processor's
+ * highest clock.  The lists are read at open time, so they are right
+ * whether read before or after the application processors came up. */
+static long show_cpu_range(struct pfs_node *n, char *buf, long cap)
+{
+	uint32_t ncpu = smp_get_cpu_count();
+
+	(void)n;
+	if (ncpu <= 1)
+		return pfs_printf(buf, cap, 0, "0\n");
+	return pfs_printf(buf, cap, 0, "0-%u\n", ncpu - 1);
+}
+
+/* The processor's highest clock in kHz: the brand frequency leaf when the
+ * processor reports one, else the measured time stamp counter rate.
+ * 0 = not known. */
+static uint64_t sysfs_cpu_max_khz(void)
+{
+	uint32_t a, b, c, d;
+
+	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+			 : "a"(0), "c"(0));
+	if (a >= 0x16) {
+		__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+				 : "a"(0x16), "c"(0));
+		if (b & 0xFFFF)
+			return (uint64_t)(b & 0xFFFF) * 1000ULL;
+	}
+	return lapic_get_tsc_freq() / 1000ULL;
+}
+
+static long show_cpu_max_freq(struct pfs_node *n, char *buf, long cap)
+{
+	(void)n;
+	return pfs_printf(buf, cap, 0, "%llu\n",
+			  (unsigned long long)sysfs_cpu_max_khz());
+}
+
+void sysfs_cpu_init(void)
+{
+	uint32_t ncpu = smp_get_cpu_count();
+	bool freq_known = sysfs_cpu_max_khz() != 0;
+	char path[96];
+
+	if (ncpu > MAX_CPUS)
+		ncpu = MAX_CPUS;
+	for (uint32_t i = 0; i < ncpu; i++) {
+		ksnprintf(path, sizeof(path), "devices/system/cpu/cpu%u", i);
+		pfs_mkdir(&g_sysfs, path);
+		if (!freq_known)
+			continue;
+		ksnprintf(path, sizeof(path),
+			  "devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", i);
+		pfs_add_file(&g_sysfs, path, show_cpu_max_freq, NULL, 0);
+	}
+}
+
 struct pfs_node *sysfs_add_attr(const char *base, const char *name,
 				pfs_show_t show, pfs_store_t store, void *arg,
 				uint64_t arg2)
@@ -627,6 +687,7 @@ void sysfs_init(void)
 	const pci_device_t *devs = pci_get_devices(&count);
 
 	pfs_init(&g_sysfs, "/sys");
+	g_sysfs.magic = 0x62656572UL; /* SYSFS_MAGIC ("beer") */
 	__atomic_store_n(&g_sysfs_pci_dir, pfs_mkdir(&g_sysfs, "bus/pci/devices"),
 			 __ATOMIC_RELEASE);
 	/* Physical slots: none are registered (there is no hot-plug slot
@@ -645,6 +706,12 @@ void sysfs_init(void)
 		pfs_add_node(&g_sysfs, "class/hwmon", PFS_DIR, &hw);
 	}
 	pfs_mkdir(&g_sysfs, "devices/virtual");
+	pfs_add_file(&g_sysfs, "devices/system/cpu/online", show_cpu_range,
+		     NULL, 0);
+	pfs_add_file(&g_sysfs, "devices/system/cpu/possible", show_cpu_range,
+		     NULL, 0);
+	pfs_add_file(&g_sysfs, "devices/system/cpu/present", show_cpu_range,
+		     NULL, 0);
 	for (int i = 0; i < count; i++)
 		sysfs_add_pci(&devs[i]);
 	/* /sys/block, /sys/class/block, /sys/dev/block and the disk power

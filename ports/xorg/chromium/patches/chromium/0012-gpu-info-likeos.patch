@@ -1,0 +1,140 @@
+LikeOS: GPU information from sysfs instead of libpci (only display controllers a LikeOS graphics driver serves, when there is one)
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/third_party/angle/BUILD.gn
++++ b/third_party/angle/BUILD.gn
+@@ -32,8 +32,10 @@
+ 
+ declare_args() {
+   # Use the PCI lib to collect GPU information on Linux.
++  # LikeOS has no libpci: SystemInfo_linux.cpp reads the PCI devices from
++  # sysfs there.
+   use_libpci =
+-      (is_linux || is_chromeos) &&
++      (is_linux || is_chromeos) && !is_likeos &&
+       (angle_use_x11 || angle_use_wayland || use_ozone) && angle_has_build
+ 
+   # Enable using Vulkan to collect system info as a fallback.
+--- a/third_party/angle/src/gpu_info_util/SystemInfo_linux.cpp
++++ b/third_party/angle/src/gpu_info_util/SystemInfo_linux.cpp
+@@ -3,6 +3,8 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ //
++// Copyright (C) 2026 The LikeOS Project
++//
+ 
+ // SystemInfo_linux.cpp: implementation of the Linux-specific parts of SystemInfo.h
+ 
+@@ -11,6 +13,14 @@
+ #include <cstring>
+ #include <fstream>
+ 
++#if defined(__LIKEOS__) && !defined(GPU_INFO_USE_LIBPCI)
++#    include <dirent.h>
++#    include <sys/stat.h>
++#    include <charconv>
++#    include <memory>
++#    include <string_view>
++#endif
++
+ #include "common/angleutils.h"
+ #include "common/debug.h"
+ 
+@@ -62,7 +72,94 @@
+ }
+ #endif
+ 
+-#if !defined(GPU_INFO_USE_LIBPCI)
++#if !defined(GPU_INFO_USE_LIBPCI) && defined(__LIKEOS__)
++namespace
++{
++// One hexadecimal sysfs attribute ("0x8086\n") of a PCI device.
++bool ReadPCIAttribute(const std::string &dir, const char *name, uint32_t *value)
++{
++    std::string content;
++    if (!ReadWholeFile((dir + "/" + name).c_str(), &content) || content.empty())
++    {
++        return false;
++    }
++    std::string_view text(content);
++    if (text.substr(0, 2) == "0x" || text.substr(0, 2) == "0X")
++    {
++        text.remove_prefix(2);
++    }
++    uint32_t val = 0;
++    auto result  = std::from_chars(text.data(), std::to_address(text.end()), val, 16);
++    if (result.ec != std::errc() || result.ptr == text.data())
++    {
++        return false;
++    }
++    *value = val;
++    return true;
++}
++}  // anonymous namespace
++
++// LikeOS has no libpci; the same information is in sysfs, one directory per
++// PCI function under /sys/bus/pci/devices.  An entry per display controller,
++// with its vendor, device and revision ID.
++//
++// A display controller no LikeOS graphics driver serves (no drm directory:
++// no render node, no decoder, nothing draws on it -- the discrete half of a
++// hybrid laptop, for one) is left out whenever another one is served.
++// Otherwise it would count as a second GPU, and as the "active" one, since a
++// non-Intel GPU next to an Intel one is taken for the active one; the video
++// decoder, which looks for the render node of the active GPU before any GL
++// context exists, would then find none.
++bool GetPCIDevicesWithLibPCI(std::vector<GPUDeviceInfo> *devices)
++{
++    static const char kDevices[] = "/sys/bus/pci/devices";
++    DIR *dir                      = opendir(kDevices);
++    if (dir == nullptr)
++    {
++        return false;
++    }
++    std::vector<GPUDeviceInfo> served, unserved;
++    while (struct dirent *entry = readdir(dir))
++    {
++        if (entry->d_name[0] == '.')
++        {
++            continue;
++        }
++        std::string path = std::string(kDevices) + "/" + entry->d_name;
++        uint32_t pciClass = 0, vendor = 0, device = 0, revision = 0;
++        // Skip non-GPU devices (base class 0x03, display controller).
++        if (!ReadPCIAttribute(path, "class", &pciClass) || (pciClass >> 16) != 0x03)
++        {
++            continue;
++        }
++        // Skip unknown devices.
++        if (!ReadPCIAttribute(path, "vendor", &vendor) ||
++            !ReadPCIAttribute(path, "device", &device) || vendor == 0 || device == 0)
++        {
++            continue;
++        }
++        ReadPCIAttribute(path, "revision", &revision);
++
++        GPUDeviceInfo info;
++        info.vendorId   = vendor;
++        info.deviceId   = device;
++        info.revisionId = revision;
++        struct stat drm;
++        if (stat((path + "/drm").c_str(), &drm) == 0 && S_ISDIR(drm.st_mode))
++        {
++            served.push_back(info);
++        }
++        else
++        {
++            unserved.push_back(info);
++        }
++    }
++    closedir(dir);
++    const std::vector<GPUDeviceInfo> &found = served.empty() ? unserved : served;
++    devices->insert(devices->end(), found.begin(), found.end());
++    return true;
++}
++#elif !defined(GPU_INFO_USE_LIBPCI)
+ bool GetPCIDevicesWithLibPCI(std::vector<GPUDeviceInfo> *devices)
+ {
+     return false;

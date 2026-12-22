@@ -18,6 +18,12 @@
  *   stream     what must not change: a stream connection (connect,
  *              accept, bytes both ways, end of file), a socketpair()
  *              datagram pair (the connected ring)
+ *   passcred   SO_PASSCRED: the option itself, who sent each record of a
+ *              SEQPACKET pair (several senders, data from before the
+ *              option), a full change-point queue waiting for the reader,
+ *              a stream read stopping where the sender changes, a
+ *              datagram's sender, an accepted end inheriting the option
+ *   inq        FIONREAD on stream and SEQPACKET sockets
  * Every socket's memory is checked (AddressSanitizer, leaks included).
  *
  * Copyright (C) 2026 The LikeOS Project */
@@ -106,9 +112,11 @@ static int drecv(unix_socket_t *s, void *buf, int len, int flags,
 	struct unix_dgram_rx *r = rx ? rx : &tmp;
 	int n = unix_dgram_recv(s, &iov, 1, flags, r);
 
-	if (!rx)
+	if (!rx) {
 		for (int i = 0; i < tmp.nfds; i++)
 			fd_release_entry((struct vfs_file *)tmp.fds[i]);
+		unix_dgram_rx_free(&tmp);
+	}
 	return n;
 }
 
@@ -364,6 +372,9 @@ static void t_dgram(void)
 		CK(unix_dgram_send(cl, NULL, 0, &iov, 1, 0, ent, 2) == 1);
 		CK(drecv(srv, buf, sizeof(buf), 0, &rx) == 1 && rx.nfds == 2 &&
 		   rx.fds[0] == ent[0] && rx.fds[1] == ent[1]);
+		/* the entries are the caller's now, the array goes back */
+		unix_dgram_rx_free(&rx);
+		CK(rx.fds == NULL && rx.nfds == 0);
 		/* read() has nowhere to put them: they are released */
 		CK(unix_dgram_send(cl, NULL, 0, &iov, 1, 0, ent, 2) == 1);
 		CK(unix_recv(srv, buf, sizeof(buf), 0) == 1);
@@ -575,6 +586,196 @@ static void t_stream(void)
 	kprintf("done stream\n");
 }
 
+/* ---- passcred ---- */
+
+static void as_pid(int pid)
+{
+	sched_current()->tgid = (uint32_t)pid;
+}
+
+static int cred_pid_at(unix_socket_t *s, uint64_t start)
+{
+	struct ucred c;
+
+	if (!unix_cred_at(s, start, &c))
+		return -1;
+	return (int)c.pid;
+}
+
+/* One SEQPACKET record; the pid of whoever sent it. */
+static int rec_from(unix_socket_t *s, char *buf, int len, int *n)
+{
+	uint64_t start = s->bytes_read;
+
+	*n = unix_recv(s, buf, (size_t)len, 0);
+	return cred_pid_at(s, start);
+}
+
+static void t_passcred(void)
+{
+	struct sockaddr_un a;
+	struct unix_dgram_rx rx;
+	unix_socket_t *sv[2], *ls, *c, *acc = NULL, *d1, *d2;
+	char buf[64];
+	int one = 1, zero = 0, val = 0, n = 0, i, r;
+	socklen_t vl = sizeof(val);
+	uint64_t off = 0;
+
+	kprintf("RUN  passcred\n");
+	uk_register_task();
+
+	/* the option */
+	CK(unix_socketpair(SOCK_SEQPACKET, sv) == 0);
+	CK(unix_getsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &val, &vl) == 0 &&
+	   val == 0);
+	CK(unix_cred_at(sv[1], 0, &(struct ucred){ 0 }) == 0);
+	/* sent before the option: nobody recorded */
+	as_pid(150);
+	CK(unix_send(sv[0], "x", 1, 0) == 1);
+	CK(unix_setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) == 0);
+	vl = sizeof(val);
+	CK(unix_getsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &val, &vl) == 0 &&
+	   val == 1);
+	CK(unix_setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &one, 2) == -EINVAL);
+	CK(rec_from(sv[1], buf, sizeof(buf), &n) == 0 && n == 1);
+
+	/* who sent each record */
+	as_pid(200);
+	CK(unix_send(sv[0], "a", 1, 0) == 1);
+	as_pid(300);
+	CK(unix_send(sv[0], "bb", 2, 0) == 2);
+	CK(unix_send(sv[0], "cc", 2, 0) == 2);
+	as_pid(200);
+	CK(unix_send(sv[0], "d", 1, 0) == 1);
+	CK(rec_from(sv[1], buf, sizeof(buf), &n) == 200 && n == 1 && buf[0] == 'a');
+	CK(rec_from(sv[1], buf, sizeof(buf), &n) == 300 && n == 2 && buf[0] == 'b');
+	CK(rec_from(sv[1], buf, sizeof(buf), &n) == 300 && n == 2 && buf[0] == 'c');
+	CK(rec_from(sv[1], buf, sizeof(buf), &n) == 200 && n == 1 && buf[0] == 'd');
+	/* one writer costs one change point however much it sends */
+	for (i = 0; i < 100; i++)
+		CK(unix_send(sv[0], "e", 1, 0) == 1);
+	CK(sv[1]->cred_count <= 2);
+	for (i = 0; i < 100; i++)
+		CK(rec_from(sv[1], buf, sizeof(buf), &n) == 200 && n == 1);
+
+	/* a full change-point queue is a full ring: nothing placed, EAGAIN
+	 * to a non-blocking sender, room again once the reader reads */
+	sv[0]->nonblock = 1;
+	for (i = 0, r = 1; i < 64 && r == 1; i++) {
+		as_pid(1000 + i);
+		r = unix_send(sv[0], "f", 1, 0);
+	}
+	CK(r == -EAGAIN && i > 16 && i < 64);
+	n = i - 1; /* records that went in */
+	CK(rec_from(sv[1], buf, sizeof(buf), &r) == 1000 && r == 1);
+	CK(rec_from(sv[1], buf, sizeof(buf), &r) == 1001 && r == 1);
+	as_pid(2000);
+	CK(unix_send(sv[0], "g", 1, 0) == 1);
+	for (i = 2; i < n; i++)
+		CK(rec_from(sv[1], buf, sizeof(buf), &r) == 1000 + i && r == 1);
+	CK(rec_from(sv[1], buf, sizeof(buf), &r) == 2000 && r == 1 && buf[0] == 'g');
+	/* turning it off: no credentials */
+	CK(unix_setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &zero, sizeof(zero)) == 0);
+	CK(unix_cred_at(sv[1], sv[1]->bytes_read, &(struct ucred){ 0 }) == 0);
+	unix_close(sv[0]);
+	unix_close(sv[1]);
+
+	/* a stream read stops where the sender changes */
+	CK(unix_socketpair(SOCK_STREAM, sv) == 0);
+	CK(unix_setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) == 0);
+	as_pid(200);
+	CK(unix_send(sv[0], "aa", 2, 0) == 2);
+	CK(unix_send(sv[0], "aa", 2, 0) == 2);
+	as_pid(300);
+	CK(unix_send(sv[0], "bbb", 3, 0) == 3);
+	CK(unix_cred_next(sv[1], 0, &off) == 1 && off == 4);
+	CK(cred_pid_at(sv[1], 0) == 200 && cred_pid_at(sv[1], 4) == 300);
+	CK(unix_recv(sv[1], buf, 4, 0) == 4);
+	CK(unix_cred_next(sv[1], 4, &off) == 0);
+	CK(unix_recv(sv[1], buf, sizeof(buf), 0) == 3 && same(buf, "bbb", 3));
+	unix_close(sv[0]);
+	unix_close(sv[1]);
+
+	/* a datagram's sender */
+	d1 = mk_bound("/tmp/pc1");
+	d2 = mk(SOCK_DGRAM);
+	CK(d1 && d2);
+	as_pid(400);
+	CK(dsend(d2, "/tmp/pc1", "hi", 2, 0) == 2);
+	CK(drecv(d1, buf, sizeof(buf), 0, &rx) == 2 && rx.cred.pid == 400);
+	unix_dgram_rx_free(&rx);
+	unix_close(d2);
+	unix_close(d1);
+
+	/* an accepted end inherits the option, from its first byte */
+	ls = mk(SOCK_STREAM);
+	c = mk(SOCK_STREAM);
+	CK(ls && c);
+	CK(unix_setsockopt(ls, SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)) == 0);
+	CK(unix_bind(ls, &a, addr_of(&a, "/tmp/pc2")) == 0);
+	CK(unix_listen(ls, 4) == 0);
+	CK(unix_connect(c, &a, addr_of(&a, "/tmp/pc2")) == 0);
+	as_pid(500);
+	CK(unix_send(c, "early", 5, 0) == 5);
+	CK(unix_accept(ls, NULL, NULL, &acc) == 0 && acc && acc->passcred);
+	CK(acc && cred_pid_at(acc, 0) == 500);
+	if (acc)
+		unix_close(acc);
+	unix_close(c);
+	unix_close(ls);
+	as_pid(100);
+	kprintf("done passcred\n");
+}
+
+/* FIONREAD on stream and SEQPACKET sockets: the unread payload. */
+static void t_inq(void)
+{
+	struct sockaddr_un a;
+	unix_socket_t *sv[2], *ls;
+	char buf[64];
+	int v = -1;
+
+	kprintf("RUN  inq\n");
+	uk_register_task();
+
+	/* a stream pair, as a SyncSocket is: nothing, then every unread byte */
+	CK(unix_socketpair(SOCK_STREAM, sv) == 0);
+	CK(unix_stream_inq(sv[1], &v) == 0 && v == 0);
+	CK(unix_send(sv[0], "abcd", 4, 0) == 4);
+	CK(unix_stream_inq(sv[1], &v) == 0 && v == 4);
+	CK(unix_send(sv[0], "efgh", 4, 0) == 4);
+	CK(unix_stream_inq(sv[1], &v) == 0 && v == 8);
+	CK(unix_stream_inq(sv[0], &v) == 0 && v == 0);
+	CK(unix_recv(sv[1], buf, 3, 0) == 3);
+	CK(unix_stream_inq(sv[1], &v) == 0 && v == 5);
+	CK(unix_recv(sv[1], buf, sizeof(buf), 0) == 5);
+	CK(unix_stream_inq(sv[1], &v) == 0 && v == 0);
+	unix_close(sv[0]);
+	unix_close(sv[1]);
+
+	/* SEQPACKET: the records' payload, not their headers */
+	CK(unix_socketpair(SOCK_SEQPACKET, sv) == 0);
+	CK(unix_send(sv[0], "xyz", 3, 0) == 3);
+	CK(unix_send(sv[0], "12345", 5, 0) == 5);
+	CK(unix_stream_inq(sv[1], &v) == 0 && v == 8);
+	CK(unix_recv(sv[1], buf, sizeof(buf), 0) == 3);
+	CK(unix_stream_inq(sv[1], &v) == 0 && v == 5);
+	CK(unix_recv(sv[1], buf, sizeof(buf), 0) == 5);
+	CK(unix_stream_inq(sv[1], &v) == 0 && v == 0);
+	unix_close(sv[0]);
+	unix_close(sv[1]);
+
+	/* a listener has no data of its own; a datagram socket is not ours */
+	ls = mk(SOCK_STREAM);
+	CK(ls && unix_bind(ls, &a, addr_of(&a, "/tmp/inq")) == 0);
+	CK(unix_listen(ls, 4) == 0);
+	CK(unix_stream_inq(ls, &v) == -EINVAL);
+	unix_close(ls);
+	ls = mk(SOCK_DGRAM);
+	CK(ls && unix_stream_inq(ls, &v) == -ENOTTY);
+	unix_close(ls);
+}
+
 int main(int argc, char **argv);
 int main(int argc, char **argv)
 {
@@ -583,6 +784,8 @@ int main(int argc, char **argv)
 	t_dgram();
 	t_stress();
 	t_stream();
+	t_passcred();
+	t_inq();
 	kprintf("%d checks passed, %d failed\n", g_pass, g_fail);
 	h_exit(g_fail ? 1 : 0);
 }

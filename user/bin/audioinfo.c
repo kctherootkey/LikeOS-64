@@ -232,16 +232,16 @@ static int card_from_device(const char *dev)
 static int in_audio_group(void)
 {
 	struct group *g = getgrnam("audio");
-	int list[64];
+	gid_t list[64];
 	int n, i;
 
 	if (!g)
 		return 0;
-	if ((gid_t)getegid() == g->gr_gid)
+	if (getegid() == g->gr_gid)
 		return 1;
 	n = getgroups(64, list);
 	for (i = 0; i < n; i++)
-		if ((gid_t)list[i] == g->gr_gid)
+		if (list[i] == g->gr_gid)
 			return 1;
 	return 0;
 }

@@ -585,6 +585,7 @@ static void log_status(void)
 			 s->underruns, s->paused ? " paused" : "",
 			 s->prebuffering ? " prebuffering" : "",
 			 s->draining ? " draining" : "");
+	capture_log_status();
 }
 
 /* ---- configuration reload (SIGHUP) -------------------------------------------- */
@@ -916,6 +917,9 @@ static void poll_loop(int verbose_floor)
 			if (t < timeout)
 				timeout = t + 1;
 		}
+		int ct = capture_timeout_ms(now);
+		if (ct >= 0 && ct < timeout)
+			timeout = ct;
 		if (srv.terminating)
 			timeout = timeout > 10 ? 10 : timeout;
 		if (g_fill_now)
@@ -967,6 +971,9 @@ static void poll_loop(int verbose_floor)
 			g_fill_now = 0;
 			engine_fill();
 		}
+
+		/* the recording device, on its own clock */
+		capture_service(now_ms());
 	}
 
 	free(pfd);
@@ -992,6 +999,7 @@ static void shutdown_all(void)
 	for (struct stream *s = srv.streams; s; s = s->next)
 		s->done = 1;
 	clients_reap();
+	capture_shutdown();
 	events_cache_clear();
 	if (srv.mix_ready)
 		mixer_free(&srv.mix);

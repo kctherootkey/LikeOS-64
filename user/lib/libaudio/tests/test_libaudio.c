@@ -3,7 +3,9 @@
 // values), drives flow control (credit, partial frames, non-blocking writes
 // with a full socket, large writes chunked to the payload limit), and feeds
 // the library malformed, late, unsolicited and hostile messages to check
-// that every one is caught and nothing is trusted.
+// that every one is caught and nothing is trusted.  The capture side is
+// driven the same way: recorded data with positions and timestamps, gaps,
+// a reader that falls behind, refusals and malformed data.
 //
 // Build and run (ASan + UBSan):  make -C user/lib/libaudio host-test
 //
@@ -1493,6 +1495,377 @@ static void test_no_service(void)
 	CHECK(lai_now_ms() - t0 < 5000);
 }
 
+/* ============================================================================
+ * Capture
+ * ========================================================================== */
+
+#define CAP_T0 1000000000000ull /* a recording time, ns */
+
+static void srv_cap_data(int fd, uint64_t pos, uint64_t ts, uint32_t frames,
+			 uint32_t overruns, uint32_t fb, uint32_t seed)
+{
+	static __thread uint8_t buf[AUDIOD_MAX_PAYLOAD];
+	struct aud_capture_data h;
+	uint32_t i;
+
+	memset(&h, 0, sizeof(h));
+	h.position = pos;
+	h.timestamp_ns = ts;
+	h.frames = frames;
+	h.overruns = overruns;
+	memcpy(buf, &h, sizeof(h));
+	for (i = 0; i < frames * fb; i++)
+		buf[sizeof(h) + i] = pattern(seed + i);
+	srv_send(fd, AUD_MSG_CAPTURE_DATA, buf,
+		 (uint32_t)(sizeof(h) + frames * fb));
+}
+
+static void srv_cap_open(int fd, struct aud_capture_open *o, uint32_t id)
+{
+	struct aud_capture_opened rep;
+
+	CHECK(srv_expect(fd, AUD_MSG_CAPTURE_OPEN, o, sizeof(*o)) == 0);
+	memset(&rep, 0, sizeof(rep));
+	rep.stream_id = id;
+	rep.period_frames = 160;
+	rep.buffer_bytes = 32000;
+	srv_send(fd, AUD_MSG_CAPTURE_OPEN, &rep, sizeof(rep));
+}
+
+/* 16 kHz mono S16: 2 bytes a frame, 62500 ns a frame */
+static void tc1_service(struct scenario *sc)
+{
+	struct aud_capture_open o;
+	int k;
+
+	if (srv_hello(sc->fd, AUD_CLIENT_CAPTURE, "captest") < 0)
+		return;
+	srv_cap_open(sc->fd, &o, 9);
+	CHECK_EQ(o.format, AUD_FMT_S16_LE);
+	CHECK_EQ(o.rate, 16000);
+	CHECK_EQ(o.channels, 1);
+	CHECK_EQ(o.buffer_ms, 100);
+	CHECK_EQ(o.flags, 0);
+	CHECK(strcmp(o.name, "mic") == 0);
+	CHECK(srv_expect(sc->fd, AUD_MSG_CAPTURE_START, NULL, 0) == 0);
+	srv_ok(sc->fd);
+	/* five periods, back to back */
+	for (k = 0; k < 5; k++)
+		srv_cap_data(sc->fd, 160u * (uint32_t)k,
+			     CAP_T0 + 10000000ull * (uint64_t)k, 160, 0, 2,
+			     320u * (uint32_t)k);
+	sem_post(&sc->done);
+	sem_wait_ms(&sc->go, SRV_TIMEOUT_MS);
+	/* the service dropped 160 frames, and says so */
+	srv_cap_data(sc->fd, 960, CAP_T0 + 60000000ull, 160, 1, 2, 1920);
+	/* stop: data still in flight before the OK is dropped by the
+	 * library */
+	CHECK(srv_expect(sc->fd, AUD_MSG_CAPTURE_STOP, NULL, 0) == 0);
+	srv_cap_data(sc->fd, 1120, CAP_T0 + 70000000ull, 160, 1, 2, 2240);
+	srv_ok(sc->fd);
+	/* a refused start */
+	CHECK(srv_expect(sc->fd, AUD_MSG_CAPTURE_START, NULL, 0) == 0);
+	srv_error(sc->fd, -ENODEV, "no capture device");
+	sem_wait_ms(&sc->go, SRV_TIMEOUT_MS);
+}
+
+static void test_capture_basic(void)
+{
+	struct scenario sc;
+	la_format f = { AUD_FMT_S16_LE, 16000, 1 };
+	la_capture_options o;
+	uint8_t buf[2000];
+	uint64_t ts = 0;
+	ssize_t n;
+	int err = 0, i, ok;
+
+	printf("capture: data, timestamps, positions, gaps, stop\n");
+	memset(&o, 0, sizeof(o));
+	o.buffer_ms = 100;
+	o.flags = LA_OPT_NONBLOCK;
+	o.app_name = "captest";
+	o.stream_name = "mic";
+	la_capture *c = lai_capture_open_fd(scenario_start(&sc, tc1_service),
+					    &f, &o, &err);
+	CHECK(c != NULL);
+	if (!c) {
+		sem_post(&sc.go);
+		sem_post(&sc.go);
+		scenario_end(&sc);
+		return;
+	}
+	CHECK_EQ(la_capture_id(c), 9);
+	CHECK(la_capture_fd(c) >= 0);
+	/* not started: nothing, and a non-blocking read says so */
+	CHECK_EQ(la_capture_read(c, buf, sizeof(buf), NULL), -EAGAIN);
+	CHECK_EQ(la_capture_start(c), 0);
+	CHECK(sem_wait_ms(&sc.done, SRV_TIMEOUT_MS) == 0);
+	/* wait until all five periods are here */
+	for (i = 0; i < 200 && la_capture_available(c) < 1600; i++)
+		lai_sleep_ms(5);
+	CHECK_EQ(la_capture_available(c), 1600);
+	/* 320 frames: the first two messages, recorded from CAP_T0 */
+	n = la_capture_read(c, buf, 640, &ts);
+	CHECK_EQ(n, 640);
+	CHECK_EQ(ts, CAP_T0);
+	for (ok = 1, i = 0; i < 640; i++)
+		ok &= buf[i] == pattern((size_t)i);
+	CHECK(ok);
+	CHECK_EQ(la_capture_position(c), 320);
+	/* an odd split inside a message: 100 frames, then the timestamp of
+	 * frame 420 is 100 frames (6.25 ms) after that of frame 320 */
+	n = la_capture_read(c, buf, 200 + 1, &ts);
+	CHECK_EQ(n, 200);
+	CHECK_EQ(ts, CAP_T0 + 20000000ull);
+	n = la_capture_read(c, buf, sizeof(buf), &ts);
+	CHECK_EQ(n, 1600 - 640 - 200);
+	CHECK_EQ(ts, CAP_T0 + 20000000ull + 6250000ull);
+	for (ok = 1, i = 0; i < n; i++)
+		ok &= buf[i] == pattern(840u + (size_t)i);
+	CHECK(ok);
+	CHECK_EQ(la_capture_position(c), 800);
+	CHECK_EQ(la_capture_read(c, buf, sizeof(buf), NULL), -EAGAIN);
+	CHECK_EQ(la_capture_lost_frames(c), 0);
+	CHECK_EQ(la_capture_overruns(c), 0);
+	/* less than a frame is refused, not rounded to nothing */
+	CHECK_EQ(la_capture_read(c, buf, 1, NULL), -EINVAL);
+
+	/* the service skips 160 frames */
+	sem_post(&sc.go);
+	for (i = 0; i < 200 && la_capture_available(c) < 320; i++)
+		lai_sleep_ms(5);
+	CHECK_EQ(la_capture_available(c), 320);
+	CHECK_EQ(la_capture_lost_frames(c), 160);
+	CHECK_EQ(la_capture_overruns(c), 1);
+	CHECK_EQ(la_capture_position(c), 960);
+	n = la_capture_read(c, buf, 320, &ts);
+	CHECK_EQ(ts, CAP_T0 + 60000000ull);
+	/* stop: what is buffered (and what came with the OK) is gone */
+	CHECK_EQ(la_capture_stop(c), 0);
+	CHECK_EQ(la_capture_available(c), 0);
+	/* refused start: the service's errno and text */
+	CHECK_EQ(la_capture_start(c), -ENODEV);
+	CHECK(strstr(la_capture_errmsg(c), "no capture") != NULL);
+	/* a blocking read on a stopped stream would wait forever: refused
+	 * (the handle is non-blocking here, so -EAGAIN) */
+	CHECK_EQ(la_capture_read(c, buf, sizeof(buf), NULL), -EAGAIN);
+	sem_post(&sc.go);
+	la_capture_close(c);
+	scenario_end(&sc);
+	CHECK_EQ(la_capture_read(NULL, buf, 2, NULL), -EBADF);
+}
+
+/* A reader far behind: the ring keeps the newest frames. */
+static void tc2_service(struct scenario *sc)
+{
+	struct aud_capture_open o;
+	int k;
+
+	if (srv_hello(sc->fd, AUD_CLIENT_CAPTURE, NULL) < 0)
+		return;
+	srv_cap_open(sc->fd, &o, 3);
+	CHECK(srv_expect(sc->fd, AUD_MSG_CAPTURE_START, NULL, 0) == 0);
+	srv_ok(sc->fd);
+	/* 48 kHz stereo F32 = 8 bytes a frame; the client keeps 200 ms
+	 * (9600 frames) or one message's worth, whichever is more: send
+	 * 40 x 480 = 19200 frames */
+	for (k = 0; k < 40; k++)
+		srv_cap_data(sc->fd, 480u * (uint32_t)k,
+			     CAP_T0 + 10000000ull * (uint64_t)k, 480, 0, 8,
+			     3840u * (uint32_t)k);
+	sem_post(&sc->done);
+	sem_wait_ms(&sc->go, SRV_TIMEOUT_MS);
+	/* then a malformed message: the frame count does not match */
+	{
+		struct aud_capture_data h;
+		uint8_t b[sizeof(h) + 12];
+
+		memset(&h, 0, sizeof(h));
+		h.position = 19200;
+		h.frames = 2;
+		memcpy(b, &h, sizeof(h));
+		memset(b + sizeof(h), 0, 12);
+		srv_send(sc->fd, AUD_MSG_CAPTURE_DATA, b, sizeof(b));
+	}
+	sem_wait_ms(&sc->go, SRV_TIMEOUT_MS);
+}
+
+static void test_capture_overflow(void)
+{
+	struct scenario sc;
+	la_format f = { AUD_FMT_F32_LE, 48000, 2 };
+	static uint8_t buf[200000];
+	uint64_t ts = 0;
+	ssize_t n, avail = 0;
+	int err = 0, i, ok;
+
+	printf("capture: slow reader, malformed data\n");
+	la_capture *c = lai_capture_open_fd(scenario_start(&sc, tc2_service),
+					    &f, NULL, &err);
+	CHECK(c != NULL);
+	if (!c) {
+		sem_post(&sc.go);
+		sem_post(&sc.go);
+		scenario_end(&sc);
+		return;
+	}
+	CHECK_EQ(la_capture_start(c), 0);
+	/* take everything that comes, without reading (more than the socket
+	 * holds, so the service needs us to take it off) */
+	for (i = 0; i < 2500 && sem_trywait(&sc.done) != 0; i++) {
+		CHECK_EQ(la_capture_process(c), 0);
+		lai_sleep_ms(2);
+	}
+	CHECK(i < 2500);
+	for (i = 0; i < 20; i++) {
+		CHECK_EQ(la_capture_process(c), 0);
+		lai_sleep_ms(2);
+	}
+	avail = la_capture_available(c);
+	CHECK_EQ(avail, 9600 * 8);
+	CHECK_EQ(la_capture_lost_frames(c), 19200 - 9600);
+	CHECK(la_capture_overruns(c) > 0);
+	CHECK_EQ(la_capture_position(c), 9600);
+	/* blocking read: data is there, it returns at once */
+	n = la_capture_read(c, buf, sizeof(buf), &ts);
+	CHECK_EQ(n, 9600 * 8);
+	CHECK_EQ(ts, CAP_T0 + 200000000ull);
+	for (ok = 1, i = 0; i < n; i++)
+		ok &= buf[i] == pattern(9600u * 8u + (size_t)i);
+	CHECK(ok);
+	sem_post(&sc.go);
+	/* the malformed message kills the connection */
+	for (i = 0; i < 200; i++) {
+		if (la_capture_process(c) < 0)
+			break;
+		lai_sleep_ms(5);
+	}
+	CHECK_EQ(la_capture_process(c), -EPROTO);
+	CHECK_EQ(la_capture_read(c, buf, 8, NULL), -EPROTO);
+	sem_post(&sc.go);
+	la_capture_close(c);
+	scenario_end(&sc);
+}
+
+/* A service that only plays closes a capture connection at HELLO. */
+static void tc3_service(struct scenario *sc)
+{
+	struct aud_hello h;
+
+	CHECK(srv_expect(sc->fd, AUD_MSG_HELLO, &h, sizeof(h)) == 0);
+	CHECK_EQ(h.kind, AUD_CLIENT_CAPTURE);
+}
+
+static void tc4_service(struct scenario *sc)
+{
+	struct aud_capture_info ci;
+
+	if (srv_hello(sc->fd, AUD_CLIENT_CONTROL, NULL) < 0)
+		return;
+	CHECK(srv_expect(sc->fd, AUD_MSG_GET_CAPTURE_INFO, NULL, 0) == 0);
+	memset(&ci, 0, sizeof(ci));
+	ci.present = 7;
+	ci.card = 1;
+	ci.rate = 44100;
+	ci.channels = 2;
+	ci.format = 99;
+	memset(ci.card_name, 'A', sizeof(ci.card_name));
+	ci.card_name[3] = '\033';
+	srv_send(sc->fd, AUD_MSG_GET_CAPTURE_INFO, &ci, sizeof(ci));
+	/* the second request: as an old service would, hang up */
+}
+
+static void test_capture_refusals(void)
+{
+	struct scenario sc;
+	struct aud_capture_info ci;
+	la_format f = { AUD_FMT_S16_LE, 48000, 2 };
+	la_format bad = { AUD_FMT_S16_LE, 1000, 2 };
+	la_capture_options o;
+	int err = 0;
+	la_ctl *ctl;
+
+	printf("capture: refusals, capture info\n");
+	CHECK(lai_capture_open_fd(scenario_start(&sc, tc3_service), &f, NULL,
+				  &err) == NULL);
+	CHECK_EQ(err, -ENOTSUP);
+	scenario_end(&sc);
+
+	err = 0;
+	CHECK(la_capture_open(&bad, NULL, &err) == NULL);
+	CHECK_EQ(err, -EINVAL);
+	memset(&o, 0, sizeof(o));
+	o.flags = 0x80000000u;
+	err = 0;
+	CHECK(la_capture_open(&f, &o, &err) == NULL);
+	CHECK_EQ(err, -EINVAL);
+
+	ctl = lai_ctl_open_fd(scenario_start(&sc, tc4_service), NULL, &err);
+	CHECK(ctl != NULL);
+	if (ctl) {
+		CHECK_EQ(la_get_capture_info(ctl, NULL), -EINVAL);
+		CHECK_EQ(la_get_capture_info(ctl, &ci), 0);
+		CHECK_EQ(ci.present, 1);
+		CHECK_EQ(ci.rate, 44100);
+		CHECK_EQ(ci.format, 0);
+		CHECK(strlen(ci.card_name) < sizeof(ci.card_name));
+		CHECK(strchr(ci.card_name, '\033') == NULL);
+		CHECK_EQ(la_get_capture_info(ctl, &ci), -ENOTSUP);
+		la_ctl_close(ctl);
+	}
+	scenario_end(&sc);
+}
+
+/* la_latency_ts hands out the service's timestamp and underruns. */
+static void tc5_service(struct scenario *sc)
+{
+	struct aud_stream_open o;
+	struct aud_latency l;
+
+	if (srv_hello(sc->fd, AUD_CLIENT_STREAM, "testapp") < 0)
+		return;
+	if (srv_open(sc->fd, &o, 5, 4800, 4800) < 0)
+		return;
+	CHECK(srv_expect(sc->fd, AUD_MSG_GET_LATENCY, NULL, 0) == 0);
+	memset(&l, 0, sizeof(l));
+	l.latency_us = 42000;
+	l.played_frames = 777;
+	l.timestamp_ns = CAP_T0 + 5;
+	l.underruns = 3;
+	srv_send(sc->fd, AUD_MSG_GET_LATENCY, &l, sizeof(l));
+	CHECK(srv_expect(sc->fd, AUD_MSG_GET_LATENCY, NULL, 0) == 0);
+	srv_send(sc->fd, AUD_MSG_GET_LATENCY, &l, sizeof(l));
+	sem_wait_ms(&sc->go, SRV_TIMEOUT_MS);
+}
+
+static void test_latency_ts(void)
+{
+	struct scenario sc;
+	uint64_t lat = 0, played = 0, ts = 0;
+	uint32_t under = 0;
+	int err = 0;
+	la_stream *s;
+
+	printf("latency with timestamp\n");
+	s = open_s16(scenario_start(&sc, tc5_service), LA_OPT_NONBLOCK, &err);
+	CHECK(s != NULL);
+	if (!s) {
+		sem_post(&sc.go);
+		scenario_end(&sc);
+		return;
+	}
+	CHECK_EQ(la_latency_ts(s, &lat, &played, &ts, &under), 0);
+	CHECK_EQ(lat, 42000);
+	CHECK_EQ(played, 777);
+	CHECK_EQ(ts, CAP_T0 + 5);
+	CHECK_EQ(under, 3);
+	/* every pointer may be NULL */
+	CHECK_EQ(la_latency_ts(s, NULL, NULL, NULL, NULL), 0);
+	sem_post(&sc.go);
+	la_close(s);
+	scenario_end(&sc);
+}
+
 int main(void)
 {
 	/* SIGPIPE keeps its default action: if the library ever let one
@@ -1513,6 +1886,10 @@ int main(void)
 	test_subscribe();
 	test_events();
 	test_no_service();
+	test_capture_basic();
+	test_capture_overflow();
+	test_capture_refusals();
+	test_latency_ts();
 
 	printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	return g_failures ? 1 : 0;

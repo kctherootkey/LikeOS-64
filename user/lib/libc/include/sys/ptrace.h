@@ -183,6 +183,22 @@ enum {
 };
 
 /*
+ * Register sets by ELF note type (<elf.h>) in ADDR, with a struct iovec in
+ * DATA (PTRACE_GETREGSET, PTRACE_SETREGSET): NT_PRSTATUS is struct
+ * ptrace_regs (struct user_regs_struct of <sys/user.h>), NT_PRFPREG the
+ * 512-byte FXSAVE image (struct user_fpregs_struct), the same sets as
+ * PTRACE_GETREGS and PTRACE_GETFPREGS.  iov_len is a multiple of 8: less
+ * than the set moves its start (a write keeps the rest), more is cut to the
+ * set's size, and the length moved is written back to iov_len.  Any other
+ * note type is EINVAL.
+ */
+#define PTRACE_GETREGSET 0x4204
+#define PTRACE_SETREGSET 0x4205
+
+/* The x86-64 thread-area requests, refused with EINVAL. */
+#include <asm/ptrace-abi.h>
+
+/*
  * The debug registers, indexed as the hardware numbers them.
  *
  * dr[0] through dr[3] are the watchpoint addresses.  dr[4] and dr[5] are the
@@ -321,6 +337,8 @@ struct ptrace_fpregs {
  *   SETREGS      likewise.
  *   GETFPREGS    `addr' is a `struct ptrace_fpregs *'; `data' unused.
  *   SETFPREGS    likewise.
+ *   GETREGSET    `addr' is the note type (NT_PRSTATUS, NT_PRFPREG), `data'
+ *                a `struct iovec *' cast to long.  SETREGSET likewise.
  *   CONT         `data' is a signal to deliver on resume, or 0; `addr' unused.
  *   SINGLESTEP   likewise.  SYSCALL likewise.
  *   DETACH       likewise.
@@ -341,8 +359,14 @@ struct ptrace_fpregs {
  * a malformed request.
  *
  * Because a PEEK can legitimately read -1, callers that need to tell that
- * apart from an error must clear errno first and check it afterwards. */
-long ptrace(int request, pid_t pid, void *addr, long data);
+ * apart from an error must clear errno first and check it afterwards.
+ *
+ * Declared variadic, as the other C libraries do: the arguments after the
+ * request are `pid_t pid, void *addr, long data', and callers routinely pass
+ * a plain integer for addr (PTRACE_TRACEME's 0 or 1), which a fixed pointer
+ * parameter would refuse in C++.  Arguments a request does not use may be
+ * left out. */
+long ptrace(int request, ...);
 
 #ifdef __cplusplus
 }

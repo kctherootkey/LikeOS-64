@@ -138,6 +138,7 @@ extern FILE* stderr;
 
 // File operations
 FILE* fopen(const char* pathname, const char* mode);
+FILE* freopen(const char* pathname, const char* mode, FILE* stream);
 int fclose(FILE* stream);
 FILE* popen(const char* command, const char* type);
 int pclose(FILE* stream);
@@ -147,6 +148,16 @@ int fseek(FILE* stream, long offset, int whence);
 long ftell(FILE* stream);
 int fseeko(FILE* stream, off_t offset, int whence);
 off_t ftello(FILE* stream);
+/* The large-file names: off_t is already 64 bits, so they are the same
+ * functions (as lseek64 in <unistd.h>). */
+#define fopen64 fopen
+#define freopen64 freopen
+#define tmpfile64 tmpfile
+#define fseeko64 fseeko
+#define ftello64 ftello
+#define fgetpos64 fgetpos
+#define fsetpos64 fsetpos
+#define fpos64_t fpos_t
 
 /* fpos_t and its two functions, required by ISO C.
  *

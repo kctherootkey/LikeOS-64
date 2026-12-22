@@ -27,7 +27,7 @@ CFLAGS = -Wall -Wextra -Werror -O2 -nostdlib -fno-builtin -ffreestanding \
 LDFLAGS = -shared -nostdlib -Bsymbolic --hash-style=gnu -soname libaudio.so \
           -L$(LIBC_DIR) -lc
 
-SRC = src/common.c src/stream.c src/control.c src/event.c
+SRC = src/common.c src/stream.c src/control.c src/event.c src/capture.c
 OBJ = $(SRC:.c=.o)
 HDRS = include/audio/audio.h include/audio/protocol.h src/la_internal.h
 

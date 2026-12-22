@@ -23,6 +23,7 @@
 
 #define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -83,6 +84,10 @@
 #define index lk_index
 #define rindex lk_rindex
 #define mempcpy lk_mempcpy
+#define __xpg_strerror_r lk___xpg_strerror_r
+/* An alias names its target by string, which the renames above do not
+ * reach: point it at the renamed definition. */
+#define alias(target) alias("lk_" target)
 
 #include "../user/lib/libc/src/string/string.c"
 /* strnlen.c carries the rest of the family: strnlen, strspn, strcspn,
@@ -137,6 +142,8 @@
 #undef index
 #undef rindex
 #undef mempcpy
+#undef __xpg_strerror_r
+#undef alias
 
 int likeos_errno; /* see the -Derrno= in host/test-string.sh */
 
@@ -462,6 +469,10 @@ static void test_compares(void)
 			CHECK(sgn(lk_memcmp(a, b, n)) == sgn(memcmp(a, b, n)),
 			      "\"%s\" vs \"%s\",%zu differs", a, b, n);
 
+			g_fn = "bcmp";
+			CHECK(!lk_bcmp(a, b, n) == !memcmp(a, b, n),
+			      "\"%s\" vs \"%s\",%zu differs", a, b, n);
+
 			g_fn = "strspn";
 			CHECK(lk_strspn(a, b) == strspn(a, b),
 			      "\"%s\"/\"%s\": %zu, glibc %zu", a, b,
@@ -632,6 +643,23 @@ static void test_tokenizers(void)
 	}
 }
 
+/* The XSI name strerror_r() is also linked under is the same function. */
+static void test_strerror_r(void)
+{
+	char a[64], b[64];
+
+	g_fn = "__xpg_strerror_r";
+	for (int e = 0; e < 140; e++) {
+		int ra = lk___xpg_strerror_r(e, a, sizeof(a));
+		int rb = lk_strerror_r(e, b, sizeof(b));
+
+		CHECK(ra == rb && !strcmp(a, b), "%d: %d \"%s\", strerror_r %d \"%s\"",
+		      e, ra, a, rb, b);
+	}
+	CHECK(lk___xpg_strerror_r(2, a, 1) == ERANGE && a[0] == '\0',
+	      "a one-byte buffer is not ERANGE with an empty string");
+}
+
 int main(void)
 {
 	g_pagesz = (size_t)sysconf(_SC_PAGESIZE);
@@ -641,6 +669,7 @@ int main(void)
 	test_memmove();
 	test_writers();
 	test_tokenizers();
+	test_strerror_r();
 
 	printf("%d checks, %d failure%s\n", g_checks, g_fail,
 	       g_fail == 1 ? "" : "s");

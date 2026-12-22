@@ -8,9 +8,15 @@
 // any malformed or unknown message.
 //
 // A connection is either a STREAM connection (it opens exactly one stream
-// with AUD_MSG_STREAM_OPEN and then sends DATA) or a CONTROL connection
-// (volume, outputs, stream list, event sounds, subscriptions).  The first
-// message is always AUD_MSG_HELLO.
+// with AUD_MSG_STREAM_OPEN and then sends DATA), a CAPTURE connection (it
+// opens exactly one recording stream with AUD_MSG_CAPTURE_OPEN and then
+// receives CAPTURE_DATA) or a CONTROL connection (volume, outputs, stream
+// list, event sounds, subscriptions).  The first message is always
+// AUD_MSG_HELLO.
+//
+// Capture is newer than the rest of the protocol; a service without it
+// closes a connection whose HELLO asks for the CAPTURE kind.  Nothing about
+// the other two kinds changed.
 //
 // Copyright (C) 2026 The LikeOS Project
 
@@ -67,6 +73,15 @@ enum aud_msg_type {
 	AUD_MSG_KILL_STREAM = 52, /* aud_stream_ref: owner or root */
 	AUD_MSG_GET_CARDS = 53, /* -> aud_cards */
 	AUD_MSG_SET_CARD = 54, /* aud_stream_ref (card index) -> OK; root only */
+
+	/* capture connection */
+	AUD_MSG_CAPTURE_OPEN = 60, /* c->s: aud_capture_open; s->c: aud_capture_opened */
+	AUD_MSG_CAPTURE_START = 61, /* c->s: start recording; OK, or ERROR
+				     * (ENODEV: no capture device) */
+	AUD_MSG_CAPTURE_STOP = 62, /* c->s: stop recording; OK */
+	AUD_MSG_CAPTURE_DATA = 63, /* s->c: aud_capture_data + frames */
+	/* control or capture connection */
+	AUD_MSG_GET_CAPTURE_INFO = 64, /* -> aud_capture_info */
 };
 
 struct aud_header {
@@ -78,6 +93,7 @@ struct aud_header {
 
 #define AUD_CLIENT_STREAM 1
 #define AUD_CLIENT_CONTROL 2
+#define AUD_CLIENT_CAPTURE 3
 
 struct aud_hello {
 	uint32_t version; /* AUDIOD_PROTOCOL_VERSION */
@@ -278,6 +294,52 @@ struct aud_cards {
 	uint32_t count;
 	uint32_t reserved;
 	struct aud_card_entry card[AUD_MAX_CARDS];
+};
+
+/* ---- capture ------------------------------------------------------------ */
+
+/* The service records from the card's capture device at one rate, channel
+ * count and format of its own (aud_capture_info) and converts for every
+ * capture stream: the client asks for what it wants. */
+struct aud_capture_open {
+	uint32_t format; /* AUD_FMT_* the client wants */
+	uint32_t rate; /* 4000..384000 */
+	uint32_t channels; /* 1..8 */
+	uint32_t buffer_ms; /* what the service may hold for a client that
+			     * reads slowly before it drops data; 0 = 200,
+			     * at most 2000 */
+	uint32_t flags; /* none defined: 0 */
+	uint32_t reserved[3];
+	char name[AUDIOD_NAME_MAX]; /* "Video call - chromium", ... */
+};
+
+struct aud_capture_opened {
+	uint32_t stream_id;
+	uint32_t period_frames; /* frames per CAPTURE_DATA, typically */
+	uint32_t buffer_bytes; /* the most the service holds back */
+	uint32_t reserved[5];
+};
+
+/* Header of every CAPTURE_DATA message; whole frames in the stream's
+ * format follow (`frames' of them).  `position' counts frames since the
+ * stream was opened, dropped ones included, so a jump tells the client
+ * that data was lost. */
+struct aud_capture_data {
+	uint64_t position; /* index of the first frame */
+	uint64_t timestamp_ns; /* monotonic time the first frame was recorded */
+	uint32_t frames;
+	uint32_t overruns; /* times data was dropped so far, for this stream */
+};
+
+struct aud_capture_info {
+	uint32_t present; /* a capture device exists */
+	uint32_t card; /* its card index, 0xffffffff when none */
+	uint32_t rate, channels, format; /* what the service records at */
+	uint32_t streams; /* capture streams open now */
+	uint32_t running; /* the device is recording now */
+	uint32_t reserved;
+	char card_name[64];
+	char codec[64];
 };
 
 #ifdef __cplusplus

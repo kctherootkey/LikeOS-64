@@ -9,10 +9,21 @@
 
 #include <sys/ptrace.h>
 #include <errno.h>
+#include <stdarg.h>
 #include "syscall.h"
 
-long ptrace(int request, pid_t pid, void *addr, long data)
+long ptrace(int request, ...)
 {
+	/* pid, addr, data: read as the integer registers they arrive in, so a
+	 * call that leaves trailing ones out reads harmless leftovers that
+	 * requests not using them ignore. */
+	va_list ap;
+	va_start(ap, request);
+	pid_t pid = va_arg(ap, pid_t);
+	void *addr = va_arg(ap, void *);
+	long data = va_arg(ap, long);
+	va_end(ap);
+
 	long ret = syscall4(SYS_PTRACE, (long)request, (long)pid, (long)addr, data);
 
 	/* The PEEK requests return the word they read, and that word can

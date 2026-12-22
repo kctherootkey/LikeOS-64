@@ -315,7 +315,7 @@ int main(int argc, char **argv)
 
 	/* ---- Switch credentials: groups, gid, uid (never reversed). ---- */
 	if (nsupp >= 0) {
-		if (setgroups(nsupp, (int *)supp) != 0)
+		if (setgroups(nsupp, supp) != 0)
 			fprintf(stderr, "su: setgroups: %s\n", strerror(errno));
 	} else {
 		if (initgroups(pw->pw_name, primary) != 0)

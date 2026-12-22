@@ -53,6 +53,15 @@ int copy_from_user(void *kernel_dst, const void *user_src, size_t len)
 			return -EFAULT;
 		}
 	}
+	/* Every byte must be one the process could read itself: a PROT_NONE
+	 * page is refused here, since the kernel's own access would not be,
+	 * and a hole is an error rather than a fault mid-copy.  The
+	 * destination is cleared then: a caller that does not look at the
+	 * result must never go on with stale kernel bytes. */
+	if (mm_user_access_prefix((uint64_t)user_src, len, 1) != len) {
+		mm_memset(kernel_dst, 0, len);
+		return -EFAULT;
+	}
 
 	// Temporarily allow supervisor access to user pages (SMAP bypass)
 	smap_disable();
@@ -105,6 +114,15 @@ int copy_to_user(void *user_dst, const void *kernel_src, size_t len)
 			return -EFAULT;
 		}
 	}
+	/* As in copy_from_user(): no byte into a PROT_NONE page or a hole. */
+	if (mm_user_access_prefix((uint64_t)user_dst, len, 1) != len)
+		return -EFAULT;
+	/* Nor into a page the program cannot write: a read-only mapping is
+	 * an error to report, not a fault that ends the process.  Programs
+	 * rely on it -- a system call pointed at a page is how they check
+	 * that the page really is read-only. */
+	if (!mm_user_make_writable((uint64_t)user_dst, len))
+		return -EFAULT;
 
 	// Temporarily allow supervisor access to user pages (SMAP bypass)
 	smap_disable();
@@ -128,18 +146,38 @@ int user_strnlen(const char *user_str, size_t max_len, size_t *out_len)
 	if (room == 0)
 		return -EFAULT;
 	size_t scan = (uint64_t)max_len > room ? (size_t)room : max_len;
-	// Temporarily allow user memory access
-	smap_disable();
-	size_t i;
-	for (i = 0; i < scan; i++) {
-		if (user_str[i] == '\0') {
-			*out_len = i;
-			smap_enable();
-			return 0;
+	size_t i = 0;
+
+	/* A page at a time: each one the scan reaches must be one the process
+	 * could read (no PROT_NONE page, no hole) -- and only those it
+	 * reaches, since the string ends wherever its NUL is. */
+	while (i < scan) {
+		uint64_t at = (uint64_t)user_str + i;
+		size_t stop = i + (size_t)(PAGE_SIZE - (at & (PAGE_SIZE - 1)));
+
+		if (stop > scan)
+			stop = scan;
+		if (mm_user_access_prefix(at, 1, 1) != 1)
+			return -EFAULT;
+		// Temporarily allow user memory access
+		smap_disable();
+		for (; i < stop; i++) {
+			if (user_str[i] == '\0') {
+				smap_enable();
+				*out_len = i;
+				return 0;
+			}
 		}
+		smap_enable();
 	}
-	smap_enable();
 	return scan < max_len ? -EFAULT : -EINVAL; // Too long
+}
+
+bool user_access_ok(uint64_t ptr, size_t len)
+{
+	if (!validate_user_ptr(ptr, len))
+		return false;
+	return !len || mm_user_access_prefix(ptr, len, 1) == len;
 }
 
 int copy_user_string(const char *user_str, size_t max_len,

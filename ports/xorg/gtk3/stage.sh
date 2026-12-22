@@ -270,6 +270,31 @@ stage_lib libwebkit2gtk-4.1
 stage_lib libxklavier
 stage_lib liblightdm-gobject-1
 
+# Chromium's system libraries.
+#
+# Accessibility: the AT-SPI client library and the bridge that publishes an
+# ATK tree on the accessibility bus (ATK itself is staged with the toolkit
+# above).
+stage_lib libatspi
+stage_lib libatk-bridge-2.0
+#
+# NSPR and NSS: the certificate database and client certificates.  Both
+# projects name their libraries without a version (SONAME libnss3.so, and so
+# on), so stage_lib's .so.* pattern does not match them and each is copied by
+# its plain name.  Three of them are never a DT_NEEDED of anything and are
+# loaded by NSS itself, from the directory libnss3.so was loaded from:
+# libsoftokn3.so (the software token -- the keys and the database),
+# libfreeblpriv3.so (the cryptography under it; libfreebl3.so is the older
+# name's loader) and libnssckbi.so (the built-in root certificates, which
+# Chromium loads as the "Root Certs" module).  libnsssysinit.so is the module
+# that points NSS at a system-wide database when a program asks for one.
+for l in libnspr4 libplc4 libplds4 libnss3 libnssutil3 libsmime3 libssl3 \
+	libsoftokn3 libfreebl3 libfreeblpriv3 libnssckbi libnsssysinit; do
+	[ -f "$SYSROOT/usr/lib/$l.so" ] || continue
+	cp "$SYSROOT/usr/lib/$l.so" "$DEST/lib/$l.so"
+	staged=$((staged + 1))
+done
+
 # ---------------------------------------------------------------------------
 # Programs.
 # ---------------------------------------------------------------------------
@@ -432,6 +457,34 @@ if [ -f "$SYSROOT/usr/lib/xfce4/xfconf/xfconfd" ]; then
 	mkdir -p "$DEST/usr/lib/xfce4/xfconf"
 	cp "$SYSROOT/usr/lib/xfce4/xfconf/xfconfd" \
 		"$DEST/usr/lib/xfce4/xfconf/xfconfd"
+	staged=$((staged + 1))
+fi
+
+# The accessibility bus, at the paths compiled into its service files.
+#
+# Nothing on the image starts these.  A program that turns accessibility on
+# (Chromium does when asked to) calls org.a11y.Bus.GetAddress on the session
+# bus, and the session bus starts at-spi-bus-launcher from
+# org.a11y.Bus.service (staged with the other session services below).  The
+# launcher runs a private dbus-daemon with accessibility.conf, and that bus in
+# turn starts at-spi2-registryd from its own service directory,
+# accessibility-services.  Without the launcher the address request fails and
+# the program carries on without an accessibility tree, which is the state
+# before this was here.
+if [ -f "$SYSROOT/usr/libexec/at-spi-bus-launcher" ]; then
+	mkdir -p "$DEST/usr/libexec" "$DEST/usr/share/defaults/at-spi2" \
+		"$DEST/usr/share/dbus-1/accessibility-services"
+	for h in at-spi-bus-launcher at-spi2-registryd; do
+		[ -f "$SYSROOT/usr/libexec/$h" ] || continue
+		cp "$SYSROOT/usr/libexec/$h" "$DEST/usr/libexec/$h"
+		staged=$((staged + 1))
+	done
+	cp "$SYSROOT/usr/share/defaults/at-spi2/accessibility.conf" \
+		"$DEST/usr/share/defaults/at-spi2/accessibility.conf"
+	for f in "$SYSROOT"/usr/share/dbus-1/accessibility-services/*.service; do
+		[ -f "$f" ] || continue
+		cp "$f" "$DEST/usr/share/dbus-1/accessibility-services/"
+	done
 	staged=$((staged + 1))
 fi
 
@@ -956,6 +1009,87 @@ if [ -f "$mailer" ] && ! grep -q '^X-LikeOS-Attach=' "$mailer"; then
 		{ print }
 		/^\[Desktop Entry\]/ && !done { print "X-LikeOS-Attach=claws-mail --attach %F"; done = 1 }
 	' "$mailer" >"$mailer.new" && mv "$mailer.new" "$mailer"
+fi
+
+# ---------------------------------------------------------------------------
+# Chromium (ports/xorg/chromium), from its build directory: gn and ninja
+# build it in the tree and install nothing into the sysroot.  Staged only
+# when the browser is built, and then all of it: the program and what it
+# loads from its own directory --
+#
+#   chrome                     the browser (every process runs it)
+#   *.pak, locales/*.pak       its resources and the translations of its UI
+#   icudtl.dat                 the Unicode and locale data
+#   v8_context_snapshot.bin    the JavaScript engine's start-up snapshot
+#   libEGL.so, libGLESv2.so    the names programs built against Chromium's
+#                              OpenGL ES expect beside it (the drawing code
+#                              itself is linked into chrome)
+#   libvk_swiftshader.so and vk_swiftshader_icd.json
+#                              the CPU Vulkan driver of the build; LikeOS has
+#                              no Vulkan loader, and nothing starts it unless
+#                              --enable-unsafe-swiftshader is given
+#   MEIPreload/                the sites allowed to play sound on their own
+#                              from the first visit
+#   chrome_crashpad_handler    the crash reporter, if the build has one
+#
+# -- into /usr/lib/chromium, the launcher (res/xorg/chromium/chromium.sh) as
+# /usr/bin/chromium and its desktop entry, before the index below is made:
+# the entry's MimeType line is what offers Chromium for web pages and links.
+#
+# Stripped of its symbol table too, as Chromium's own packages are: the
+# build has no debug information (symbol_level 0), so --strip-debug would
+# leave chrome at 530MB, and the static symbol table is 200MB of it.  The
+# dynamic symbols stay.  NO_STRIP=1 or NO_STRIP_USER=1 keeps everything.
+# ---------------------------------------------------------------------------
+chromium_port="$here/../chromium"
+chromium_version=$(awk '$2 == "chromium" { print $3 }' \
+	"$chromium_port/packages.list" 2>/dev/null)
+chromium_out="$chromium_port/chromium-$chromium_version/.likeos-build"
+if [ -n "$chromium_version" ] && [ -x "$chromium_out/chrome" ]; then
+	lib="$DEST/usr/lib/chromium"
+	rm -rf "$lib"
+	mkdir -p "$lib/locales"
+	strip_all=1
+	if [ "${NO_STRIP:-0}" = 1 ] || [ -n "${NO_STRIP_USER:-}" ]; then
+		strip_all=0
+	fi
+	for f in chrome chrome_crashpad_handler libEGL.so libGLESv2.so \
+		libvk_swiftshader.so; do
+		[ -f "$chromium_out/$f" ] || continue
+		if [ "$strip_all" = 1 ]; then
+			strip --strip-all -o "$lib/$f" "$chromium_out/$f"
+		else
+			cp "$chromium_out/$f" "$lib/$f"
+		fi
+		chmod 0755 "$lib/$f"
+	done
+	for f in "$chromium_out"/*.pak icudtl.dat v8_context_snapshot.bin \
+		vk_swiftshader_icd.json; do
+		case "$f" in /*) ;; *) f="$chromium_out/$f" ;; esac
+		[ -f "$f" ] || continue
+		install -m 0644 "$f" "$lib/"
+	done
+	for f in "$chromium_out"/locales/*.pak; do
+		[ -f "$f" ] && install -m 0644 "$f" "$lib/locales/"
+	done
+	if [ -d "$chromium_out/MEIPreload" ]; then
+		mkdir -p "$lib/MEIPreload"
+		install -m 0644 "$chromium_out"/MEIPreload/* "$lib/MEIPreload/"
+	fi
+	for f in chrome icudtl.dat v8_context_snapshot.bin resources.pak \
+		locales/en-US.pak; do
+		[ -f "$lib/$f" ] || {
+			echo "stage.sh: Chromium is built but $f is missing" >&2
+			exit 1
+		}
+	done
+	find "$lib" -type d -exec chmod 0755 {} +
+	install -m 0755 "$root/res/xorg/chromium/chromium.sh" \
+		"$DEST/usr/bin/chromium"
+	mkdir -p "$DEST/usr/share/applications"
+	install -m 0644 "$root/res/xorg/chromium/chromium.desktop" \
+		"$DEST/usr/share/applications/chromium.desktop"
+	staged=$((staged + 1))
 fi
 
 # The index of that directory, WITHOUT which none of it has any effect.

@@ -62,6 +62,11 @@ int strverscmp(const char* s1, const char* s2);
 /* Locale-aware comparison; the C locale collates by byte value. */
 int strcoll(const char* s1, const char* s2);
 size_t strxfrm(char* dest, const char* src, size_t n);
+/* The same in a given locale; there is one locale here. */
+#include <bits/locale_t.h>
+int strcoll_l(const char* s1, const char* s2, locale_t loc);
+size_t strxfrm_l(char* dest, const char* src, size_t n, locale_t loc);
+char* strerror_l(int errnum, locale_t loc);
 
 #ifdef __cplusplus
 }

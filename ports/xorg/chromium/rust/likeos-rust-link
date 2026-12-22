@@ -1,0 +1,37 @@
+#!/bin/sh
+# Link driver for Rust programs built for x86_64-unknown-linux-likeos outside
+# Chromium (Chromium links its Rust code through its own clang++ link steps).
+#
+# rustc hands over its objects and libraries in gnu-cc form; this adds the
+# LikeOS start file, the C library and its runtime linker, and the compiler
+# runtime, and links with Chromium's clang and lld.  The executable is a PIE
+# whose interpreter (/lib/ld-likeos.so) comes from the target spec.
+#
+# The layout is the one every LikeOS program is linked with (user_dyn.lds):
+# it defines __init_array_start/__init_array_end with default visibility, and
+# since the C library refers to them, the linker exports them for its
+# constructor runner to find.
+#
+#   CARGO_TARGET_X86_64_UNKNOWN_LINUX_LIKEOS_LINKER=.../likeos-rust-link
+#
+# Copyright (C) 2026 The LikeOS Project
+
+set -e
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../../.." && pwd)
+CHROMIUM="${LIKEOS_CHROMIUM_SRC:-$HERE/../chromium-159.0.8154.112}"
+CLANG="$CHROMIUM/third_party/llvm-build/Release+Asserts/bin/clang"
+LIBC="$ROOT/user/lib/libc"
+RTLD="$ROOT/user/lib/rtld"
+LDS="$ROOT/user/bin/user_dyn.lds"
+# The static unwinder and the compiler runtime: LikeOS has no libgcc_s.
+GCCLIB=$(dirname "$(gcc -print-libgcc-file-name)")
+
+exec "$CLANG" --target=x86_64-unknown-linux-gnu -fuse-ld=lld \
+	-nostdlib -pie -Wl,-T,"$LDS" \
+	-Wl,--hash-style=gnu -Wl,-z,now -Wl,-z,relro -Wl,--eh-frame-hdr \
+	-Wl,-rpath,/lib \
+	"$LIBC/crt1.o" "$@" \
+	-L"$LIBC" -L"$RTLD" -L"$GCCLIB" \
+	-lc -l:ld-likeos.so -lgcc

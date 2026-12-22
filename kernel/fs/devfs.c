@@ -79,6 +79,8 @@ typedef struct {
 	 * so the type alone cannot say which node a descriptor refers to — and
 	 * that is exactly what a /dev/fd/N symlink has to report. */
 	char path[32];
+	/* DEVFS_TYPE_ANON: the file's own inode number (devfs_fstat). */
+	uint64_t anon_ino;
 	/* DEVFS_TYPE_TTY on the console: this open's token for the console's
 	 * KD* modes (keyboard_console_file_token()), which are put back when
 	 * the file that last changed them is closed.  0 for other terminals. */
@@ -86,6 +88,20 @@ typedef struct {
 } devfs_file_t;
 
 static vfs_ops_t g_devfs_ops;
+
+/* Inode numbers.  A /dev/shm object (and a memfd) carries its own, counted
+ * from 1.  Every other name gets one derived from what it is, the same for
+ * every stat and fstat of it: a device node from its device number (two
+ * names share one only when they are the same device), a directory or link
+ * from its path, an anonymous file from its own counter.  Each kind has a
+ * range of its own above anything the shm counter reaches. */
+#define DEVFS_INO_CHR (1ULL << 40)
+#define DEVFS_INO_BLK (2ULL << 40)
+#define DEVFS_INO_NAME (3ULL << 40)
+#define DEVFS_INO_ANON (4ULL << 40)
+#define DEVFS_INO_LOW_MASK ((1ULL << 40) - 1)
+
+static uint64_t g_devfs_anon_ino;
 
 /* ftruncate() on a shared memory object sets how much memory it holds; this is
  * how a process decides the size of a region before mapping it.  No other
@@ -205,6 +221,29 @@ static int devfs_vop_readlink(vfs_mount_t *m, const char *path, char *buf,
 	return devfs_readlink(path, buf, bufsz);
 }
 
+/* statfs(): /dev and the shared memory objects in /dev/shm are RAM, and
+ * report the RAM filesystem's type (TMPFS_MAGIC), as programs that check
+ * where /dev/shm lives expect. */
+static int devfs_vop_statfs(vfs_mount_t *m, struct vfs_statfs *out)
+{
+	(void)m;
+	mm_memset(out, 0, sizeof(*out));
+	out->f_type = 0x01021994UL;
+	out->f_bsize = PAGE_SIZE;
+	out->f_frsize = PAGE_SIZE;
+	out->f_namelen = VFS_NAME_MAX;
+	return ST_OK;
+}
+
+static devfs_file_t *devfs_file_of(vfs_file_t *f);
+
+int devfs_file_is_anon(vfs_file_t *f)
+{
+	devfs_file_t *df = devfs_file_of(f);
+
+	return df && df->type == DEVFS_TYPE_ANON;
+}
+
 int devfs_init(void)
 {
 	g_devfs_ops.open = devfs_vop_open;
@@ -227,6 +266,7 @@ int devfs_init(void)
 	g_devfs_ops.lstat = devfs_vop_lstat;
 	g_devfs_ops.readlink = devfs_vop_readlink;
 	g_devfs_ops.fsync = devfs_fsync;
+	g_devfs_ops.statfs = devfs_vop_statfs;
 	/* /dev/kmsg (kernel/fs/kmsg.c). */
 	kmsg_init();
 	/* /dev/devevents (kernel/fs/devevent.c). */
@@ -737,6 +777,7 @@ vfs_file_t *device_anon_file(const struct device_ops *ops, void *priv,
 	if (!df)
 		return NULL;
 	df->type = DEVFS_TYPE_ANON;
+	df->anon_ino = __atomic_add_fetch(&g_devfs_anon_ino, 1, __ATOMIC_RELAXED);
 	df->aops = ops;
 	df->dev_priv = priv;
 	df->vfs.flags = flags;
@@ -1256,9 +1297,51 @@ static uint64_t devfs_node_time(uint64_t ctime)
 	return timer_get_boot_epoch();
 }
 
+/* A directory's or link's inode number: a 64-bit FNV-1a hash of its path,
+ * without a trailing slash, folded into the name range. */
+static uint64_t devfs_name_ino(const char *path)
+{
+	uint64_t h = 0xcbf29ce484222325ULL;
+	size_t n = 0;
+
+	while (path[n])
+		n++;
+	while (n > 1 && path[n - 1] == '/')
+		n--;
+	for (size_t i = 0; i < n; i++) {
+		h ^= (uint8_t)path[i];
+		h *= 0x100000001b3ULL;
+	}
+	return DEVFS_INO_NAME | ((h ^ (h >> 40)) & DEVFS_INO_LOW_MASK);
+}
+
+/* Fill in the inode number of what `path' names, `st' already filled. */
+static void devfs_set_ino(struct kstat *st, const char *path)
+{
+	if (S_ISCHR(st->st_mode))
+		st->st_ino = DEVFS_INO_CHR | (st->st_rdev & 0xffffffffULL);
+	else if (S_ISBLK(st->st_mode))
+		st->st_ino = DEVFS_INO_BLK | (st->st_rdev & 0xffffffffULL);
+	else if (!st->st_ino)
+		st->st_ino = devfs_name_ino(path);
+}
+
+void devfs_stat_ids(struct kstat *st, const char *path)
+{
+	st->st_dev = vfs_devfs_dev();
+	st->st_ino = 0;
+	if (S_ISLNK(st->st_mode))
+		st->st_ino = devfs_name_ino(path);
+	else
+		devfs_set_ino(st, path);
+}
+
+static int devfs_stat_node(const char *path, struct kstat *st);
+
 int devfs_stat(const char *path, struct kstat *st)
 {
 	char resolved[DEVFS_NODE_PATH_MAX];
+	int r;
 
 	if (!path || !st)
 		return ST_INVALID;
@@ -1270,6 +1353,15 @@ int devfs_stat(const char *path, struct kstat *st)
 		if (lr == 1)
 			path = resolved;
 	}
+	r = devfs_stat_node(path, st);
+	if (r == ST_OK)
+		devfs_set_ino(st, path);
+	return r;
+}
+
+/* stat() of a name that is not a registered link. */
+static int devfs_stat_node(const char *path, struct kstat *st)
+{
 	mm_memset(st, 0, sizeof(*st));
 	/* Built-in nodes and directories: there since boot.  Registered
 	 * nodes overwrite this with their own time below. */
@@ -1673,6 +1765,28 @@ static unsigned devfs_write_dirent64(char *out, unsigned out_size,
 	return 1;
 }
 
+/* One directory entry of `dir', with the inode number lstat() reports for
+ * it: a listing and a stat of the same name must agree (programs pair
+ * d_ino with st_ino to recognise a file).  `fallback' is used only for a
+ * name that cannot be looked up any more -- gone between the two steps. */
+static unsigned devfs_dent(const char *dir, char *out, unsigned out_size,
+			   unsigned *out_off, const char *name,
+			   uint64_t fallback, uint8_t type)
+{
+	char path[DEVFS_NODE_PATH_MAX];
+	struct kstat st;
+	uint64_t ino = fallback;
+
+	if (ksnprintf(path, sizeof(path), "%s/%s", dir, name) <
+	    (int)sizeof(path)) {
+		if (is_prefix(path, "/dev/fd/"))
+			ino = devfs_name_ino(path); /* as lstat of the link */
+		else if (devfs_lstat(path, &st) == ST_OK && st.st_ino)
+			ino = st.st_ino;
+	}
+	return devfs_write_dirent64(out, out_size, out_off, name, ino, type);
+}
+
 /* devfs_file_t.dir_pos: 0 not started, 1 finished, DEVFS_DIRPOS_REG + i
  * resume a listing of registered nodes at child i. */
 #define DEVFS_DIRPOS_REG 0x1000u
@@ -1704,6 +1818,12 @@ long devfs_readdir(vfs_file_t *f, void *buf, long bytes)
 	}
 
 	unsigned out_off = 0;
+	const char *ddir = df->type == DEVFS_TYPE_PTS_DIR    ? "/dev/pts" :
+			   df->type == DEVFS_TYPE_INPUT_DIR  ? "/dev/input" :
+			   df->type == DEVFS_TYPE_FD_DIR     ? "/dev/fd" :
+			   df->type == DEVFS_TYPE_SHM_DIR    ? "/dev/shm" :
+			   df->type == DEVFS_TYPE_DEVICE_DIR ? df->npath :
+							       "/dev";
 	/* A /dev listing resumed in the registered nodes. */
 	if (df->type == DEVFS_TYPE_DIR && df->dir_pos >= DEVFS_DIRPOS_REG) {
 		char nm[DEVFS_NODE_PATH_MAX];
@@ -1711,7 +1831,7 @@ long devfs_readdir(vfs_file_t *f, void *buf, long bytes)
 		unsigned i = df->dir_pos - DEVFS_DIRPOS_REG;
 
 		for (; devfs_node_child("/dev", i, nm, sizeof(nm), &dt); i++) {
-			if (!devfs_write_dirent64((char *)buf, (unsigned)bytes,
+			if (!devfs_dent(ddir, (char *)buf, (unsigned)bytes,
 						  &out_off, nm, 100 + i,
 						  (uint8_t)dt)) {
 				if (out_off == 0)
@@ -1735,7 +1855,7 @@ long devfs_readdir(vfs_file_t *f, void *buf, long bytes)
 
 		while ((u = evdev_next_unit(u)) >= 0) {
 			ksnprintf(nm, sizeof(nm), "event%d", u);
-			if (!devfs_write_dirent64((char *)buf, (unsigned)bytes,
+			if (!devfs_dent(ddir, (char *)buf, (unsigned)bytes,
 						  &out_off, nm, 200 + (unsigned)u,
 						  2)) {
 				if (out_off == 0)
@@ -1749,40 +1869,40 @@ long devfs_readdir(vfs_file_t *f, void *buf, long bytes)
 		return (long)out_off;
 	}
 	if (df->type == DEVFS_TYPE_DIR) {
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "tty", 1, 2);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "console", 2, 2);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "tty0", 3, 2);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "ptmx", 4, 2);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "pts", 5, 4);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "random", 6, 2);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "urandom", 7, 2);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "null", 8, 2);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "zero", 9, 2);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "fb0", 10, 2);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "input", 11, 4);
 		/* Descriptor aliases: the /dev/fd directory (DT_DIR) and the
 		 * three standard-stream names, which are symlinks to the
 		 * descriptor they name (DT_LNK), as on every other Unix. */
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "fd", 12, 4);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "stdin", 13, 10);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "stdout", 14, 10);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "stderr", 15, 10);
-		devfs_write_dirent64((char *)buf, (unsigned)bytes, &out_off,
+		devfs_dent(ddir, (char *)buf, (unsigned)bytes, &out_off,
 				     "shm", 16, 4);
 		/* Registered nodes directly under /dev, resumable: dir_pos
 		 * holds DEVFS_DIRPOS_REG + the index of the next one. */
@@ -1794,7 +1914,7 @@ long devfs_readdir(vfs_file_t *f, void *buf, long bytes)
 			for (i = 0;
 			     devfs_node_child("/dev", i, nm, sizeof(nm), &dt);
 			     i++) {
-				if (!devfs_write_dirent64((char *)buf,
+				if (!devfs_dent(ddir, (char *)buf,
 							  (unsigned)bytes,
 							  &out_off, nm, 100 + i,
 							  (uint8_t)dt)) {
@@ -1817,7 +1937,7 @@ long devfs_readdir(vfs_file_t *f, void *buf, long bytes)
 		for (; df->npath[0] && devfs_node_child(df->npath, i, nm,
 							 sizeof(nm), &dt);
 		     i++) {
-			if (!devfs_write_dirent64((char *)buf, (unsigned)bytes,
+			if (!devfs_dent(ddir, (char *)buf, (unsigned)bytes,
 						  &out_off, nm, 100 + i,
 						  (uint8_t)dt)) {
 				if (out_off == 0)
@@ -1833,7 +1953,7 @@ long devfs_readdir(vfs_file_t *f, void *buf, long bytes)
 	if (df->type == DEVFS_TYPE_SHM_DIR) {
 		char nm[SHM_NAME_MAX];
 		for (unsigned i = 0; shm_enumerate(i, nm, sizeof(nm)); i++)
-			devfs_write_dirent64((char *)buf, (unsigned)bytes,
+			devfs_dent(ddir, (char *)buf, (unsigned)bytes,
 					     &out_off, nm, 300 + i, 8 /*DT_REG*/);
 		df->dir_pos = 1;
 		return (long)out_off;
@@ -1841,10 +1961,12 @@ long devfs_readdir(vfs_file_t *f, void *buf, long bytes)
 	/* /dev/fd: one entry per descriptor the CALLING task has open. */
 	if (df->type == DEVFS_TYPE_FD_DIR) {
 		task_t *cur = sched_current();
-		for (int i = 0; cur && i < TASK_MAX_FDS; i++) {
+		unsigned span = cur ? task_fd_span(cur) : 0;
+
+		for (int i = 0; cur && (unsigned)i < span; i++) {
 			/* 0/1/2 are always open (they may be console markers
 			 * with a NULL slot); the rest need a live entry. */
-			if (i > 2 && task_fds(cur)[i] == NULL)
+			if (i > 2 && task_fd_get(cur, (unsigned)i) == NULL)
 				continue;
 			char name[8];
 			int len = 0;
@@ -1865,7 +1987,7 @@ long devfs_readdir(vfs_file_t *f, void *buf, long bytes)
 			/* DT_LNK: these entries are symlinks to whatever the
 			 * descriptor refers to, the conventional Unix shape.
 			 * DT_UNKNOWN forced ls to lstat every one of them. */
-			if (!devfs_write_dirent64((char *)buf, (unsigned)bytes,
+			if (!devfs_dent(ddir, (char *)buf, (unsigned)bytes,
 						  &out_off, name,
 						  (uint64_t)(300 + i), 10))
 				break;
@@ -1894,7 +2016,7 @@ long devfs_readdir(vfs_file_t *f, void *buf, long bytes)
 			}
 		}
 		name[len] = '\0';
-		if (!devfs_write_dirent64((char *)buf, (unsigned)bytes,
+		if (!devfs_dent(ddir, (char *)buf, (unsigned)bytes,
 					  &out_off, name, (uint64_t)(100 + i),
 					  2)) {
 			break;
@@ -1997,6 +2119,71 @@ int64_t sys_memfd_create(uint64_t name_ptr, uint64_t flags)
 	if (flags & MFD_CLOEXEC)
 		task_set_fd_flags(cur, (unsigned)fd, FD_CLOEXEC);
 	return fd;
+}
+
+int devfs_shm_handle(shm_object_t *obj, int flags, vfs_file_t **out)
+{
+	devfs_file_t *df;
+
+	if (!obj || !out)
+		return -EINVAL;
+	df = devfs_alloc_file();
+	if (!df) {
+		shm_put(obj);
+		return -ENOMEM;
+	}
+	df->type = DEVFS_TYPE_SHM;
+	df->shm = obj;
+	ksnprintf(df->path, sizeof(df->path), "/SYSV%08x (deleted)",
+		  (unsigned)obj->ino);
+	df->vfs.refcount = 1;
+	df->vfs.flags = flags;
+	*out = &df->vfs;
+	return 0;
+}
+
+int devfs_reopen(vfs_file_t *f, int flags, vfs_file_t **out)
+{
+	devfs_file_t *df = devfs_file_of(f);
+	devfs_file_t *nf;
+	shm_object_t *o;
+	cred_t *c = current_cred();
+	int acc = flags & 3; /* the access mode */
+	int want = 0;
+
+	if (!df || df->type != DEVFS_TYPE_SHM || !df->shm || !out)
+		return ST_NXIO;
+	o = df->shm;
+	if (!(flags & O_PATH)) {
+		if (acc == O_RDONLY || acc == O_RDWR || acc == 3)
+			want |= MAY_READ;
+		if (acc == O_WRONLY || acc == O_RDWR || acc == 3 ||
+		    (flags & O_TRUNC))
+			want |= MAY_WRITE;
+	}
+	if (c && want &&
+	    cred_check_access(c, S_IFREG | (o->mode & 0777), o->uid, o->gid,
+			      want) != 0)
+		return ST_ACCESS;
+	nf = devfs_alloc_file();
+	if (!nf)
+		return ST_NOMEM;
+	shm_get(o);
+	nf->type = DEVFS_TYPE_SHM;
+	nf->shm = o;
+	kstrncpy(nf->path, df->path, sizeof(nf->path));
+	nf->vfs.refcount = 1;
+	nf->vfs.flags = flags;
+	if ((flags & O_TRUNC) && (want & MAY_WRITE)) {
+		int r = devfs_truncate(&nf->vfs, 0);
+
+		if (r != ST_OK) {
+			vfs_close(&nf->vfs);
+			return r;
+		}
+	}
+	*out = &nf->vfs;
+	return ST_OK;
 }
 
 /* fcntl(F_ADD_SEALS / F_GET_SEALS) on a memfd. */
@@ -2372,6 +2559,17 @@ int devfs_ioctl(vfs_file_t *f, unsigned long req, void *argp, task_t *cur)
          * ioctl(ptm_fd, TIOCSWINSZ, &ws) to resize each pane after a split;
          * without this the ioctl returns ENOTTY and the server exits. */
 		tty_t *slave = tty_get_pty_slave(df->pty_id);
+		/* tcflush() names the queues as the caller sees them: the
+		 * master's input is the slave's output and the other way
+		 * round. */
+		if (slave && req == TCFLSH) {
+			unsigned long sel = (unsigned long)argp;
+
+			if (sel == TCIFLUSH)
+				argp = (void *)(unsigned long)TCOFLUSH;
+			else if (sel == TCOFLUSH)
+				argp = (void *)(unsigned long)TCIFLUSH;
+		}
 		if (slave)
 			return tty_ioctl(slave, req, argp, cur);
 	}
@@ -2395,6 +2593,31 @@ struct evdev_client *devfs_evdev_client(vfs_file_t *f)
 	return df->evdev_client;
 }
 
+static int devfs_fstat_file(devfs_file_t *df, vfs_file_t *f,
+			    struct kstat *st);
+
+/* The name a directory handle of `type' is open on, for its inode number. */
+static const char *devfs_dir_name(const devfs_file_t *df)
+{
+	switch (df->type) {
+	case DEVFS_TYPE_PTS_DIR:
+		return "/dev/pts";
+	case DEVFS_TYPE_INPUT_DIR:
+		return "/dev/input";
+	case DEVFS_TYPE_FD_DIR:
+		return "/dev/fd";
+	case DEVFS_TYPE_SHM_DIR:
+		return "/dev/shm";
+	case DEVFS_TYPE_DEVICE_DIR:
+		return df->npath[0] ? df->npath : "/dev";
+	default:
+		return "/dev";
+	}
+}
+
+/* fstat() of a devfs handle: what stat() of its name reports, device and
+ * inode number included.  An anonymous file is on no filesystem: it reports
+ * the anonymous files' device and an inode number of its own. */
 int devfs_fstat(vfs_file_t *f, struct kstat *st)
 {
 	if (!f || f->ops != &g_devfs_ops || !st)
@@ -2402,6 +2625,23 @@ int devfs_fstat(vfs_file_t *f, struct kstat *st)
 	devfs_file_t *df = (devfs_file_t *)f->fs_private;
 	if (!df)
 		return -EINVAL;
+	int r = devfs_fstat_file(df, f, st);
+
+	if (r != 0)
+		return r;
+	if (df->type == DEVFS_TYPE_ANON) {
+		st->st_dev = VFS_DEV_ANON_FILES;
+		st->st_ino = DEVFS_INO_ANON | (df->anon_ino & DEVFS_INO_LOW_MASK);
+		return 0;
+	}
+	st->st_dev = vfs_devfs_dev();
+	devfs_set_ino(st, devfs_dir_name(df));
+	return 0;
+}
+
+static int devfs_fstat_file(devfs_file_t *df, vfs_file_t *f,
+			    struct kstat *st)
+{
 	uint32_t perm, uid = 0, gid = 0, rmaj, rmin;
 
 	/* Shared memory objects are not devices: they have an owner, a mode and
@@ -2628,6 +2868,7 @@ static int devfs_lstat(const char *path, struct kstat *st)
 	mm_memset(st, 0, sizeof(*st));
 	st->st_mode = S_IFLNK | 0777;
 	st->st_nlink = 1;
+	st->st_ino = devfs_name_ino(path);
 	st->st_size = (uint64_t)len;
 	st->st_blksize = 4096;
 	{

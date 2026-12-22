@@ -309,6 +309,17 @@ typedef struct procmapinfo {
 #define SYS_PRCTL 441 /* (option, arg2, arg3, arg4, arg5) */
 /* Advisory whole-file locks (kernel/fs/flock.c).  (fd, operation) */
 #define SYS_FLOCK 442
+#define SYS_PIPE2 443 /* (fds[2], flags) */
+#define SYS_PRLIMIT64 444 /* (pid, resource, new, old) */
+#define SYS_WAITID 445 /* (idtype, id, siginfo*, options, rusage*) */
+#define SYS_GETCPU 446 /* (cpu*, node*, unused) */
+#define SYS_CLOSE_RANGE 447 /* (first, last, flags) */
+#define SYS_UNSHARE 448 /* (flags) */
+#define SYS_SETNS 449 /* (fd, nstype) */
+#define SYS_COPY_FILE_RANGE 450 /* (fd_in, off_in*, fd_out, off_out*, len, flags) */
+#define SYS_SPLICE 451 /* (fd_in, off_in*, fd_out, off_out*, len, flags) */
+#define SYS_TEE 452 /* (fd_in, fd_out, len, flags) */
+#define SYS_VMSPLICE 453 /* (fd, iov*, nr_segs, flags) */
 #define MS_ASYNC 1
 #define MS_INVALIDATE 2
 #define MS_SYNC 4
@@ -368,6 +379,7 @@ typedef struct procmapinfo {
 #define IPC_RMID 0
 #define IPC_SET 1
 #define IPC_STAT 2
+#define IPC_INFO 3 /* shmctl: the System V shared memory limits */
 #define SHM_RDONLY 010000
 
 struct k_ipc_perm {
@@ -375,6 +387,13 @@ struct k_ipc_perm {
 	uint32_t uid, gid, cuid, cgid;
 	uint32_t mode;
 	uint32_t seq;
+};
+
+/* shmctl(IPC_INFO): the limits, in the layout programs pass a struct
+ * shminfo for (shmall in pages, the rest in bytes or counts). */
+struct k_shminfo {
+	uint64_t shmmax, shmmin, shmmni, shmseg, shmall;
+	uint64_t unused[4];
 };
 
 struct k_shmid_ds {
@@ -480,7 +499,17 @@ typedef struct k_sysinfo {
 #define O_TRUNC 0x0200
 #define O_APPEND 0x0400
 #define O_NONBLOCK 0x0800
+/* Direct I/O: kept in the open flags; a filesystem that does it (NTFS)
+ * writes through to the device, the others treat it as a hint. */
+#define O_DIRECT 0x4000
+/* Signal-driven I/O: there is no SIGIO delivery, so neither open() nor
+ * F_SETFL keeps it and F_GETFL never reports it. */
+#define O_ASYNC 0x2000
 #define O_CLOEXEC 0x80000
+/* A descriptor that only names a file: no access is checked or granted, so
+ * reading, writing, ioctl, mmap, chmod and the like fail EBADF on it;
+ * fstat, fchdir and the *at() calls work. */
+#define O_PATH 0x200000
 
 // Socket creation flags (OR'd into type)
 #define SOCK_NONBLOCK O_NONBLOCK
@@ -494,6 +523,8 @@ typedef struct k_sysinfo {
 #define F_SETFL 4
 #define F_DUPFD_CLOEXEC 1030
 #define F_DUPFD_QUERY 1027 /* 1 if arg names the same open file description */
+#define F_SETPIPE_SZ 1031 /* resize a pipe's buffer; returns the size */
+#define F_GETPIPE_SZ 1032
 /* POSIX advisory record locking (see kernel/fs/frlock.c). */
 #define F_GETLK 5
 #define F_SETLK 6
@@ -538,6 +569,9 @@ typedef struct k_flock {
 /* Pure hints: no bits of behaviour behind them on this kernel. */
 #define MAP_NORESERVE 0x4000
 #define MAP_STACK 0x20000
+/* Huge-page mappings: there is no huge-page pool, so a request for one
+ * fails with ENOMEM, as when the pool is empty. */
+#define MAP_HUGETLB 0x40000
 
 // mmap failure return
 #define MAP_FAILED ((void *)-1)

@@ -803,6 +803,13 @@ void i915_engine_retire(struct i915_engine *e)
 		if (!e->inflight)
 			e->inflight_tail = NULL;
 		rq->next = NULL;
+		/* The engine has read the ring this far.  Recorded here,
+		 * where requests leave in order: done after the lock, a
+		 * retirer that was held up put the head back to where an
+		 * older request ended, and a ring with nothing left in
+		 * flight could look full for good. */
+		if (rq->lrc && rq->lrc->obj)
+			rq->lrc->ring.head = rq->ring_tail;
 		*dp = rq;
 		dp = &rq->next;
 	}
@@ -815,9 +822,6 @@ void i915_engine_retire(struct i915_engine *e)
 	while (done) {
 		struct i915_request *rq = done;
 		done = rq->next;
-		/* the engine has read the ring this far */
-		if (rq->lrc && rq->lrc->obj)
-			rq->lrc->ring.head = rq->ring_tail;
 		i915_request_put(rq);
 	}
 	poll_notify_wq(&e->wq);
@@ -860,7 +864,7 @@ void i915_engine_report_stuck(struct i915_device *i915, uint64_t context, uint64
 		head_id = e->inflight->lrc ? e->inflight->lrc->guc_id : 0;
 		if (e->inflight->ctx) {
 			head_ctx = e->inflight->ctx->id;
-			head_file = e->inflight->ctx->fp ? e->inflight->ctx->fp->file_id : 0;
+			head_file = e->inflight->ctx->file_id;
 		}
 	}
 	spin_unlock_irqrestore(&e->lock, fl);
@@ -1060,10 +1064,126 @@ static void sfc_unlock(struct i915_engine *e)
 	i915_write32(e->i915, r.lock_reg, i915_read32(e->i915, r.lock_reg) & ~r.lock_bit);
 }
 
+/* A request the reset leaves behind: its context's ring begins after it, in
+ * the image the engine loads as well as in the driver's own book-keeping.
+ * The tail is not touched: requests of the same ring may be queued behind
+ * this one, and a client may be writing another at this moment.  Caller holds
+ * e->lock. */
+static void reset_skip_request(struct i915_engine *e, struct i915_request *rq)
+{
+	struct i915_device *i915 = e->i915;
+	struct i915_lrc *lrc = rq->lrc;
+	struct i915_lrc_layout l;
+
+	if (!lrc)
+		return;
+	if (lrc->obj && lrc->regs && i915_lrc_layout(i915->info->gen_x10, e->class, &l) == 0) {
+		lrc->regs[l.ring_head + 1] = rq->ring_tail;
+		lrc->regs[l.ring_tail + 1] = rq->ring_tail;
+		/* the engine was stopped before the reset: a context saved
+		 * meanwhile carries the stop bit */
+		if (i915->info->gen_x10 >= 120 && l.mi_mode) {
+			lrc->regs[l.mi_mode + 1] &= ~(uint32_t)STOP_RING;
+			lrc->regs[l.mi_mode + 1] |= (uint32_t)STOP_RING << 16;
+		}
+	}
+	lrc->ring.head = rq->ring_tail;
+}
+
+/* The engine has been reset: everything in flight is lost.  The requests
+ * fail, their contexts are marked, and they are handed back on `*out' for
+ * their fences to be signalled and their references dropped outside the
+ * lock.  What is still queued has not been touched by the engine and runs
+ * once it is back, except the requests of a context that is banned now. */
+static void reset_take_lost(struct i915_engine *e, struct i915_request **out)
+{
+	struct i915_request *lost, **tailp, **qp, *qlast = NULL;
+	uint32_t last_seqno = 0;
+	int any = 0, kept = 0;
+	uint64_t fl;
+
+	spin_lock_irqsave(&e->lock, &fl);
+	lost = e->inflight;
+	e->inflight = e->inflight_tail = NULL;
+	e->active_ctx = NULL;
+	e->active_lrc = NULL;
+	e->active_ctx_id = 0;
+	e->port_busy = 0;
+	e->hang_head_ns = 0;
+	/* nothing stays loaded across a reset */
+	for (int i = 0; i < 2; i++) {
+		if (e->resident[i])
+			i915_engine_ctx_release_locked(e, e->resident[i]);
+		e->resident[i] = NULL;
+	}
+	tailp = &lost;
+	for (struct i915_request *rq = lost; rq; rq = rq->next) {
+		int first = rq == lost;
+		if (rq->ctx) {
+			rq->ctx->reset_count++;
+			if (first) {
+				rq->ctx->batch_active++;
+				rq->ctx->hang_count++;
+				/* A context that asked not to be recovered is
+				 * done at its first hang: its client replaces
+				 * it as soon as a submission fails, and the
+				 * state the engine saved of it mid-hang is
+				 * nothing to run on.  Others get three. */
+				if (rq->ctx->bannable &&
+				    (rq->ctx->hang_count >= 3 || !rq->ctx->recoverable))
+					rq->ctx->banned = 1;
+			} else {
+				rq->ctx->batch_pending++;
+			}
+		}
+		rq->guilty = first;
+		rq->fence->error = -EIO;
+		reset_skip_request(e, rq);
+		last_seqno = rq->seqno;
+		any = 1;
+		tailp = &rq->next;
+	}
+	for (qp = &e->queue; *qp;) {
+		struct i915_request *rq = *qp;
+		if (!rq->ctx || !rq->ctx->banned) {
+			kept = 1;
+			qlast = rq;
+			qp = &rq->next;
+			continue;
+		}
+		*qp = rq->next;
+		rq->next = NULL;
+		rq->ctx->batch_pending++;
+		rq->fence->error = -EIO;
+		reset_skip_request(e, rq);
+		if (!kept) {
+			last_seqno = rq->seqno;
+			any = 1;
+		}
+		*tailp = rq;
+		tailp = &rq->next;
+	}
+	e->queue_tail = qlast;
+	/* The sequence stands at the last request that will not run, and no
+	 * further: one still queued is not done, and its completion must be
+	 * seen as progress when it comes.  After the errors above, since a
+	 * waiter that polls signals whatever the sequence has passed. */
+	if (any) {
+		__asm__ volatile("mfence" ::: "memory");
+		e->hwsp[I915_HWS_SEQNO_INDEX] = last_seqno;
+		__asm__ volatile("clflush (%0)" ::"r"(&e->hwsp[I915_HWS_SEQNO_INDEX]) : "memory");
+		if ((int32_t)(last_seqno - e->last_retired) > 0)
+			e->last_retired = last_seqno;
+	}
+	spin_unlock_irqrestore(&e->lock, fl);
+	*out = lost;
+}
+
 int i915_engine_reset(struct i915_engine *e, const char *why)
 {
 	struct i915_device *i915 = e->i915;
 	uint32_t base = e->mmio_base;
+	struct i915_request *lost = NULL;
 	uint64_t fl;
 
 	if (i915_is_legacy(i915))
@@ -1130,6 +1250,11 @@ int i915_engine_reset(struct i915_engine *e, const char *why)
 		}
 	}
 	i915->gpu_reset_count++;
+	/* From here until the engine runs again nothing is handed to it: a
+	 * client submitting meanwhile only queues. */
+	spin_lock_irqsave(&e->lock, &fl);
+	e->resetting = 1;
+	spin_unlock_irqrestore(&e->lock, fl);
 	i915_fw_get(i915, I915_FW_ALL);
 	/* Wa_22011802037: from Gen11 to before Meteor Lake (and its first
 	 * stepping) the command streamer is stopped first, and any
@@ -1171,77 +1296,21 @@ int i915_engine_reset(struct i915_engine *e, const char *why)
 		(void)pci_driver_error_clear_text(i915->pci, "i915",
 						  I915_TEXT_ENGINE_RESET_FAILED);
 
-	/* Everything in flight is lost: the requests fail, their contexts
-	 * are marked, and the hardware starts over. */
-	spin_lock_irqsave(&e->lock, &fl);
-	struct i915_request *lost = e->inflight;
-	e->inflight = e->inflight_tail = NULL;
-	e->active_ctx = NULL;
-	e->active_lrc = NULL;
-	e->active_ctx_id = 0;
-	e->port_busy = 0;
-	/* nothing stays loaded across a reset */
-	for (int i = 0; i < 2; i++) {
-		if (e->resident[i] && e->nstale < (int)(sizeof(e->stale) / sizeof(e->stale[0])))
-			e->stale[e->nstale++] = e->resident[i];
-		e->resident[i] = NULL;
-	}
-	spin_unlock_irqrestore(&e->lock, fl);
+	/* What the engine did finish before it was stopped is done, not lost. */
+	i915_engine_retire(e);
+	reset_take_lost(e, &lost);
 	i915_engine_drop_stale(e);
-	int first = 1;
 	while (lost) {
 		struct i915_request *rq = lost;
 		lost = rq->next;
 		rq->next = NULL;
-		if (rq->ctx) {
-			rq->ctx->reset_count++;
-			if (first) {
-				rq->ctx->batch_active++;
-				rq->ctx->hang_count++;
-				/* A context that asked not to be recovered is
-				 * done at its first hang: its client replaces
-				 * it as soon as a submission fails, and the
-				 * state the engine saved of it mid-hang is
-				 * nothing to run on.  Others get three. */
-				if (rq->ctx->bannable &&
-				    (rq->ctx->hang_count >= 3 || !rq->ctx->recoverable))
-					rq->ctx->banned = 1;
-			} else {
-				rq->ctx->batch_pending++;
-			}
-		}
-		rq->fence->error = -EIO;
-		rq->guilty = first;
-		first = 0;
-		/* The engine restarted: nothing of this context's ring was
-		 * necessarily read, and none of it will be now.  Empty it,
-		 * in the image as well, so the software and the hardware
-		 * agree about where the next request begins. */
-		if (rq->lrc) {
-			struct i915_lrc *lrc = rq->lrc;
-			struct i915_lrc_layout l;
-			if (lrc->obj && lrc->regs &&
-			    i915_lrc_layout(i915->info->gen_x10, e->class, &l) == 0) {
-				lrc->regs[l.ring_head + 1] = 0;
-				lrc->regs[l.ring_tail + 1] = 0;
-				/* the engine was stopped before the reset: a
-				 * context saved meanwhile carries the stop bit */
-				if (i915->info->gen_x10 >= 120 && l.mi_mode) {
-					lrc->regs[l.mi_mode + 1] &= ~(uint32_t)STOP_RING;
-					lrc->regs[l.mi_mode + 1] |= (uint32_t)STOP_RING << 16;
-				}
-			}
-			lrc->ring.head = lrc->ring.tail = 0;
-		}
 		drm_fence_signal(rq->fence);
 		i915_request_put(rq);
 	}
-	e->hwsp[I915_HWS_SEQNO_INDEX] = e->next_seqno - 1;
-	__asm__ volatile("clflush (%0)" ::"r"(&e->hwsp[I915_HWS_SEQNO_INDEX]) : "memory");
-	e->last_retired = e->next_seqno - 1;
 	engine_hw_init(e);
 	/* whatever was queued but not submitted runs now */
 	spin_lock_irqsave(&e->lock, &fl);
+	e->resetting = 0;
 	i915_execlists_submit(e);
 	spin_unlock_irqrestore(&e->lock, fl);
 	i915_engine_drop_stale(e);
@@ -1249,18 +1318,43 @@ int i915_engine_reset(struct i915_engine *e, const char *why)
 	return 0;
 }
 
+/* Caller holds e->lock.  A reference that is not the last is dropped
+ * here; nothing else happens on that path.  The last one is not: dropping
+ * it frees the context's images and ring (global bindings undone, pages
+ * handed back), its address space and whatever objects that releases --
+ * none of which may run with an engine's lock held, let alone in the
+ * interrupt handler this is often called from.  The holder of the last
+ * reference is the only one who can still reach the context, so its link
+ * is free to put it on the engine's list, which has no limit; the list is
+ * emptied outside the lock (i915_engine_drop_stale). */
+void i915_engine_ctx_release_locked(struct i915_engine *e, struct i915_gem_context *ctx)
+{
+	int r = __atomic_load_n(&ctx->refs, __ATOMIC_ACQUIRE);
+
+	while (r > 1) {
+		if (__atomic_compare_exchange_n(&ctx->refs, &r, r - 1, 0, __ATOMIC_ACQ_REL,
+						__ATOMIC_ACQUIRE))
+			return;
+	}
+	ctx->stale_next = e->stale;
+	e->stale = ctx;
+}
+
 void i915_engine_drop_stale(struct i915_engine *e)
 {
-	struct i915_gem_context *gone[sizeof(e->stale) / sizeof(e->stale[0])];
-	int n;
+	struct i915_gem_context *gone;
 	uint64_t fl;
 
+	if (!__atomic_load_n(&e->stale, __ATOMIC_ACQUIRE))
+		return;
 	spin_lock_irqsave(&e->lock, &fl);
-	n = e->nstale;
-	for (int i = 0; i < n; i++)
-		gone[i] = e->stale[i];
-	e->nstale = 0;
+	gone = e->stale;
+	e->stale = NULL;
 	spin_unlock_irqrestore(&e->lock, fl);
-	for (int i = 0; i < n; i++)
-		i915_context_put(gone[i]);
+	while (gone) {
+		struct i915_gem_context *ctx = gone;
+		gone = ctx->stale_next;
+		ctx->stale_next = NULL;
+		i915_context_put(ctx);
+	}
 }

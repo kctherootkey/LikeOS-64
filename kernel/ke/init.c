@@ -32,6 +32,7 @@ void procfs_init(void);
 #include <kernel/dev/nvme/nvme.h>
 #include <kernel/dev/block/blkdev.h>
 #include <kernel/ke/userinit.h>
+#include <kernel/ke/vdso.h>
 #include <kernel/ke/timer.h>
 #include <kernel/ke/sched.h>
 #include <kernel/io/tty.h>
@@ -435,6 +436,7 @@ __no_stack_protector void continue_system_startup(void)
 	// Boot Application Processors (APs)
 	smp_boot_aps();
 	kprintf("SMP: %u CPU(s) online\n", smp_get_cpu_count());
+	sysfs_cpu_init();
 
 	timer_set_boot_epoch(g_boot_epoch_saved);
 
@@ -578,6 +580,8 @@ __no_stack_protector void continue_system_startup(void)
 		}
 	}
 
+	/* The vDSO, before the first process: the clock is set up. */
+	vdso_init();
 	userinit_start();
 	storage_fs_set_ready(&g_storage_state);
 	keyboard_activate();

@@ -788,6 +788,23 @@ void lapic_timer_calibrate(void)
 
 					if (lapic_timer_freq >= 100000 &&
 					    lapic_timer_freq <= 500000000) {
+						/* The TSC's rate is stated, not
+						 * measured: on bare metal an
+						 * invariant TSC is the clock, as
+						 * it is after the measurement
+						 * below.  Left unset, every clock
+						 * read -- each clock_gettime, each
+						 * high-resolution timer armed or
+						 * expired -- was an HPET read, a
+						 * slow uncached access, all day
+						 * long.  Under a hypervisor the
+						 * stated rate is not trusted
+						 * (see delay_tsc_freq). */
+						cpuid(1, &eax, &ebx, &ecx,
+						      &edx);
+						if (!(ecx & (1U << 31)) &&
+						    tsc_invariant())
+							tsc_reliable = true;
 						return; // Good calibration
 					}
 					smp_dbg("LAPIC: TSC-based result out of range, falling back to PIT\n");

@@ -70,6 +70,16 @@
 #define PT_GETLWPLIST 24
 #define PT_GETEVENT 25
 #define PT_GETEXECPATH 26
+/* Register sets named by their ELF core-note type, through an iovec. */
+#define PT_GETREGSET 0x4204
+#define PT_SETREGSET 0x4205
+
+/* Note types PT_GETREGSET/PT_SETREGSET take: the general registers (the
+ * ptrace_regs_t layout PT_GETREGS uses) and the 512-byte x87/SSE image
+ * PT_GETFPREGS uses. */
+#define NT_PRSTATUS 1
+#define NT_PRFPREG 2
+#define PTRACE_FPREGS_SIZE 512
 
 /* Debug-register control word, bit by bit, because every one of them either
  * has to be forced or has to be refused.  See ptrace_sanitize_dr7. */
@@ -844,6 +854,95 @@ static int ptrace_resume_signal(const task_t *t, int requested)
 	return requested;
 }
 
+/* PT_GETREGSET / PT_SETREGSET: one register set, named by its note type
+ * in `type', through the iovec at `uiov'.  The iovec's length is in bytes,
+ * a multiple of the set's 8-byte units; less than the whole set moves its
+ * start (a partial write keeps the rest), more is cut to the set's size.
+ * The length moved is written back to the iovec.  Called without
+ * g_task_list_lock; the tracee is re-resolved around each access, as the
+ * user copies may sleep. */
+static int64_t ptrace_regset(task_t *cur, uint64_t pid, bool set,
+			     uint64_t type, uint64_t uiov)
+{
+	struct {
+		uint64_t base;
+		uint64_t len;
+	} iov;
+	union {
+		ptrace_regs_t regs;
+		uint8_t fp[PTRACE_FPREGS_SIZE];
+	} buf, in;
+	size_t size, n;
+	uint64_t flags;
+	int64_t err = 0;
+	task_t *t;
+
+	if (type == NT_PRSTATUS)
+		size = sizeof(ptrace_regs_t);
+	else if (type == NT_PRFPREG)
+		size = PTRACE_FPREGS_SIZE;
+	else
+		return -EINVAL;
+
+	if (!validate_user_ptr(uiov, sizeof(iov)))
+		return -EFAULT;
+	if (copy_from_user(&iov, (const void *)uiov, sizeof(iov)) < 0)
+		return -EFAULT;
+	if (iov.len % sizeof(uint64_t))
+		return -EINVAL;
+	n = iov.len < size ? (size_t)iov.len : size;
+	if (n && !validate_user_ptr(iov.base, n))
+		return -EFAULT;
+
+	/* A write is taken from the caller first: the copy may sleep, and
+	 * the tracee's lock is not held across it. */
+	if (set && n && copy_from_user(&in, (const void *)iov.base, n) < 0)
+		return -EFAULT;
+
+	t = ptrace_lock_tracee(cur, pid, &flags, &err);
+	if (!t)
+		return err;
+	/* The same tests as PT_GETREGS/PT_SETREGS and PT_GETFPREGS. */
+	if (type == NT_PRSTATUS ? !ptrace_tracee_parked(t) :
+				  (!t->ptrace_stopped || !t->fpu_state)) {
+		spin_unlock_irqrestore(&g_task_list_lock, flags);
+		return -ESRCH;
+	}
+	if (type == NT_PRSTATUS)
+		ptrace_read_regs(t, &buf.regs);
+	else
+		mm_memcpy(buf.fp, t->fpu_state, PTRACE_FPREGS_SIZE);
+
+	if (set && n) {
+		mm_memcpy(&buf, &in, n);
+		if (type == NT_PRSTATUS) {
+			err = ptrace_write_regs(t, &buf.regs);
+		} else {
+			mm_memcpy(t->fpu_state, buf.fp, PTRACE_FPREGS_SIZE);
+			/* Loadable whatever the tracer wrote: reserved MXCSR
+			 * bits would make the restore fault in the kernel.
+			 * And with XSAVE the x87 and SSE parts are marked
+			 * present, so the restore takes them from the image
+			 * instead of resetting them. */
+			if (g_fpu_use_xsave)
+				*(uint64_t *)(t->fpu_state + 512) |=
+					XFEATURE_MASK_X87 | XFEATURE_MASK_SSE;
+			fpu_sanitize_state(t->fpu_state);
+		}
+	}
+	spin_unlock_irqrestore(&g_task_list_lock, flags);
+	if (err)
+		return err;
+
+	if (!set && n && copy_to_user((void *)iov.base, &buf, n) < 0)
+		return -EFAULT;
+	iov.len = n;
+	if (copy_to_user((void *)(uiov + sizeof(iov.base)), &iov.len,
+			 sizeof(iov.len)) < 0)
+		return -EFAULT;
+	return 0;
+}
+
 int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 		   uint64_t data)
 {
@@ -1321,8 +1420,21 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 			return -ESRCH;
 		}
 		mm_memcpy(t->fpu_state, tmp, sizeof(tmp));
+		/* As for NT_PRFPREG: loadable whatever the tracer wrote, and
+		 * under XSAVE taken from the image rather than reset. */
+		if (g_fpu_use_xsave)
+			*(uint64_t *)(t->fpu_state + 512) |=
+				XFEATURE_MASK_X87 | XFEATURE_MASK_SSE;
+		fpu_sanitize_state(t->fpu_state);
 		spin_unlock_irqrestore(&g_task_list_lock, flags);
 		return 0;
+	}
+
+	case PT_GETREGSET:
+	case PT_SETREGSET: {
+		spin_unlock_irqrestore(&g_task_list_lock, flags);
+		return ptrace_regset(cur, pid, request == PT_SETREGSET, addr,
+				     data);
 	}
 
 	case PT_PEEKTEXT:

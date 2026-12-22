@@ -15,6 +15,7 @@
 #include <kernel/mm/rwsem.h>
 #include <kernel/fs/vfs.h>
 #include <kernel/ke/smp.h>
+#include <kernel/mm/reserve.h>
 
 #define MREMAP_MAYMOVE 1
 #define MREMAP_FIXED 2
@@ -39,7 +40,11 @@ static int range_is_free(task_t *cur, uint64_t start, uint64_t len)
  * accounts for. */
 static void move_ptes(task_t *cur, uint64_t old, uint64_t new, uint64_t len)
 {
-	for (uint64_t off = 0; off < len; off += PAGE_SIZE) {
+	/* Unpopulated page-table subtrees of the source are stepped over. */
+	for (uint64_t off = mm_pt_next_table(cur->pml4, old, old + len) - old;
+	     off < len;
+	     off = mm_pt_next_table(cur->pml4, old + off + PAGE_SIZE,
+				    old + len) - old) {
 		uint64_t *pte =
 			mm_get_page_table_from_pml4(cur->pml4, old + off, false);
 
@@ -91,6 +96,15 @@ static int64_t sys_mremap_locked(uint64_t old_addr, uint64_t old_size,
 		return -EINVAL; /* device windows do not move */
 	if ((flags & MREMAP_DONTUNMAP) && (r->file || !(r->flags & MAP_PRIVATE)))
 		return -EINVAL;
+
+	/* The size the mapping grows to meets the bounds a new mapping of
+	 * that size would (kernel/mm/reserve.h): a reservation stays a
+	 * reservation, an accessible anonymous mapping may not outgrow the
+	 * machine. */
+	if (new_size > old_size &&
+	    mm_reserve_check_mmap(new_size, r->prot, r->flags, !r->file,
+				  mm_get_usable_pages() * PAGE_SIZE) < 0)
+		return -ENOMEM;
 
 	/* Shrinking in place: give back the tail. */
 	if (!(flags & MREMAP_FIXED) && new_size <= old_size) {

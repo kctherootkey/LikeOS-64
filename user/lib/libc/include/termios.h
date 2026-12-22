@@ -115,6 +115,10 @@ typedef unsigned int speed_t;
 #define PARODD  0x0200
 #define HUPCL   0x0400
 #define CLOCAL  0x0800
+// Mark/space parity and RTS/CTS hardware flow control (serial lines; the
+// console ignores them).
+#define CMSPAR  0x40000000
+#define CRTSCTS 0x80000000
 
 // Control character indices
 #define VINTR   0
@@ -164,6 +168,8 @@ speed_t cfgetispeed(const struct termios *t);
 speed_t cfgetospeed(const struct termios *t);
 int cfsetispeed(struct termios *t, speed_t s);
 int cfsetospeed(struct termios *t, speed_t s);
+/* Both speeds at once. */
+int cfsetspeed(struct termios *t, speed_t s);
 int tcsetattr(int fd, int optional_actions, const struct termios* termios_p);
 void cfmakeraw(struct termios* termios_p);
 

@@ -74,6 +74,9 @@ static spinlock_t g_lock;
  * an unlink), and a timer re-armed from another CPU moves between two
  * queues in one step under it. */
 static hrtimer_t *g_cpu_head[MAX_CPUS];
+/* The timer of each queue whose callback is running, or about to: what
+ * hrtimer_cancel_sync() waits for.  Compared with, never followed. */
+static hrtimer_t *g_running[MAX_CPUS];
 static int g_lapic_ce;
 
 uint64_t hrtimer_now_ns(void)
@@ -268,6 +271,30 @@ int hrtimer_cancel(hrtimer_t *t)
 	return was_armed;
 }
 
+int hrtimer_cancel_sync(hrtimer_t *t)
+{
+	int was_armed = 0;
+
+	for (;;) {
+		int q;
+
+		was_armed |= hrtimer_cancel(t);
+		/* The queue it was last on is the one whose processor may be
+		 * in its callback; an unarmed timer keeps the number. */
+		q = t->cpu;
+		if (q < 0 || q >= MAX_CPUS)
+			return was_armed;
+		if (__atomic_load_n(&g_running[q], __ATOMIC_ACQUIRE) == t) {
+			while (__atomic_load_n(&g_running[q],
+					       __ATOMIC_ACQUIRE) == t)
+				__asm__ volatile("pause" ::: "memory");
+			continue; /* the callback may have armed it again */
+		}
+		if (!__atomic_load_n(&t->armed, __ATOMIC_ACQUIRE))
+			return was_armed;
+	}
+}
+
 /* Fire everything that is due on queue `q'.  Callbacks run without the
  * queue lock so they may re-arm; a timer is unlinked and marked unarmed
  * BEFORE its callback runs, so hrtimer_cancel() from another CPU that
@@ -289,9 +316,14 @@ static uint64_t hrtimer_run_queue(int q)
 			break;
 		g_cpu_head[q] = t->next;
 		t->next = NULL;
-		t->armed = 0;
+		/* Named before it reads as unarmed: whoever sees it unarmed
+		 * sees that it is still in use. */
+		__atomic_store_n(&g_running[q], t, __ATOMIC_RELEASE);
+		__atomic_store_n(&t->armed, 0, __ATOMIC_RELEASE);
 		spin_unlock_irqrestore(&g_lock, flags);
 		t->fn(t);
+		/* `t' may be gone from here on */
+		__atomic_store_n(&g_running[q], NULL, __ATOMIC_RELEASE);
 		spin_lock_irqsave(&g_lock, &flags);
 	}
 	next = g_cpu_head[q] ? g_cpu_head[q]->expires_ns : 0;
@@ -375,8 +407,6 @@ static void sleep_fire(hrtimer_t *t)
 	/* Same claim discipline as every other waker: BLOCKED -> READY by
 	 * CAS, and enqueue only what was claimed. */
 	if (sched_claim_wake(task, TASK_BLOCKED)) {
-		task->wait_channel = NULL;
-		task->wakeup_tick = 0;
 		sched_enqueue_ready(task);
 	}
 }
@@ -388,8 +418,6 @@ static void wait_timer_fire(hrtimer_t *t)
 	/* Only a task still parked: claimed by CAS, as every waker does, and
 	 * enqueued only if claimed. */
 	if (sched_claim_wake(task, TASK_BLOCKED)) {
-		task->wait_channel = NULL;
-		task->wakeup_tick = 0;
 		sched_enqueue_ready(task);
 	}
 }
@@ -405,7 +433,8 @@ void hrtimer_wait_arm(struct task *task, uint64_t abs_ns)
 
 void hrtimer_wait_disarm(struct task *task)
 {
-	hrtimer_cancel(&task->wait_timer);
+	/* A callback still on its way would end the task's next sleep. */
+	hrtimer_cancel_sync(&task->wait_timer);
 }
 
 int hrtimer_sleep_until(uint64_t abs_ns, uint64_t *remaining_ns)
@@ -454,7 +483,8 @@ int hrtimer_sleep_until(uint64_t abs_ns, uint64_t *remaining_ns)
 
 		sched_schedule();
 
-		hrtimer_cancel(&w.timer);
+		/* `w' is on this stack */
+		hrtimer_cancel_sync(&w.timer);
 		cur->wakeup_tick = 0;
 		/* And the channel, which points into THIS frame: `w' goes out
 		 * of scope at the end of the call, and a channel left behind

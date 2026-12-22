@@ -42,6 +42,8 @@ extern int lk_daylight;
 struct tm {
 	int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year;
 	int tm_wday, tm_yday, tm_isdst;
+	long tm_gmtoff;
+	const char *tm_zone;
 };
 
 static void set_tz(const char *v)

@@ -230,6 +230,29 @@ static int ctl_get(la_ctl *c, uint32_t type, void *out, size_t size)
  * Server and cards
  * ========================================================================== */
 
+LA_EXPORT int la_get_capture_info(la_ctl *c, struct aud_capture_info *info)
+{
+	struct aud_capture_info ci;
+	int r;
+
+	if (!info)
+		return -EINVAL;
+	r = ctl_get(c, AUD_MSG_GET_CAPTURE_INFO, &ci, sizeof(ci));
+	/* a service without capture closes the connection on the request */
+	if (r == -EPIPE || r == -ECONNRESET)
+		return -ENOTSUP;
+	if (r < 0)
+		return r;
+	lai_fix_string(ci.card_name, sizeof(ci.card_name));
+	lai_fix_string(ci.codec, sizeof(ci.codec));
+	if (ci.format > AUD_FMT_MAX)
+		ci.format = 0;
+	ci.present = ci.present ? 1 : 0;
+	ci.running = ci.running ? 1 : 0;
+	*info = ci;
+	return 0;
+}
+
 LA_EXPORT int la_get_server_info(la_ctl *c, struct aud_server_info *info)
 {
 	struct aud_server_info si;

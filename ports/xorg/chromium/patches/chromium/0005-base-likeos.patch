@@ -1,0 +1,136 @@
+base on LikeOS: no pidfd_open (wait by polling), getrandom through the C library's syscall(), socklen_t cmsg_len, crash signals re-raised without rt_tgsigqueueinfo, stack traces with the C library's backtrace()
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/base/process/process_posix.cc
++++ b/base/process/process_posix.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2011 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "base/process/process.h"
+ 
+@@ -45,7 +47,9 @@
+ 
+ namespace {
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#if (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
++     BUILDFLAG(IS_ANDROID)) &&                          \
++    !BUILDFLAG(IS_LIKEOS)
+ // Blocks until `handle` exits or `wakeup_time` is reached using `pidfd_open(2)`
+ // and `ppoll(2)` so the caller wakes immediately upon child exit rather than
+ // sleeping in a polling loop. Returns false if `pidfd_open` is unavailable.
+@@ -112,7 +116,10 @@
+ 
+   // If the process hasn't exited yet, then sleep and try again.
+   base::TimeTicks wakeup_time = base::TimeTicks::Now() + wait;
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++// LikeOS has no pidfd_open(2); the waitpid() loop below does the waiting.
++#if (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
++     BUILDFLAG(IS_ANDROID)) &&                          \
++    !BUILDFLAG(IS_LIKEOS)
+   if (WaitWithPidfd(handle, wakeup_time)) {
+     ret_pid = HANDLE_EINTR(waitpid(handle, status, WNOHANG));
+   }
+--- a/base/rand_util_posix.cc
++++ b/base/rand_util_posix.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "base/rand_util.h"
+ 
+@@ -30,7 +32,11 @@
+ #include "base/system/sys_info.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LIKEOS)
++// The C library's own system call numbers: LikeOS numbers its calls
++// differently from the ones linux_syscall_support.h hard-codes.
++#include <sys/syscall.h>
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ #include "third_party/lss/linux_syscall_support.h"
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ 
+@@ -70,8 +76,13 @@
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+ 
+ bool KernelSupportsGetRandom() {
++#if BUILDFLAG(IS_LIKEOS)
++  // Every LikeOS kernel has getrandom(2); its version numbers are its own.
++  return true;
++#else
+   return base::SysInfo::KernelVersionNumber::Current() >=
+          base::SysInfo::KernelVersionNumber(3, 17);
++#endif
+ }
+ 
+ bool GetRandomSyscall(void* output, size_t output_length) {
+--- a/base/posix/unix_domain_socket.cc
++++ b/base/posix/unix_domain_socket.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2011 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "base/posix/unix_domain_socket.h"
+ 
+@@ -79,6 +81,10 @@
+     cmsg->cmsg_type = SCM_RIGHTS;
+ #if BUILDFLAG(IS_APPLE)
+     cmsg->cmsg_len = checked_cast<u_int>(CMSG_LEN(sizeof(int) * fds.size()));
++#elif BUILDFLAG(IS_LIKEOS)
++    // cmsg_len is a socklen_t on LikeOS, as POSIX defines it.
++    cmsg->cmsg_len =
++        checked_cast<socklen_t>(CMSG_LEN(sizeof(int) * fds.size()));
+ #else
+     cmsg->cmsg_len = CMSG_LEN(sizeof(int) * fds.size());
+ #endif
+--- a/base/debug/stack_trace_posix.cc
++++ b/base/debug/stack_trace_posix.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "base/debug/stack_trace.h"
+ 
+@@ -47,7 +49,8 @@
+ // Surprisingly, uClibc defines __GLIBC__ in some build configs, but
+ // execinfo.h and backtrace(3) are really only present in glibc and in macOS
+ // libc.
+-#if BUILDFLAG(IS_APPLE) || \
++// The LikeOS C library has them too.
++#if BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LIKEOS) || \
+     (defined(__GLIBC__) && !defined(__UCLIBC__) && !defined(__AIX))
+ #define HAVE_BACKTRACE
+ #include <execinfo.h>
+@@ -561,6 +564,8 @@
+   constexpr unsigned int kAlarmSignalDelaySeconds = 5;
+   alarm(kAlarmSignalDelaySeconds);
+ 
++#if !BUILDFLAG(IS_LIKEOS)
++  // (LikeOS has no rt_tgsigqueueinfo(2); it takes the raise() path below.)
+   // The following is mostly from
+   // third_party/crashpad/crashpad/util/posix/signals.cc as re-raising signals
+   // is complicated.
+@@ -584,6 +589,7 @@
+   if (errno != EPERM) {
+     _exit(EXIT_FAILURE);
+   }
++#endif  // !BUILDFLAG(IS_LIKEOS)
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_ANDROID) ||
+         // BUILDFLAG(IS_CHROMEOS)
+ 

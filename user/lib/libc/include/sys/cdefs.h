@@ -95,12 +95,16 @@
     ((type*)((char*)(ptr) - __builtin_offsetof(type, member)))
 #endif
 
-/* glibc-compatible __THROW / __nothrow markers (used by host syslog.h etc.) */
-#ifndef __THROW
-# define __THROW
-#endif
+/* __THROW: see <bits/throw.h>. */
+#include <bits/throw.h>
 #ifndef __THROWNL
-# define __THROWNL
+# define __THROWNL __THROW
+#endif
+#ifndef __NTH
+# define __NTH(fct)   fct __THROW
+#endif
+#ifndef __NTHNL
+# define __NTHNL(fct) fct __THROW
 #endif
 #ifndef __LEAF
 # define __LEAF

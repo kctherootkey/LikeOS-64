@@ -25,7 +25,7 @@
 // ============================================================================
 
 // Default stack size: 2MB with 4KB guard page
-#define PTHREAD_STACK_MIN (16 * 1024) // 16 KB minimum
+#include <limits.h> /* PTHREAD_STACK_MIN */
 /* 8 MB, the conventional default.  Compiler back ends (a browser's JIT
  * tiers, LLVM inside the GL driver) recurse deeply on worker threads and
  * overflowed the 2 MB this used to be; the pages are demand-faulted, so
@@ -697,11 +697,16 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 		}
 		__spin_unlock(&__thread_list_lock);
 
+		/* The loader registered this block (__rtld_tls_init) and
+		 * keeps it on its list of threads until told otherwise; it
+		 * must not keep a pointer into a stack that is going away. */
+		if (tls_size)
+			__rtld_tls_free(tcb);
 		if (!stack_addr) {
 			munmap(stack_base, total_size);
 		}
 
-		return errno;
+		return err;
 	}
 
 	*thread = tcb;
@@ -1280,13 +1285,16 @@ int pthread_getschedparam(pthread_t thread, int *policy,
 		return errno;
 
 	*policy = ret_policy;
-	return sched_getparam(tcb->tid, param);
+	/* An error number, as for the call above; not -1. */
+	if (sched_getparam(tcb->tid, param) < 0)
+		return errno;
+	return 0;
 }
 
 int pthread_setschedprio(pthread_t thread, int prio)
 {
 	struct sched_param param;
-	int policy;
+	int policy = 0;
 
 	int ret = pthread_getschedparam(thread, &policy, &param);
 	if (ret != 0)

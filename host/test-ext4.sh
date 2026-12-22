@@ -404,7 +404,7 @@ t_locks() {
 			capped 300 "$W/test-ext4-reaper" --unguarded "$c" \
 				> "$W/locks-reaper-$v-unguarded.out" 2>&1
 			r=$(grep '^RESULT' "$W/locks-reaper-$v-unguarded.out")
-			if grep -q 'lock.c:274 ext4_rwsem_write_unlock' "$W/locks-reaper-$v-unguarded.out" &&
+			if grep -qE 'lock\.c:[0-9]+ ext4_rwsem_write_unlock' "$W/locks-reaper-$v-unguarded.out" &&
 			   grep -q 'block bitmap checksum mismatch' "$W/locks-reaper-$v-unguarded.out" &&
 			   case $r in *" aborted=1 ro=1 "*) true ;; *) false ;; esac; then
 				ok locks-reaper-$v-unguarded

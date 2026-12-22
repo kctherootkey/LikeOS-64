@@ -1,0 +1,158 @@
+Kernel version checks on LikeOS (uname release 0.2) answered from LikeOS's features: mojo upgrades channels by probing, V8 without MREMAP_DONTUNMAP, pkeys or sandbox signal delivery, ANGLE and the GPU lists ignore kernel release conditions
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/mojo/core/channel_linux.cc
++++ b/mojo/core/channel_linux.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2020 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "mojo/core/channel_linux.h"
+ 
+@@ -933,12 +935,16 @@
+     //
+     // Additionally, the behavior of eventfd prior to the 4.0 kernel could be
+     // racy.
++    // LikeOS numbers its kernel releases its own way; its memfd (with seals)
++    // and eventfd are complete, so only the probes below decide.
++#if !BUILDFLAG(IS_LIKEOS)
+     if (base::SysInfo::KernelVersionNumber::Current() <
+         base::SysInfo::KernelVersionNumber(4, 0)) {
+       // Due to the potentially races in 3.17/3.18 kernels with eventfd,
+       // explicitly require a 4.x+ kernel.
+       return false;
+     }
++#endif
+ 
+     // Do we have memfd_create support, we check by seeing if we get an
+     // -ENOSYS or an -EINVAL. We also support -EPERM because of seccomp
+--- a/v8/src/base/platform/platform-linux.cc
++++ b/v8/src/base/platform/platform-linux.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 the V8 project authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ // Platform-specific code for Linux goes here. For the POSIX-compatible
+ // parts, the implementation is in platform-posix.cc.
+@@ -180,6 +182,12 @@
+ }
+ 
+ bool KernelSupportsRemapDontUnmap() {
++#if defined(__LIKEOS__)
++  // LikeOS's MREMAP_DONTUNMAP moves private anonymous mappings only, not the
++  // file-backed mapping RemapPages() needs (and its release numbers are its
++  // own).
++  return false;
++#else
+   static bool supported = [] {
+     struct utsname buffer;
+     CHECK_EQ(uname(&buffer), 0);
+@@ -195,6 +203,7 @@
+   }();
+ 
+   return supported;
++#endif  // defined(__LIKEOS__)
+ }
+ }  // namespace
+ 
+--- a/v8/src/base/build_config.h
++++ b/v8/src/base/build_config.h
+@@ -1,6 +1,8 @@
+ // Copyright 2014 the V8 project authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #ifndef V8_BASE_BUILD_CONFIG_H_
+ #define V8_BASE_BUILD_CONFIG_H_
+@@ -29,7 +31,8 @@
+ 
+ // PKU support (and by extension support for JIT code protections based on PKU)
+ // is currently only available on x64 Linux.
+-#if defined(V8_OS_LINUX) && defined(V8_HOST_ARCH_X64)
++// LikeOS has no memory protection keys.
++#if defined(V8_OS_LINUX) && defined(V8_HOST_ARCH_X64) && !defined(__LIKEOS__)
+ #define V8_HAS_PKU_SUPPORT 1
+ #else
+ #define V8_HAS_PKU_SUPPORT 0
+--- a/v8/src/sandbox/hardware-support.cc
++++ b/v8/src/sandbox/hardware-support.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2024 the V8 project authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "src/sandbox/hardware-support.h"
+ 
+@@ -153,7 +155,10 @@
+ 
+ // static
+ bool SandboxHardwareSupport::KernelSupportsSignalDeliveryInSandbox() {
+-#ifdef V8_OS_LINUX
++#if defined(__LIKEOS__)
++  // LikeOS has no memory protection keys, so no stack with a non-default key.
++  return false;
++#elif defined(V8_OS_LINUX)
+   struct utsname buffer;
+   CHECK_EQ(uname(&buffer), 0);
+ 
+--- a/third_party/angle/src/libANGLE/renderer/gl/renderergl_utils.cpp
++++ b/third_party/angle/src/libANGLE/renderer/gl/renderergl_utils.cpp
+@@ -3,6 +3,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ //
++// Copyright (C) 2026 The LikeOS Project
+ 
+ // renderergl_utils.cpp: Conversion functions and other utility routines
+ // specific to the OpenGL renderer.
+@@ -2399,8 +2400,14 @@
+ 
+     bool isAndroidLessThan14 = IsAndroid() && GetAndroidSDKVersion() < 34;
+     bool isAndroidAtLeast14  = IsAndroid() && GetAndroidSDKVersion() >= 34;
++#if defined(__LIKEOS__)
++    // The limit works around Intel kernel drivers older than 5.0.  LikeOS's
++    // Intel driver is not one of them, and its release numbers are its own.
++    bool isIntelLinuxLessThanKernelVersion5 = false;
++#else
+     bool isIntelLinuxLessThanKernelVersion5 =
+         isIntel && IsLinux() && GetLinuxOSVersion() < OSVersion(5, 0, 0);
++#endif
+     ANGLE_FEATURE_CONDITION(features, limitWebglMaxTextureSizeTo4096,
+                             isAndroidLessThan14 || isIntelLinuxLessThanKernelVersion5);
+     ANGLE_FEATURE_CONDITION(features, limitWebglMaxTextureSizeTo8192, isAndroidAtLeast14);
+--- a/gpu/config/gpu_control_list.cc
++++ b/gpu/config/gpu_control_list.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2013 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "gpu/config/gpu_control_list.h"
+ 
+@@ -434,6 +436,13 @@
+   if (os_type != kOsAny) {
+     if (os_type != target_os_type)
+       return false;
++#if BUILDFLAG(IS_LIKEOS)
++    // A version condition on a kOsLinux entry names kernel releases whose
++    // graphics drivers had the listed bugs.  LikeOS's release numbers are its
++    // own and its drivers are none of those, so such an entry never applies.
++    if (os_type == kOsLinux && os_version.IsSpecified())
++      return false;
++#endif
+     if (os_version.IsSpecified() && !os_version.Contains(target_os_version))
+       return false;
+   }

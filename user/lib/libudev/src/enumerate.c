@@ -2,8 +2,11 @@
 //
 // Lists the input devices the kernel describes: for each one its input
 // device (inputM) and, when it has one, its event node (eventN), in the
-// order the kernel registered them.  Devices of other subsystems are not
-// enumerated.
+// order the kernel registered them.  Then the devices of every other
+// subsystem /sys lists, class by class (/sys/class/<class>/*) and bus by
+// bus (/sys/bus/<bus>/devices/*), each named by its canonical path -- the
+// name udev_device_new_from_syspath() gives it, and the same name however
+// many lists lead to it.
 //
 // Matches combine as in libudev: a device must pass the subsystem matches,
 // any one of the sysname patterns and any one of the property matches (when
@@ -11,10 +14,13 @@
 //
 // Copyright (C) 2026 The LikeOS Project
 
+#include <dirent.h>
 #include <errno.h>
 #include <fnmatch.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "ludev.h"
 
@@ -151,14 +157,34 @@ static bool sysname_wanted(const struct udev_enumerate *e, const char *syspath)
 	return false;
 }
 
-// Any one property match is enough.  -ENOMEM when the device could not be
-// built to be looked at.
+// Any one property match is enough (1, else 0).  -ENOMEM when a property
+// could not be looked up.
+static int device_properties_match(const struct udev_enumerate *e,
+				   struct udev_device *d)
+{
+	struct udev_list_entry *m, *p;
+
+	for (m = e->match_property.head; m; m = m->next) {
+		// The size properties open the node: only for a match that
+		// can be about them.
+		if (ludev_pattern_matches_size(m->name) && ludev_device_resolve_size(d))
+			return -ENOMEM;
+		for (p = d->properties.head; p; p = p->next)
+			if (fnmatch(m->name, p->name, 0) == 0 &&
+			    (!m->value ||
+			     fnmatch(m->value, p->value ? p->value : "", 0) == 0))
+				return 1;
+	}
+	return 0;
+}
+
+// The property matches of an input device or its event node.  -ENOMEM
+// when the device could not be built to be looked at.
 static int properties_wanted(const struct udev_enumerate *e,
 			     const struct ludev_input *in, bool event_node)
 {
-	struct udev_list_entry *m, *p;
 	struct udev_device *d;
-	int found = 0;
+	int found;
 
 	if (!e->match_property.head)
 		return 1;
@@ -166,20 +192,7 @@ static int properties_wanted(const struct udev_enumerate *e,
 			 ludev_device_new_input(e->udev, in);
 	if (!d)
 		return -ENOMEM;
-	for (m = e->match_property.head; m && !found; m = m->next) {
-		// The size properties open the node: only for a match that
-		// can be about them.
-		if (ludev_pattern_matches_size(m->name) &&
-		    ludev_device_resolve_size(d)) {
-			udev_device_unref(d);
-			return -ENOMEM;
-		}
-		for (p = d->properties.head; p && !found; p = p->next)
-			if (fnmatch(m->name, p->name, 0) == 0 &&
-			    (!m->value ||
-			     fnmatch(m->value, p->value ? p->value : "", 0) == 0))
-				found = 1;
-	}
+	found = device_properties_match(e, d);
 	udev_device_unref(d);
 	return found;
 }
@@ -201,26 +214,109 @@ static int consider(struct udev_enumerate *e, const struct ludev_input *in,
 	return ludev_list_set(&e->devices, path, NULL, true);
 }
 
+// One /sys entry of a class or bus listing.  Entries that lead nowhere
+// (a device that went away during the scan) are skipped.
+static int consider_sysfs(struct udev_enumerate *e, const char *syspath)
+{
+	char canon[LUDEV_PATH_MAX], fs[LUDEV_PATH_MAX];
+	struct stat st;
+	int rc = ludev_sys_canonical(syspath, canon, sizeof(canon));
+
+	if (rc)
+		return rc == -ENOMEM ? rc : 0;
+	if (!ludev_sys_fs_path(canon, NULL, fs, sizeof(fs)) || stat(fs, &st) != 0 ||
+	    !S_ISDIR(st.st_mode))
+		return 0;
+	if (!sysname_wanted(e, canon))
+		return 0;
+	if (e->match_property.head) {
+		struct udev_device *d = ludev_device_new_sysfs(e->udev, canon);
+
+		if (!d)
+			return errno == ENOMEM ? -ENOMEM : 0;
+		rc = device_properties_match(e, d);
+		udev_device_unref(d);
+		if (rc <= 0)
+			return rc;
+	}
+	return ludev_list_set(&e->devices, canon, NULL, true);
+}
+
+// Every device of every wanted subsystem under /sys/class (bus false) or
+// /sys/bus.
+static int scan_sys(struct udev_enumerate *e, bool bus)
+{
+	const char *top = bus ? "/sys/bus" : "/sys/class";
+	char fs[LUDEV_PATH_MAX];
+	DIR *dir;
+	struct dirent *de;
+	int rc = 0;
+
+	if (!ludev_sys_fs_path(top, NULL, fs, sizeof(fs)))
+		return 0;
+	dir = opendir(fs);
+	if (!dir)
+		return 0;
+	while (!rc && (de = readdir(dir)) != NULL) {
+		char list[LUDEV_PATH_MAX], lfs[LUDEV_PATH_MAX];
+		DIR *ld;
+		struct dirent *le;
+		int n;
+
+		if (de->d_name[0] == '.' || !subsystem_wanted(e, de->d_name))
+			continue;
+		// Input devices are listed from the kernel's description.
+		if (strcmp(de->d_name, "input") == 0)
+			continue;
+		n = snprintf(list, sizeof(list), "%s/%s%s", top, de->d_name,
+			     bus ? "/devices" : "");
+		if (n < 0 || (size_t)n >= sizeof(list) ||
+		    !ludev_sys_fs_path(list, NULL, lfs, sizeof(lfs)))
+			continue;
+		ld = opendir(lfs);
+		if (!ld)
+			continue;
+		while (!rc && (le = readdir(ld)) != NULL) {
+			char path[LUDEV_PATH_MAX];
+
+			if (le->d_name[0] == '.')
+				continue;
+			n = snprintf(path, sizeof(path), "%s/%s", list, le->d_name);
+			if (n < 0 || (size_t)n >= sizeof(path))
+				continue;
+			rc = consider_sysfs(e, path);
+		}
+		closedir(ld);
+	}
+	closedir(dir);
+	return rc;
+}
+
 LUDEV_EXPORT int udev_enumerate_scan_devices(struct udev_enumerate *udev_enumerate)
 {
 	struct udev_enumerate *e = udev_enumerate;
-	struct ludev_input_table t;
-	int rc;
+	int rc = 0;
 
 	if (!e)
 		return -EINVAL;
 	ludev_list_clear(&e->devices);
-	if (!subsystem_wanted(e, "input"))
-		return 0;
-	rc = ludev_input_load(&t);
-	if (rc)
-		return rc;
-	for (size_t i = 0; i < t.n && !rc; i++) {
-		rc = consider(e, &t.v[i], false);
-		if (!rc && t.v[i].event >= 0)
-			rc = consider(e, &t.v[i], true);
+	if (subsystem_wanted(e, "input")) {
+		struct ludev_input_table t;
+
+		rc = ludev_input_load(&t);
+		if (rc)
+			return rc;
+		for (size_t i = 0; i < t.n && !rc; i++) {
+			rc = consider(e, &t.v[i], false);
+			if (!rc && t.v[i].event >= 0)
+				rc = consider(e, &t.v[i], true);
+		}
+		ludev_input_table_free(&t);
 	}
-	ludev_input_table_free(&t);
+	if (!rc)
+		rc = scan_sys(e, false);
+	if (!rc)
+		rc = scan_sys(e, true);
 	if (rc)
 		ludev_list_clear(&e->devices);
 	return rc;

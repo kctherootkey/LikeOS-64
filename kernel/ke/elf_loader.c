@@ -5,6 +5,7 @@
 //
 // Copyright (C) 2026 The LikeOS Project
 
+#include <kernel/ke/vdso.h>
 #include <kernel/ke/task_path.h>
 #include <kernel/ke/timer.h>
 #include <kernel/mm/rwsem.h>
@@ -336,7 +337,11 @@ int elf_load_user_file(vfs_file_t *file, uint64_t *pml4, uint64_t base_override,
 	if (!file || !pml4 || !result)
 		return -1;
 	size_t sz = vfs_size(file);
-	if (sz < sizeof(Elf64_Ehdr) || sz > 64 * 1024 * 1024)
+	/* Read-only segments are paged in from the file on first touch, so the
+	 * file's size costs no memory here; the bound only rejects nonsense.
+	 * It was 64 MB, which refused large programs outright -- a browser's
+	 * executable is several hundred. */
+	if (sz < sizeof(Elf64_Ehdr) || sz > ELF_MAX_FILE_SIZE)
 		return -2;
 
 	Elf64_Ehdr ehdr;
@@ -600,6 +605,13 @@ static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
 		ac++;
 		ax[ac].t = AT_CLKTCK;
 		ax[ac].v = timer_get_frequency();
+		ac++;
+	}
+	/* The vDSO's image, recorded in the address space by the caller
+	 * (vdso_map()) at this fixed address. */
+	if (vdso_available()) {
+		ax[ac].t = AT_SYSINFO_EHDR;
+		ax[ac].v = VDSO_IMAGE_VA;
 		ac++;
 	}
 	/* Three entries whose values are addresses of strings/bytes placed
@@ -873,6 +885,11 @@ int elf_exec(const char *path, char *const argv[], char *const envp[],
 	 * cleared memory, since it trusts a fresh mapping to be. */
 	task_register_lazy_region(t, USER_INITIAL_TLS_VA, PAGE_SIZE,
 				  PROT_READ | PROT_WRITE, NULL, 0);
+	/* The vDSO and its vvar page, announced by AT_SYSINFO_EHDR.  Not
+	 * recorded (no memory for the record), the announcement points at
+	 * nothing: the process is ended before it runs a step. */
+	if (vdso_available() && vdso_map(t) != 0)
+		sigaddset_k_atomic(&t->signals.pending, SIGKILL);
 	for (int b = 0; b < 2; b++)
 		if (lr.backing[b])
 			vfs_close(lr.backing[b]);
@@ -970,6 +987,27 @@ uint64_t elf_exec_replace(const char *path, char *const argv[],
 	return elf_exec_replace_file(file, argv, envp, out_stack_ptr, newcred);
 }
 
+/* Largest main-thread stack an exec sets up: well below the initial TLS page
+ * (USER_INITIAL_TLS_VA), which sits about 512 MB under the stack top. */
+#define USER_STACK_SIZE_MAX (256ULL * 1024 * 1024)
+
+/* The main-thread stack size for an exec by `t': its soft RLIMIT_STACK,
+ * page-aligned, more than the part mapped up front and at most
+ * USER_STACK_SIZE_MAX; no limit at all means the default. */
+static uint64_t exec_stack_size(task_t *t)
+{
+	uint64_t want = t ? t->rlim[RLIMIT_STACK].rlim_cur : USER_STACK_SIZE;
+
+	if (want == RLIM64_INFINITY)
+		return USER_STACK_SIZE;
+	want = (want + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	if (want < USER_STACK_EAGER_SIZE + PAGE_SIZE)
+		want = USER_STACK_EAGER_SIZE + PAGE_SIZE;
+	if (want > USER_STACK_SIZE_MAX)
+		want = USER_STACK_SIZE_MAX;
+	return want;
+}
+
 uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 			       char *const envp[], uint64_t *out_stack_ptr,
 			       const cred_t *newcred)
@@ -1019,7 +1057,9 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 	}
 
 #define USER_STACK_TOP_EXEC USER_STACK_TOP
-#define USER_STACK_SIZE_EXEC USER_STACK_SIZE /* one figure, memory.h */
+	/* The main thread's stack follows the soft RLIMIT_STACK, which a
+	 * process passes on to what it executes. */
+	const uint64_t USER_STACK_SIZE_EXEC = exec_stack_size(cur);
 
 	uint64_t sp =
 		elf_setup_stack(pml4, USER_STACK_TOP_EXEC, USER_STACK_SIZE_EXEC,
@@ -1264,6 +1304,11 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 	/* ...and the initial TLS page's record, for the same reason. */
 	task_register_lazy_region(cur, USER_INITIAL_TLS_VA, PAGE_SIZE,
 				  PROT_READ | PROT_WRITE, NULL, 0);
+	/* The vDSO and its vvar page, announced by AT_SYSINFO_EHDR.  Past
+	 * the point of no return: not recorded (no memory for the record),
+	 * the announcement points at nothing and the process ends. */
+	if (vdso_available() && vdso_map(cur) != 0)
+		sigaddset_k_atomic(&cur->signals.pending, SIGKILL);
 	for (int b = 0; b < 2; b++)
 		if (lr.backing[b])
 			vfs_close(lr.backing[b]);
@@ -1274,8 +1319,11 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 	 * passes it as /dev/fd/N), a service manager passes listening sockets
 	 * down, and so on.  Closing everything >= 3 unconditionally broke all
 	 * of that - the child found the descriptor gone (EBADF). */
-	for (int i = 3; i < TASK_MAX_FDS; i++) {
-		vfs_file_t *entry;
+	unsigned fd_span = task_fd_span(cur);
+
+	for (unsigned i = 3; i < fd_span; i++) {
+		vfs_file_t *entry = NULL;
+		vfs_file_t **slot;
 		uint64_t fdflags;
 
 		if (!(task_get_fd_flags(cur, (unsigned)i) & FD_CLOEXEC))
@@ -1299,9 +1347,12 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 		 * had to be kept in step with every other copy of it -- is gone.
 		 */
 		fds_lock(cur, &fdflags);
-		entry = task_fds(cur)[i];
-		task_fds(cur)[i] = NULL;
-		task_set_fd_flags(cur, (unsigned)i, 0);
+		slot = task_fd_slot(cur, i);
+		if (slot) {
+			entry = *slot;
+			*slot = NULL;
+		}
+		task_set_fd_flags(cur, i, 0);
 		fds_unlock(cur, fdflags);
 
 		if (entry)

@@ -23,7 +23,26 @@ typedef struct pipe {
 	/* Who is polling this pipe.  A readiness change wakes only these
 	 * tasks -- see <kernel/ke/waitq.h>. */
 	struct wait_queue_head poll_wq;
+	/* fstat()'s inode number: unique among the pipes made since boot. */
+	uint64_t ino;
+	/* splice() moving data between this pipe and a file or socket has to
+	 * drop the lock while the other side does its I/O.  rd_busy: a
+	 * splice is writing out the data at the head and consumes it once
+	 * written, so other readers wait.  wr_busy: a splice is reading data
+	 * in and will append it into the space it saw free, so other writers
+	 * wait.  Both under `lock'.
+	 *
+	 * read() and write() claim their side the same way (PIPE_BUSY_COPY)
+	 * while they copy to or from the program's memory: that copy can
+	 * fault, and a fault can sleep, or end the process, neither of which
+	 * may happen with the lock held.  Such a claim lasts one copy, so a
+	 * non-blocking caller waits for it as it would for the lock. */
+	int rd_busy;
+	int wr_busy;
 } pipe_t;
+
+#define PIPE_BUSY_SPLICE 1
+#define PIPE_BUSY_COPY 2
 
 typedef struct pipe_end {
 	uint32_t magic;
@@ -58,5 +77,10 @@ bool pipe_end_tryhold(pipe_end_t *end);
 /* Drop one hold.  The end is freed, and the pipe's reader/writer tally
  * updated, when the last one goes. */
 void pipe_close_end(pipe_end_t *end);
+/* F_SETPIPE_SZ: give the pipe a buffer of `want' bytes (rounded up to a
+ * power of two, at least a page).  Returns the new size, -EBUSY if the
+ * data held does not fit or a splice is using the buffer, -EPERM past the
+ * unprivileged limit, -ENOMEM. */
+int64_t pipe_resize(pipe_t *pipe, uint64_t want);
 
 #endif // _KERNEL_PIPE_H_

@@ -451,8 +451,6 @@ static task_t *ep_claim_waiter(struct eventpoll *ep)
 {
 	for (struct ep_waiter *w = ep->waiters; w; w = w->next) {
 		if (sched_claim_wake(w->task, TASK_BLOCKED)) {
-			w->task->wait_channel = NULL;
-			w->task->wakeup_tick = 0;
 			return w->task;
 		}
 	}
@@ -744,6 +742,7 @@ static int ep_has_ready(struct eventpoll *ep, int depth)
 		struct epitem *dead[EP_CHUNK], *reap[EP_CHUNK],
 			*keep[EP_CHUNK];
 		int ndead = 0, nreap = 0, nkeep = 0;
+		task_t *t = NULL;
 
 		spin_lock_irqsave(&ep->lock, &fl);
 		ep_chunk_pop(ep, &ch, budget);
@@ -781,7 +780,13 @@ static int ep_has_ready(struct eventpoll *ep, int depth)
 		/* Back at the head, in the order they were taken. */
 		for (int i = nkeep - 1; i >= 0; i--)
 			rd_push_head(ep, keep[i]);
+		/* A thread that came to epoll_wait() while the items were off
+		 * the list found it empty and went to sleep. */
+		if (ep->rd_head && ep->waiters)
+			t = ep_claim_waiter(ep);
 		spin_unlock_irqrestore(&ep->lock, fl);
+		if (t)
+			sched_enqueue_ready(t);
 
 		ep_chunk_cleanup(ep, dead, ndead, reap, nreap);
 	}
@@ -1004,6 +1009,12 @@ static void ep_wake_after_insert(struct eventpoll *ep, struct epitem *epi,
 		t = ep_claim_waiter(ep);
 		poll_waiters = __atomic_load_n(&ep->poll_wq.first,
 					       __ATOMIC_ACQUIRE) != NULL;
+	} else if (!epi->dead && epi->rdstate == EPI_TX &&
+		   (epi->events & ~EP_PRIVATE_BITS)) {
+		/* A thread in epoll_wait() is looking at the item now, by the
+		 * mask it had before: it puts the item back when it is done
+		 * and wakes whoever waits. */
+		epi->tx_pending = 1;
 	}
 	spin_unlock_irqrestore(&ep->lock, fl);
 	if (t)

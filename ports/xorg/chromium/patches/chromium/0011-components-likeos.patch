@@ -1,0 +1,37 @@
+LikeOS: components that depend on kernel facilities LikeOS lacks
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/components/power_metrics/BUILD.gn
++++ b/components/power_metrics/BUILD.gn
+@@ -41,7 +41,9 @@
+     ldflags = [ "/DELAYLOAD:setupapi.dll" ]
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  # The energy counters are read through perf events, which LikeOS does not
++  # offer; there EnergyMetricsProvider::Create() returns no provider.
++  if ((is_linux || is_chromeos) && !is_likeos) {
+     sources += [
+       "energy_metrics_provider_linux.cc",
+       "energy_metrics_provider_linux.h",
+--- a/components/power_metrics/energy_metrics_provider.cc
++++ b/components/power_metrics/energy_metrics_provider.cc
+@@ -7,7 +7,7 @@
+ #include "build/build_config.h"
+ #if BUILDFLAG(IS_WIN)
+ #include "components/power_metrics/energy_metrics_provider_win.h"
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_LIKEOS)) || BUILDFLAG(IS_CHROMEOS)
+ #include "components/power_metrics/energy_metrics_provider_linux.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+@@ -20,7 +20,7 @@
+ std::unique_ptr<EnergyMetricsProvider> EnergyMetricsProvider::Create() {
+ #if BUILDFLAG(IS_WIN)
+   return EnergyMetricsProviderWin::Create();
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#elif (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_LIKEOS)) || BUILDFLAG(IS_CHROMEOS)
+   return EnergyMetricsProviderLinux::Create();
+ #else
+   return nullptr;

@@ -4,7 +4,8 @@
 //
 //   event   /dev/input/eventN, syspath  /sys<Sysfs>/eventN
 //   input   its input device,  syspath  /sys<Sysfs>         (sysname inputM)
-//   sysfs   any other /sys directory, described by its uevent file
+//   sysfs   any other /sys directory, described by its uevent file, named
+//           by its canonical path (links resolved; see sysdev.c)
 //
 // <Sysfs> is the S: line of /proc/bus/input/devices.  The event device is the
 // child of the input device, as in the kernel's device tree; both carry the
@@ -64,6 +65,7 @@ static void device_free(struct udev_device *d)
 	ludev_list_clear(&d->properties);
 	ludev_list_clear(&d->sysattrs);
 	ludev_list_clear(&d->sysattr_names);
+	ludev_list_clear(&d->devlinks);
 	if (d->parent)
 		udev_device_unref(d->parent);
 	if (d->input) {
@@ -421,22 +423,53 @@ nomem:
 	return NULL;
 }
 
+struct udev_device *ludev_device_new_removed(struct udev *udev, const char *syspath,
+					     const char *subsystem, const char *devtype,
+					     const char *devnode, dev_t devnum)
+{
+	struct udev_device *d;
+
+	if (!udev || !syspath || !subsystem || strncmp(syspath, "/sys/", 5) != 0) {
+		errno = EINVAL;
+		return NULL;
+	}
+	d = device_alloc(udev, LUDEV_KIND_SYSFS);
+	if (!d)
+		goto nomem;
+	d->syspath = ludev_strdup_bounded(syspath);
+	d->subsystem = ludev_strdup_bounded(subsystem);
+	if (!d->syspath || !d->subsystem || set_names_from_syspath(d))
+		goto nomem;
+	if (devtype && !(d->devtype = ludev_strdup_bounded(devtype)))
+		goto nomem;
+	if (devnode && !(d->devnode = ludev_strdup_bounded(devnode)))
+		goto nomem;
+	d->devnum = devnum;
+	d->parent_done = true; // nothing left to describe it by
+	if (set_prop(d, "DEVPATH", d->devpath) || set_prop(d, "SUBSYSTEM", subsystem) ||
+	    (devtype && set_prop(d, "DEVTYPE", devtype)) ||
+	    (devnode && set_prop(d, "DEVNAME", devnode)))
+		goto nomem;
+	if (devnum && (set_prop_fmt(d, "MAJOR", "%u", major(devnum)) ||
+		       set_prop_fmt(d, "MINOR", "%u", minor(devnum))))
+		goto nomem;
+	return d;
+
+nomem:
+	if (d)
+		device_free(d);
+	errno = ENOMEM;
+	return NULL;
+}
+
 // ---------------------------------------------------------------------------
 // /sys directories
 // ---------------------------------------------------------------------------
 
-// The file system path of a /sys path (the same on the system; a host test
-// moves the root).
 static bool sys_fs_path(const char *syspath, const char *rel, char *buf,
 			size_t size)
 {
-	int n;
-
-	if (strncmp(syspath, "/sys", 4) != 0 || (syspath[4] && syspath[4] != '/'))
-		return false;
-	n = snprintf(buf, size, "%s%s%s%s", ludev_paths.sys, syspath + 4,
-		     rel ? "/" : "", rel ? rel : "");
-	return n > 0 && (size_t)n < size;
+	return ludev_sys_fs_path(syspath, rel, buf, size);
 }
 
 // A syspath this library accepts: absolute under /sys, no "." or ".."
@@ -467,7 +500,7 @@ static int normalize_syspath(const char *in, char *out, size_t size)
 	return 0;
 }
 
-static int read_sys_value(const char *syspath, const char *rel, char **out)
+int ludev_read_sys_value(const char *syspath, const char *rel, char **out)
 {
 	char path[LUDEV_PATH_MAX];
 	struct stat st;
@@ -495,7 +528,7 @@ static int parse_uevent(struct udev_device *d)
 	char *text = NULL, *line, *save = NULL;
 	unsigned int maj = 0, min = 0;
 	bool have_maj = false, have_min = false;
-	int rc = read_sys_value(d->syspath, "uevent", &text);
+	int rc = ludev_read_sys_value(d->syspath, "uevent", &text);
 
 	if (rc)
 		return rc == -ENOMEM ? rc : 0; // no uevent: no properties
@@ -542,20 +575,46 @@ static int parse_uevent(struct udev_device *d)
 	return 0;
 }
 
+// The last component of the link `rel' in a /sys directory, into buf.
+static bool link_name(const char *syspath, const char *rel, char *buf, size_t size)
+{
+	char path[LUDEV_PATH_MAX], link[LUDEV_PATH_MAX];
+	const char *b;
+	ssize_t n;
+
+	if (!sys_fs_path(syspath, rel, path, sizeof(path)))
+		return false;
+	n = readlink(path, link, sizeof(link) - 1);
+	if (n <= 0)
+		return false;
+	link[n] = '\0';
+	b = strrchr(link, '/');
+	b = b ? b + 1 : link;
+	if (!*b || strlen(b) >= size)
+		return false;
+	strcpy(buf, b);
+	return true;
+}
+
 struct udev_device *ludev_device_new_sysfs(struct udev *udev, const char *syspath)
 {
-	char norm[LUDEV_PATH_MAX], path[LUDEV_PATH_MAX], link[LUDEV_PATH_MAX];
+	char canon[LUDEV_PATH_MAX], path[LUDEV_PATH_MAX], name[LUDEV_PATH_MAX];
 	struct udev_device *d;
 	struct stat st;
 	int rc;
-	ssize_t n;
 
-	rc = normalize_syspath(syspath, norm, sizeof(norm));
+	// Named by where its links lead: /sys/class/block/sda1 is
+	// /sys/block/sda/sda1.
+	rc = ludev_sys_canonical(syspath, canon, sizeof(canon));
 	if (rc) {
 		errno = -rc;
 		return NULL;
 	}
-	if (!sys_fs_path(norm, NULL, path, sizeof(path))) {
+	if (strcmp(canon, "/sys") == 0) {
+		errno = ENODEV;
+		return NULL;
+	}
+	if (!sys_fs_path(canon, NULL, path, sizeof(path))) {
 		errno = ENAMETOOLONG;
 		return NULL;
 	}
@@ -568,27 +627,46 @@ struct udev_device *ludev_device_new_sysfs(struct udev *udev, const char *syspat
 	d = device_alloc(udev, LUDEV_KIND_SYSFS);
 	if (!d)
 		goto nomem;
-	d->syspath = ludev_strdup_bounded(norm);
+	d->syspath = ludev_strdup_bounded(canon);
 	if (!d->syspath || set_names_from_syspath(d))
 		goto nomem;
-	// The subsystem is the name of what the "subsystem" link points at.
-	if (sys_fs_path(norm, "subsystem", path, sizeof(path))) {
-		n = readlink(path, link, sizeof(link) - 1);
-		if (n > 0) {
-			const char *b;
-
-			link[n] = '\0';
-			b = strrchr(link, '/');
-			d->subsystem = ludev_strdup_bounded(b ? b + 1 : link);
-			if (!d->subsystem)
-				goto nomem;
-		}
+	// The subsystem is the name of what the "subsystem" link points at;
+	// a directory without one has it by its place (/sys/bus/usb/devices).
+	if (link_name(canon, "subsystem", name, sizeof(name)) ||
+	    ludev_sys_place_subsystem(canon, name, sizeof(name))) {
+		d->subsystem = ludev_strdup_bounded(name);
+		if (!d->subsystem)
+			goto nomem;
 	}
 	if (set_prop(d, "DEVPATH", d->devpath))
 		goto nomem;
 	if (d->subsystem && set_prop(d, "SUBSYSTEM", d->subsystem))
 		goto nomem;
 	if (parse_uevent(d))
+		goto nomem;
+	// The driver: the uevent's DRIVER=, else the "driver" link.
+	if ((!d->driver || !*d->driver) && link_name(canon, "driver", name, sizeof(name))) {
+		free(d->driver);
+		d->driver = ludev_strdup_bounded(name);
+		if (!d->driver || set_prop(d, "DRIVER", name))
+			goto nomem;
+	} else if (d->driver && !*d->driver) {
+		free(d->driver);
+		d->driver = NULL;
+	}
+	// The numbers from the "dev" attribute when the uevent has none.
+	if (d->devnum == 0) {
+		char *dev = NULL;
+		unsigned int maj, min;
+
+		rc = ludev_read_sys_value(canon, "dev", &dev);
+		if (rc == -ENOMEM)
+			goto nomem;
+		if (!rc && sscanf(dev, "%u:%u", &maj, &min) == 2)
+			d->devnum = makedev(maj, min);
+		free(dev);
+	}
+	if (ludev_sysdev_enrich(d))
 		goto nomem;
 	return d;
 
@@ -714,10 +792,22 @@ LUDEV_EXPORT struct udev_device *udev_device_new_from_syspath(struct udev *udev,
 	return ludev_device_new_sysfs(udev, norm);
 }
 
+// /sys/dev/{block,char}/MAJ:MIN, the device directory of a node.
+static struct udev_device *device_by_dev_link(struct udev *udev, char type,
+					      dev_t devnum)
+{
+	char path[64];
+
+	snprintf(path, sizeof(path), "/sys/dev/%s/%u:%u", type == 'b' ? "block" : "char",
+		 major(devnum), minor(devnum));
+	return ludev_device_new_sysfs(udev, path);
+}
+
 LUDEV_EXPORT struct udev_device *udev_device_new_from_devnum(struct udev *udev,
 							      char type,
 							      dev_t devnum)
 {
+	struct udev_device *d;
 	DIR *dir;
 	struct dirent *de;
 	int found = -1;
@@ -726,14 +816,20 @@ LUDEV_EXPORT struct udev_device *udev_device_new_from_devnum(struct udev *udev,
 		errno = EINVAL;
 		return NULL;
 	}
-	// Input nodes are the only character devices described here.
-	if (type != 'c') {
+	// Disks, partitions and the character devices the kernel lists
+	// under /sys/dev; input event nodes are described by
+	// /proc/bus/input/devices instead.
+	d = device_by_dev_link(udev, type, devnum);
+	if (d || type != 'c' || errno == ENOMEM) {
+		if (!d && errno != ENOMEM)
+			errno = ENOENT;
+		return d;
+	}
+	dir = opendir(ludev_paths.dev_input);
+	if (!dir) {
 		errno = ENOENT;
 		return NULL;
 	}
-	dir = opendir(ludev_paths.dev_input);
-	if (!dir)
-		return NULL;
 	while ((de = readdir(dir)) != NULL && found < 0) {
 		char path[LUDEV_PATH_MAX];
 		struct stat st;
@@ -850,18 +946,22 @@ LUDEV_EXPORT struct udev_device *udev_device_get_parent(struct udev_device *udev
 		struct stat st;
 
 		snprintf(up, sizeof(up), "%s", d->syspath);
-		// Walk up through /sys/devices to the nearest directory
-		// that is a device (has a uevent file).
+		// Walk up to the nearest directory that is a device: one
+		// with a uevent file, or a bus's device directory
+		// (/sys/bus/usb/devices/1-3 has none).  The syspath is
+		// canonical, so this is the kernel's own nesting: a sound
+		// node inside its PCI function, a partition inside its disk.
 		for (;;) {
 			char *slash = strrchr(up, '/');
 
-			if (!slash || (size_t)(slash - up) <= strlen("/sys/devices"))
+			if (!slash || slash - up <= 4)
 				break;
 			*slash = '\0';
-			if (strncmp(up, "/sys/devices/", 13) != 0)
+			if (strcmp(up, "/sys/devices") == 0)
 				break;
-			if (sys_fs_path(up, "uevent", path, sizeof(path)) &&
-			    stat(path, &st) == 0) {
+			if ((sys_fs_path(up, "uevent", path, sizeof(path)) &&
+			     stat(path, &st) == 0 && S_ISREG(st.st_mode)) ||
+			    ludev_sys_is_bus_device(up)) {
 				d->parent = ludev_device_new_sysfs(d->udev, up);
 				break;
 			}
@@ -954,8 +1054,7 @@ LUDEV_EXPORT int udev_device_get_is_initialized(struct udev_device *udev_device)
 LUDEV_EXPORT struct udev_list_entry *
 udev_device_get_devlinks_list_entry(struct udev_device *udev_device)
 {
-	(void)udev_device;
-	return NULL;
+	return udev_device ? udev_device->devlinks.head : NULL;
 }
 
 LUDEV_EXPORT struct udev_list_entry *
@@ -1122,7 +1221,7 @@ LUDEV_EXPORT const char *udev_device_get_sysattr_value(struct udev_device *udev_
 			errno = EINVAL;
 			return NULL;
 		}
-		rc = read_sys_value(d->syspath, sysattr, &file);
+		rc = ludev_read_sys_value(d->syspath, sysattr, &file);
 		if (rc == -ENOMEM) {
 			errno = ENOMEM;
 			return NULL;

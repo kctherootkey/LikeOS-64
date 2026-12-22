@@ -135,17 +135,24 @@ SECTIONS
         *(.gnu.linkonce.tb.*)
     }
 
-    /* Constructors / Destructors (for shared lib init) */
+    /* Constructors / Destructors.  crt1 walks the executable's lists
+     * between the bracketing symbols (rtld runs the shared libraries').
+     * Entries with a priority -- constructor(N), init_priority(N), which
+     * go into .init_array.N / .ctors.N -- come first, in priority order,
+     * then the plain ones; .fini_array likewise.  KEEP, because nothing
+     * refers to the entries and --gc-sections would otherwise drop them. */
     .init_array : {
         __init_array_start = .;
-        *(.init_array)
-        *(.ctors)
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
+        KEEP(*(.init_array))
+        KEEP(*(.ctors))
         __init_array_end = .;
     }
     .fini_array : {
         __fini_array_start = .;
-        *(.fini_array)
-        *(.dtors)
+        KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
+        KEEP(*(.fini_array))
+        KEEP(*(.dtors))
         __fini_array_end = .;
     }
 

@@ -419,7 +419,7 @@ static int do_mount(unsigned long flags, const char *opts)
 	if (opts)
 		h_snprintf(g_m.options, sizeof(g_m.options), "%s", opts);
 	g_m.dev = ((uint64_t)8 << 8) | 1;
-	g_m.dev_override = 1;
+	g_m.dev_anon = 0;
 	g_m.type = &TEST_FSTYPE;
 	/* As vfs_mount(): a write-protected device is refused rw. */
 	if (!(flags & VFS_MS_RDONLY) && blk_bdev_read_only(&test_bdev))

@@ -102,20 +102,8 @@
 #include <sys/user.h> /* struct user_regs_struct */
 #endif
 
-#ifndef SYS_exit
-#define SYS_exit SYS_EXIT
-#endif
-#ifndef SYS_nanosleep
-#define SYS_nanosleep SYS_NANOSLEEP
-#endif
 #ifndef ELIBBAD
 #define ELIBBAD 80
-#endif
-#ifndef SYS_rt_sigreturn
-#define SYS_rt_sigreturn SYS_RT_SIGRETURN
-#endif
-#ifndef SYS_getpid
-#define SYS_getpid SYS_GETPID
 #endif
 
 static int g_pass, g_fail;
@@ -2154,10 +2142,6 @@ static void t_proc_pending(void)
 
 /* ------------------------------------------------------------------ */
 /* m. Group stop: a stop signal stops every thread of the process.     */
-
-#ifndef SYS_tgkill
-#define SYS_tgkill SYS_TGKILL
-#endif
 
 /* Shared with the target process (MAP_SHARED, made before the fork):
  * [0] a spinning thread's count, [1] a napping thread's count, [2..4] the

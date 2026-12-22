@@ -1,0 +1,32 @@
+No network file system check for the database directory on this system.
+
+When NSS_SDB_USE_CACHE is unset, softoken asks statfs() what kind of file
+system holds the database and turns its cache on for the network ones (SMB,
+CIFS, NFS, Coda, FUSE, NCP), identified by the magic numbers in
+<linux/magic.h>.  This system's C library does not ship that header, and its
+kernel has none of those file systems, so the check could only ever answer
+"local".  It is compiled out here, which leaves the cache off -- NSS's own
+answer for a local file system.  NSS_SDB_USE_CACHE=yes still turns it on.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/nss/lib/softoken/sdb.c	2026-12-18 20:11:01.942142756 +0100
++++ b/nss/lib/softoken/sdb.c	2026-12-18 20:11:01.951500502 +0100
+@@ -38,7 +38,7 @@
+ #elif defined(XP_UNIX)
+ #include <unistd.h>
+ #endif
+-#if defined(LINUX) && !defined(ANDROID)
++#if defined(LINUX) && !defined(ANDROID) && !defined(__LIKEOS__)
+ #include <linux/magic.h>
+ #include <sys/vfs.h>
+ #endif
+@@ -2276,7 +2276,7 @@
+     }
+ 
+     if (checkFSType) {
+-#if defined(LINUX) && !defined(ANDROID)
++#if defined(LINUX) && !defined(ANDROID) && !defined(__LIKEOS__)
+         struct statfs statfs_s;
+         if (statfs(dbname, &statfs_s) == 0) {
+             switch (statfs_s.f_type) {

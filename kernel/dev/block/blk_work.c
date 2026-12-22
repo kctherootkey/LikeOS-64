@@ -428,8 +428,6 @@ static int kblockd_wake_worker(struct kblockd_worker *wk)
 
 	if (t && t->wait_channel == (void *)wk &&
 	    sched_claim_wake(t, TASK_BLOCKED)) {
-		t->wait_channel = NULL;
-		t->wakeup_tick = 0;
 		sched_enqueue_ready(t);
 		return 1;
 	}

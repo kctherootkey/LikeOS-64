@@ -52,9 +52,14 @@ static inline void hrtimer_start_rel(hrtimer_t *t, uint64_t rel_ns)
  * It does NOT wait for a callback that is already running, or about to
  * run, on another processor: the expiry path unlinks the timer before it
  * calls the callback without any lock held.  A caller that frees the
- * memory the callback uses must wait for it by its own means (a count or
- * flag the callback drops as its last access). */
+ * memory the callback uses must wait for it: hrtimer_cancel_sync(), or its own
+ * means (a count or flag the callback drops as its last access). */
 int hrtimer_cancel(hrtimer_t *t);
+/* Disarm, and return only once the callback is not running anywhere: the
+ * timer's memory (a stack frame, an object about to be freed) is the caller's
+ * again.  Not from the callback itself or an interrupt, and not with a lock
+ * held that the callback takes.  Returns 1 if the timer was armed. */
+int hrtimer_cancel_sync(hrtimer_t *t);
 static inline int hrtimer_is_armed(const hrtimer_t *t)
 {
 	return t->armed;

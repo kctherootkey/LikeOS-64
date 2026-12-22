@@ -178,13 +178,22 @@ int64_t sys_fork(void)
 #define CLONE_STOPPED 0x02000000 // Start in TASK_STOPPED
 #define CLONE_NEWUTS 0x04000000 // New UTS namespace
 #define CLONE_NEWIPC 0x08000000 // New IPC namespace
+#define CLONE_NEWCGROUP 0x02000000 // New cgroup namespace
+#define CLONE_NEWUSER 0x10000000 // New user namespace
+#define CLONE_NEWPID 0x20000000 // New PID namespace
+#define CLONE_NEWNET 0x40000000 // New network namespace
+/* Every namespace clone() can ask for.  (CLONE_NEWTIME shares its bit with
+ * the exit signal in clone()'s flags and is only reachable through
+ * unshare(), which refuses it as well.) */
+#define CLONE_NEW_ANY                                                       \
+	(CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC |      \
+	 CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET)
 
 // Forward declare from sched.c
 extern void thread_group_init(task_t *leader);
 extern mm_struct_t *mm_struct_create(uint64_t *pml4);
 extern void mm_struct_get(mm_struct_t *mm);
 extern files_struct_t *files_struct_create(void);
-extern files_struct_t *files_struct_clone(files_struct_t *src);
 extern void files_struct_get(files_struct_t *files);
 extern sighand_struct_t *sighand_struct_create(void);
 extern void sighand_struct_get(sighand_struct_t *sighand);
@@ -650,6 +659,9 @@ int vfork_lender_exec(task_t *cur)
 	h->vfork_release_owed = true;
 	h->pin_count = 0;
 	h->files = NULL;
+	/* The descriptor chunks are the caller's: the husk owns none. */
+	for (int i = 0; i < TASK_FD_CHUNKS; i++)
+		h->fd_ext[i] = NULL;
 	h->sighand = NULL;
 	h->fs = NULL;
 	/* The old tables, held for the borrowers (their own references are
@@ -698,7 +710,8 @@ static void clone_drop_files(task_t *child, bool share_files)
 		files_struct_put(child->files);
 		child->files = NULL;
 	} else if (!share_files) {
-		for (int i = 0; i < TASK_MAX_FDS; i++) {
+		fd_ext_release(child->fd_ext);
+		for (int i = 0; i < TASK_FDS_INLINE; i++) {
 			vfs_file_t *e = child->fd_table[i];
 
 			child->fd_table[i] = NULL;
@@ -754,6 +767,12 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 	if (!cur || cur->privilege != TASK_USER) {
 		return -EPERM;
 	}
+
+	/* There are no namespaces.  A caller asking for one is refused
+	 * rather than handed a child that shares everything while believing
+	 * it is isolated (a sandbox that thinks it is in effect). */
+	if (flags & CLONE_NEW_ANY)
+		return -EINVAL;
 
 	// Validate flag combinations
 	// CLONE_THREAD requires CLONE_SIGHAND which requires CLONE_VM
@@ -832,6 +851,12 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 
 	// Initialize child from parent
 	mm_memcpy(child, cur, sizeof(task_t));
+	sched_wc_reset(child);
+	/* The creator's descriptor chunks are the creator's: a child with a
+	 * table of its own gets its own chunks (fd_table_clone()). */
+	for (int i = 0; i < TASK_FD_CHUNKS; i++)
+		child->fd_ext[i] = NULL;
+	task_pdeath_fork(child, cur, (flags & CLONE_THREAD) != 0);
 	/* The working directory, root and executable path are references:
 	 * none is taken yet, so a failure before the child is listed has
 	 * nothing to give back (task_paths_fork below takes them). */
@@ -1145,7 +1170,13 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 				clone_unwind_early(child, share_vm, true);
 				return -ENOMEM;
 			}
-			for (int i = 0; i < TASK_MAX_FDS; i++) {
+			for (int i = 0; i < TASK_FD_CHUNKS; i++) {
+				/* The chunks move as they are: the shared
+				 * table owns them from here on. */
+				cur->files->fd_ext[i] = cur->fd_ext[i];
+				cur->fd_ext[i] = NULL;
+			}
+			for (int i = 0; i < TASK_FDS_INLINE; i++) {
 				cur->files->fd_table[i] = cur->fd_table[i];
 				/* Carry the close-on-exec bits over with the
 				 * descriptors: task_get/set_fd_flags switch to
@@ -1164,10 +1195,12 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 		/* The wholesale task copy above duplicated the caller's private
 		 * table into the child; it is not the child's to own — the
 		 * shared files_struct holds every reference now. */
-		for (int i = 0; i < TASK_MAX_FDS; i++) {
+		for (int i = 0; i < TASK_FDS_INLINE; i++) {
 			child->fd_table[i] = NULL;
 			child->fd_flags[i] = 0;
 		}
+		for (int i = 0; i < TASK_FD_CHUNKS; i++)
+			child->fd_ext[i] = NULL;
 	} else {
 		/* A private table of the caller's descriptors, with a reference
 		 * taken for each.  See fd_table_clone(): the read and the
@@ -1323,7 +1356,9 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 
 	// Handle CLONE_PARENT_SETTID
 	if (set_parent_tid && parent_tidptr) {
-		if (validate_user_ptr(parent_tidptr, sizeof(int))) {
+		/* Only into memory the process could write itself (never a
+		 * PROT_NONE page). */
+		if (user_access_ok(parent_tidptr, sizeof(int))) {
 			smap_disable();
 			*(int *)parent_tidptr = child->id;
 			smap_enable();
@@ -1410,12 +1445,19 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 	task_list_add(child);
 	spin_unlock_irqrestore(&g_task_list_lock, irq_flags);
 
-	// Handle CLONE_CHILD_SETTID: write TID to child's address space
-	// This must be done after child is set up but before scheduling
-	if (set_child_tid && child->set_child_tid) {
-		smap_disable();
-		*(int *)(child->set_child_tid) = child->id;
-		smap_enable();
+	/* CLONE_CHILD_SETTID: the TID goes into the CHILD's memory.  A thread
+	 * shares this address space, so it is stored here, before the child
+	 * can run.  A child with its own address space stores it itself on
+	 * its way to user mode (sched_after_fork_child): written from here it
+	 * would land in the caller's memory, not the child's copy. */
+	if (set_child_tid && child->set_child_tid && share_vm) {
+		if (user_access_ok((uint64_t)child->set_child_tid,
+				   sizeof(int))) {
+			smap_disable();
+			*(int *)(child->set_child_tid) = child->id;
+			smap_enable();
+		}
+		child->set_child_tid = NULL;
 	}
 
 	// IMPORTANT: Save child->id BEFORE enqueueing!

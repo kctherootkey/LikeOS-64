@@ -1,0 +1,644 @@
+LikeOS: Motif scroll bars under LikeOS CDE, painted by the native theme for pages and the browser
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/ui/native_theme/native_theme_base.cc
++++ b/ui/native_theme/native_theme_base.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2012 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "ui/native_theme/native_theme_base.h"
+ 
+@@ -39,6 +41,14 @@
+ #include "ui/native_theme/features/native_theme_features.h"
+ #include "ui/native_theme/native_theme.h"
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include <cmath>
++#include <vector>
++
++#include "ui/color/likeos/likeos_palette.h"
++#include "ui/gfx/geometry/insets_f.h"
++#endif
++
+ namespace ui {
+ 
+ namespace {
+@@ -84,6 +94,345 @@
+ 
+ }  // namespace
+ 
++#if BUILDFLAG(IS_LIKEOS)
++namespace {
++
++// The Motif scroll bars of LikeOS CDE.  The colour provider carries them in
++// the scroll bar colours (see ui/color/likeos/likeos_palette.h); they are
++// painted like the GTK theme's: a sunken trough, raised bevelled triangles
++// at the ends (sunken while pressed), and a raised thumb across the whole
++// trough inside its bevel.  The bar keeps its thickness; in a 15 pixel bar
++// the bevels are 2 pixels wide.
++struct MotifColors {
++  SkColor face;
++  SkColor trough;
++  SkColor light;
++  SkColor dark;
++  SkColor corner;
++  SkColor arrow;
++  SkColor arrow_pressed;
++  SkColor arrow_disabled;
++};
++
++std::optional<MotifColors> GetMotifColors(const ColorProvider* color_provider,
++                                          bool forced_colors,
++                                          bool overlay) {
++  if (!color_provider || forced_colors || overlay ||
++      color_provider->GetColor(
++          kColorWebNativeControlScrollbarArrowBackgroundDisabled) !=
++          likeos::kMotifScrollbarMarker) {
++    return std::nullopt;
++  }
++  return MotifColors{
++      .face = color_provider->GetColor(kColorWebNativeControlScrollbarThumb),
++      .trough = color_provider->GetColor(kColorWebNativeControlScrollbarTrack),
++      .light = color_provider->GetColor(
++          kColorWebNativeControlScrollbarArrowBackgroundHovered),
++      .dark = color_provider->GetColor(
++          kColorWebNativeControlScrollbarArrowBackgroundPressed),
++      .corner = color_provider->GetColor(kColorWebNativeControlScrollbarCorner),
++      .arrow = color_provider->GetColor(
++          kColorWebNativeControlScrollbarArrowForeground),
++      .arrow_pressed = color_provider->GetColor(
++          kColorWebNativeControlScrollbarArrowForegroundPressed),
++      .arrow_disabled = color_provider->GetColor(
++          kColorWebNativeControlScrollbarArrowForegroundDisabled),
++  };
++}
++
++// The width of the bevels in a bar `thickness` pixels across.
++float MotifBevelWidth(float thickness) {
++  return std::max(1.0f, std::round(2.0f * thickness / 15.0f));
++}
++
++void FillMotifPolygon(cc::PaintCanvas* canvas,
++                      const std::vector<SkPoint>& points,
++                      SkColor color) {
++  SkPathBuilder path;
++  path.moveTo(points.front());
++  for (const SkPoint& point : points) {
++    path.lineTo(point);
++  }
++  path.close();
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(color);
++  canvas->drawPath(path.detach(), flags);
++}
++
++// A bevel of width `w` along the chosen edges of `r`: the top and left
++// edges in `top_left`, the bottom and right ones in `bottom_right`, mitred
++// where two edges meet.
++void PaintMotifBevel(cc::PaintCanvas* canvas,
++                     const gfx::RectF& r,
++                     float w,
++                     SkColor top_left,
++                     SkColor bottom_right,
++                     bool top,
++                     bool left,
++                     bool bottom,
++                     bool right) {
++  const float x0 = r.x();
++  const float y0 = r.y();
++  const float x1 = r.right();
++  const float y1 = r.bottom();
++  const float tw = top ? w : 0;
++  const float lw = left ? w : 0;
++  const float bw = bottom ? w : 0;
++  const float rw = right ? w : 0;
++  if (top) {
++    FillMotifPolygon(canvas, {{x0, y0}, {x1, y0}, {x1 - rw, y0 + w},
++                              {x0 + lw, y0 + w}},
++                     top_left);
++  }
++  if (left) {
++    FillMotifPolygon(canvas, {{x0, y0}, {x0 + w, y0 + tw}, {x0 + w, y1 - bw},
++                              {x0, y1}},
++                     top_left);
++  }
++  if (bottom) {
++    FillMotifPolygon(canvas, {{x0, y1}, {x0 + lw, y1 - w}, {x1 - rw, y1 - w},
++                              {x1, y1}},
++                     bottom_right);
++  }
++  if (right) {
++    FillMotifPolygon(canvas, {{x1, y0}, {x1, y1}, {x1 - w, y1 - bw},
++                              {x1 - w, y0 + tw}},
++                     bottom_right);
++  }
++}
++
++// A bevelled triangle in a square box of side `side` at `origin`, given in
++// a 15 pixel box: the face, each edge in `light` where it faces up or left,
++// in `dark` where it faces down or right.
++void PaintMotifTriangle(cc::PaintCanvas* canvas,
++                        const gfx::PointF& origin,
++                        float side,
++                        const std::array<SkPoint, 3>& box_points,
++                        SkColor face,
++                        SkColor light,
++                        SkColor dark) {
++  const float scale = side / 15.0f;
++  const float width = 1.6f * scale;
++  std::vector<SkPoint> pts;
++  for (const SkPoint& p : box_points) {
++    pts.push_back({origin.x() + p.x() * scale, origin.y() + p.y() * scale});
++  }
++  FillMotifPolygon(canvas, pts, face);
++
++  // Every edge moved `width` inwards, and where the moved edges meet.
++  const size_t n = pts.size();
++  const float count = static_cast<float>(n);
++  float cx = 0;
++  float cy = 0;
++  for (const SkPoint& p : pts) {
++    cx += p.x() / count;
++    cy += p.y() / count;
++  }
++  struct Edge {
++    SkPoint start;
++    SkPoint direction;
++    SkPoint normal;
++  };
++  std::vector<Edge> edges;
++  for (size_t i = 0; i < n; ++i) {
++    const SkPoint a = pts[i];
++    const SkPoint b = pts[(i + 1) % n];
++    const float dx = b.x() - a.x();
++    const float dy = b.y() - a.y();
++    const float length = std::sqrt(dx * dx + dy * dy);
++    float nx = -dy / length;
++    float ny = dx / length;
++    if ((cx - a.x()) * nx + (cy - a.y()) * ny < 0) {
++      nx = -nx;
++      ny = -ny;
++    }
++    edges.push_back(
++        {{a.x() + nx * width, a.y() + ny * width}, {dx, dy}, {nx, ny}});
++  }
++  std::vector<SkPoint> inner;
++  for (size_t i = 0; i < n; ++i) {
++    const Edge& p = edges[(i + n - 1) % n];
++    const Edge& q = edges[i];
++    const float den = p.direction.x() * q.direction.y() -
++                      p.direction.y() * q.direction.x();
++    const float t = ((q.start.x() - p.start.x()) * q.direction.y() -
++                     (q.start.y() - p.start.y()) * q.direction.x()) /
++                    den;
++    inner.push_back({p.start.x() + p.direction.x() * t,
++                     p.start.y() + p.direction.y() * t});
++  }
++  for (size_t i = 0; i < n; ++i) {
++    const float nx = edges[i].normal.x();
++    const float ny = edges[i].normal.y();
++    // The inward normal of a top or left edge points down or right.
++    const bool lit =
++        (nx + ny) > 0.01f || (std::abs(nx + ny) <= 0.01f && ny > 0);
++    FillMotifPolygon(canvas,
++                     {pts[i], pts[(i + 1) % n], inner[(i + 1) % n], inner[i]},
++                     lit ? light : dark);
++  }
++}
++
++bool IsScrollbarPart(NativeTheme::Part part) {
++  switch (part) {
++    case NativeTheme::kScrollbarDownArrow:
++    case NativeTheme::kScrollbarUpArrow:
++    case NativeTheme::kScrollbarLeftArrow:
++    case NativeTheme::kScrollbarRightArrow:
++    case NativeTheme::kScrollbarHorizontalThumb:
++    case NativeTheme::kScrollbarVerticalThumb:
++    case NativeTheme::kScrollbarHorizontalTrack:
++    case NativeTheme::kScrollbarVerticalTrack:
++    case NativeTheme::kScrollbarCorner:
++      return true;
++    default:
++      return false;
++  }
++}
++
++// Paints a scroll bar part the Motif way when the colour provider asks for
++// it and the page did not give the scroll bar colours of its own.  Returns
++// false when the part is left to the ordinary painting.
++bool PaintMotifScrollbarPart(cc::PaintCanvas* canvas,
++                             const ColorProvider* color_provider,
++                             NativeTheme::Part part,
++                             NativeTheme::State state,
++                             const gfx::Rect& rect,
++                             const NativeTheme::ExtraParams& extra_params,
++                             bool forced_colors,
++                             bool overlay) {
++  if (!IsScrollbarPart(part)) {
++    return false;
++  }
++  const std::optional<MotifColors> colors =
++      GetMotifColors(color_provider, forced_colors, overlay);
++  if (!colors) {
++    return false;
++  }
++  const gfx::RectF r(rect);
++  cc::PaintFlags fill;
++  switch (part) {
++    case NativeTheme::kScrollbarHorizontalTrack:
++    case NativeTheme::kScrollbarVerticalTrack: {
++      const auto& track =
++          std::get<NativeTheme::ScrollbarTrackExtraParams>(extra_params);
++      if (track.track_color) {
++        return false;
++      }
++      const bool vertical = part == NativeTheme::kScrollbarVerticalTrack;
++      fill.setColor(colors->trough);
++      canvas->drawRect(gfx::RectFToSkRect(r), fill);
++      PaintMotifBevel(canvas, r,
++                      MotifBevelWidth(vertical ? r.width() : r.height()),
++                      colors->dark, colors->light, !vertical, vertical,
++                      !vertical, vertical);
++      return true;
++    }
++    case NativeTheme::kScrollbarCorner: {
++      const auto& track =
++          std::get<NativeTheme::ScrollbarTrackExtraParams>(extra_params);
++      if (track.track_color) {
++        return false;
++      }
++      fill.setColor(colors->corner);
++      canvas->drawRect(gfx::RectFToSkRect(r), fill);
++      return true;
++    }
++    case NativeTheme::kScrollbarHorizontalThumb:
++    case NativeTheme::kScrollbarVerticalThumb: {
++      const auto& thumb =
++          std::get<NativeTheme::ScrollbarThumbExtraParams>(extra_params);
++      if (thumb.thumb_color || thumb.track_color) {
++        return false;
++      }
++      // Across the trough inside its bevel, raised.
++      const bool vertical = part == NativeTheme::kScrollbarVerticalThumb;
++      const float w = MotifBevelWidth(vertical ? r.width() : r.height());
++      gfx::RectF face = r;
++      if (vertical) {
++        face.Inset(gfx::InsetsF::VH(0, w));
++      } else {
++        face.Inset(gfx::InsetsF::VH(w, 0));
++      }
++      if (face.IsEmpty()) {
++        return true;
++      }
++      fill.setColor(colors->face);
++      canvas->drawRect(gfx::RectFToSkRect(face), fill);
++      if (face.width() > 2 * w && face.height() > 2 * w) {
++        PaintMotifBevel(canvas, face, w, colors->light, colors->dark, true,
++                        true, true, true);
++      }
++      return true;
++    }
++    case NativeTheme::kScrollbarDownArrow:
++    case NativeTheme::kScrollbarUpArrow:
++    case NativeTheme::kScrollbarLeftArrow:
++    case NativeTheme::kScrollbarRightArrow: {
++      const auto& arrow =
++          std::get<NativeTheme::ScrollbarArrowExtraParams>(extra_params);
++      if (arrow.thumb_color || arrow.track_color) {
++        return false;
++      }
++      const bool vertical = part == NativeTheme::kScrollbarUpArrow ||
++                            part == NativeTheme::kScrollbarDownArrow;
++      const float side = vertical ? r.width() : r.height();
++      // The trough with its bevel across and at the bar's end.
++      fill.setColor(colors->trough);
++      canvas->drawRect(gfx::RectFToSkRect(r), fill);
++      PaintMotifBevel(canvas, r, MotifBevelWidth(side), colors->dark,
++                      colors->light,
++                      !vertical || part == NativeTheme::kScrollbarUpArrow,
++                      vertical || part == NativeTheme::kScrollbarLeftArrow,
++                      !vertical || part == NativeTheme::kScrollbarDownArrow,
++                      vertical || part == NativeTheme::kScrollbarRightArrow);
++      std::array<SkPoint, 3> points;
++      switch (part) {
++        case NativeTheme::kScrollbarUpArrow:
++          points = {{{7.5f, 1.5f}, {13.5f, 13.5f}, {1.5f, 13.5f}}};
++          break;
++        case NativeTheme::kScrollbarDownArrow:
++          points = {{{1.5f, 1.5f}, {13.5f, 1.5f}, {7.5f, 13.5f}}};
++          break;
++        case NativeTheme::kScrollbarLeftArrow:
++          points = {{{1.5f, 7.5f}, {13.5f, 1.5f}, {13.5f, 13.5f}}};
++          break;
++        default:
++          points = {{{1.5f, 1.5f}, {13.5f, 7.5f}, {1.5f, 13.5f}}};
++          break;
++      }
++      // The triangle's box, centred in the button and no larger than it: a
++      // bar too short for two square buttons squeezes them along its
++      // length.
++      const float box = std::min(r.width(), r.height());
++      if (box <= 0) {
++        return true;
++      }
++      const gfx::PointF origin(r.x() + (r.width() - box) / 2,
++                               r.y() + (r.height() - box) / 2);
++      if (state == NativeTheme::kDisabled) {
++        PaintMotifTriangle(
++            canvas, origin, box, points, colors->arrow_disabled,
++            color_utils::AlphaBlend(colors->light, colors->trough, 0.5f),
++            color_utils::AlphaBlend(colors->dark, colors->trough, 0.5f));
++      } else if (state == NativeTheme::kPressed) {
++        PaintMotifTriangle(canvas, origin, box, points, colors->arrow_pressed,
++                           colors->dark, colors->light);
++      } else {
++        PaintMotifTriangle(canvas, origin, box, points, colors->arrow,
++                           colors->light, colors->dark);
++      }
++      return true;
++    }
++    default:
++      return false;
++  }
++}
++
++}  // namespace
++#endif  // BUILDFLAG(IS_LIKEOS)
++
+ gfx::Size NativeThemeBase::GetPartSize(Part part,
+                                        State state,
+                                        const ExtraParams& extra_params) const {
+@@ -161,6 +510,13 @@
+                                 bool dark_mode,
+                                 PreferredContrast contrast,
+                                 std::optional<SkColor> accent_color) const {
++#if BUILDFLAG(IS_LIKEOS)
++  if (PaintMotifScrollbarPart(canvas, color_provider, part, state, rect,
++                              extra_params, forced_colors,
++                              use_overlay_scrollbar())) {
++    return;
++  }
++#endif
+   switch (part) {
+     case kCheckbox:
+       PaintCheckbox(canvas, color_provider, state, rect,
+--- a/third_party/blink/renderer/core/scroll/build.gni
++++ b/third_party/blink/renderer/core/scroll/build.gni
+@@ -1,6 +1,8 @@
+ # Copyright 2020 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//third_party/blink/renderer/core/core.gni")
+ 
+@@ -65,6 +67,10 @@
+   ]
+ }
+ 
++if (is_likeos) {
++  blink_core_sources_scroll += [ "likeos_motif_scrollbar.h" ]
++}
++
+ blink_core_tests_scroll = [
+   "scroll_animator_test.cc",
+   "scroll_test.cc",
+--- /dev/null
++++ b/third_party/blink/renderer/core/scroll/likeos_motif_scrollbar.h
+@@ -0,0 +1,38 @@
++// Whether a scroll bar is a Motif scroll bar of LikeOS CDE.
++//
++// The browser passes the Motif scroll bars to the page in its scroll bar
++// colours, with a marker (see ui/color/likeos/likeos_palette.h); the native
++// theme paints them.  A Motif thumb spans the whole trough, and is painted
++// like the rest of the bar rather than drawn in one colour by the
++// compositor.  A scroll bar the page gives colours of its own
++// (scrollbar-color), forced colours and overlay scroll bars keep the
++// ordinary look.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_SCROLL_LIKEOS_MOTIF_SCROLLBAR_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_SCROLL_LIKEOS_MOTIF_SCROLLBAR_H_
++
++#include "third_party/blink/renderer/core/scroll/scrollbar.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/color/likeos/likeos_palette.h"
++
++namespace blink {
++
++inline bool IsLikeOSMotifScrollbar(const Scrollbar& scrollbar) {
++  if (scrollbar.IsOverlayScrollbar() || scrollbar.InForcedColorsMode() ||
++      scrollbar.ScrollbarThumbColor() || scrollbar.ScrollbarTrackColor()) {
++    return false;
++  }
++  const ui::ColorProvider* color_provider =
++      scrollbar.GetColorProvider(scrollbar.UsedColorScheme());
++  return color_provider &&
++         color_provider->GetColor(
++             ui::kColorWebNativeControlScrollbarArrowBackgroundDisabled) ==
++             ui::likeos::kMotifScrollbarMarker;
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_SCROLL_LIKEOS_MOTIF_SCROLLBAR_H_
+--- a/third_party/blink/renderer/core/scroll/scrollbar_theme_fluent.cc
++++ b/third_party/blink/renderer/core/scroll/scrollbar_theme_fluent.cc
+@@ -1,10 +1,13 @@
+ // Copyright 2022 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "third_party/blink/renderer/core/scroll/scrollbar_theme_fluent.h"
+ 
+ #include "base/numerics/safe_conversions.h"
++#include "build/build_config.h"
+ #include "third_party/blink/public/common/css/forced_colors.h"
+ #include "third_party/blink/public/platform/web_theme_engine.h"
+ #include "third_party/blink/renderer/core/paint/paint_info.h"
+@@ -16,6 +19,10 @@
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/rect_conversions.h"
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include "third_party/blink/renderer/core/scroll/likeos_motif_scrollbar.h"
++#endif
++
+ namespace blink {
+ 
+ ScrollbarThemeFluent& ScrollbarThemeFluent::GetInstance() {
+@@ -61,6 +68,12 @@
+ 
+ gfx::Rect ScrollbarThemeFluent::ThumbRect(const Scrollbar& scrollbar) const {
+   gfx::Rect thumb_rect = ScrollbarTheme::ThumbRect(scrollbar);
++#if BUILDFLAG(IS_LIKEOS)
++  // A Motif thumb spans the whole trough.
++  if (IsLikeOSMotifScrollbar(scrollbar)) {
++    return thumb_rect;
++  }
++#endif
+   const int thumb_thickness =
+       ThumbThickness(scrollbar.ScaleFromDIP(), scrollbar.CSSScrollbarWidth());
+   if (scrollbar.Orientation() == kHorizontalScrollbar) {
+--- a/third_party/blink/renderer/core/scroll/scrollbar_layer_delegate.cc
++++ b/third_party/blink/renderer/core/scroll/scrollbar_layer_delegate.cc
+@@ -1,9 +1,12 @@
+ // Copyright 2014 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "third_party/blink/renderer/core/scroll/scrollbar_layer_delegate.h"
+ 
++#include "build/build_config.h"
+ #include "cc/paint/paint_canvas.h"
+ #include "third_party/blink/renderer/core/paint/paint_info.h"
+ #include "third_party/blink/renderer/core/scroll/scroll_types.h"
+@@ -16,6 +19,10 @@
+ #include "third_party/blink/renderer/platform/web_test_support.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ 
++#if BUILDFLAG(IS_LIKEOS)
++#include "third_party/blink/renderer/core/scroll/likeos_motif_scrollbar.h"
++#endif
++
+ namespace blink {
+ 
+ namespace {
+@@ -169,6 +176,12 @@
+ }
+ 
+ bool ScrollbarLayerDelegate::UsesSolidColorThumb() const {
++#if BUILDFLAG(IS_LIKEOS)
++  // A Motif thumb is bevelled: painted, not drawn in one colour.
++  if (IsLikeOSMotifScrollbar(*scrollbar_)) {
++    return false;
++  }
++#endif
+   return scrollbar_->GetTheme().UsesSolidColorThumb();
+ }
+ 
+--- a/cc/layers/painted_scrollbar_layer.cc
++++ b/cc/layers/painted_scrollbar_layer.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2013 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "cc/layers/painted_scrollbar_layer.h"
+ 
+@@ -8,6 +10,7 @@
+ #include <memory>
+ #include <utility>
+ 
++#include "build/build_config.h"
+ #include "cc/layers/painted_scrollbar_layer_impl.h"
+ #include "cc/paint/skia_paint_canvas.h"
+ #include "cc/trees/draw_property_utils.h"
+@@ -28,8 +31,18 @@
+     scoped_refptr<Scrollbar> scrollbar,
+     PaintedScrollbarLayer* existing_layer) {
+   if (existing_layer &&
+-      existing_layer->scrollbar_.Read(*existing_layer)->IsSame(*scrollbar))
++      existing_layer->scrollbar_.Read(*existing_layer)->IsSame(*scrollbar)) {
++#if BUILDFLAG(IS_LIKEOS)
++    // How the thumb is drawn (one colour or painted) is fixed for a layer;
++    // it changes for the same scroll bar when the desktop theme changes
++    // (the Motif scroll bars of LikeOS CDE paint theirs).
++    if (existing_layer->uses_solid_color_thumb_ !=
++        scrollbar->UsesSolidColorThumb()) {
++      return Create(std::move(scrollbar));
++    }
++#endif
+     return existing_layer;
++  }
+   return Create(std::move(scrollbar));
+ }
+ 
+--- a/cc/layers/painted_scrollbar_layer_impl.cc
++++ b/cc/layers/painted_scrollbar_layer_impl.cc
+@@ -1,12 +1,15 @@
+ // Copyright 2013 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "cc/layers/painted_scrollbar_layer_impl.h"
+ 
+ #include <algorithm>
+ 
+ #include "base/memory/ptr_util.h"
++#include "build/build_config.h"
+ #include "cc/input/scrollbar.h"
+ #include "cc/input/scrollbar_animation_controller.h"
+ #include "cc/layers/layer.h"
+@@ -157,9 +160,17 @@
+   // If Fluent scrollbars are enabled but there is no `thumb_color_`, that means
+   // that the scrollbar's bounds or thumb have no dimensions so we can exit
+   // early.
++#if BUILDFLAG(IS_LIKEOS)
++  // Unless the thumb is painted: the Motif scroll bars of LikeOS CDE paint
++  // theirs.
++  if (IsFluentScrollbarEnabled() && !thumb_ui_resource_id_) {
++    return;
++  }
++#else
+   if (IsFluentScrollbarEnabled()) {
+     return;
+   }
++#endif
+ 
+   viz::ResourceId thumb_resource_id =
+       layer_tree_impl()->ResourceIdForUIResource(thumb_ui_resource_id_);
+--- a/ui/views/style/platform_style.cc
++++ b/ui/views/style/platform_style.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2015 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Copyright (C) 2026 The LikeOS Project
+ 
+ #include "ui/views/style/platform_style.h"
+ 
+@@ -26,6 +28,10 @@
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+ #include "ui/views/controls/scrollbar/overlay_scroll_bar.h"
+ #endif
++
++#if BUILDFLAG(IS_LIKEOS)
++#include "ui/color/likeos/likeos_theme.h"
++#endif
+ #endif
+ 
+ namespace views {
+@@ -35,6 +41,14 @@
+ // static
+ std::unique_ptr<ScrollBar> PlatformStyle::CreateScrollBar(
+     ScrollBar::Orientation orientation) {
++#if BUILDFLAG(IS_LIKEOS)
++  // LikeOS CDE: the Motif scroll bars of the desktop, painted by the native
++  // theme from its colours (scroll bars made before a change of theme keep
++  // their kind).
++  if (ui::likeos::IsCdeTheme()) {
++    return std::make_unique<ScrollBarViews>(orientation);
++  }
++#endif
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+   return std::make_unique<OverlayScrollBar>(orientation);
+ #else

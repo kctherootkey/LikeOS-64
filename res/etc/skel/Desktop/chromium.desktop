@@ -1,0 +1,14 @@
+# A Type=Link shortcut, not a copy of the application's own desktop entry --
+# see xterm.desktop next to this file for why that distinction matters to
+# PCManFM.
+#
+# Chromium is the image's default web browser, for web pages and links
+# (res/xorg/applications/mimeapps.list); luakit is the second one.  The
+# Makefile leaves this shortcut out of an image that does not carry Chromium.
+#
+# Copyright (C) 2026 The LikeOS Project
+[Desktop Entry]
+Type=Link
+Name=Chromium Web Browser
+Icon=chromium
+URL=/usr/share/applications/chromium.desktop

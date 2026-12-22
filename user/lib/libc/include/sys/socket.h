@@ -22,6 +22,8 @@ extern "C" {
  * enumeration onto these and does not compile without them. */
 #define SOCK_RDM        4
 #define SOCK_SEQPACKET  5
+/* The obsolete link-layer socket type; socket(2) rejects it. */
+#define SOCK_PACKET     10
 
 /*
  * The largest listen(2) backlog this system will honour.
@@ -57,6 +59,89 @@ extern "C" {
 #define PF_NETLINK      AF_NETLINK
 #define PF_ROUTE        AF_ROUTE
 #define PF_PACKET       AF_PACKET
+/* The other address families, with their conventional numbers.  None of them
+ * is implemented: socket(2) fails with EAFNOSUPPORT.  They are named so that
+ * software which switches over families, or probes for one, compiles. */
+#define AF_AX25        3
+#define AF_IPX         4
+#define AF_APPLETALK   5
+#define AF_NETROM      6
+#define AF_ATMPVC      8
+#define AF_X25         9
+#define AF_ROSE        11
+#define AF_DECnet      12
+#define AF_NETBEUI     13
+#define AF_SECURITY    14
+#define AF_KEY         15
+#define AF_ASH         18
+#define AF_ECONET      19
+#define AF_ATMSVC      20
+#define AF_RDS         21
+#define AF_SNA         22
+#define AF_IRDA        23
+#define AF_PPPOX       24
+#define AF_WANPIPE     25
+#define AF_LLC         26
+#define AF_IB          27
+#define AF_MPLS        28
+#define AF_CAN         29
+#define AF_TIPC        30
+#define AF_BLUETOOTH   31
+#define AF_IUCV        32
+#define AF_RXRPC       33
+#define AF_ISDN        34
+#define AF_PHONET      35
+#define AF_IEEE802154  36
+#define AF_CAIF        37
+#define AF_ALG         38
+#define AF_NFC         39
+#define AF_VSOCK       40
+#define AF_KCM         41
+#define AF_QIPCRTR     42
+#define AF_SMC         43
+#define AF_XDP         44
+#define AF_MCTP        45
+#define AF_MAX          46
+#define PF_AX25        AF_AX25
+#define PF_IPX         AF_IPX
+#define PF_APPLETALK   AF_APPLETALK
+#define PF_NETROM      AF_NETROM
+#define PF_ATMPVC      AF_ATMPVC
+#define PF_X25         AF_X25
+#define PF_ROSE        AF_ROSE
+#define PF_DECnet      AF_DECnet
+#define PF_NETBEUI     AF_NETBEUI
+#define PF_SECURITY    AF_SECURITY
+#define PF_KEY         AF_KEY
+#define PF_ASH         AF_ASH
+#define PF_ECONET      AF_ECONET
+#define PF_ATMSVC      AF_ATMSVC
+#define PF_RDS         AF_RDS
+#define PF_SNA         AF_SNA
+#define PF_IRDA        AF_IRDA
+#define PF_PPPOX       AF_PPPOX
+#define PF_WANPIPE     AF_WANPIPE
+#define PF_LLC         AF_LLC
+#define PF_IB          AF_IB
+#define PF_MPLS        AF_MPLS
+#define PF_CAN         AF_CAN
+#define PF_TIPC        AF_TIPC
+#define PF_BLUETOOTH   AF_BLUETOOTH
+#define PF_IUCV        AF_IUCV
+#define PF_RXRPC       AF_RXRPC
+#define PF_ISDN        AF_ISDN
+#define PF_PHONET      AF_PHONET
+#define PF_IEEE802154  AF_IEEE802154
+#define PF_CAIF        AF_CAIF
+#define PF_ALG         AF_ALG
+#define PF_NFC         AF_NFC
+#define PF_VSOCK       AF_VSOCK
+#define PF_KCM         AF_KCM
+#define PF_QIPCRTR     AF_QIPCRTR
+#define PF_SMC         AF_SMC
+#define PF_XDP         AF_XDP
+#define PF_MCTP        AF_MCTP
+#define PF_MAX          AF_MAX
 
 // Socket option levels
 #define SOL_SOCKET      1
@@ -65,6 +150,11 @@ extern "C" {
 #define SOL_UDP         17
 #define SOL_PACKET      263
 #define SOL_NETLINK     270
+#define SOL_IPV6        41
+#define SOL_ICMPV6      58
+#define SOL_RAW         255
+#define SOL_ALG         279 /* AF_ALG: not implemented */
+#define SOL_TLS         282 /* kernel TLS: not implemented */
 
 // Socket options (SOL_SOCKET)
 #define SO_REUSEADDR    2
@@ -101,6 +191,39 @@ extern "C" {
 #define SO_DOMAIN       39  /* read-only */
 #define SO_PEEK_OFF     42
 #define SO_MAX_PACING_RATE 47 /* bytes/s cap; setting it turns TCP pacing on */
+/* Options this system does not implement: getsockopt()/setsockopt() fail
+ * with ENOPROTOOPT. */
+#define SO_DEBUG        1
+#define SO_DONTROUTE    5
+#define SO_NO_CHECK     11
+#define SO_PEERSEC      31
+#define SO_PASSSEC      34
+#define SO_TIMESTAMPING 37
+#define SO_RXQ_OVFL     40
+#define SO_WIFI_STATUS  41
+#define SO_NOFCS        43
+#define SO_SELECT_ERR_QUEUE 45
+#define SO_BUSY_POLL    46
+#define SO_ATTACH_REUSEPORT_CBPF 51
+#define SO_ATTACH_REUSEPORT_EBPF 52
+#define SO_INCOMING_CPU 49
+#define SO_INCOMING_NAPI_ID 56
+#define SO_COOKIE       57
+#define SO_PEERGROUPS   59
+#define SO_ZEROCOPY     60
+#define SO_TXTIME       61
+#define SO_BINDTOIFINDEX 62
+#define SO_PEERPIDFD    77
+#define SCM_TIMESTAMPING SO_TIMESTAMPING
+#define SCM_TXTIME      SO_TXTIME
+#define SCM_WIFI_STATUS SO_WIFI_STATUS
+
+/* SO_TXTIME's argument. */
+struct sock_txtime {
+	int clockid;            /* clockid_t */
+	uint32_t flags;
+};
+
 #define SCM_TIMESTAMP   SO_TIMESTAMP
 #define SCM_TIMESTAMPNS SO_TIMESTAMPNS
 
@@ -142,6 +265,7 @@ struct linger {
 #define MSG_DONTWAIT    0x40
 #define MSG_EOR         0x80
 #define MSG_WAITALL     0x100
+#define MSG_CONFIRM     0x800  /* the peer answered (a hint; accepted, unused) */
 #define MSG_ERRQUEUE    0x2000 /* read the socket's error queue */
 #define MSG_NOSIGNAL    0x4000
 #define MSG_MORE        0x8000
@@ -191,17 +315,41 @@ struct cmsghdr {
 };
 
 #define CMSG_ALIGN(n)   (((n) + sizeof(long) - 1) & ~(sizeof(long) - 1))
-#define CMSG_DATA(c)    ((unsigned char*)(c) + CMSG_ALIGN(sizeof(struct cmsghdr)))
 #define CMSG_LEN(l)     (CMSG_ALIGN(sizeof(struct cmsghdr)) + (l))
 #define CMSG_SPACE(l)   (CMSG_ALIGN(sizeof(struct cmsghdr)) + CMSG_ALIGN(l))
 #define CMSG_FIRSTHDR(m) \
     ((m)->msg_controllen >= sizeof(struct cmsghdr) \
         ? (struct cmsghdr*)(m)->msg_control : (struct cmsghdr*)0)
-#define CMSG_NXTHDR(m, c) \
-    (((unsigned char*)(c) + CMSG_ALIGN((c)->cmsg_len) + sizeof(struct cmsghdr) > \
-      (unsigned char*)(m)->msg_control + (m)->msg_controllen) \
-        ? (struct cmsghdr*)0 \
-        : (struct cmsghdr*)((unsigned char*)(c) + CMSG_ALIGN((c)->cmsg_len)))
+
+/* CMSG_DATA and CMSG_NXTHDR step through the control buffer, so they are
+ * functions here rather than pointer arithmetic expanded into the caller:
+ * the caller's compiler then has no raw buffer arithmetic of its own to
+ * check (C++ built with -Wunsafe-buffer-usage, as Chromium is), the same as
+ * with the other C libraries.  CMSG_NXTHDR returns NULL at the end of the
+ * buffer and for a record whose cmsg_len is shorter than its header, which
+ * could otherwise never advance.  Both take a const or a non-const record,
+ * as the macros did. */
+static __inline__ unsigned char *__cmsg_data(const struct cmsghdr *__c)
+{
+    return (unsigned char *)(uintptr_t)__c + CMSG_ALIGN(sizeof(struct cmsghdr));
+}
+
+static __inline__ struct cmsghdr *__cmsg_nxthdr(const struct msghdr *__m,
+                                                const struct cmsghdr *__c)
+{
+    unsigned char *__at = (unsigned char *)(uintptr_t)__c;
+    ptrdiff_t __room =
+        (unsigned char *)__m->msg_control + __m->msg_controllen - __at;
+    size_t __step = CMSG_ALIGN((size_t)__c->cmsg_len);
+
+    if (__c->cmsg_len < sizeof(struct cmsghdr) || __room < 0 ||
+        (size_t)__room < __step + sizeof(struct cmsghdr))
+        return (struct cmsghdr *)0;
+    return (struct cmsghdr *)(__at + __step);
+}
+
+#define CMSG_DATA(c)      __cmsg_data(c)
+#define CMSG_NXTHDR(m, c) __cmsg_nxthdr((m), (c))
 
 /* Ancillary message types (SOL_SOCKET) */
 #define SCM_RIGHTS      0x01

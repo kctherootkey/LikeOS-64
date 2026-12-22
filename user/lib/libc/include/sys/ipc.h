@@ -30,6 +30,7 @@ typedef int key_t;
 #define IPC_RMID 0
 #define IPC_SET  1
 #define IPC_STAT 2
+#define IPC_INFO 3   /* shmctl: the limits, into a struct shminfo */
 
 /* A key from a file and a project id: the file's inode and device with
  * the id, as every implementation has made it. */

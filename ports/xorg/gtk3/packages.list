@@ -70,9 +70,17 @@
 
 # ---- the rest of GTK's foundation ---------------------------------------
 -         gdk-pixbuf         2.44.7   https://download.gnome.org/sources/gdk-pixbuf/2.44/gdk-pixbuf-%VERSION%.tar.xz
-# ATK is the accessibility interface GTK3 implements.  2.38.0 is its final
-# release; there will not be another.
--         atk                2.38.0   https://download.gnome.org/sources/atk/2.38/atk-%VERSION%.tar.xz
+# ATK is the accessibility interface GTK3 implements.  Its standalone releases
+# ended with 2.38.0; the library now lives in the at-spi2-core release, which
+# is why this line downloads that tarball (saved as atk-<version>, so it
+# unpacks to the atk-<version>/ tree this name expects).  Only ATK is built
+# from it here (-Datk_only, see meson_opts): the rest of at-spi2-core needs
+# D-Bus and libxml2, which come much later, and is built from the same release
+# as the at-spi2-core package near the end.  That package installs the
+# identical ATK again, so the sysroot holds exactly one -- one version for
+# GTK and for the accessibility bridge Chromium loads, which needs ATK 2.52
+# or newer.  GTK is built before the bridge exists, so it does not link it.
+-         atk                2.62.2   https://download.gnome.org/sources/at-spi2-core/2.62/at-spi2-core-%VERSION%.tar.xz
 # libepoxy dispatches OpenGL calls.  GTK3 requires it whether or not there is a
 # GL implementation to dispatch to, and here there is not -- see meson_opts.
 # No release tarball is published for 1.5.10, so this is the tag export.
@@ -540,3 +548,17 @@
 # after the tarball and the tree it unpacks to, not the program: a name
 # starting "lightdm-webkit2-greeter-" would also match the packaging tarball.
 -         web-greeter        2.2.5    https://github.com/Antergos/web-greeter/archive/%VERSION%.tar.gz
+
+# ---- Chromium's system libraries ----------------------------------------
+# NSPR: the portability runtime NSS is written against (threads, locks,
+# sockets, dynamic loading through PR_* calls).  The tarball's configure
+# lives one level down, in nspr/.
+-         nspr               4.41     https://ftp.mozilla.org/pub/nspr/releases/v%VERSION%/src/nspr-%VERSION%.tar.gz
+# NSS: Chromium's certificate database and client certificates.  The URL
+# carries the release tag's spelling; the column keeps the dotted version.
+-         nss                3.135    https://ftp.mozilla.org/pub/security/nss/releases/NSS_3_135_RTM/src/nss-%VERSION%.tar.gz
+# at-spi2-core: the AT-SPI client library (libatspi), the ATK-to-AT-SPI
+# bridge (libatk-bridge-2.0) and the accessibility bus launcher and registry
+# that the bridge talks to.  The same release as the atk line near the top:
+# its ATK is reinstalled unchanged.  After gtk on purpose -- see the atk line.
+-         at-spi2-core       2.62.2   https://download.gnome.org/sources/at-spi2-core/2.62/at-spi2-core-%VERSION%.tar.xz

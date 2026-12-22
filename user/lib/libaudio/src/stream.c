@@ -113,7 +113,7 @@ static int stream_async(void *ctx, const struct lai_msg *m)
 	(AUD_STREAM_START_PAUSED | AUD_STREAM_NO_RESAMPLE_HINT)
 #define LAI_BUFFER_MS_MAX 10000
 
-static int check_format(const la_format *fmt)
+int lai_check_format(const la_format *fmt)
 {
 	if (!fmt)
 		return -EINVAL;
@@ -136,7 +136,7 @@ static int build_open(const la_format *fmt, const la_stream_options *opt,
 	uint32_t vol;
 	int r;
 
-	r = check_format(fmt);
+	r = lai_check_format(fmt);
 	if (r < 0)
 		return r;
 	if (!opt) {
@@ -572,6 +572,13 @@ LA_EXPORT int la_set_mute(la_stream *s, int mute)
 LA_EXPORT int la_latency(la_stream *s, uint64_t *latency_us,
 			 uint64_t *played_frames)
 {
+	return la_latency_ts(s, latency_us, played_frames, NULL, NULL);
+}
+
+LA_EXPORT int la_latency_ts(la_stream *s, uint64_t *latency_us,
+			    uint64_t *played_frames, uint64_t *timestamp_ns,
+			    uint32_t *underruns)
+{
 	struct aud_latency l;
 	const uint8_t *p;
 	uint32_t plen;
@@ -604,8 +611,12 @@ LA_EXPORT int la_latency(la_stream *s, uint64_t *latency_us,
 	}
 	if (played_frames)
 		*played_frames = l.played_frames;
+	if (timestamp_ns)
+		*timestamp_ns = l.timestamp_ns;
 	if (l.underruns > s->underruns)
 		s->underruns = l.underruns;
+	if (underruns)
+		*underruns = s->underruns;
 	return 0;
 }
 

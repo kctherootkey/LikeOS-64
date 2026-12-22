@@ -131,6 +131,12 @@ void sched_enqueue_ready(task_t *t)
 	wakeups++;
 }
 
+/* The kernel's wait-channel table: nothing here searches it. */
+void sched_wc_link(task_t *t)
+{
+	(void)t;
+}
+
 void sched_schedule(void)
 {
 	if (test_spins_held)
@@ -284,9 +290,9 @@ vfs_file_t *fdget(task_t *t, int fd)
 {
 	void *e;
 
-	if (fd < 0 || fd >= TASK_MAX_FDS)
+	if (fd < 0)
 		return NULL;
-	e = task_fds(t)[fd];
+	e = task_fd_get(t, (unsigned)fd);
 	if (e && !fdhold(e))
 		e = NULL;
 	return e;
@@ -327,9 +333,15 @@ void fdput(vfs_file_t *entry)
 
 int fd_install_from(task_t *t, vfs_file_t *file, int from)
 {
+	/* The model's table is the built-in part only: it never allocates the
+	 * chunks past TASK_FDS_INLINE, so a slot without storage ends it. */
 	for (int i = from; i < TASK_MAX_FDS; i++) {
-		if (!task_fds(t)[i]) {
-			task_fds(t)[i] = file;
+		struct vfs_file **slot = task_fd_slot(t, (unsigned)i);
+
+		if (!slot)
+			break;
+		if (!*slot) {
+			*slot = file;
 			task_set_fd_flags(t, (unsigned)i, 0);
 			return i;
 		}
@@ -465,7 +477,7 @@ int kx_open(int kind, unsigned mask)
 
 int kx_dup(int fd)
 {
-	void *e = task_fds(&task)[fd];
+	void *e = fd >= 0 ? task_fd_get(&task, (unsigned)fd) : NULL;
 	int nfd;
 
 	if (!e)
@@ -490,9 +502,9 @@ int kx_close(int fd)
 {
 	void *e;
 
-	if (fd < 0 || fd >= TASK_MAX_FDS || !(e = task_fds(&task)[fd]))
+	if (fd < 0 || !(e = task_fd_get(&task, (unsigned)fd)))
 		return -EBADF;
-	task_fds(&task)[fd] = NULL;
+	*task_fd_slot(&task, (unsigned)fd) = NULL;
 	if (IS_EPOLL_FD(e)) {
 		epoll_put(EPOLL_FD_IDX(e));
 		return 0;
@@ -514,7 +526,7 @@ int kx_close(int fd)
 
 static struct kobj *fd_obj(int fd)
 {
-	void *e = (fd >= 0 && fd < TASK_MAX_FDS) ? task_fds(&task)[fd] : NULL;
+	void *e = fd >= 0 ? task_fd_get(&task, (unsigned)fd) : NULL;
 
 	if (!e || !is_kobj(e))
 		hx_fatal("not an object descriptor");
@@ -666,7 +678,7 @@ int kx_warnings(void)
 void kx_reset(void)
 {
 	task_init();
-	for (int i = 3; i < TASK_MAX_FDS; i++)
+	for (int i = 3; i < TASK_FDS_INLINE; i++)
 		if (task_fds(&task)[i])
 			kx_close(i);
 	if (objects_live)

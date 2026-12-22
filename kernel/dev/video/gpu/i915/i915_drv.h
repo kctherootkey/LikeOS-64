@@ -315,7 +315,9 @@ unsigned i915_vma_list_supersede(struct i915_vma **head, uint64_t addr,
 				 uint32_t npages, const struct i915_vma *except);
 unsigned i915_vm_vma_claim(struct i915_vm *vm, struct i915_vma *v,
 			   uint64_t addr, uint32_t npages);
-int i915_vm_vma_release(struct i915_vm *vm, struct i915_vma *v);
+void i915_vm_vma_release(struct i915_vm *vm, struct i915_vma *v);
+/* i915_ppgtt.c: the range given up and its translations cleared, in one step */
+void i915_vm_vma_unbind(struct i915_vm *vm, struct i915_vma *v);
 /* Pure: the first gap of `npages' pages aligned to `align', at or after
  * `from' and wholly below `limit', that no binding on the list overlaps;
  * 0 when there is none. */

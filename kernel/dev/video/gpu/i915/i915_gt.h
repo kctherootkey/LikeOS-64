@@ -173,12 +173,18 @@ struct i915_engine {
 	/* The engine keeps the context it last ran loaded after the
 	 * context is done, and writes its image once more when the next
 	 * one is loaded.  A context is therefore held (referenced) until
-	 * two others have been loaded after it; the ones let go of are
-	 * parked here and released outside the engine's lock. */
+	 * two others have been loaded after it.  Letting go happens under
+	 * the engine's lock, often in the interrupt handler: a reference
+	 * that is not the last is simply dropped there, the last one is
+	 * parked on `stale' (through the context's own link, so the list
+	 * never fills) and released outside the lock, in thread context
+	 * (i915_engine_drop_stale). */
 	struct i915_gem_context *resident[2];
-	struct i915_gem_context *stale[16];
-	int nstale;
+	struct i915_gem_context *stale;
 	int port_busy;
+	/* The engine is being reset: nothing is handed to it and its status
+	 * buffer is not read until it runs again.  Under `lock'. */
+	int resetting;
 
 	/* requests */
 	spinlock_t lock;
@@ -201,6 +207,10 @@ struct i915_engine {
 	/* hang detection */
 	uint32_t hang_seqno, hang_acthd;
 	int hang_strikes;
+	/* the request at the head of the engine when the worker last judged
+	 * it, and since when it has been there (0: none) */
+	uint32_t hang_head;
+	uint64_t hang_head_ns;
 	/* interrupt watch: user interrupts taken, and what they and the
 	 * retired sequence stood at when the GT worker last looked (a
 	 * request that completes with no interrupt is found by polling,
@@ -232,6 +242,10 @@ int i915_engines_resume(struct i915_device *i915);
 /* Release the contexts the engine no longer keeps loaded.  Called
  * without the engine's lock, after any submission. */
 void i915_engine_drop_stale(struct i915_engine *e);
+/* Let go of the engine's reference to a context, with the engine's lock
+ * held (and possibly in the interrupt handler): dropped at once unless it
+ * is the last, which waits on the engine's stale list. */
+void i915_engine_ctx_release_locked(struct i915_engine *e, struct i915_gem_context *ctx);
 struct i915_engine *i915_engine_by_id(struct i915_device *i915, int id);
 struct i915_engine *i915_engine_by_class(struct i915_device *i915, int class, int instance);
 /* Interrupt handling: user interrupt (seqno advanced) / context switch
@@ -279,7 +293,15 @@ struct i915_gem_context {
 	uint32_t hw_id; /* the first slot's; each logical ring has its own */
 	struct i915_device *i915;
 	struct i915_vm *vm;
+	/* The file that made it; NULL for the driver's own contexts and once
+	 * that file has closed (the context may outlive it, held by its
+	 * requests and by the engines).  `file_id' stays, for reports. */
 	struct drm_file *fp;
+	uint32_t file_id;
+	/* An engine's link while the context waits there for its last
+	 * reference to be dropped (i915_engine.stale); only the holder of
+	 * that last reference uses it. */
+	struct i915_gem_context *stale_next;
 	/* the engine map: slot -> engine, NULL = unused */
 	struct i915_engine *engines[16];
 	int nengines;

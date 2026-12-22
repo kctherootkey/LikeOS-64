@@ -1,0 +1,19 @@
+--no-sandbox is not reported as an unsupported flag on LikeOS (every launch needs it)
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/chrome/browser/ui/startup/bad_flags_prompt.cc
++++ b/chrome/browser/ui/startup/bad_flags_prompt.cc
+@@ -99,7 +99,12 @@
+     sandbox::policy::switches::kDisableSeccompFilterSandbox,
+     sandbox::policy::switches::kDisableSetuidSandbox,
+     sandbox::policy::switches::kDisableWebNNCompilerSandbox,
++#if !BUILDFLAG(IS_LIKEOS)
++    // On LikeOS the sandbox's kernel features do not exist yet and every
++    // launch carries this flag; a warning on every start would only teach
++    // people to ignore warnings.
+     sandbox::policy::switches::kNoSandbox,
++#endif
+ #if BUILDFLAG(IS_WIN)
+     sandbox::policy::switches::kAllowThirdPartyModules,
+ #endif

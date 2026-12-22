@@ -20,6 +20,10 @@
  * remove that object's handlers before its pages go away. */
 void __libc_run_fini_array(void);
 void __cxa_finalize(void *dso);
+/* The dynamic loader's half of exit: the finalisers of every loaded library,
+ * each before those of the libraries it depends on.  Absent in a program the
+ * loader did not start. */
+extern void _rtld_fini(void) __attribute__((weak));
 
 
 void exit(int status)
@@ -31,6 +35,9 @@ void exit(int status)
 	/* Destructors run after atexit handlers and before the streams are
 	 * flushed, so anything a destructor prints still reaches the output. */
 	__libc_run_fini_array();
+	/* Then the libraries', after the program's (which may still use them). */
+	if (_rtld_fini)
+		_rtld_fini();
 	/* Every open stream, not only the standard two.  Anything a program
 	 * wrote to a file it did not fclose was being thrown away here. */
 	fflush(NULL);

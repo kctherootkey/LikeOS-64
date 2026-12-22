@@ -1,0 +1,77 @@
+Offer NV12/P010 zero-copy video only when GBM can create the pixmap (GPU process lost on first VA-API frame)
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/gpu/ipc/service/gpu_init_ozone.cc
++++ b/gpu/ipc/service/gpu_init_ozone.cc
+@@ -71,6 +71,22 @@
+       gl_ozone->CanImportNativePixmap(viz::MultiPlaneFormat::kNV12);
+   gpu_feature_info.supports_p010_gl_native_pixmap =
+       gl_ozone->CanImportNativePixmap(viz::MultiPlaneFormat::kP010);
++#if BUILDFLAG(IS_LIKEOS)
++  // The video decoder hands these frames over as native pixmaps, which the
++  // shared image factory accepts only when the GBM device can create a
++  // buffer of that format as well.  The LikeOS GBM has no YUV formats, so
++  // EGL import alone would pick zero-copy NV12 output that no backing can
++  // take, and the GPU process would be lost on the first video frame;
++  // the decoder converts to ARGB instead.
++  gpu_feature_info.supports_nv12_gl_native_pixmap =
++      gpu_feature_info.supports_nv12_gl_native_pixmap &&
++      surface_factory->CanCreateNativePixmapForFormat(
++          viz::MultiPlaneFormat::kNV12);
++  gpu_feature_info.supports_p010_gl_native_pixmap =
++      gpu_feature_info.supports_p010_gl_native_pixmap &&
++      surface_factory->CanCreateNativePixmapForFormat(
++          viz::MultiPlaneFormat::kP010);
++#endif  // BUILDFLAG(IS_LIKEOS)
+ }
+ 
+ void AfterSandboxEntryAndSetDrmModifiersFilter(
+--- a/gpu/ipc/service/gpu_init.cc
++++ b/gpu/ipc/service/gpu_init.cc
+@@ -894,6 +894,22 @@
+           gl_ozone->CanImportNativePixmap(viz::MultiPlaneFormat::kNV12);
+       gpu_feature_info_.supports_p010_gl_native_pixmap =
+           gl_ozone->CanImportNativePixmap(viz::MultiPlaneFormat::kP010);
++#if BUILDFLAG(IS_LIKEOS)
++      // The video decoder hands these frames over as native pixmaps, which the
++      // shared image factory accepts only when the GBM device can create a
++      // buffer of that format as well.  The LikeOS GBM has no YUV formats, so
++      // EGL import alone would pick zero-copy NV12 output that no backing can
++      // take, and the GPU process would be lost on the first video frame;
++      // the decoder converts to ARGB instead.
++      gpu_feature_info_.supports_nv12_gl_native_pixmap =
++          gpu_feature_info_.supports_nv12_gl_native_pixmap &&
++          surface_factory->CanCreateNativePixmapForFormat(
++              viz::MultiPlaneFormat::kNV12);
++      gpu_feature_info_.supports_p010_gl_native_pixmap =
++          gpu_feature_info_.supports_p010_gl_native_pixmap &&
++          surface_factory->CanCreateNativePixmapForFormat(
++              viz::MultiPlaneFormat::kP010);
++#endif  // BUILDFLAG(IS_LIKEOS)
+     }
+   }
+ #endif  // BUILDFLAG(IS_OZONE)
+@@ -1265,6 +1281,22 @@
+         gl_ozone->CanImportNativePixmap(viz::MultiPlaneFormat::kNV12);
+     gpu_feature_info_.supports_p010_gl_native_pixmap =
+         gl_ozone->CanImportNativePixmap(viz::MultiPlaneFormat::kP010);
++#if BUILDFLAG(IS_LIKEOS)
++    // The video decoder hands these frames over as native pixmaps, which the
++    // shared image factory accepts only when the GBM device can create a
++    // buffer of that format as well.  The LikeOS GBM has no YUV formats, so
++    // EGL import alone would pick zero-copy NV12 output that no backing can
++    // take, and the GPU process would be lost on the first video frame;
++    // the decoder converts to ARGB instead.
++    gpu_feature_info_.supports_nv12_gl_native_pixmap =
++        gpu_feature_info_.supports_nv12_gl_native_pixmap &&
++        surface_factory->CanCreateNativePixmapForFormat(
++            viz::MultiPlaneFormat::kNV12);
++    gpu_feature_info_.supports_p010_gl_native_pixmap =
++        gpu_feature_info_.supports_p010_gl_native_pixmap &&
++        surface_factory->CanCreateNativePixmapForFormat(
++            viz::MultiPlaneFormat::kP010);
++#endif  // BUILDFLAG(IS_LIKEOS)
+   }
+ #endif  // BUILDFLAG(IS_OZONE)
+ 

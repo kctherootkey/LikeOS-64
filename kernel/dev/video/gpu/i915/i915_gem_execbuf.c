@@ -93,8 +93,8 @@ static int bind_object(struct i915_vm *vm, struct drm_gem_object *o,
 	/* a binding made before the object was tiled may not suit a fence:
 	 * it goes, and the object is bound again below */
 	if (v && v->attached && !pinned && legacy &&
-	    i915_legacy_exec_misplaced(&g_i915, o, v, ex->flags) && i915_vm_vma_release(vm, v))
-		i915_vm_unbind(vm, v->addr, v->npages);
+	    i915_legacy_exec_misplaced(&g_i915, o, v, ex->flags))
+		i915_vm_vma_unbind(vm, v);
 	if (v && v->attached && (!pinned || v->addr == want)) {
 		/* bound where it should be, and still owning the range */
 		ex->offset = v->addr;
@@ -105,10 +105,8 @@ static int bind_object(struct i915_vm *vm, struct drm_gem_object *o,
 		 * object since: bind it again where the client wants it.
 		 * The old translations are cleared only if they are still
 		 * this binding's. */
-		if (pinned) {
-			if (i915_vm_vma_release(vm, v))
-				i915_vm_unbind(vm, v->addr, v->npages);
-		}
+		if (pinned)
+			i915_vm_vma_unbind(vm, v);
 	} else {
 		v = kalloc(sizeof(*v));
 		if (!v)

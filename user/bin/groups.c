@@ -85,7 +85,7 @@ static void groups_for_self(void)
 	int n, i;
 	gid_t egid = getegid();
 
-	n = getgroups(NGROUPS_MAX, (int *)groups);
+	n = getgroups(NGROUPS_MAX, groups);
 	if (n < 0)
 		n = 0;
 	int have = 0;

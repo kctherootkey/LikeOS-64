@@ -1,0 +1,65 @@
+Third-party code on LikeOS: fontconfig without GNU strerror_r/random_r/NLS or libuuid, Google Benchmark without perf counters
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/third_party/fontconfig/include/config.h
++++ b/third_party/fontconfig/include/config.h
+@@ -1,5 +1,15 @@
+-/* Copyright (C) 2025 fontconfig Authors */
++/* Copyright (C) 2025 fontconfig Authors
++ *
++ * Copyright (C) 2026 The LikeOS Project
++ */
+ /* SPDX-License-Identifier: HPND */
+ #include "meson-config.h"
+ #include "config-fixups.h"
++#if defined(__LIKEOS__)
++/* The LikeOS C library has the XSI strerror_r, no random_r and no message
++ * catalogs (fontconfig's messages stay untranslated). */
++#undef HAVE_GNU_STRERROR_R
++#undef HAVE_RANDOM_R
++#undef ENABLE_NLS
++#endif
+ #define ENABLE_LIBXML2 1
+--- a/third_party/fontconfig/BUILD.gn
++++ b/third_party/fontconfig/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ import("//build/rust/cargo_crate.gni")
+ import("//build/rust/rust_bindgen.gni")
+@@ -173,7 +175,8 @@
+       ]
+     }
+ 
+-    if (!is_win) {
++    # Nothing in fontconfig calls libuuid, and LikeOS has none.
++    if (!is_win && !is_likeos) {
+       libs = [ "uuid" ]
+     }
+   }
+--- a/third_party/google_benchmark/BUILD.gn
++++ b/third_party/google_benchmark/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2019 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ config("benchmark_config") {
+   include_dirs = [ "src/include" ]
+@@ -79,7 +81,8 @@
+     "BENCHMARK_VERSION=\"1.9.0\"",
+   ]
+ 
+-  if (is_linux) {
++  # LikeOS has no perf_event_open(2), so no hardware performance counters.
++  if (is_linux && !is_likeos) {
+     # Include hardware performance counter support.
+     defines += [ "HAVE_LIBPFM=1" ]
+     deps = [ "//third_party/libpfm4" ]

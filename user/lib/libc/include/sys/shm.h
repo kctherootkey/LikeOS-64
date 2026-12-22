@@ -24,6 +24,9 @@ extern "C" {
 /* shmat() flags */
 #define SHM_RDONLY 010000
 #define SHM_RND    020000
+/* shmget() permission bits for the owner, under their old names. */
+#define SHM_R      0400
+#define SHM_W      0200
 
 typedef unsigned long shmatt_t;
 
@@ -36,6 +39,19 @@ struct shmid_ds {
     int             shm_cpid;    /* creator */
     int             shm_lpid;    /* last attach/detach */
     shmatt_t        shm_nattch;  /* current attaches */
+};
+
+/* shmctl(0, IPC_INFO, (struct shmid_ds *)&info) fills this with the
+ * limits: the largest segment (shmmax, bytes), the smallest (shmmin), how
+ * many there may be (shmmni) and per process (shmseg), and the total
+ * (shmall, pages). */
+struct shminfo {
+    unsigned long shmmax;
+    unsigned long shmmin;
+    unsigned long shmmni;
+    unsigned long shmseg;
+    unsigned long shmall;
+    unsigned long __unused[4];
 };
 
 int   shmget(key_t key, size_t size, int shmflg);

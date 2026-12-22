@@ -1,0 +1,19 @@
+openxr: the bundled Vulkan headers on LikeOS
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/third_party/openxr/BUILD.gn
++++ b/third_party/openxr/BUILD.gn
+@@ -157,6 +157,12 @@
+ 
+     deps = [ "//third_party/jsoncpp" ]
+ 
++    # LikeOS has no system Vulkan headers; the bundled ones serve the loader
++    # and everything that includes openxr_platform.h through it.
++    if (is_likeos) {
++      public_deps = [ "//third_party/vulkan-headers/src:vulkan_headers" ]
++    }
++
+     public_configs = [ ":config" ]
+ 
+     defines = [

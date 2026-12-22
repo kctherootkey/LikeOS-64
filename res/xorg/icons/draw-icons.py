@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 # LikeOS -- draw the full-colour artwork of the LikeOS icon theme as SVG.
 #
-# Copyright (C) 2026 The LikeOS Project
-#
 # Every folder, document, device, application, dialog symbol, the LikeOS
 # mark and the start orb of res/xorg/icons/LikeOS is drawn by this script, from a handful of
 # shared shapes, so the family stays consistent: one folder, one page, one
@@ -25,6 +23,8 @@
 #
 # Usage: draw-icons.py [--out res/xorg/icons/src]
 # Needs nothing but Python 3.
+#
+# Copyright (C) 2026 The LikeOS Project
 
 import argparse
 import math
@@ -2503,6 +2503,22 @@ def a_browser(cv):
 	globe(cv, 32, 32, cv.pick(cv.u(5.5), cv.u(8), cv.u(10.5), 20))
 
 
+def a_chromium(cv):
+	"""Chromium: a teal-to-blue tile holding a white wire globe -- the
+	second browser, told apart at a glance from luakit's (a white tile
+	holding a blue sphere)."""
+	tile(cv, '#22b3a6', '#1d4fb5')
+	if cv.px == 16:
+		tile_pixels(cv, ['...###...', '.##.#.##.', '.#..#..#.',
+				 '#...#...#', '#########', '#...#...#',
+				 '.#..#..#.', '.##.#.##.', '...###...'])
+		return
+	R = cv.pick(None, cv.u(7.5), cv.u(10), 20)
+	sw = cv.pick(None, cv.u(1.5), cv.u(2), 3.6)
+	cv.path(circ(32, 32, R), fill='#ffffff', op=0.18)
+	g_globe(cv, 32, 32, (R - sw / 2) / 0.9, sw, '#ffffff')
+
+
 def a_chat(cv):
 	tile(cv, '#f06aa8', '#b0306e')
 	if cv.px == 16:
@@ -2743,6 +2759,7 @@ ICONS = {
 		'preferences-desktop-wallpaper': a_wallpaper,
 		'avatar-default': a_avatar,
 		'web-browser': a_browser,
+		'likeos-chromium': a_chromium,
 		'internet-chat': a_chat,
 		'likeos-logo': a_logo,
 		'likeos-logo-symbolic': a_logo_symbolic,
