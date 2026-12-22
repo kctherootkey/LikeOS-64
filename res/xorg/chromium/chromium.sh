@@ -35,6 +35,11 @@
 #       Video through VA-API (the iHD and i965 drivers on Intel): decoding,
 #       and encoding for video calls, which is off by default.
 #
+#   --no-first-run
+#       A new user's first start opens the browser window right away, not
+#       the welcome window before it.  Chromium's own prompts on later starts
+#       (default browser, "What's new", tips) stay away as well.
+#
 # More options: put them in CHROMIUM_FLAGS, or add them to the command line.
 #
 # Copyright (C) 2026 The LikeOS Project
@@ -66,4 +71,5 @@ exec "$CHROME" \
 	--no-sandbox \
 	--use-gl=angle --use-angle=gl-egl \
 	--enable-features=AcceleratedVideoDecoder,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoEncoder \
+	--no-first-run \
 	${CHROMIUM_FLAGS:-} "$@"
