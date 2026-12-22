@@ -216,6 +216,10 @@ shm_object_t *shm_create_get(const char *name, unsigned mode)
 	o->mode = mode & 0777;
 	o->uid = cur ? cur->cred.euid : 0;
 	o->gid = cur ? cur->cred.egid : 0;
+	/* The slot may have been a sealed memfd before: its seals must not
+	 * outlive it, or this object could never be given a size. */
+	o->seals = 0;
+	o->sealable = 0;
 	o->ino = g_shm_next_ino++;
 	spin_unlock_irqrestore(&g_shm_lock, f);
 	return o;
