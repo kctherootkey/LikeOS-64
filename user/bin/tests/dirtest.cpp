@@ -11,15 +11,15 @@
  *
  * Note what happens when that fails: `ec' is set, the loop body never runs,
  * the function returns an EMPTY list, and nobody reports anything.  WebKit
- * then finds zero modules, loads no extension, and luakit's IPC accept() waits
+ * then finds zero modules, loads no extension, and the browser's IPC accept() waits
  * for a connection that will never come -- which is exactly the observed
  * symptom, right down to there being nothing in any log.
  *
- * MiniBrowser renders the same page luakit leaves blank, and the difference
+ * MiniBrowser renders the same page the other leaves blank, and the difference
  * between them is precisely this: MiniBrowser loads no web extension.
  *
  * So: compare plain POSIX readdir against std::filesystem on the same
- * directory.  If readdir sees luakit.so and directory_iterator does not, the
+ * directory.  If readdir sees the extension and directory_iterator does not, the
  * fault is in libstdc++'s filesystem layer sitting on this libc -- and the
  * error_code printed below says which call underneath it failed.
  *
@@ -79,7 +79,7 @@ static int std_listing(const char *path)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    const char *path = argc > 1 ? argv[1] : "/usr/lib/luakit";
+    const char *path = argc > 1 ? argv[1] : "/usr/lib/claws-mail/web_extensions";
 
     int a = posix_listing(path);
     int b = std_listing(path);
@@ -89,8 +89,8 @@ int main(int argc, char **argv)
     printf("   std::filesystem says     %s\n", b > 0 ? "yes" : "NO -- extension will never load");
 
     if (a > 0 && b <= 0) {
-        printf("\nreaddir works and std::filesystem does not.  That is why luakit is\n"
-               "blank and MiniBrowser is not: only luakit loads a web extension.\n");
+        printf("\nreaddir works and std::filesystem does not.  That is why the page is\n"
+               "blank and MiniBrowser's is not: MiniBrowser loads no web extension.\n");
         return 1;
     }
     printf("\n%s\n", (a > 0 && b > 0) ? "both work -- the extension search is not the bug"

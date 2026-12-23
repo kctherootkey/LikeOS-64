@@ -141,9 +141,9 @@ static void test_exec(void)
 	g_assert_cmpstr(k[0], ==, "org.xfce.mousepad");
 	g_assert_cmpstr(k[1], ==, "mousepad");
 	g_strfreev(k);
-	k = tv_desktop_id_keys("luakit.desktop");
+	k = tv_desktop_id_keys("chromium.desktop");
 	g_assert_cmpuint(g_strv_length(k), ==, 1);
-	g_assert_cmpstr(k[0], ==, "luakit");
+	g_assert_cmpstr(k[0], ==, "chromium");
 	g_strfreev(k);
 	k = tv_desktop_id_keys(NULL);
 	g_assert_cmpuint(g_strv_length(k), ==, 0);
@@ -152,12 +152,12 @@ static void test_exec(void)
 
 static void test_search(void)
 {
-	char *n = g_utf8_casefold("Lua", -1);
+	char *n = g_utf8_casefold("Chr", -1);
 
 	g_assert_true(tv_search_match(NULL, "x", 1));
 	g_assert_true(tv_search_match("", "x", 1));
-	g_assert_true(tv_search_match(n, "luakit", 0));
-	g_assert_true(tv_search_match(n, "LUAKIT", 0));
+	g_assert_true(tv_search_match(n, "chromium", 0));
+	g_assert_true(tv_search_match(n, "CHROMIUM", 0));
 	g_assert_false(tv_search_match(n, "xterm", 12));
 	g_assert_true(tv_search_match("12", "xterm", 123));
 	g_assert_false(tv_search_match("23", "xterm", 123));
@@ -171,7 +171,7 @@ static void test_groups(void)
 {
 	/* init(1) - xinit(10) - taskbar(11)
 	 *                     - xterm(20, window) - bash(21) - top(22)
-	 *                     - luakit(30, window) - web(31) - net(32)
+	 *                     - browser(30, window) - web(31) - net(32)
 	 *                                          - dialog(33, window)
 	 *                                              - helper(34)
 	 * kthread(2), and an orphan(40) whose parent is gone, and a cycle

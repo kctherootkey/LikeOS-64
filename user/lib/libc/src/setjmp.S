@@ -77,10 +77,9 @@ longjmp:
 /* honours it.  If setjmp ever learns to save the mask, these must      */
 /* become separate implementations that still do not.                   */
 /*                                                                      */
-/* They are missing often enough to matter: Lua 5.1 selects them for    */
-/* any POSIX build (LUA_USE_POSIX implies LUA_USE_ULONGJMP), and        */
-/* without them liblua.a links nowhere -- "undefined reference to       */
-/* `_longjmp'" out of every luaD_throw.                                 */
+/* They are missing often enough to matter: some programs select them   */
+/* for any POSIX build, and without them they do not link --            */
+/* "undefined reference to `_longjmp'".                                 */
 /* ------------------------------------------------------------------ */
     .globl  _setjmp
     .type   _setjmp, @function

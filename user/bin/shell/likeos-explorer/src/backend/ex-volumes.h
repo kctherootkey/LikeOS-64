@@ -7,7 +7,7 @@
 // volume monitor (mounts it knows -- network shares, where a backend
 // provides them); and the system's own table of mounted filesystems,
 // /proc/mounts, of which the ones a person keeps files on are shown: the
-// root disk and the RAM disk.  The table is read again whenever the device
+// root disk and a mounted RAM disk.  The table is read again whenever the device
 // service reports a change.  Each mounted volume comes with its capacity
 // and free space, asked for in the background.
 //

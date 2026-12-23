@@ -15,7 +15,7 @@ neither:
     that holds it for a second holds that request for a second.  Animated
     scrolls set the flag from the scrolling thread already
     (ScrollingTreeCoordinated::hasNodeWithAnimatedScrollChanged); plain
-    ones -- luakit turns smooth scrolling off by default -- did not.  The
+    ones, with smooth scrolling turned off, did not.  The
     scrolling thread now sets it when it scrolls.
 
   - It runs on display refreshes.  The UI process sends those to the web

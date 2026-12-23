@@ -1123,9 +1123,8 @@ int vfs_init(void)
 	pathbuf_init();
 	/* The mount table is static (kernel/fs/mount.c): filesystems arrive
 	 * through vfs_register_root(), vfs_register_devfs(),
-	 * vfs_register_mount(), vfs_mount_boot() and mount(2).  These are the
-	 * disk filesystems mount(2) can make; tmpfs registers itself with its
-	 * boot instance (/ram). */
+	 * vfs_register_mount() and mount(2).  These are the disk filesystems
+	 * mount(2) can make; tmpfs registers itself (tmpfs_init). */
 	vfs_fstype_register(&ext4_fstype);
 	vfs_fstype_register(&fat32_fstype);
 	vfs_fstype_register(&ntfs_fstype);

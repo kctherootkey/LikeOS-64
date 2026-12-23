@@ -23,7 +23,7 @@
 # Once the text-mode installer has installed LikeOS (and the restart was
 # declined), the session never starts an installer by itself again: it
 # stays in a menu of restart, power off and the console login.  A mark on
-# /ram (memory only, gone at the next start) keeps it there should the
+# /dev/shm (memory only, gone at the next start) keeps it there should the
 # session be started again.
 #
 # Every menu first puts the console back into line mode
@@ -69,15 +69,9 @@ chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null
 LIKEOS_INSTALLER_STATUS=$XDG_RUNTIME_DIR/likeos-installer.status
 export LIKEOS_INSTALLER_STATUS
 
-# "LikeOS was installed by this session": on /ram, which is in memory,
-# so it does not outlive this start of the medium.  Without /ram there is
-# no mark (the session then only remembers it while it runs).
-INSTALLED_MARK=
-while read -r _dev _dir _type _rest; do
-	if [ "$_dir" = /ram ] && [ "$_type" = tmpfs ]; then
-		INSTALLED_MARK=/ram/.likeos-installer-installed
-	fi
-done 2>/dev/null < /proc/mounts
+# "LikeOS was installed by this session": in /dev/shm, which is in memory,
+# so it does not outlive this start of the medium.
+INSTALLED_MARK=/dev/shm/likeos-installer-installed
 
 cd "$HOME" 2>/dev/null || cd /
 
@@ -141,16 +135,14 @@ read_choice() {
 }
 
 installed() {
-	[ -n "$INSTALLED_MARK" ] && [ -f "$INSTALLED_MARK" ] && [ -O "$INSTALLED_MARK" ]
+	[ -f "$INSTALLED_MARK" ] && [ -O "$INSTALLED_MARK" ]
 }
 
 # After the text-mode installer installed LikeOS: no installer any more,
 # only what to do with the new system.  Never returns.
 installed_menu() {
-	if [ -n "$INSTALLED_MARK" ]; then
-		rm -f "$INSTALLED_MARK"
-		: > "$INSTALLED_MARK" 2>/dev/null
-	fi
+	rm -f "$INSTALLED_MARK"
+	true 2>/dev/null > "$INSTALLED_MARK"
 	while :; do
 		reset_tty
 		say ""

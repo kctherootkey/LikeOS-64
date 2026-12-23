@@ -50,8 +50,7 @@ promote_html_part=1
 #
 # Claws' built-in defaults are firefox, gedit and xdg-open.  A link goes to
 # xdg-open here, which asks the desktop's associations (mimeapps.list) and so
-# opens it in the default browser: Chromium, or luakit on an image built
-# without Chromium.  An attachment with no /etc/mailcap rule goes to xdg-open
+# opens it in the default browser, Chromium.  An attachment with no /etc/mailcap rule goes to xdg-open
 # as well: the program the desktop opens its type with (a web page in the
 # default browser, a picture in the image viewer, text in the editor).
 #

@@ -1247,7 +1247,7 @@ static void do_trash(ExOperation *op)
 				g_error_free(e);
 				break;
 			}
-			/* No trash for this place (a system mount, /ram):
+			/* No trash for this place (a system mount):
 			 * offer deleting outright instead. */
 			gboolean no_trash = g_error_matches(
 				e, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED);

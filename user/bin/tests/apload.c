@@ -1,19 +1,19 @@
 /*
- * apload -- load apnews.com the way luakit does, without luakit, and say
+ * apload -- load apnews.com the way WebKit does, without a browser, and say
  * where the time goes.
  *
  * WHY
- *   luakit takes far longer than other systems' browsers to finish loading
- *   apnews.com, and sometimes stalls outright.  A browser is a poor
+ *   The browser took far longer than other systems' browsers to finish loading
+ *   apnews.com, and sometimes stalled outright.  A browser is a poor
  *   instrument for that: it runs JavaScript, lays out, paints and forks,
  *   and none of that is the network stack.  This program keeps only the
- *   part of luakit that talks to the network, reproduces it faithfully,
+ *   part of WebKit that talks to the network, reproduces it faithfully,
  *   and measures every phase of every request.  The same run on another
  *   system gives a baseline; a stall here is a stall in the stack (or in
  *   the libraries the browser drives it through), not in the browser.
  *
  * WHAT IT REPRODUCES, AND WHERE EACH NUMBER COMES FROM
- *   luakit is a UI process, one WebProcess per tab and ONE network process.
+ *   WebKit is a UI process, one WebProcess per tab and ONE network process.
  *   Every byte of HTTP goes through the network process, on ONE thread,
  *   through libsoup, in a GLib main loop.  The WebProcess asks for loads
  *   and receives the bytes over a SOCK_SEQPACKET socketpair.  So:

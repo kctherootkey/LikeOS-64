@@ -2236,7 +2236,7 @@ static void rtld_apply_relocs(dso_t *d, const Elf64_Rela *rel, size_t sz,
 				 * pthread_once(&flag, __once_proxy); the proxy
 				 * reads __once_call back from 0x10, found the
 				 * zero this left, and tail-jumped to it.  Both
-				 * luakit and Claws Mail died at RIP=0 with
+				 * WebKit and Claws Mail died at RIP=0 with
 				 * pthread_once's return address on the stack
 				 * and nothing to say why. */
 				const Elf64_Sym *sym = &d->symtab[sidx];
@@ -2505,7 +2505,7 @@ static int rtld_assign_tls(dso_t *d)
 	 * pointer at `&dummyContext', which is an R_X86_64_RELATIVE into
 	 * .tdata.  Copied here, the slice held the link-time address, every
 	 * glX call compared it against the relocated one, missed, and
-	 * dereferenced it (GTK's first GL context creation took luakit down).
+	 * dereferenced it (GTK's first GL context creation took the browser down).
 	 * The copy is made by rtld_tls_fill_static() once the relocation pass
 	 * is over. */
 	if (g_tls_initialised)

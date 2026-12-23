@@ -317,9 +317,8 @@ APPS = {
 	'internet-mail': (A('apps/internet-mail'),
 			  ['claws-mail', 'mail-client', 'email']),
 	'web-browser': (A('apps/web-browser'),
-			['internet-web-browser', 'luakit', 'browser']),
-	# Chromium, the second browser: its own picture, so the two browsers
-	# are told apart in the menus and on the taskbar.
+			['internet-web-browser', 'browser']),
+	# Chromium: its own picture, apart from the generic browser's.
 	'likeos-chromium': (A('apps/likeos-chromium'),
 			    ['chromium', 'chromium-browser']),
 	'internet-chat': (A('apps/internet-chat'),

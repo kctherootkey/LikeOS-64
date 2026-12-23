@@ -203,7 +203,6 @@ menu "defops" ("@SELECT_FG@":"@SELECT_BG@")
     "Editor"		!"mousepad &"
     "Mail"		!"claws-mail &"
     "Chromium Web Browser"	!"chromium &"
-    "Luakit Web Browser"	!"luakit &"
     "LikeOS Media Player"	!"mediaplayer &"
     "Calculator"	!"galculator &"
     ""			f.separator

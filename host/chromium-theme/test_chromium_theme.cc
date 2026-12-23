@@ -5,17 +5,16 @@
 // the browser's colours the way the browser does and measures every pair of
 // a text or a mark and what it is drawn on: text must reach 4.5:1, marks and
 // outlines (focus ring, progress, the scroll bar thumb against its trough)
-// 3:1.  It also checks that Classic matches luakit's Classic theme and that
+// 3:1.  It also checks Classic against the desktop's Classic colours and that
 // the CDE scroll bars use the colours of the desktop's Motif scroll bars
 // (LikeOS-CDE-<palette>/webkit/scrollbars.css), and it prints the table.
 //
-//   test_chromium_theme CDE_DIR LUAKIT_THEME GTK_CDE_DIR [-v]
+//   test_chromium_theme CDE_DIR GTK_CDE_DIR [-v]
 //
 // Copyright (C) 2026 The LikeOS Project
 
 #include <cstdio>
 #include <fstream>
-#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -129,29 +128,6 @@ void Check(const std::string& label, const std::vector<Pair>& pairs) {
               label.c_str(), checked, worst_text, worst_mark);
 }
 
-// theme.<key> = "#rrggbb" lines of luakit's theme file, before its CDE part.
-std::map<std::string, Rgb> LuakitClassic(const std::string& path) {
-  std::map<std::string, Rgb> out;
-  std::istringstream in(ReadFile(path));
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line == "-- LikeOS CDE") {
-      break;
-    }
-    const size_t k = line.find("theme.");
-    const size_t q = line.find("\"#");
-    if (k != 0 || q == std::string::npos) {
-      continue;
-    }
-    std::string key = line.substr(6, line.find_first_of(" =") - 6);
-    const auto v = ui::likeos::ParseHex(line.substr(q + 1, 7));
-    if (v) {
-      out[key] = *v;
-    }
-  }
-  return out;
-}
-
 void Expect(const std::string& what, Rgb got, Rgb want) {
   if (got != want) {
     std::printf("FAIL %s: %s, expected %s\n", what.c_str(), Hex(got).c_str(),
@@ -205,15 +181,14 @@ bool MotifCss(const std::string& css,
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 4) {
+  if (argc < 3) {
     std::fprintf(stderr,
-                 "usage: %s CDE_DIR LUAKIT_THEME GTK_CDE_DIR [-v]\n", argv[0]);
+                 "usage: %s CDE_DIR GTK_CDE_DIR [-v]\n", argv[0]);
     return 2;
   }
   const std::string cde_dir = argv[1];
-  const std::string luakit = argv[2];
-  const std::string gtk_dir = argv[3];
-  g_verbose = argc > 4 && std::string(argv[4]) == "-v";
+  const std::string gtk_dir = argv[2];
+  g_verbose = argc > 3 && std::string(argv[3]) == "-v";
 
   // The conf parser: comments, blanks, a colour's own '#'.
   {
@@ -238,37 +213,21 @@ int main(int argc, char** argv) {
     g_failed += incomplete ? 0 : 1;
   }
 
-  // Classic, and the luakit Classic values it takes.
+  // Classic: the colours of the desktop's Classic look.
   const ui::likeos::ChromeColors classic = ui::likeos::ClassicColors();
   {
-    const std::map<std::string, Rgb> lk = LuakitClassic(luakit);
     const int before = g_failed;
-    auto lv = [&lk](const char* key) -> Rgb {
-      const auto it = lk.find(key);
-      if (it == lk.end()) {
-        std::printf("FAIL luakit theme has no %s\n", key);
-        ++g_failed;
-        return 0;
-      }
-      return it->second;
-    };
-    Expect("Classic tab strip = luakit tab_bg", classic.frame, lv("tab_bg"));
-    Expect("Classic tab hover = luakit tab_hover_bg", classic.tab_hover,
-           lv("tab_hover_bg"));
-    Expect("Classic tab text = luakit tab_fg", classic.frame_text,
-           lv("tab_fg"));
-    Expect("Classic selected tab = luakit selected_bg", classic.toolbar,
-           lv("selected_bg"));
-    Expect("Classic window = luakit bg", classic.surface, lv("bg"));
-    Expect("Classic text = luakit fg", classic.surface_text, lv("fg"));
-    Expect("Classic secondary = luakit menu_secondary_title_fg",
-           classic.surface_text_secondary, lv("menu_secondary_title_fg"));
-    Expect("Classic selection = luakit menu_selected_bg",
-           classic.row_selected, lv("menu_selected_bg"));
-    Expect("Classic LikeOS blue = luakit loaded_fg", classic.accent,
-           lv("loaded_fg"));
-    Expect("Classic menus = luakit menu_bg", classic.menu, lv("menu_bg"));
-    std::printf("%s Classic matches luakit's Classic theme\n",
+    Expect("Classic tab strip", classic.frame, 0xeef2f9);
+    Expect("Classic tab under the pointer", classic.tab_hover, 0xe1e7f1);
+    Expect("Classic tab text", classic.frame_text, 0x586174);
+    Expect("Classic selected tab", classic.toolbar, 0xffffff);
+    Expect("Classic window", classic.surface, 0xf5f7fb);
+    Expect("Classic text", classic.surface_text, 0x141a24);
+    Expect("Classic secondary text", classic.surface_text_secondary, 0x586174);
+    Expect("Classic selection", classic.row_selected, 0xdce7fd);
+    Expect("Classic LikeOS blue", classic.accent, 0x2a5bd7);
+    Expect("Classic menus", classic.menu, 0xffffff);
+    std::printf("%s Classic has the desktop's Classic colours\n",
                 g_failed == before ? "PASS" : "FAIL");
   }
   Check("classic", PairsOf(classic));

@@ -1,15 +1,10 @@
-// LikeOS -- tmpfs: a filesystem kept entirely in RAM, mounted at /ram.
+// LikeOS -- tmpfs: a filesystem kept entirely in RAM.
 //
 // Copyright (C) 2026 The LikeOS Project
 
 /*
- * Why it exists: to take the disk out of an experiment.  luakit on this
- * system boots from a USB stick through ext4, and on every page it loads it
- * writes -- WebKit's HTTP cache, the cookie and HSTS databases, luakit's own
- * history, session and bookmark files -- and it fsyncs.  Whether that traffic
- * is what makes it slow can only be settled by running it with the same
- * files somewhere that costs nothing: here.  The launcher in
- * res/xorg/luakit-ram.sh points luakit's XDG directories below /ram.
+ * Why it exists: for files that need not survive a reboot and should cost no
+ * disk traffic -- scratch space, caches.
  *
  * What it is: names (dentries) pointing at objects (inodes) -- directories,
  * regular files, symlinks, and the data-less socket/FIFO nodes -- with
@@ -32,10 +27,8 @@
  * one the rest of the system cannot reclaim, and a program filling it up
  * must get ENOSPC rather than take the machine down.
  *
- * The kernel mounts one instance at boot, at TMPFS_MOUNT (/ram), on every
- * system -- the live medium and an installed disk alike -- as an entry of
- * the mount table (vfs_mount_boot); /proc/mounts lists it as tmpfs at /ram.
- * mount -t tmpfs makes further instances anywhere else.
+ * The kernel mounts none by itself: mount -t tmpfs, or a line in /etc/fstab,
+ * makes an instance.
  *
  * Interface: the path-based vfs_ops_t every other filesystem here speaks,
  * reached through the VFS mount table (tmpfs_fstype, mount(2)), so the paths
@@ -139,7 +132,7 @@ typedef struct {
 
 /* ---- State --------------------------------------------------------------- */
 
-/* One mounted instance: the boot-time /ram, and one per tmpfs mount(2).
+/* One mounted instance, one per tmpfs mount(2).
  * Each has its own tree, its own frame budget and its own lock. */
 struct tfs_sb {
 	struct {
@@ -507,8 +500,8 @@ static const char *tfs_rel(struct tfs_sb *sb, const char *path)
 }
 
 /* The part of an ABSOLUTE path (a symlink's target) below the instance's
- * mount point, without its leading slash: "/ram/a/b" -> "a/b", "/ram" ->
- * "".  NULL if it leads out of the instance. */
+ * mount point, without its leading slash: for a mount at /mnt, "/mnt/a/b" ->
+ * "a/b" and "/mnt" -> "".  NULL if it leads out of the instance. */
 static const char *tfs_target_rel(struct tfs_sb *sb, const char *path)
 {
 	const char *mp = sb->mnt ? sb->mnt->path : NULL;
@@ -1956,15 +1949,4 @@ void tmpfs_init(void)
 	 * memory; without mode= its root is 1777. */
 	if (vfs_fstype_register(&tmpfs_fstype) != ST_OK)
 		kprintf("tmpfs: could not register the filesystem type\n");
-
-	/* /ram, mounted by the kernel at boot: the default size (a quarter
-	 * of memory) and the default root, 1777 like /tmp -- anyone may
-	 * create here, only the owner may remove.  Never unmounted. */
-	int r = vfs_mount_boot(TMPFS_MOUNT, &tmpfs_fstype, 0, NULL);
-	if (r != ST_OK) {
-		kprintf("tmpfs: could not mount %s (%d)\n", TMPFS_MOUNT, r);
-		return;
-	}
-	kprintf("tmpfs: %s ready, up to %lu MB\n", TMPFS_MOUNT,
-		tfs_default_cap() * (PAGE_SIZE / 1024) / 1024);
 }

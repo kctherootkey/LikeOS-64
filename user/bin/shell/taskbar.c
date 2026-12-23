@@ -1009,15 +1009,14 @@ static struct app *app_for_task(const struct task *t)
 /* The buttons pinned to the panel and the launcher's favourites, as lists of
  * entry names in ~/.config/likeos.  Until the user changes them, these are
  * the defaults; an entry that is not installed is skipped.  "a|b" is the
- * first of the two that is installed: the web browser is Chromium, or luakit
- * on an image built without Chromium. */
+ * first of the two that is installed. */
 static const char *const g_default_bar_pins[] = {
-	"likeos-explorer.desktop", "chromium.desktop|luakit.desktop",
+	"likeos-explorer.desktop", "chromium.desktop",
 	"xfce4-terminal.desktop", "mediaplayer.desktop", NULL
 };
 
 static const char *const g_default_favorites[] = {
-	"likeos-explorer.desktop", "chromium.desktop", "luakit.desktop",
+	"likeos-explorer.desktop", "chromium.desktop",
 	"xfce4-terminal.desktop",
 	"org.xfce.mousepad.desktop", "mediaplayer.desktop",
 	"claws-mail.desktop", "io.github.Hexchat.desktop",

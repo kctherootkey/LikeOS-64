@@ -10,8 +10,8 @@
  *   pathtest DIR [DIR...]
  *
  * DESCRIPTION
- *   For every DIR (e.g. /tmp, /ram, a directory on the root filesystem, a
- *   mounted FAT, exFAT or NTFS volume, a mounted ISO image) a work directory
+ *   For every DIR (e.g. /tmp, a directory on the root filesystem, a mounted
+ *   tmpfs, FAT, exFAT or NTFS volume, a mounted ISO image) a work directory
  *   pathtest.<pid>.<n> is made inside it and the following is checked; every
  *   check prints a PASS, FAIL or INFO line:
  *

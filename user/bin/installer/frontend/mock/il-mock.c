@@ -1775,7 +1775,7 @@ static const char *const g_tree_dirs[] = {
 	"/usr/share/icons/LikeOS/24x24/actions", "/usr/share/locale/en_GB",
 	"/usr/share/X11/xkb/symbols", "/usr/share/zoneinfo/Europe",
 	"/usr/share/themes/LikeOS/gtk-3.0", "/usr/share/man/man1",
-	"/usr/share/likeos/keyboard", "/usr/share/luakit/lib", "/etc/likeos",
+	"/usr/share/likeos/keyboard", "/etc/likeos",
 	"/usr/share/mime/packages", "/usr/lib/webkit2gtk-4.1/injected-bundle",
 };
 
@@ -1787,7 +1787,7 @@ static const char *const g_tree_files[] = {
 	"libfontconfig.so.1", "libpixman-1.so.0", "libzstd.so.1",
 	"libssl.so.3", "libcrypto.so.3", "libcurl.so.4", "libpng16.so.16",
 	"libjpeg.so.8", "libsqlite3.so.0", "libxml2.so.2", "libepoxy.so.0",
-	"bash", "luakit", "Xorg", "xinit", "ctwm", "mke2fs", "e2fsck",
+	"bash", "Xorg", "xinit", "ctwm", "mke2fs", "e2fsck",
 	"mkfs.fat", "sshd", "ssh", "audiod", "likeos-settings", "taskbar",
 	"Selawik-Regular.ttf", "NotoSans-Regular.ttf", "likeos-logo.png",
 	"gtk.css", "layouts.tsv", "de", "us", "fr", "Berlin", "Paris",

@@ -7,7 +7,7 @@
 # The MimeType line makes Chromium one of the programs that can open web
 # pages and http(s) links: it is offered under "Open With", and the user can
 # make it the default there, or with Chromium's own "Make default" button
-# (through xdg-settings).  The system's default stays luakit until then
+# (through xdg-settings).  It is the system's default already
 # (res/xorg/applications/mimeapps.list).  The file name is the one the
 # launcher gives Chromium in CHROME_DESKTOP.
 #

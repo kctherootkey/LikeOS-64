@@ -57,8 +57,7 @@ verified on; real-hardware testing so far has been on the two notebooks above.
 What you can do with it today
 -----------------------------
 
-- Browse the web: the luakit browser on WebKitGTK, with an ad blocker and
-  filter lists for every region.
+- Browse the web: the Chromium browser.
 - Read and send mail: Claws Mail over IMAP, POP3 and SMTP, encrypted with TLS.
 - Chat: the HexChat IRC client -- and the web's chat services in the browser.
 - Manage files: PCManFM draws the desktop and manages files; Mousepad edits
@@ -93,7 +92,8 @@ At a glance
   Desktop           X.Org server 21.1 (modesetting + glamor), ctwm with the
                     LikeOS desktop look, the LikeOS panel and launcher,
                     LikeOS Explorer, PCManFM desktop, GTK 3.24, a media player
-  Web browser       luakit 2.4.0 on WebKitGTK 2.52.6
+  Web browser       Chromium 159.0.8154.112; WebKitGTK 2.52.6 for HTML mail and
+                    the login screen
   Shell             bash 5.2 as /bin/sh
 
 Feature summary
@@ -205,8 +205,7 @@ Filesystems and storage
   close.
 - The bootloader reads /boot/kernel.elf straight out of ext4.
 - FAT32 with long file names, used for the EFI System Partition.
-- tmpfs with hard links, mounted at /ram by the kernel at boot (used to run
-  the browser's cache in RAM, on the live medium and on an installed disk).
+- tmpfs with hard links, for mount(2) and /etc/fstab.
 - devfs: /dev/null, zero, random, urandom, tty, console, ptmx, pts/*, fb0,
   input/event*, dri/card*, dri/renderD*, shm, fd and the disk nodes.
 - procfs (/proc) and sysfs (/sys/bus/pci/devices and device classes such as
@@ -542,7 +541,7 @@ Applications:
     HexChat 2.16.2          IRC client
     galculator 2.1.4        calculator
     Media Player 1.0        LikeOS music and video player on GStreamer
-    luakit 2.4.0            web browser
+    Chromium 159.0.8154.112 web browser
     xterm 410               UTF-8, 256 colours
     X clients               xclock, xsetroot, xrandr, xset, xauth, xvinfo,
                             twm
@@ -564,19 +563,11 @@ WebKitGTK 2.52.6:
 - Networking through libsoup 3.6.6 with GnuTLS, HTTP/2 (nghttp2), the public
   suffix list (libpsl); ICU 78.3, SQLite, WOFF2/Brotli and WebP.
 
-luakit 2.4.0:
+Chromium 159.0.8154.112:
 
-- Keyboard-driven browser scripted in Lua 5.1.5 (with LuaFileSystem 1.9.0).
-- Hardware acceleration always on; window size chosen from the screen size.
-- Sound from web pages through the system sound service, with Web Audio on;
-  videos start only when clicked.
-- Built-in ad blocking with option-aware filter rules and a keyword index,
-  shipping EasyList, EasyPrivacy, Peter Lowe's list and more than twenty
-  regional lists.
-- A launcher keeps the browser's profile and caches in RAM (/ram), on the
-  live medium and on a system installed on a disk alike.
-- A cheat sheet of its key bindings and of the LikeOS-specific settings is on
-  the web site: https://likeos.systemtrap.com/luakit.html
+- The web browser: web pages, links and PDF files open in it.
+- Its colours, scroll bars and window icon follow the LikeOS desktop theme.
+- Built from source by make ports-chromium, as part of the image.
 
 Multimedia:
 
@@ -790,11 +781,12 @@ dynamic linker, PAM and crypt libraries and the user programs, the smaller
 ports (ncurses, bash, nano, tmux, libevent, zlib, nghttp2, OpenSSL, curl,
 OpenSSH, netcat and gdb), the X.Org port (make ports-xorg) and the GTK3 port
 (make ports-gtk3: GLib, GTK, Cairo, Pango, HarfBuzz, libstdc++, LLVM and Mesa,
-GStreamer and FFmpeg, libva and the Intel media drivers, WebKitGTK, luakit,
-PCManFM, Claws Mail, Mousepad, xfce4-terminal and the rest) into the shared
-sysroot build/xorg-sysroot, and finally stages everything: first what the
-live medium and an installed system share (build/ext4_staging), copied off
-as the installed system's tree (build/rootfs_staging) and packed into
+GStreamer and FFmpeg, libva and the Intel media drivers, WebKitGTK, PCManFM,
+Claws Mail, Mousepad, xfce4-terminal and the rest) into the shared sysroot
+build/xorg-sysroot, builds the Chromium browser (make ports-chromium), and
+finally stages everything: first what the live medium and an installed system
+share (build/ext4_staging), copied off as the installed system's tree
+(build/rootfs_staging) and packed into
 build/likeos-rootfs.tar.zst, then what only the live medium has -- the
 installer, the boot menu, ADD_USER's account
 -- and the archive into build/likeos-ext4.img.  Packing the archive with
@@ -1024,8 +1016,7 @@ the firmware boot entry "LikeOS".
 
 The installed system starts straight away, without the menu, and is the
 same LikeOS as the live one with what belongs to the live medium left out
-(the installer and the boot menu).  Like the live system it runs the
-browser with its files in RAM (/ram).
+(the installer and the boot menu).
 
 ----------------------
 
@@ -1054,7 +1045,7 @@ membership is needed.
 The desktop: X starts with the ctwm window manager, the PCManFM desktop
 (wallpaper and icons) and the LikeOS taskbar.
 
-- Desktop icons: Files (PCManFM), Terminal (xfce4-terminal), Xterm, Luakit Web
+- Desktop icons: Files (PCManFM), Terminal (xfce4-terminal), Xterm, Chromium Web
   Browser, Mail (Claws Mail), Text Editor (Mousepad), Calculator (galculator),
   Hexchat IRC Client and Media Player.
 - Taskbar: the load and memory monitor on the left; the start button and one
@@ -1068,7 +1059,7 @@ The desktop: X starts with the ctwm window manager, the PCManFM desktop
 
 From a terminal:
 
-  luakit &
+  chromium &
   claws-mail &
   xfce4-terminal &
   pcmanfm &
@@ -1195,7 +1186,7 @@ license text.
   Source files:    Copyright (C) 2026 The LikeOS Project
 
 LikeOS includes and builds many free-software projects -- among them the X.Org
-server, Mesa, GTK, GLib, WebKitGTK, luakit, GStreamer, FFmpeg, OpenSSH,
+server, Mesa, GTK, GLib, WebKitGTK, Chromium, GStreamer, FFmpeg, OpenSSH,
 OpenSSL, bash, Claws Mail and HexChat.  Each remains under its own license and
 the copyright of its authors; LikeOS's changes to them are kept as patches in
 the repository, next to the original sources.

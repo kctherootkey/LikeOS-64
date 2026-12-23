@@ -475,13 +475,6 @@ int vfs_register_devfs(const vfs_ops_t *ops);
 int vfs_register_mount(const char *prefix, const vfs_ops_t *ops,
 		       const char *fstype, void *fs_data, unsigned long flags,
 		       const char *show, int full_paths);
-/* A boot-time instance of the mountable filesystem `type' at `prefix'
- * (tmpfs at /ram), made by type->mount with `flags' (VFS_MS_*) and the
- * option string `data' (may be NULL).  Like the other boot-time mounts it is
- * never unmounted and its name is listed in the root directory; /proc/mounts
- * shows it like a mount(2) one.  ST_OK or an ST_* error. */
-int vfs_mount_boot(const char *prefix, const vfs_fstype_t *type,
-		   unsigned long flags, const char *data);
 int vfs_mount_name(int index, const char **name_out);
 int vfs_root_ready(void);
 

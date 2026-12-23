@@ -2504,8 +2504,8 @@ def a_browser(cv):
 
 
 def a_chromium(cv):
-	"""Chromium: a teal-to-blue tile holding a white wire globe -- the
-	second browser, told apart at a glance from luakit's (a white tile
+	"""Chromium: a teal-to-blue tile holding a white wire globe,
+	told apart at a glance from the generic browser's (a white tile
 	holding a blue sphere)."""
 	tile(cv, '#22b3a6', '#1d4fb5')
 	if cv.px == 16:

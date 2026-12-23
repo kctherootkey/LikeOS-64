@@ -144,7 +144,7 @@ struct aud_stream_open {
 	uint32_t volume; /* initial 0..100 (100 = unity) */
 	uint32_t flags; /* AUD_STREAM_* */
 	uint32_t reserved;
-	char name[AUDIOD_NAME_MAX]; /* "YouTube - luakit", file name, ... */
+	char name[AUDIOD_NAME_MAX]; /* "YouTube - Chromium", file name, ... */
 };
 
 #define AUD_STREAM_START_PAUSED (1u << 0)

@@ -1,7 +1,7 @@
 /*
  * Does std::call_once work on this system?
  *
- * luakit dies with RIP=0 inside webkit_website_data_manager_new(), and the
+ * WebKit died with RIP=0 inside webkit_website_data_manager_new(), and the
  * return address on the stack is pthread_once+0x2a -- the instruction after
  * `call *%rsi'.  libstdc++ implements std::call_once by stashing the callable
  * in the thread-local std::__once_call and handing pthread_once a proxy that
@@ -61,6 +61,6 @@ int main(void)
 	t.join();
 	printf("%s\n", fromThread == 7 ? "ok" : "RAN BUT DID NOT SET");
 
-	printf("\nall five passed -- std::call_once is not the luakit bug\n");
+	printf("\nall five passed -- std::call_once is not the bug\n");
 	return 0;
 }

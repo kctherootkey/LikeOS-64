@@ -182,8 +182,7 @@ static void add_system_mounts(GPtrArray *list, GPtrArray *usb)
 				    strcmp(type, "devpts") &&
 				    (strcmp(dir, "/") == 0 ||
 				     g_str_has_prefix(dir, "/media") ||
-				     g_str_has_prefix(dir, "/mnt") ||
-				     strcmp(dir, "/ram") == 0)) {
+				     g_str_has_prefix(dir, "/mnt"))) {
 					GFile *root = g_file_new_for_path(dir);
 
 					/* A drive the device service mounted
@@ -236,24 +235,6 @@ static void add_system_mounts(GPtrArray *list, GPtrArray *usb)
 			g_ptr_array_insert(list, 0, v);
 		} else {
 			g_object_unref(root);
-		}
-	}
-	/* The RAM disk is not in the table on every kernel; it is a volume
-	 * wherever it exists. */
-	if (g_file_test("/ram", G_FILE_TEST_IS_DIR)) {
-		GFile *ram = g_file_new_for_path("/ram");
-
-		if (!have_root(list, ram)) {
-			ExVolume *v = g_new0(ExVolume, 1);
-
-			v->root = ram;
-			v->name = g_strdup("RAM Disk");
-			v->icon_name = g_strdup("media-flash");
-			v->fs_type = g_strdup("tmpfs");
-			v->kind = EX_VOLUME_RAM;
-			g_ptr_array_add(list, v);
-		} else {
-			g_object_unref(ram);
 		}
 	}
 }

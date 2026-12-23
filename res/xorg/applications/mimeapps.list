@@ -45,18 +45,15 @@ application/x-shellscript=org.xfce.mousepad.desktop
 application/xml=org.xfce.mousepad.desktop
 text/xml=org.xfce.mousepad.desktop
 
-# Web pages and the http(s) schemes go to Chromium, the default browser, and
-# to luakit, the WebKit browser, on an image built without Chromium: GIO takes
-# the first entry of a list that is installed.
+# Web pages and the http(s) schemes go to Chromium, the web browser.
 #
-# Exactly the types the browsers' own desktop entries claim, no more.  Their
-# MimeType lines are the programs' statements about what they handle, and
-# using anything else as the rule here would be this file guessing on their
-# behalf.
-text/html=chromium.desktop;luakit.desktop;
-application/xhtml+xml=chromium.desktop;luakit.desktop;
-x-scheme-handler/http=chromium.desktop;luakit.desktop;
-x-scheme-handler/https=chromium.desktop;luakit.desktop;
+# Exactly the types its own desktop entry claims, no more.  Its MimeType line
+# is the program's statement about what it handles, and using anything else as
+# the rule here would be this file guessing on its behalf.
+text/html=chromium.desktop;
+application/xhtml+xml=chromium.desktop;
+x-scheme-handler/http=chromium.desktop;
+x-scheme-handler/https=chromium.desktop;
 
 # Pictures open in LikeOS Image Viewer (imageviewer, gtk3/likeos-imageviewer-
 # 1.0): every format its desktop entry claims -- what the image library's
@@ -90,13 +87,11 @@ image/x-quicktime=likeos-imageviewer.desktop
 image/qtif=likeos-imageviewer.desktop
 
 # PDF goes to the browser: Chromium is built with its PDF viewer
-# (enable_pdf), and luakit, the fallback, with WebKit's PDF.js viewer
-# (ENABLE_PDFJS, on by default for the GTK port, compiled into
-# libwebkit2gtk); either renders a PDF handed to it as a path or file:// URI,
-# and nothing else on the image reads one.  Assigned here because neither
-# desktop entry claims the type.  Claws Mail does not consult this file for
+# (enable_pdf), renders a PDF handed to it as a path or file:// URI, and
+# nothing else on the image reads one.  Assigned here because its desktop
+# entry does not claim the type.  Claws Mail does not consult this file for
 # attachments; /etc/mailcap carries the matching rule for it.
-application/pdf=chromium.desktop;luakit.desktop;
+application/pdf=chromium.desktop;
 
 # Mail: a mailbox file, and the mailto: links every other program produces.
 application/mbox=claws-mail.desktop

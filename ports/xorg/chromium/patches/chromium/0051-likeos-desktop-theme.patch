@@ -40,8 +40,8 @@ Copyright (C) 2026 The LikeOS Project
 +// on the build host (host/test-chromium-theme.sh measures every text and
 +// background pair it produces, for Classic and for every CDE palette).
 +//
-+// Classic takes the values of the LikeOS GTK theme and of luakit's Classic
-+// theme.  CDE derives everything from the palette's slots the way luakit's
++// Classic takes the values of the LikeOS GTK theme.
++// CDE derives everything from the palette's slots the way the GTK
 +// CDE theme does: bars in the window colour, tabs a shade darker with the
 +// selected tab in the window colour, the address field and its list as a
 +// Motif text field (the text slot), the select slot for selected rows and
@@ -417,8 +417,8 @@ Copyright (C) 2026 The LikeOS Project
 +  Rgb focus_ring = 0;
 +};
 +
-+// LikeOS Classic: the values of the LikeOS GTK theme and of luakit's Classic
-+// theme (tab strip #eef2f9, window #f5f7fb, text #141a24, secondary text
++// LikeOS Classic: the values of the LikeOS GTK theme
++// (tab strip #eef2f9, window #f5f7fb, text #141a24, secondary text
 +// #586174, selection #dce7fd, the LikeOS blue for progress, links and the
 +// focus ring).
 +inline ChromeColors ClassicColors() {
@@ -469,7 +469,7 @@ Copyright (C) 2026 The LikeOS Project
 +  return c;
 +}
 +
-+// LikeOS CDE with the palette p, as luakit's cde_theme() derives it.
++// LikeOS CDE with the palette p.
 +inline ChromeColors CdeColors(const Palette& p) {
 +  ChromeColors c;
 +  const Rgb wbg = p.window.bg;

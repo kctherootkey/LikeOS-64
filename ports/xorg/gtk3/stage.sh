@@ -361,10 +361,8 @@ if [ -f "$SYSROOT/usr/bin/likeos-deviceviewer" ]; then
 	staged=$((staged + 1))
 fi
 
-# The web browser, the language it embeds (interpreter and compiler both --
-# luakit's configuration IS Lua, so the tools belong beside it), and the
-# database shell for the storage everything above keeps in SQLite.
-for b in luakit lua luac sqlite3; do
+# The database shell for the storage WebKit keeps in SQLite.
+for b in sqlite3; do
 	[ -f "$SYSROOT/usr/bin/$b" ] || continue
 	cp "$SYSROOT/usr/bin/$b" "$DEST/usr/bin/$b"
 	staged=$((staged + 1))
@@ -492,7 +490,7 @@ fi
 # web view is really these two processes reached over sockets, so a missing
 # WebKitWebProcess is not a degraded browser, it is a blank one.  MiniBrowser
 # ships beside them as the engine's reference client -- the first thing to
-# run when a page misbehaves in luakit, to see whose bug it is.
+# run when a page misbehaves, to see whose bug it is.
 if [ -d "$SYSROOT/usr/libexec/webkit2gtk-4.1" ]; then
 	mkdir -p "$DEST/usr/libexec/webkit2gtk-4.1"
 	for h in "$SYSROOT"/usr/libexec/webkit2gtk-4.1/*; do
@@ -511,8 +509,8 @@ fi
 
 # GIO modules -- above all glib-networking's TLS backend.  Loaded by scanning
 # this directory; without it libsoup answers every https:// request with
-# "TLS support is not available", which surfaces in luakit as a blank page
-# and in Claws as mail that cannot be fetched.
+# "TLS support is not available", which surfaces in a web view as a blank
+# page and in Claws as mail that cannot be fetched.
 #
 # No giomodule.cache goes with them, and none is needed.  The cache is an
 # index gio-querymodules writes by DLOPENING each module and asking what
@@ -598,25 +596,6 @@ if [ -d "$SYSROOT/usr/lib/claws-mail/web_extensions" ]; then
 		cp "$m" "$DEST/usr/lib/claws-mail/web_extensions/"
 		staged=$((staged + 1))
 	done
-fi
-
-# Lua's C modules: LuaFileSystem, which luakit require()s at startup.  The
-# path is the one compiled into Lua 5.1's package.cpath.
-if [ -d "$SYSROOT/usr/lib/lua" ]; then
-	mkdir -p "$DEST/usr/lib"
-	cp -a "$SYSROOT/usr/lib/lua" "$DEST/usr/lib/"
-	staged=$((staged + 1))
-fi
-
-# luakit's web-process extension: the library WebKit loads into every web
-# process ON LUAKIT'S BEHALF (its userscript and page-scraping half).  The
-# path is compiled into the browser (LUAKIT_LIB_PATH); without the file every
-# page loads but nothing that runs in page context -- follow-mode hints,
-# formfiller -- works, with only a warning on stderr nobody sees.
-if [ -d "$SYSROOT/usr/lib/luakit" ]; then
-	mkdir -p "$DEST/usr/lib"
-	cp -a "$SYSROOT/usr/lib/luakit" "$DEST/usr/lib/"
-	staged=$((staged + 1))
 fi
 
 # ---------------------------------------------------------------------------
@@ -1188,47 +1167,6 @@ for d in libfm pcmanfm gtksourceview-4; do
 	staged=$((staged + 1))
 done
 
-# luakit is mostly Lua: the binary is a runtime around /usr/share/luakit,
-# and /etc/xdg/luakit is the system configuration it loads (rc.lua and the
-# defaults).  Without either it prints "cannot find lib directory" and exits.
-if [ -d "$SYSROOT/usr/share/luakit" ]; then
-	mkdir -p "$DEST/usr/share"
-	cp -a "$SYSROOT/usr/share/luakit" "$DEST/usr/share/"
-	staged=$((staged + 1))
-fi
-# Our own userconf.lua, which rc.lua loads if it finds one on the config path
-# (`lousy.util.find_config("userconf.lua")` at the end of rc.lua).  It turns
-# accelerated compositing off, which is the difference between luakit showing a
-# blank page and rendering it -- see the file itself for why.  Order against the
-# upstream directory below does not matter: `cp -a dir target/' MERGES into an
-# existing target/dir rather than nesting a copy inside it, so both orders end
-# with rc.lua, theme.lua and userconf.lua side by side (checked, not assumed).
-if [ -f "$root/res/xorg/gtk3/luakit-userconf.lua" ]; then
-	mkdir -p "$DEST/etc/xdg/luakit"
-	cp "$root/res/xorg/gtk3/luakit-userconf.lua" \
-		"$DEST/etc/xdg/luakit/userconf.lua"
-	staged=$((staged + 1))
-fi
-
-if [ -d "$SYSROOT/etc/xdg/luakit" ]; then
-	mkdir -p "$DEST/etc/xdg"
-	cp -a "$SYSROOT/etc/xdg/luakit" "$DEST/etc/xdg/"
-	staged=$((staged + 1))
-fi
-# The LikeOS theme (Windows 11 light) over the upstream default theme.lua
-# copied just above -- so it has to come after it.
-if [ -f "$root/res/xorg/gtk3/luakit-theme.lua" ]; then
-	mkdir -p "$DEST/etc/xdg/luakit"
-	cp "$root/res/xorg/gtk3/luakit-theme.lua" "$DEST/etc/xdg/luakit/theme.lua"
-fi
-# The PNG only: the SVG beside it would need librsvg, which is not ported,
-# and the icon lookup falls back to /usr/share/pixmaps by exactly this name.
-if [ -f "$SYSROOT/usr/share/pixmaps/luakit.png" ]; then
-	mkdir -p "$DEST/usr/share/pixmaps"
-	cp "$SYSROOT/usr/share/pixmaps/luakit.png" "$DEST/usr/share/pixmaps/"
-	staged=$((staged + 1))
-fi
-
 # ---------------------------------------------------------------------------
 # Their system-wide defaults, from the sysroot rather than this repository:
 # these are upstream's own files and there is nothing about this system to
@@ -1270,7 +1208,7 @@ if [ -f "$root/res/xorg/gtk3/theme/gtk-2.0/gtkrc" ]; then
 fi
 # The LikeOS CDE themes, one per palette (LikeOS-CDE-<palette>): gtk.css
 # with its images, a GTK 2 gtkrc and webkit/scrollbars.css (the scroll bars
-# of web pages in luakit and Claws Mail's HTML view), all generated by
+# of web pages in Claws Mail's HTML view), all generated by
 # build.py into res/xorg/gtk3/theme/cde.
 for t in "$root"/res/xorg/gtk3/theme/cde/LikeOS-CDE-*; do
 	[ -f "$t/gtk-3.0/gtk.css" ] || continue
@@ -1448,8 +1386,7 @@ if [ "${NO_STRIP:-0}" != "1" ] && [ "$staged" -gt 0 ]; then
 		"$DEST/usr/lib/gtk-3.0" "$DEST/usr/lib/enchant-2" \
 		"$DEST/usr/lib/libfm" "$DEST/usr/libexec" \
 		"$DEST/usr/lib/webkit2gtk-4.1" "$DEST/usr/lib/gio" \
-		"$DEST/usr/lib/claws-mail" "$DEST/usr/lib/lua" \
-		"$DEST/usr/lib/luakit" "$DEST/usr/lib/gstreamer-1.0" \
+		"$DEST/usr/lib/claws-mail" "$DEST/usr/lib/gstreamer-1.0" \
 		"$DEST/usr/lib/dri" "$DEST/usr/lib/gbm" "$DEST/usr/lib/xfce4" \
 		"$DEST/usr/lib/hexchat" "$DEST/usr/lib/lightdm-webkit2-greeter" \
 		-type f \

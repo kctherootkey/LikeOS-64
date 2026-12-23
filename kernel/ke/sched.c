@@ -4139,7 +4139,7 @@ void sched_remove_task(task_t *task)
 			 * released the stack while CPU0 was still on it.  The
 			 * fault was a double fault at RIP=0 with RSP inside a
 			 * zeroed kernel-stack page and current == idle/0,
-			 * "ps aux" exiting while luakit was busy.
+			 * "ps aux" exiting while a browser was busy.
 			 *
 			 * `sp' is the reliable signal: the dispatcher zeroes it
 			 * when a task starts running and ctx_switch_asm

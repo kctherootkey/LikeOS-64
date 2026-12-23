@@ -53,5 +53,5 @@ CXX=${CXX:-c++}
 $CXX -std=c++20 -O1 -g -Wall -Wextra -Werror -Wshadow \
 	-fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	-I "$TMP/inc" -o "$TMP/test" host/chromium-theme/test_chromium_theme.cc
-timeout 120 "$TMP/test" res/xorg/themes/cde res/xorg/gtk3/luakit-theme.lua \
+timeout 120 "$TMP/test" res/xorg/themes/cde \
 	res/xorg/gtk3/theme/cde "$@"

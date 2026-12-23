@@ -11,7 +11,7 @@
  *
  * So a caller that merely PROBES for EGL -- GTK asking whether it can make a
  * GL context, WebKit asking which buffer transports exist -- killed the
- * process outright instead of being told "no".  luakit's web process died and
+ * process outright instead of being told "no".  WebKit's web process died and
  * respawned in a loop and pages never rendered; Claws Mail died opening an
  * HTML message.
  *

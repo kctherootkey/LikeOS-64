@@ -4,8 +4,7 @@
 
 /*
  * Every filesystem the VFS can reach is an entry here: the root, the boot-time
- * pseudo filesystems (/dev, /proc, /sys), the boot-time tmpfs at /ram and
- * whatever mount(2) adds.  A
+ * pseudo filesystems (/dev, /proc, /sys) and whatever mount(2) adds.  A
  * path belongs to the live mount whose mount point is its longest prefix ending
  * at a component boundary; the VFS hands the driver the rest of the path, so a
  * filesystem mounted at /mnt/x sees "/etc/fstab" for /mnt/x/etc/fstab and
@@ -815,56 +814,6 @@ int vfs_register_mount(const char *prefix, const vfs_ops_t *ops,
 	if (mnt_anon_dev(m) != ST_OK) {
 		slot_free(m);
 		return ST_NOMEM;
-	}
-	slot_publish(m);
-	return ST_OK;
-}
-
-/* A boot-time instance of a mountable filesystem type (tmpfs at /ram): set
- * up by the type's own mount, as mount(2) would, and then kept like the
- * other boot mounts -- pinned (never unmounted), its name listed in the root
- * directory, paths handed over relative to the mount point. */
-int vfs_mount_boot(const char *prefix, const vfs_fstype_t *type,
-		   unsigned long flags, const char *data)
-{
-	if (!prefix || prefix[0] != '/' || !prefix[1] || !type ||
-	    !type->mount || !type->unmount)
-		return ST_INVALID;
-	unsigned len = mnt_strlen(prefix);
-	if (len >= VFS_MAX_PATH)
-		return ST_NAMETOOLONG;
-	int id = mnt_take_id();
-	vfs_mount_t *m = slot_alloc();
-	if (!m) {
-		kprintf("vfs: mount table full, %s not mounted\n", prefix);
-		return ST_NOMEM;
-	}
-	mnt_strcpy(m->path, prefix, VFS_MAX_PATH);
-	m->path_len = len;
-	mnt_strcpy(m->source, type->name, VFS_MAX_PATH);
-	mnt_strcpy(m->fstype, type->name, sizeof(m->fstype));
-	m->flags = flags & VFS_MS_PERMANENT;
-	if (data)
-		mnt_strcpy(m->options, data, sizeof(m->options));
-	m->pinned = 1;
-	m->inject = 1;
-	m->id = id;
-	m->parent_id = 1;
-	if (mnt_anon_dev(m) != ST_OK) {
-		slot_free(m);
-		return ST_NOMEM;
-	}
-	m->type = type;
-
-	int s = type->mount(m, NULL, m->flags, data);
-	if (s == ST_OK && !m->ops) {
-		WARN_ON(1);
-		type->unmount(m);
-		s = ST_INVALID;
-	}
-	if (s != ST_OK) {
-		slot_free(m);
-		return s;
 	}
 	slot_publish(m);
 	return ST_OK;

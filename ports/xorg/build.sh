@@ -1125,7 +1125,7 @@ meson_opts() {
 		;;
 	glib-networking)
 		# The GnuTLS backend and nothing else.  This is the TLS that
-		# every GIO user -- WebKitGTK/libsoup (luakit, MiniBrowser),
+		# every GIO user -- WebKitGTK/libsoup (Claws Mail, MiniBrowser),
 		# anything speaking https through GLib -- runs on.  GnuTLS is
 		# upstream's default and the backend libsoup is developed and
 		# tested against; glib-networking's own meson_options.txt keeps
@@ -2246,7 +2246,7 @@ build_one() {
 		# The option block reads long because WebKit defaults to a
 		# desktop this is not.  The shape of the port:
 		#   - the GTK3 API line (webkit2gtk-4.1), which is what both
-		#     consumers (luakit, Claws fancy) link;
+		#     consumers (Claws fancy, the greeter) link;
 		#   - Skia rendering (USE_SKIA=ON): the engine's own renderer,
 		#     with its GPU backend on the GL that Mesa's svga driver
 		#     now provides through the kernel's display manager.  Where
@@ -2310,7 +2310,7 @@ build_one() {
 		# what it is with no accessibility bus on the session -- the
 		# same state a conventional desktop is in when a11y is off.
 		# MiniBrowser is kept: it is the reference client, and the
-		# first thing to run when a page misbehaves in luakit.
+		# first thing to run when a page misbehaves.
 		#
 		# The last four options are all about fitting the build on a
 		# machine rather than about the engine:
@@ -2660,7 +2660,7 @@ build_one() {
 		#
 		# On the target that path does not exist, the library cannot be
 		# loaded, and every symbol in it comes out undefined -- which is
-		# how luakit came to start with a hundred lines of "undefined
+		# how a browser came to start with a hundred lines of "undefined
 		# symbol: webkit_*" and then jump to a null slot.  libsoup was
 		# hit the same way.  Consumers found through -lsqlite3 instead
 		# record the bare "libsqlite3.so", the unversioned development
@@ -2932,163 +2932,6 @@ build_one() {
 				-e "s|%NSPR_VERSION%|$nsprver|" \
 				pkg/pkg-config/nss.pc.in \
 				>"$SYSROOT/usr/lib/pkgconfig/nss.pc" &&
-			post_install "$name"
-		) >"$log" 2>&1
-	elif [ "$name" = lua ]; then
-		# Lua 5.1, twice from one tree like GLib and ICU: the HOST
-		# interpreter runs luakit's code generators (gentokens.lua),
-		# the TARGET library is what luakit links -- plus the
-		# interpreter itself for the image, since a scriptable system
-		# might as well ship the language its browser embeds.
-		#
-		# `generic` with the POSIX and dlopen features named
-		# explicitly, because the platform targets are a hardcoded OS
-		# list this system is not on.  LUA_USE_DLOPEN is what lets
-		# require() load a C module -- LuaFileSystem below is one --
-		# and needs no -ldl here: dlopen lives in this libc.
-		(
-			cd "$dir" || exit 1
-			make clean >/dev/null 2>&1 || true
-			make -j"$(nproc)" generic \
-				MYCFLAGS="-DLUA_USE_POSIX -DLUA_USE_DLOPEN" &&
-			make install INSTALL_TOP="$HOSTTOOLS" || exit 1
-			make clean >/dev/null 2>&1 || true
-			# `all' in src/, NOT the `generic' target, and the
-			# reason is not style: src/Makefile's platform targets
-			# are all of the form
-			#
-			#     generic:
-			#             $(MAKE) all MYCFLAGS=
-			#
-			# so `generic' CLEARS MYCFLAGS in its recursive make.
-			# Every flag named here was silently discarded -- the
-			# interpreter was built with none of them, and said so
-			# only when a C module was finally required:
-			#
-			#     dynamic libraries not enabled; check your Lua
-			#     installation
-			#
-			# LUA_ROOT has to agree with INSTALL_TOP below.
-			# luaconf.h derives package.path and package.cpath from
-			# it and this port installs under /usr, so with
-			# upstream's /usr/local/ default require() searched
-			# /usr/local/lib/lua/5.1/ while LuaFileSystem sat in
-			# /usr/lib/lua/5.1/.  luakit stopped on its first line
-			# with "module 'lfs' not found" and a list of a dozen
-			# candidates, none of them where the file is.  The
-			# definition needs patch 0001 to be overridable at all:
-			# luaconf.h defines it unconditionally, so a -D on the
-			# command line loses to the header.
-			#
-			# The .lua list looks longer than the .so list only
-			# because luakit appends its own directories to
-			# package.path.  Nothing appends to cpath, so a C
-			# module is found through this default or not at all.
-			#
-			# -Wl,-E is what upstream's own `linux' target passes:
-			# it exports the interpreter's symbols so a dlopen'd C
-			# module can resolve lua_* against the binary that
-			# loaded it.  luakit does not rely on this (it links
-			# liblua itself and already passes --export-dynamic),
-			# but the standalone interpreter does.  No -ldl: dlopen
-			# is in this libc.
-			make -j"$(nproc)" -C src all \
-				CC="$here/toolchain/likeos-cc" \
-				AR="ar rcu" RANLIB=ranlib \
-				MYCFLAGS="-DLUA_USE_POSIX -DLUA_USE_DLOPEN -DLUA_ROOT='\"/usr/\"'" \
-				MYLIBS="-Wl,-E" &&
-			make install INSTALL_TOP="$SYSROOT/usr" \
-				INSTALL_MAN="$SYSROOT/usr/share/man/man1" || \
-				exit 1
-			# The package predates pkg-config manifests; luakit
-			# finds Lua through one, so it is written here.  The
-			# paths are target paths -- likeos-pkg-config prefixes
-			# the sysroot when answering.
-			mkdir -p "$SYSROOT/usr/lib/pkgconfig"
-			cat >"$SYSROOT/usr/lib/pkgconfig/lua-5.1.pc" <<'LUAPC'
-prefix=/usr
-exec_prefix=${prefix}
-libdir=${exec_prefix}/lib
-includedir=${prefix}/include
-
-Name: Lua
-Description: An extensible embeddable scripting language
-Version: 5.1.5
-Libs: -L${libdir} -llua -lm
-Cflags: -I${includedir}
-LUAPC
-		) >"$log" 2>&1
-	elif [ "$name" = luafilesystem ]; then
-		# One C file compiled into the module directory Lua 5.1's
-		# require() searches (/usr/lib/lua/5.1).  Its references to the
-		# Lua API stay undefined in the .so and resolve from the
-		# embedding program, which is why luakit links with
-		# --export-dynamic -- the arrangement every Lua C module uses.
-		(
-			cd "$dir" || exit 1
-			"$here/toolchain/likeos-cc" -O2 -fPIC -shared \
-				-o lfs.so src/lfs.c &&
-			mkdir -p "$SYSROOT/usr/lib/lua/5.1" &&
-			cp -f lfs.so "$SYSROOT/usr/lib/lua/5.1/lfs.so" &&
-			post_install "$name"
-		) >"$log" 2>&1
-	elif [ "$name" = luakit ]; then
-		# Plain make, with everything its config.mk would otherwise
-		# probe stated on the command line: the cross compiler, the
-		# confined pkg-config, the port's host Lua for the generators,
-		# and USE_LUAJIT=0 so nothing goes looking for a JIT.
-		#
-		# VERSION is stated for the same reason.  config.mk derives it
-		# by asking git, and falls back to a commit hash that `git
-		# archive' substituted into build-utils/getversion.sh -- which
-		# is what a tag export like this tarball carries.  The version
-		# goes into -DVERSION, into `luakit --version', and into the
-		# manual page; a hash there says nothing a reader can match
-		# against the manifest, which names the release.  Taken from
-		# the source directory's own suffix, which unpack.sh named
-		# from that manifest line.
-		(
-			cd "$dir" || exit 1
-			PATH="$HOSTTOOLS/bin:$PATH"
-			export PATH
-			ver=${dir##*-}
-
-			# `make clean' needs the SAME variables as the build,
-			# and it has to run after PATH is set.  config.mk
-			# probes for the Lua binary before it will do anything
-			# at all -- clean included -- and with none of this
-			# stated it stops with
-			#
-			#   config.mk:91: *** Cannot find the Lua binary name.
-			#
-			# which `|| true' then swallowed.  Nothing was cleaned,
-			# make found the binary newer than its prerequisites
-			# and relinked nothing, and `install' shipped a stale
-			# luakit.  That is how a rebuilt libsqlite3 left luakit
-			# still naming the old unversioned soname while every
-			# other consumer had been corrected.
-			make clean \
-				CC="$here/toolchain/likeos-cc" \
-				PKG_CONFIG="$here/toolchain/likeos-pkg-config" \
-				LUA_PKG_NAME=lua-5.1 LUA_BIN_NAME=lua \
-				USE_LUAJIT=0 DEVELOPMENT_PATHS=0 \
-				VERSION="$ver" \
-				PREFIX=/usr XDGPREFIX=/etc/xdg \
-				>/dev/null 2>&1 || true
-			make -j"$(nproc)" \
-				CC="$here/toolchain/likeos-cc" \
-				PKG_CONFIG="$here/toolchain/likeos-pkg-config" \
-				LUA_PKG_NAME=lua-5.1 LUA_BIN_NAME=lua \
-				USE_LUAJIT=0 DEVELOPMENT_PATHS=0 \
-				VERSION="$ver" \
-				PREFIX=/usr XDGPREFIX=/etc/xdg &&
-			make install DESTDIR="$SYSROOT" \
-				CC="$here/toolchain/likeos-cc" \
-				PKG_CONFIG="$here/toolchain/likeos-pkg-config" \
-				LUA_PKG_NAME=lua-5.1 LUA_BIN_NAME=lua \
-				USE_LUAJIT=0 DEVELOPMENT_PATHS=0 \
-				VERSION="$ver" \
-				PREFIX=/usr XDGPREFIX=/etc/xdg &&
 			post_install "$name"
 		) >"$log" 2>&1
 	elif is_hosttool "$name"; then

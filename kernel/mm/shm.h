@@ -31,7 +31,7 @@
  *   - WebKit paints every page into a ShareableBitmap backed by shm_open().
  *
  * At 64 the desktop's X11 segments were exhausting the table before WebKit
- * could allocate a single backing store.  luakit loaded, styled and laid out
+ * could allocate a single backing store.  The browser loaded, styled and laid out
  * its page -- hovering a link even showed the URL, so hit-testing worked --
  * and then painted nothing, because shm_open() answered ENOMEM forever:
  *

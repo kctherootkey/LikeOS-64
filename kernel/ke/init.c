@@ -292,9 +292,7 @@ __no_stack_protector void continue_system_startup(void)
 	procfs_init();
 	fbdev_boot_display_sysfs();
 	tty_sysfs_init();
-	/* /ram: a filesystem that lives in memory, for whatever should not
-	 * touch the disk (luakit's caches and databases, see
-	 * res/xorg/luakit-ram.sh); mount(2) makes further tmpfs instances. */
+	/* The filesystem that lives in memory, for mount(2). */
 	tmpfs_init();
 	tty_init();
 

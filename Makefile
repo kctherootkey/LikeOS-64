@@ -1437,7 +1437,7 @@ BOOTLOADER_EFI = $(BUILD_DIR)/bootloader.efi
 EXT4_STAGING  = $(BUILD_DIR)/ext4_staging
 # Normalises the staged modes: no file or directory of the image is
 # group-writable unless it is also world-writable on purpose (the 1777
-# directories /tmp, /var/tmp, /tmp/.X11-unix and /ram).  The staging copies
+# directories /tmp, /var/tmp and /tmp/.X11-unix).  The staging copies
 # keep whatever the build user's umask gave them -- 0775/0664 under the usual
 # per-user-group umask 002 -- which would leave /etc and its files writable
 # by group root on the installed system and make the tarball depend on who
@@ -1569,7 +1569,6 @@ RES_PREREQS = res/Uni2-Terminus16.psf res/left_ptr res/nanorc \
 	$(wildcard res/xorg/gtk3/fonts/*) \
 	res/xorg/themes/cde/ctwmrc.in \
 	$(wildcard res/xorg/gtk3/skel-claws-mail/*) \
-	$(wildcard res/xorg/gtk3/adblock/*.txt) \
 	$(shell find res/xorg/icons -type f -o -type l 2>/dev/null) \
 	$(shell find res/lightdm -type f -o -type l 2>/dev/null) \
 	res/firmware/i915.list res/firmware/sof.list \
@@ -1627,7 +1626,7 @@ RES_PREREQS = res/Uni2-Terminus16.psf res/left_ptr res/nanorc \
 #
 # The file it names is the LAST program the manifest builds, which is what
 # makes its presence mean "the whole stack".  That was Claws Mail, then
-# PCManFM, then LikeOS Explorer, then luakit, and is now the LightDM greeter
+# PCManFM, then LikeOS Explorer, and is now the LightDM greeter
 # (web-greeter), the last package of gtk3/packages.list -- a sentinel left at
 # an earlier package would go on being satisfied by a port that stopped
 # before the packages added after it.
@@ -4068,7 +4067,7 @@ shell-meson: $(SHELL_MESON_STAMPS)
 # merely needing the same port: the two are independent entries in the image's
 # prerequisite list, so under -j make is free to start this one first, and it
 # would then fail on a libstdc++ that was still being built.
-# Does std::call_once work?  luakit dies at RIP=0 with pthread_once's return
+# Does std::call_once work?  WebKit died at RIP=0 with pthread_once's return
 # address on the stack, which is the shape libstdc++'s call_once produces when
 # the thread-local it tail-jumps through reads as zero.  This asks the question
 # away from WebKit, and prints each step BEFORE running it so the last line
@@ -4083,8 +4082,9 @@ shell-meson: $(SHELL_MESON_STAMPS)
 # Does std::filesystem::directory_iterator work?  WebKit finds a web extension
 # by listing its directory with C++ filesystem, and a failure there is SILENT:
 # the error_code is set, the loop body never runs, and an empty list comes back.
-# luakit loads a web extension and shows a blank page; MiniBrowser loads none
-# and renders the same file.  Needs the GTK3 sysroot for libstdc++.
+# A program that loads a web extension (Claws Mail's HTML view) then shows a
+# blank page; MiniBrowser loads none and renders the same file.  Needs the
+# GTK3 sysroot for libstdc++.
 # Does GIO's TLS work?  curl (OpenSSL) fetches https fine and MiniBrowser hangs
 # on it, so TCP is fine and the fault is in the OTHER TLS stack: GIO ->
 # glib-networking -> gnutls, which is what WebKit uses.  This drives exactly
@@ -4115,7 +4115,7 @@ $(BUILD_DIR)/webstress: user/bin/tests/webstress.c $(GTK3_SENTINEL) | $(BUILD_DI
 		$$(ports/xorg/toolchain/likeos-pkg-config --cflags --libs libsoup-3.0) \
 		-lpthread
 
-# apnews.com the way luakit loads it, without luakit: a web process that
+# apnews.com the way WebKit loads it, without a browser: a web process that
 # issues the captured URL list and a --network-process child running libsoup
 # exactly as WebKit's SoupNetworkSession/NetworkDataTaskSoup drive it, joined
 # by the same SOCK_SEQPACKET + shared-memory IPC.  Per-phase timings from
@@ -4214,7 +4214,7 @@ keymaps: $(KEYMAPS_STAMP)
 # package its manifest builds and sits on top of nearly everything below it
 # (WebKit, GTK, LightDM's library), so its presence means the whole stack --
 # GLib, GTK, Cairo, Pango, the C++ runtime, libetpan, GtkSourceView, libfm,
-# menu-cache, GStreamer, WebKit, luakit and LightDM -- is installed in the
+# menu-cache, GStreamer, WebKit and LightDM -- is installed in the
 # sysroot.
 #
 # Checks rather than assumes, for the reason given above: without a recipe that
@@ -4588,21 +4588,6 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# bash language/builtin test suite (run: testbash.sh)
 	cp user/bin/tests/testbash.sh $(EXT4_STAGING)/usr/local/bin/testbash.sh
 	chmod 755 $(EXT4_STAGING)/usr/local/bin/testbash.sh
-	# luakit runs through a launcher that keeps its cache and data on the
-	# RAM filesystem (/ram, the tmpfs the kernel mounts at boot) instead of
-	# the disk -- on the live medium and on an installed system alike; it
-	# sits ahead of /usr/bin/luakit on the PATH.  /ram is world-writable and
-	# sticky, so the launcher gives each user a private /ram/<name>, created
-	# 0700 in one step and never adopted from another owner.  LUAKIT_RAM=0 or
-	# ~/.config/luakit/use-disk bypasses it -- see the script for the
-	# switch and what it copies back.
-	cp res/xorg/luakit-ram.sh $(EXT4_STAGING)/usr/local/bin/luakit
-	chmod 755 $(EXT4_STAGING)/usr/local/bin/luakit
-	# The mount point of the kernel's /ram tmpfs.
-	mkdir -p $(EXT4_STAGING)/ram
-	chmod 1777 $(EXT4_STAGING)/ram
-	# (luakit's RAM launcher, /usr/local/bin/luakit, belongs to the live
-	# medium alone: INSTALLER_STAGE_LIVE, user/bin/installer/installer.mk.)
 	# Resources, manpages, config
 	cp res/Uni2-Terminus16.psf $(EXT4_STAGING)/res/Uni2-Terminus16.psf
 	cp res/left_ptr          $(EXT4_STAGING)/res/left_ptr
@@ -4864,8 +4849,8 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# order below is what actually decides the layout, so it is written here
 	# rather than left to fall out of the filenames.  The two that do the
 	# same job are kept together and the preferred one first: Terminal
-	# before Xterm, Chromium (the default browser) before luakit.
-	i=0; for f in explorer xfce4-terminal xterm mousepad chromium luakit \
+	# before Xterm.
+	i=0; for f in explorer xfce4-terminal xterm mousepad chromium \
 	              hexchat claws-mail mediaplayer imageviewer galculator; do \
 		for d in $(EXT4_STAGING)/etc/skel/Desktop \
 		         $(EXT4_STAGING)/root/Desktop; do \
@@ -4877,22 +4862,6 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	done; true
 	chmod 0644 $(EXT4_STAGING)/etc/skel/Desktop/*.desktop \
 	           $(EXT4_STAGING)/root/Desktop/*.desktop
-	# luakit's ad blocker (lib/adblock.lua, loaded by rc.lua) is only as
-	# good as the filter lists it finds: it reads every *.txt in the
-	# adblock/ subdirectory of its per-user data directory,
-	# ~/.local/share/luakit/adblock, and with none there it is enabled and
-	# blocks nothing.  EasyList, EasyPrivacy, Peter Lowe's list and the
-	# regional lists (refresh.sh names them) go into the skeleton, so every
-	# account adduser creates gets them, and into /root, which adduser never
-	# creates.  The snapshots live in res/xorg/gtk3/adblock/ and go stale
-	# (EasyList expects an update every few days); refresh.sh there fetches
-	# the current ones.  Per user, because luakit writes its
-	# `subscriptions' bookkeeping file next to the lists.
-	for d in $(EXT4_STAGING)/etc/skel $(EXT4_STAGING)/root; do \
-		mkdir -p "$$d/.local/share/luakit/adblock"; \
-		cp res/xorg/gtk3/adblock/*.txt "$$d/.local/share/luakit/adblock/"; \
-		chmod 0644 "$$d"/.local/share/luakit/adblock/*.txt; \
-	done
 	chmod 0700 $(EXT4_STAGING)/root
 	# X11 puts its per-display listening socket at /tmp/.X11-unix/X<n>.  The
 	# directory must exist before the server binds, and carries the same
@@ -4929,7 +4898,7 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# A page that tests, from inside the browser, everything a web site
 	# needs from the engine: storage, cookies, crypto, the clock and the
 	# time zone, and which APIs this build leaves out.  Open
-	# file:///usr/share/likeos/webcheck.html in luakit when a site works
+	# file:///usr/share/likeos/webcheck.html in the browser when a site works
 	# elsewhere and not here -- the red lines are the reason.
 	mkdir -p $(EXT4_STAGING)/usr/share/likeos
 	cp res/xorg/webcheck.html $(EXT4_STAGING)/usr/share/likeos/webcheck.html
@@ -5420,7 +5389,7 @@ xorg-manpages:
 # is a gap, not an oversight.
 GTK3_MAN_PROGS = claws-mail pcmanfm mousepad libfm-pref-apps lxshortcut \
 		 galculator xfce4-terminal hexchat \
-		 luakit lua luac sqlite3 \
+		 sqlite3 \
 		 gio gsettings gdbus gapplication \
 		 fc-list fc-match fc-cache \
 		 vainfo ffmpeg ffprobe

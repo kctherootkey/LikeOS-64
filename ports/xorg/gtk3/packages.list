@@ -400,11 +400,11 @@
 
 # ---- the WebKit platform ------------------------------------------------
 # Everything below exists for one consumer each unless said otherwise:
-# WebKitGTK is the engine, luakit the browser driving it, and Claws Mail's
-# fancy plugin renders HTML mail with it.
+# WebKitGTK is the engine; Claws Mail's fancy plugin renders HTML mail with it
+# and the graphical login's greeter draws its login screen.
 #
-# sqlite: WebKit's storage (localStorage, IndexedDB, the HTTP cache index)
-# and luakit's bookmarks and history.  The autoconf amalgamation tarball.
+# sqlite: WebKit's storage (localStorage, IndexedDB, the HTTP cache index).
+# The autoconf amalgamation tarball.
 -         sqlite-autoconf    3530400  https://sqlite.org/2026/sqlite-autoconf-%VERSION%.tar.gz
 # brotli and woff2: downloadable-font decompression.  WOFF2 is the format
 # webfonts actually arrive in; brotli is the compression under it.  Both are
@@ -511,21 +511,6 @@
 # Claws Mail, moved from above the WebKit chain: --enable-fancy-plugin makes
 # its configure require webkit2gtk-4.1, so it has to follow the engine.
 -         claws-mail         4.4.0    https://www.claws-mail.org/releases/claws-mail-%VERSION%.tar.xz
-
-# ---- luakit and its Lua -------------------------------------------------
-# Lua 5.1.5: luakit is written against Lua 5.1 (or LuaJIT, which is a far
-# larger port for no functional gain here) -- its build looks for lua-5.1 and
-# nothing newer, so the last release of the 5.1 line is the right version,
-# the same way GTK3 pins the toolkits it needs.  Built twice like GLib and
-# ICU: the build host needs the interpreter to run luakit's code generators,
-# the target needs the library luakit links.
--         lua                5.1.5    https://www.lua.org/ftp/lua-%VERSION%.tar.gz
-# LuaFileSystem: luakit require()s "lfs" at startup for its download and
-# session handling.  A tag export (tag v1_9_0); the explicit URL carries the
-# upstream tag spelling while the column keeps the dotted version.
--         luafilesystem      1.9.0    https://github.com/lunarmodules/luafilesystem/archive/refs/tags/v1_9_0.tar.gz
-# The browser.
--         luakit             2.4.0    https://github.com/luakit/luakit/archive/refs/tags/%VERSION%.tar.gz
 
 # ---- the graphical login ------------------------------------------------
 # LightDM, the display manager init starts (through likeos-dm) instead of a

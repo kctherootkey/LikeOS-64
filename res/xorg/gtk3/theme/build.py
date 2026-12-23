@@ -32,7 +32,7 @@
 #                   src/gtk-cde.scss with that palette's colours, the bevelled
 #                   images it uses (gtk-3.0/assets), gtk-2.0/gtkrc and
 #                   webkit/scrollbars.css, the same Motif scroll bars for
-#                   web pages (luakit and Claws Mail's HTML view add it)
+#                   web pages (Claws Mail's HTML view adds it)
 #
 # Copyright (C) 2026 The LikeOS Project
 
@@ -672,8 +672,8 @@ def svg_arrow(pts, face, light, dark, width):
 
 def webkit_scrollbars_css(pal):
     """The Motif scroll bar of the GTK theme (src/_cde.scss) for web
-    pages, as ::-webkit-scrollbar rules: luakit and Claws Mail's HTML view
-    add it as a user style sheet under this theme.  The bar is sunken in
+    pages, as ::-webkit-scrollbar rules: Claws Mail's HTML view
+    adds it as a user style sheet under this theme.  The bar is sunken in
     the trough colour, the arrows at both ends are the bevelled triangles
     of the GTK theme's buttons, the thumb is raised in the window colour.
     The parts are 19 pixels thick like GTK's: a 2-pixel bevel round the

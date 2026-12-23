@@ -19,10 +19,9 @@
 # name.  Galculator, the only calculator on the image, is shown by its role,
 # "Calculator".
 #
-# Luakit is renamed for a different reason: it is not competing with anything,
-# it is the image's web browser, and a menu that offers "Luakit" alone tells a
-# user nothing about what it does.  "Luakit Web Browser" keeps the program's
-# name and adds the role, the way "Hexchat IRC Client" does.
+# HexChat is renamed for a different reason: a menu that offers "HexChat"
+# alone tells a user nothing about what it does.  "Hexchat IRC Client" keeps
+# the program's name and adds the role.
 #
 # Applied by ports/xorg/gtk3/stage.sh after it copies the sysroot's entries,
 # which is the only moment both halves are in one directory.  The desktop
@@ -37,4 +36,3 @@
 galculator.desktop        Calculator
 xfce4-terminal.desktop    Terminal
 io.github.Hexchat.desktop Hexchat IRC Client
-luakit.desktop            Luakit Web Browser

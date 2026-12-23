@@ -435,10 +435,6 @@ installer-manpages:
 #      the root filesystem, and the EFI system partition gets the boot menu
 #      (INSTALLER_ESP_EXTRA).
 #
-# Both systems have the kernel's /ram tmpfs and luakit's RAM launcher
-# /usr/local/bin/luakit (staged with the common tree), so luakit keeps its
-# files in /ram on the live medium and on an installed system alike.
-#
 # Only the live medium has: its own /etc/fstab, the installer (likeos-installer, likeos-install), its session and
 # /etc/inittab.install, the installers' manual pages (res/man-live),
 # /install, the marker /etc/likeos/live, and \EFI\LIKEOS\bootmenu.conf
@@ -544,8 +540,6 @@ INSTALLER_ROOTFS_DEP = $(ROOTFS_TARBALL)
 INSTALLER_COPY_ROOTFS = install -m 0644 $(ROOTFS_TARBALL) $(ROOTFS_TARBALL).sha256 $(ROOTFS_TARBALL).info $(EXT4_STAGING)/install/
 endif
 
-# luakit's RAM launcher and /ram are not in here: both systems have them
-# (top-level Makefile, common staging; the kernel mounts /ram).
 define INSTALLER_STAGE_LIVE
 @echo "Adding the live medium's own files to $(EXT4_STAGING)..."
 install -m 0644 res/etc/fstab.live $(EXT4_STAGING)/etc/fstab

@@ -1611,7 +1611,7 @@ int unix_accept(unix_socket_t *us, struct sockaddr_un *addr, socklen_t *addrlen,
 	// connection under us->lock and then sched_wake_channel(listener),
 	// and unix_close() wakes the same channel after marking the socket
 	// closed.  This used to be a sched_yield_in_kernel() loop, which
-	// kept a blocked accept() runnable for ever -- luakit has a thread
+	// kept a blocked accept() runnable for ever -- WebKit has a thread
 	// that sits in accept() for the life of the browser, and it showed
 	// up as a permanently READY task taking a run-queue slot and a
 	// context switch on every pass through the scheduler.
@@ -2498,9 +2498,9 @@ int unix_send_fds(unix_socket_t *us, const void *buf, size_t len, int flags,
 		 * returns less than asked only when a signal cuts a transfer
 		 * that had already begun.
 		 *
-		 * What it cost: luakit's IPC channel is unbuffered and passes
+		 * What it cost: a browser's IPC channel is unbuffered and passes
 		 * NULL for the bytes-written out-parameter
-		 * (g_io_channel_write_chars in common/ipc.c), so a short write
+		 * (g_io_channel_write_chars), so a short write
 		 * is invisible to it and the tail of the message is simply
 		 * dropped.  The receiver's framing then reads the NEXT
 		 * message's bytes as the remainder of this one and the stream

@@ -262,7 +262,7 @@ fi
 # memory (there is no GBM/DMA-BUF here, so the "Hardware" transport never
 # engages).  GTK's own GL check goes through GLX, which is why server-side
 # GLX is a prerequisite.  To fall back for debugging, export the variable
-# from a shell before starting luakit -- not here.
+# from a shell before starting the program -- not here.
 #
 # Composite everywhere -- with a GPU and without.
 #
@@ -271,8 +271,7 @@ fi
 # machine with no GPU the GL underneath is llvmpipe, so the arrangement is
 # several full-screen software passes per scroll step where cairo needs one
 # (freebsd.org was unscrollable that way); it is on there anyway now, so that
-# both kinds of machine run the same engine paths -- see the acceleration
-# policy in res/xorg/gtk3/luakit-userconf.lua, which is "always" to match.
+# both kinds of machine run the same engine paths.
 #
 # Known and measured, so that nobody re-discovers it: on the GTK3 API line the
 # accelerated path does NOT end on the GPU.  WebKit only hands the compositor's
@@ -288,20 +287,17 @@ fi
 # with it off, WebKit's non-composited paths -- which upstream barely
 # exercises -- drop wheel events and crashed the web process on a null
 # overflow-controls host layer.  With it on, the wheel goes to the engine,
-# which scrolls on its own thread; with it off the wheel needs a <Scroll> bind
-# in luakit, which this image no longer carries.
+# which scrolls on its own thread; with it off the wheel events are lost.
 #
 # Reverse this the day WebKit is built against GTK4 (webkit2gtk-6.0): the
 # display is shared there, the map disappears, and the accelerated path is
 # genuinely the shorter one.
 #
 # WEBKIT_FORCE_COMPOSITING_MODE=0 used to be exported here on a machine
-# without /dev/dri/card0, alongside a "never" policy in the luakit config:
-# the two have to stay in step, because "always" in the settings forces
-# compositing whatever the variable says, and "never" only takes with the
-# variable at 0.  To go back to cairo on one machine, export the variable
-# from a shell before starting luakit and set the policy in a per-user
-# ~/.config/luakit/userconf.lua -- not here.
+# without /dev/dri/card0.  An "always" acceleration policy in a program's
+# WebKit settings forces compositing whatever the variable says, and "never"
+# only takes with the variable at 0.  To go back to cairo for one program,
+# export the variable from a shell before starting it -- not here.
 
 # Video in the browser is decoded by GStreamer -- the VA-API decoders
 # (vah264dec ...) on Intel graphics, FFmpeg's on the processor elsewhere --

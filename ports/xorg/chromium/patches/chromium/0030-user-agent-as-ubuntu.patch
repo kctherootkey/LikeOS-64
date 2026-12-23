@@ -1,4 +1,4 @@
-User agent: present LikeOS as "X11; Ubuntu; LikeOS; Linux x86_64", as luakit does (navigator.platform stays "Linux x86_64")
+User agent: present LikeOS as "X11; Ubuntu; LikeOS; Linux x86_64", as WebKitGTK does here (navigator.platform stays "Linux x86_64")
 
 Copyright (C) 2026 The LikeOS Project
 
@@ -20,7 +20,7 @@ Copyright (C) 2026 The LikeOS Project
 +#elif BUILDFLAG(IS_LIKEOS)
 +  // LikeOS presents itself the way the same browser does on Ubuntu, a
 +  // platform every server knows, with "LikeOS" as one more token ahead of the
-+  // kernel name; luakit sends the same platform.  BuildOSCpuInfo() gives the
++  // kernel name; WebKitGTK sends the same one here.  BuildOSCpuInfo() gives the
 +  // same tokens for the full user agent.
 +  return "X11; Ubuntu; LikeOS; Linux x86_64";
  #elif BUILDFLAG(IS_LINUX)

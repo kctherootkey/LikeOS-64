@@ -1,6 +1,6 @@
 Unicode window titles: Xft font fallback, and a UTF-8 character type.
 
-A window titled in Greek or Cyrillic -- luakit on a Greek page, the media
+A window titled in Greek or Cyrillic -- a browser on a Greek page, the media
 player playing a file with a Greek name -- showed only its spaces, digits and
 punctuation in the title bar, the window list and the icon manager.
 

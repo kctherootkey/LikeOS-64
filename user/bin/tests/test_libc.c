@@ -152,17 +152,6 @@ static int tests_failed = 0;
  * would fight the X server for it, so they are left out. */
 static int g_stress = 0;
 
-/* /ram is the live medium's tmpfs, mounted from /etc/fstab; an installed
- * system has none.  The tmpfs tests run only when it is there AND is a
- * filesystem of its own (not a plain directory on the root's disk). */
-static int ram_is_mounted(void)
-{
-	struct stat rs, ts;
-
-	return stat("/ram", &rs) == 0 && S_ISDIR(rs.st_mode) &&
-	       stat("/", &ts) == 0 && rs.st_dev != ts.st_dev;
-}
-
 /* True, after saying so, when `what' must not run under --stress. */
 static int stress_skip(const char *what)
 {
@@ -539,6 +528,34 @@ static void __test_result_impl(const char *name, int condition,
 		__test_result_impl((name), __test_ok, #cond, __FILE__, \
 				   __LINE__, errno);                   \
 	} while (0)
+
+/* A tmpfs of the test's own, for the checks that want a filesystem in
+ * memory or a second one besides the root's.  Mounting needs root; without
+ * it the checks that ask for one are left out.  Every use mounts it and
+ * unmounts it again. */
+static char g_ram[32];
+
+static int ram_mount(void)
+{
+	if (geteuid() != 0)
+		return 0;
+	snprintf(g_ram, sizeof(g_ram), "/tmp/tlram%d", (int)getpid());
+	rmdir(g_ram);
+	if (mkdir(g_ram, 0755) != 0)
+		return 0;
+	if (mount("tmpfs", g_ram, "tmpfs", 0, "size=16m") != 0) {
+		test_result("mount a tmpfs", 0);
+		rmdir(g_ram);
+		return 0;
+	}
+	return 1;
+}
+
+static void ram_umount(void)
+{
+	test_result("unmount the tmpfs",
+		    umount(g_ram) == 0 && rmdir(g_ram) == 0);
+}
 
 /* A path under /tmp that belongs to THIS test run.
  *
@@ -20259,8 +20276,10 @@ static void test_inotify(void)
 	close(fd);
 
 	test_inotify_dir("/tmp", "disk filesystem");
-	if (ram_is_mounted())
-		test_inotify_dir("/ram", "tmpfs /ram");
+	if (ram_mount()) {
+		test_inotify_dir(g_ram, "tmpfs");
+		ram_umount();
+	}
 
 	/* Read permission is needed to watch something. */
 	if (geteuid() == 0) {
@@ -20639,7 +20658,7 @@ static int c11_fn(void *a)
 /* ======================================================================
  * VFS (11-12): pwrite keeps its offset to itself (a filesystem with a
  * positioned write: ext4), and O_CREAT|O_EXCL is atomic.  On the root
- * filesystem (/tmp) and on /ram.
+ * filesystem (/tmp) and on a tmpfs.
  * ====================================================================== */
 struct vl_pw {
 	int fd;
@@ -20778,8 +20797,10 @@ static void test_vfs_leftovers(void)
 {
 	printf("\n[TEST] VFS: pwrite keeps its offset, atomic O_CREAT|O_EXCL\n");
 	test_vfs_leftovers_on("/tmp");
-	if (ram_is_mounted() && access("/ram", W_OK) == 0)
-		test_vfs_leftovers_on("/ram");
+	if (ram_mount()) {
+		test_vfs_leftovers_on(g_ram);
+		ram_umount();
+	}
 }
 
 static void test_posix_additions(void)
@@ -28633,12 +28654,13 @@ static void test_file_identity(void)
 			    sr.st_dev != sp.st_dev && sr.st_dev != ss.st_dev &&
 			    sr.st_dev != sd.st_dev && sp.st_dev != ss.st_dev &&
 			    sp.st_dev != sd.st_dev && ss.st_dev != sd.st_dev);
-	{
+	if (ram_mount()) {
 		struct stat sram;
-		if (stat("/ram", &sram) == 0)
-			test_result("the boot tmpfs has its own st_dev",
-				    sram.st_dev && sram.st_dev != sr.st_dev &&
-					    sram.st_dev != sd.st_dev);
+		test_result("a tmpfs has its own st_dev",
+			    stat(g_ram, &sram) == 0 && sram.st_dev &&
+				    sram.st_dev != sr.st_dev &&
+				    sram.st_dev != sd.st_dev);
+		ram_umount();
 	}
 	{
 		char path[64];
@@ -28744,10 +28766,12 @@ static void test_statfs_magic(void)
 	test_result("statfs(/dev/shm) is TMPFS_MAGIC",
 		    statfs("/dev/shm", &f) == 0 &&
 			    f.f_type == (unsigned long)TMPFS_MAGIC);
-	if (access("/ram", F_OK) == 0)
-		test_result("statfs(/ram) is TMPFS_MAGIC",
-			    statfs("/ram", &f) == 0 &&
+	if (ram_mount()) {
+		test_result("statfs of a tmpfs is TMPFS_MAGIC",
+			    statfs(g_ram, &f) == 0 &&
 				    f.f_type == (unsigned long)TMPFS_MAGIC);
+		ram_umount();
+	}
 	{
 		unsigned long t = 0;
 		if (statfs("/", &f) == 0)
@@ -28914,11 +28938,11 @@ static void test_copy_file_range(void)
 		close(p[0]);
 		close(p[1]);
 	}
-	if (access("/ram", W_OK) == 0) {
+	if (ram_mount()) {
 		/* Two filesystem instances: EXDEV, unless /tmp is that tmpfs. */
 		char other[64];
 		struct stat a, b;
-		snprintf(other, sizeof(other), "/ram/bf_cfr_%d", pid);
+		snprintf(other, sizeof(other), "%s/bf_cfr_%d", g_ram, pid);
 		int o = open(other, O_RDWR | O_CREAT | O_TRUNC, 0600);
 		int same = o >= 0 && fstat(o, &a) == 0 && fstat(in, &b) == 0 &&
 			   a.st_dev == b.st_dev;
@@ -28930,6 +28954,7 @@ static void test_copy_file_range(void)
 		if (o >= 0)
 			close(o);
 		unlink(other);
+		ram_umount();
 	}
 	{
 		int o2 = open(dst2, O_RDWR | O_CREAT | O_TRUNC, 0600);
@@ -38437,13 +38462,14 @@ int main(int argc, char **argv)
 	printf("\n[TEST] unlink()/rmdir()/remove() on the wrong kind\n");
 	{
 		test_remove_kinds(_td, "disk filesystem");
-		if (ram_is_mounted()) {
+		if (ram_mount()) {
 			char rf[64], tf[128];
 
-			test_remove_kinds("/ram", "tmpfs /ram");
+			test_remove_kinds(g_ram, "tmpfs");
 			/* Across filesystems a rename is EXDEV, which is what
 			 * tells mv and file managers to copy and delete. */
-			snprintf(rf, sizeof(rf), "/ram/rk_x%d", (int)getpid());
+			snprintf(rf, sizeof(rf), "%s/rk_x%d", g_ram,
+				 (int)getpid());
 			snprintf(tf, sizeof(tf), "%s/rk_x", _td);
 			int fd = open(tf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 			if (fd >= 0)
@@ -38454,6 +38480,7 @@ int main(int argc, char **argv)
 				    r == -1 && errno == EXDEV);
 			unlink(tf);
 			unlink(rf);
+			ram_umount();
 		}
 	}
 
