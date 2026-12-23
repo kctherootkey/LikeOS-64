@@ -76,7 +76,7 @@ chmod 0755 usr/bin/hello
 printf 'TZif-ish\n' > usr/share/zoneinfo/Europe/Berlin
 mkdir -p usr/share/likeos/themes/cde
 printf '# palettes\nharbor\nfjord\n' > usr/share/likeos/themes/cde/palettes.list
-printf 'sky\nbrocade\n' > usr/share/likeos/themes/cde/backdrops.list
+printf 'sky\nbrick\n' > usr/share/likeos/themes/cde/backdrops.list
 chmod 0700 root boot/efi
 chmod 1777 tmp
 chown -R 0:0 .

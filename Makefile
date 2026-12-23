@@ -1568,6 +1568,8 @@ RES_PREREQS = res/Uni2-Terminus16.psf res/left_ptr res/nanorc \
 	$(wildcard res/xorg/gtk3/*) \
 	$(wildcard res/xorg/gtk3/fonts/*) \
 	res/xorg/themes/cde/ctwmrc.in \
+	$(wildcard res/xorg/themes/cde/*.list) \
+	$(wildcard res/xorg/themes/cde/*/*) \
 	$(wildcard res/xorg/gtk3/skel-claws-mail/*) \
 	$(shell find res/xorg/icons -type f -o -type l 2>/dev/null) \
 	$(shell find res/lightdm -type f -o -type l 2>/dev/null) \

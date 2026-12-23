@@ -1,0 +1,58 @@
+LikeOS CDE theme
+================
+
+Copyright (C) 2026 The LikeOS Project
+
+The LikeOS CDE theme is part of LikeOS.  It is free software: you can
+redistribute it and/or modify it under the terms of the GNU General Public
+License, version 2, as published by the Free Software Foundation.
+
+It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE.  See the GNU General Public License for more details.
+
+The full text of the license is in the file COPYING at the top of the LikeOS
+source tree.
+
+This notice covers the files of the theme:
+
+  res/xorg/themes/cde/              palettes, backdrops, previews and the
+                                    window manager template
+  res/xorg/gtk3/theme/src/*cde*     the source of the GTK themes
+  res/xorg/gtk3/theme/cde/          the GTK themes built from it
+  res/xorg/icons/gen-cde-icons.py   the source of the icons
+  res/xorg/icons/LikeOS-CDE/        the icon theme built from it
+  res/lightdm/theme/likeos/css/cde.css
+                                    the login and lock screen
+
+The GTK themes in res/xorg/gtk3/theme/cde/ also contain widget rules from
+GTK's Adwaita theme, which is licensed under the GNU Lesser General Public
+License, version 2.1 or (at your option) any later version, and remains under
+the copyright of its authors.
+
+
+Origin of the design
+--------------------
+
+The look of this theme was derived from screenshots of NsCDE, the "Not so
+Common Desktop Environment":
+
+  Project:    https://github.com/NsCDE/NsCDE
+  Author:     Hegel3DReloaded (as named in the NsCDE source files)
+  Copyright:  (C) 2019-2023 M. Z. (as stated in the NsCDE documentation)
+  License:    GNU General Public License, version 3
+
+NsCDE in turn credits Jos van Riswick for CDEtheme, from which its GTK theme
+was forked, and Alexander Kourakos for pclock, the clock of its front panel.
+
+The screenshots served as the visual model: for the style of the window
+frames, controls, icons and backdrops, and for the colours, some of which were
+sampled from them.  No source code, configuration, icon, palette, backdrop or
+other file of NsCDE, or of the original Common Desktop Environment, is
+included here.  The drawings and code of this theme were written for LikeOS.
+The license of NsCDE is named above for information; it does not apply to
+these files.
+
+Our thanks go to the author and the contributors of NsCDE for keeping this
+desktop alive.  LikeOS is not affiliated with or endorsed by the NsCDE
+project.  The names of other projects and products belong to their owners.

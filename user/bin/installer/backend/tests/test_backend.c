@@ -388,7 +388,7 @@ static void test_theme_conf(void)
 	CHECK(sh("mkdir -p '%s/usr/share/likeos/themes/cde' && "
 		 "printf '# palettes\\n\\nbad id!\\nharbor\\nfjord\\n' > "
 		 "'%s/usr/share/likeos/themes/cde/palettes.list' && "
-		 "printf 'sky\\nbrocade\\n' > "
+		 "printf 'sky\\nbrick\\n' > "
 		 "'%s/usr/share/likeos/themes/cde/backdrops.list'",
 		 root, root, root) == 0, "theme lists made");
 	CHECK(il_theme_conf_text(&c, root, text, sizeof(text)) == 0 &&

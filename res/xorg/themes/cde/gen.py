@@ -11,7 +11,7 @@
 #   palettes/<id>.conf        one per palette (format: tmp/PLAN-cde.md)
 #   palettes.list             palette ids in display order, default first
 #   backdrops/sky-<p>.png     the default backdrop, a 1920x1200 dithered sky
-#   backdrops/<b>-<p>.png     tiles, recoloured for each palette
+#   backdrops/<b>-<p>.png     tiles (drawn by tiles.py), recoloured for each palette
 #   backdrops.list            backdrop ids in display order, default first
 #   thumbs/palette-<p>.png    a strip of the palette's colours
 #   thumbs/backdrop-<b>-<p>.png   a 96x72 preview of each backdrop
@@ -24,12 +24,14 @@
 
 import argparse
 import io
-import math
 import os
-import random
+import sys
 
 import cairo
 from PIL import Image
+
+sys.dont_write_bytecode = True	# leave no cache in the tree
+from tiles import TILES
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -204,31 +206,12 @@ def ramp(slot):
 	return [tuple(int(round(v)) for v in at(i / 255.0)) for i in range(256)]
 
 
-def colourise(tone_img, base, accent=None):
-	"""Map a tone image (R = tone, G = accent weight) to colours: the tone
-	through the base slot's ramp, blended towards the accent slot's ramp by
-	the accent weight."""
-	r_ramp = ramp(base)
-	a_ramp = ramp(accent) if accent else None
-	src = tone_img.convert('RGB')
-	out = Image.new('RGB', src.size)
-	pix = src.load()
-	o = out.load()
-	w, h = src.size
-	for y in range(h):
-		for x in range(w):
-			t, a, _ = pix[x, y]
-			c = r_ramp[t]
-			if a_ramp and a:
-				c = tuple(int(round(p + (q - p) * a / 255.0))
-					  for p, q in zip(c, a_ramp[t]))
-			o[x, y] = c
-	return out
-
-
-def tone(cr, t, a=0.0):
-	"""Set a tone (and accent weight) as the cairo source colour."""
-	cr.set_source_rgb(t, a, 0)
+def colourise(tones, slot):
+	"""A tile's tones as colours, through the slot's ramp."""
+	colours = [bytes(c) for c in ramp(slot)]
+	data = b''.join(colours[max(0, min(255, int(t * 255 + 0.5)))]
+			for t in tones.a)
+	return Image.frombytes('RGB', (tones.w, tones.h), data)
 
 
 # ---------------------------------------------------------------------------
@@ -277,340 +260,6 @@ def draw_sky(slot, w=SKY_W, h=SKY_H):
 	return img
 
 
-# ---------------------------------------------------------------------------
-# The tiles.  Each is drawn once as a tone image (red = tone, green = accent
-# weight) and coloured for every palette.  All are seamless: whatever
-# crosses an edge is drawn again shifted by the tile size.
-# ---------------------------------------------------------------------------
-def wrap(cr, w, h, paint):
-	"""Paint at the nine offsets so that shapes crossing an edge reappear
-	on the other side."""
-	for dx in (-w, 0, w):
-		for dy in (-h, 0, h):
-			cr.save()
-			cr.translate(dx, dy)
-			paint(cr)
-			cr.restore()
-
-
-def tile_masonry():
-	"""Bricks: two staggered courses, each brick bevelled, its face a
-	little grainy and a little different from its neighbours."""
-	W, H = 128, 64
-	bw, bh, gap = 64, 32, 2
-	surf = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
-	cr = cairo.Context(surf)
-	cr.set_antialias(cairo.ANTIALIAS_NONE)
-	tone(cr, 0.12)
-	cr.paint()
-	rnd = random.Random(7)
-	bricks = []
-	for row in range(2):
-		off = 0 if row == 0 else -bw // 2
-		for i in range(-1, 3):
-			bricks.append((off + i * bw, row * bh, rnd.uniform(-0.05, 0.05)))
-
-	def paint(cr):
-		for x, y, d in bricks:
-			x0, y0 = x + gap // 2, y + gap // 2
-			w, h = bw - gap, bh - gap
-			tone(cr, 0.5 + d)
-			cr.rectangle(x0, y0, w, h)
-			cr.fill()
-			# Top and left edges light, bottom and right dark, two
-			# pixels each, mitred at the corners.
-			for (pts, t) in (
-				([(x0, y0), (x0 + w, y0), (x0 + w - 2, y0 + 2),
-				  (x0 + 2, y0 + 2), (x0 + 2, y0 + h - 2), (x0, y0 + h)],
-				 0.78 + d),
-				([(x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h),
-				  (x0 + 2, y0 + h - 2), (x0 + w - 2, y0 + h - 2),
-				  (x0 + w - 2, y0 + 2)], 0.26 + d)):
-				tone(cr, t)
-				cr.move_to(*pts[0])
-				for p in pts[1:]:
-					cr.line_to(*p)
-				cr.close_path()
-				cr.fill()
-	wrap(cr, W, H, paint)
-	img = surface_to_image(surf)
-	# Grain on the faces.
-	px = img.load()
-	rnd = random.Random(11)
-	for y in range(H):
-		for x in range(W):
-			t, a, b = px[x, y]
-			if 100 < t < 150:
-				t = max(0, min(255, t + rnd.randint(-9, 9)))
-				px[x, y] = (t, a, b)
-	return img
-
-
-def tile_brocade():
-	"""A floral damask: a mirrored flourish -- a stem with paired leaves,
-	scrolls and a bud -- at the centre of the tile and, smaller, at its
-	corners (a half-drop repeat), dark on the ground with a light edge."""
-	W = H = 96
-	surf = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
-	cr = cairo.Context(surf)
-	tone(cr, 0.56)
-	cr.paint()
-
-	def half(cr):
-		# One side of the flourish, x >= 0, centred on (0, 0), about
-		# 52 units tall.
-		cr.move_to(0, 26)
-		cr.curve_to(3, 14, 2, 4, 0, -6)
-		cr.curve_to(6, -2, 14, -6, 18, -16)
-		cr.curve_to(10, -12, 6, -14, 3, -22)
-		cr.curve_to(8, -24, 9, -28, 0, -30)
-		cr.line_to(0, 26)
-		cr.close_path()
-		# Leaves.
-		cr.move_to(1, 10)
-		cr.curve_to(10, 2, 20, 6, 24, 14)
-		cr.curve_to(16, 18, 8, 16, 1, 10)
-		cr.close_path()
-		cr.move_to(1, 20)
-		cr.curve_to(8, 18, 14, 22, 16, 28)
-		cr.curve_to(10, 29, 5, 26, 1, 20)
-		cr.close_path()
-		# A scroll.
-		cr.new_sub_path()
-		cr.arc(19, -4, 4, 0, 2 * math.pi)
-
-	def motif(cr, s):
-		cr.save()
-		cr.scale(s, s)
-		for mirror in (1, -1):
-			cr.save()
-			cr.scale(mirror, 1)
-			half(cr)
-			cr.restore()
-		cr.restore()
-
-	def paint(cr):
-		for (x, y, s) in ((48, 48, 1.3), (0, 0, 0.9), (W, 0, 0.9),
-				  (0, H, 0.9), (W, H, 0.9)):
-			cr.save()
-			cr.translate(x, y)
-			# Light edge, offset up-left; then the dark body.
-			cr.translate(-1, -1)
-			motif(cr, s)
-			tone(cr, 0.74)
-			cr.fill()
-			cr.translate(1, 1)
-			motif(cr, s)
-			tone(cr, 0.27)
-			cr.fill()
-			cr.restore()
-	paint(cr)
-	return surface_to_image(surf)
-
-
-def tile_plates():
-	"""Riveted steel: four plates, each with a raised bevel, a brushed face
-	and a rivet in every corner."""
-	W = H = 128
-	surf = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
-	cr = cairo.Context(surf)
-	tone(cr, 0.2)
-	cr.paint()
-	rnd = random.Random(3)
-	for py in range(2):
-		for px in range(2):
-			x0, y0, w, h = px * 64 + 1, py * 64 + 1, 62, 62
-			cr.set_antialias(cairo.ANTIALIAS_NONE)
-			tone(cr, 0.48)
-			cr.rectangle(x0, y0, w, h)
-			cr.fill()
-			# Brushed: faint lines along the plate, alternating
-			# direction from plate to plate.
-			for i in range(0, 62):
-				tone(cr, 0.48 + rnd.uniform(-0.035, 0.035))
-				if (px + py) % 2:
-					cr.rectangle(x0, y0 + i, w, 1)
-				else:
-					cr.rectangle(x0 + i, y0, 1, h)
-				cr.fill()
-			for (pts, t) in (
-				([(x0, y0), (x0 + w, y0), (x0 + w - 3, y0 + 3),
-				  (x0 + 3, y0 + 3), (x0 + 3, y0 + h - 3), (x0, y0 + h)],
-				 0.8),
-				([(x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h),
-				  (x0 + 3, y0 + h - 3), (x0 + w - 3, y0 + h - 3),
-				  (x0 + w - 3, y0 + 3)], 0.22)):
-				tone(cr, t)
-				cr.move_to(*pts[0])
-				for p in pts[1:]:
-					cr.line_to(*p)
-				cr.close_path()
-				cr.fill()
-			cr.set_antialias(cairo.ANTIALIAS_DEFAULT)
-			for (rx, ry) in ((9, 9), (w - 9, 9), (9, h - 9), (w - 9, h - 9)):
-				cx, cy = x0 + rx, y0 + ry
-				tone(cr, 0.18)
-				cr.arc(cx + 1, cy + 1, 3.6, 0, 2 * math.pi)
-				cr.fill()
-				tone(cr, 0.85)
-				cr.arc(cx - 0.6, cy - 0.6, 3.2, 0, 2 * math.pi)
-				cr.fill()
-				tone(cr, 0.52)
-				cr.arc(cx, cy, 2.4, 0, 2 * math.pi)
-				cr.fill()
-	return surface_to_image(surf)
-
-
-def tile_pinstripe():
-	"""Stripes: a wide light band and a narrow dark one, with a chain of
-	small leaves climbing the dark band."""
-	W, H = 48, 48
-	surf = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
-	cr = cairo.Context(surf)
-	cr.set_antialias(cairo.ANTIALIAS_NONE)
-	tone(cr, 0.55)
-	cr.paint()
-	tone(cr, 0.34)
-	cr.rectangle(30, 0, 14, H)
-	cr.fill()
-	tone(cr, 0.72)
-	cr.rectangle(29, 0, 1, H)
-	cr.fill()
-	tone(cr, 0.2)
-	cr.rectangle(44, 0, 1, H)
-	cr.fill()
-	cr.set_antialias(cairo.ANTIALIAS_DEFAULT)
-
-	def leaf(cr, cx, cy, d):
-		cr.save()
-		cr.translate(cx, cy)
-		cr.rotate(d * 0.7)
-		cr.scale(2.4, 5.0)
-		cr.arc(0, 0, 1, 0, 2 * math.pi)
-		cr.restore()
-
-	def paint(cr):
-		for i, cy in enumerate((6, 18, 30, 42)):
-			d = 1 if i % 2 else -1
-			leaf(cr, 37 + d * 2.5, cy, d)
-			tone(cr, 0.5)
-			cr.fill()
-		tone(cr, 0.46)
-		cr.set_line_width(1)
-		cr.move_to(37, -6)
-		for cy in range(0, 60, 12):
-			cr.curve_to(35, cy - 3, 39, cy + 3, 37, cy + 6)
-		cr.stroke()
-	wrap(cr, W, H, paint)
-	return surface_to_image(surf)
-
-
-def tile_teardrop():
-	"""A paisley-like pattern: teardrops with a curled tip, an inner drop in
-	the accent colour and a ring of dots, in two rows turned against each
-	other."""
-	W = H = 128
-	surf = cairo.ImageSurface(cairo.FORMAT_RGB24, W, H)
-	cr = cairo.Context(surf)
-	tone(cr, 0.44)
-	cr.paint()
-
-	def drop(cr, s):
-		cr.save()
-		cr.scale(s, s)
-		cr.move_to(0, 18)
-		cr.curve_to(-16, 18, -18, -2, -6, -10)
-		cr.curve_to(2, -16, 4, -24, 12, -26)
-		cr.curve_to(6, -20, 10, -14, 12, -6)
-		cr.curve_to(16, 8, 10, 18, 0, 18)
-		cr.close_path()
-		cr.restore()
-
-	def one(cr):
-		drop(cr, 1.0)
-		tone(cr, 0.22)
-		cr.fill()
-		drop(cr, 0.86)
-		tone(cr, 0.72)
-		cr.fill()
-		drop(cr, 0.6)
-		tone(cr, 0.5, 1.0)
-		cr.fill()
-		drop(cr, 0.3)
-		tone(cr, 0.8, 1.0)
-		cr.fill()
-		for k in range(9):
-			a = k / 9.0 * 2 * math.pi
-			tone(cr, 0.78)
-			cr.arc(math.cos(a) * 21, 2 + math.sin(a) * 21, 1.5, 0,
-			       2 * math.pi)
-			cr.fill()
-
-	def paint(cr):
-		for (x, y, rot) in ((32, 32, 0.4), (96, 96, 0.4 + math.pi),
-				    (96, 32, -0.5), (32, 96, -0.5 + math.pi)):
-			cr.save()
-			cr.translate(x, y)
-			cr.rotate(rot)
-			one(cr)
-			cr.restore()
-	wrap(cr, W, H, paint)
-	return surface_to_image(surf)
-
-
-def tile_sandstone():
-	"""Sand: a seamless ridged noise, lit from the top left."""
-	N = 128
-	rnd = random.Random(5)
-	octaves = [(8, 1.0), (16, 0.5), (32, 0.28), (64, 0.14)]
-	grids = []
-	for cells, amp in octaves:
-		grids.append((cells, amp, [[rnd.random() for _ in range(cells)]
-					   for _ in range(cells)]))
-
-	def smooth(t):
-		return t * t * (3 - 2 * t)
-
-	def height(x, y):
-		v = 0.0
-		for cells, amp, g in grids:
-			fx, fy = x * cells / N, y * cells / N
-			ix, iy = int(fx), int(fy)
-			tx, ty = smooth(fx - ix), smooth(fy - iy)
-			a = g[iy % cells][ix % cells]
-			b = g[iy % cells][(ix + 1) % cells]
-			c = g[(iy + 1) % cells][ix % cells]
-			d = g[(iy + 1) % cells][(ix + 1) % cells]
-			v += amp * ((a + (b - a) * tx) * (1 - ty) +
-				    (c + (d - c) * tx) * ty)
-		# Ridges: fold the noise about its middle.
-		return 1.0 - abs(v / 1.92 - 0.5) * 2
-
-	hmap = [[height(x, y) for x in range(N)] for y in range(N)]
-	img = Image.new('RGB', (N, N))
-	px = img.load()
-	for y in range(N):
-		for x in range(N):
-			dx = hmap[y][(x + 1) % N] - hmap[y][(x - 1) % N]
-			dy = hmap[(y + 1) % N][x] - hmap[(y - 1) % N][x]
-			t = 0.5 - (dx + dy) * 2.2 + (hmap[y][x] - 0.5) * 0.15
-			px[x, y] = (max(0, min(255, int(t * 255))), 0, 0)
-	return img
-
-
-# id -> (drawing, base slot, accent slot or None).  The first is the
-# default; the sky is not a tile.
-BACKDROPS = [
-	('sky', None, 'ws1', None),
-	('masonry', tile_masonry, 'ws2', None),
-	('brocade', tile_brocade, 'ws1', None),
-	('plates', tile_plates, 'ws3', None),
-	('pinstripe', tile_pinstripe, 'ws4', None),
-	('teardrop', tile_teardrop, 'window', 'active'),
-	('sandstone', tile_sandstone, 'panel', None),
-]
-
-
 def thumb_backdrop(img, tiled):
 	"""A 96x72 preview: the sky cropped to 4:3 and scaled, a tile repeated
 	at half size."""
@@ -655,31 +304,30 @@ def main():
 	tdir = os.path.join(out, 'thumbs')
 	os.makedirs(bdir, exist_ok=True)
 	os.makedirs(tdir, exist_ok=True)
+	# Clear out the pictures of backdrops that are no more.
+	for d in (bdir, tdir):
+		for name in os.listdir(d):
+			if name.endswith('.png'):
+				os.remove(os.path.join(d, name))
 	with open(os.path.join(out, 'backdrops.list'), 'w') as f:
-		f.write(''.join(b[0] + '\n' for b in BACKDROPS))
-	tones = {}
-	for bid, draw, _b, _a in BACKDROPS:
-		if draw:
-			tones[bid] = draw()
+		f.write(''.join(b + '\n' for b in ['sky'] + [t[0] for t in TILES]))
+	tones = [(bid, draw(), slot) for bid, draw, slot in TILES]
 	for pid, _name, pal in PALETTES:
 		slots = palette_slots(pal)
 		save_png(thumb_palette(slots),
 			 os.path.join(tdir, 'palette-%s.png' % pid), colours=32)
-		for bid, draw, base, accent in BACKDROPS:
-			if draw is None:
-				img = draw_sky(slots[base])
-				img.save(os.path.join(bdir, '%s-%s.png' % (bid, pid)),
-					 optimize=True)
-				th = thumb_backdrop(img, False)
-			else:
-				img = colourise(tones[bid], slots[base],
-						slots[accent] if accent else None)
-				save_png(img, os.path.join(bdir, '%s-%s.png' % (bid, pid)),
-					 colours=48)
-				th = thumb_backdrop(img, True)
-			save_png(th, os.path.join(tdir, 'backdrop-%s-%s.png' %
-						  (bid, pid)), colours=64)
-	print('wrote %d palettes, %d backdrops' % (len(PALETTES), len(BACKDROPS)))
+		sky = draw_sky(slots['ws1'])
+		sky.save(os.path.join(bdir, 'sky-%s.png' % pid), optimize=True)
+		save_png(thumb_backdrop(sky, False),
+			 os.path.join(tdir, 'backdrop-sky-%s.png' % pid), colours=64)
+		for bid, t, slot in tones:
+			img = colourise(t, slots[slot])
+			save_png(img, os.path.join(bdir, '%s-%s.png' % (bid, pid)),
+				 colours=48)
+			save_png(thumb_backdrop(img, True),
+				 os.path.join(tdir, 'backdrop-%s-%s.png' % (bid, pid)),
+				 colours=64)
+	print('wrote %d palettes, %d backdrops' % (len(PALETTES), 1 + len(TILES)))
 
 
 if __name__ == '__main__':

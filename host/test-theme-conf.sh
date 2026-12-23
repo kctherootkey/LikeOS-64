@@ -469,7 +469,7 @@ if [ -x "${LIKEOS_TEST_XVFB:-}" ] && [ -x "${LIKEOS_TEST_PCMANFM:-}" ] &&
 		cp "$D/home/.config/pcmanfm/default/desktop-items-0.conf" \
 			"$D/home/.config/pcmanfm/default/desktop-items-1.conf"
 		last=$(pcm)
-		for step in "$pal sky" "$pal masonry" "$dpal masonry" "$dpal brocade"; do
+		for step in "$pal sky" "$pal brick" "$dpal brick" "$dpal damask"; do
 			set -- $step
 			"$OUT/theme-save" cde "$1" "$2"
 			sleep 5
@@ -478,7 +478,7 @@ if [ -x "${LIKEOS_TEST_XVFB:-}" ] && [ -x "${LIKEOS_TEST_PCMANFM:-}" ] &&
 			check "cde-$1-$2" "$OUT/cde/backdrops/$2-$1.png" $mode "$last"
 			last=$(pcm)
 		done
-		grep -q "^wallpaper=.*/brocade-$dpal.png" \
+		grep -q "^wallpaper=.*/damask-$dpal.png" \
 			"$D/home/.config/pcmanfm/default/desktop-items-1.conf" &&
 			echo "PASS desktop: the second monitor's file follows" ||
 			echo "FAIL desktop: the second monitor's file"
