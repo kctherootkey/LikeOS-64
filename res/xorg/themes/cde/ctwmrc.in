@@ -200,11 +200,11 @@ menu "defops" ("@SELECT_FG@":"@SELECT_BG@")
     "LikeOS"		f.title
     "Xterm"		!"xterm&"
     "LikeOS Explorer"	!"likeos-explorer &"
-    "Editor"		!"mousepad &"
-    "Mail"		!"claws-mail &"
-    "Chromium Web Browser"	!"chromium &"
+    "Editor"		!"/usr/libexec/likeos-launch org.likeos.mousepad mousepad &"
+    "Mail"		!"/usr/libexec/likeos-launch org.likeos.claws-mail claws-mail &"
+    "Chromium Web Browser"	!"/usr/libexec/likeos-launch org.likeos.chromium chromium &"
     "LikeOS Media Player"	!"mediaplayer &"
-    "Calculator"	!"galculator &"
+    "Calculator"	!"/usr/libexec/likeos-launch org.likeos.galculator galculator &"
     ""			f.separator
     "Restart session"	f.restart
     "Exit session"	f.function "exit-session"

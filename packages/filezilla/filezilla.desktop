@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=FileZilla
+GenericName=File Transfer
+GenericName[de]=Dateiübertragung
+Comment=Transfer files with FTP and SFTP
+Comment[de]=Dateien mit FTP und SFTP übertragen
+Exec=filezilla
+Icon=filezilla
+Terminal=false
+StartupNotify=true
+Categories=Network;FileTransfer;
+Keywords=ftp;ftps;sftp;upload;download;server;

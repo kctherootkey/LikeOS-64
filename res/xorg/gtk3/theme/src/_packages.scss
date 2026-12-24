@@ -1,0 +1,183 @@
+// LikeOS Package Installer and LikeOS Application Manager.
+//
+// The windows are built from the Settings window's parts (st-*, in
+// _settings.scss): the white header, cards of rows, the footer.  Here is
+// what they have besides: the list of categories, the banner, the state of
+// an application on its card, an application's page, and the pages with one
+// thing in the middle (progress, result, nothing to show).
+//
+// Everything is scoped to the windows' .pk-window class.
+//
+// Copyright (C) 2026 The LikeOS Project
+
+.pk-window {
+  label.pk-dim, label.pk-count { color: $color-text-secondary; font-size: $type-caption + 0.5pt; }
+  label.pk-error { color: $color-critical; font-size: $type-body; }
+  button.pk-wide { min-width: $width-dialog-button; }
+
+  button.pk-back {
+    margin-left: -$space-s;
+    padding: 0 $space-m 0 $space-s;
+    min-height: $height-command;
+    border: 1px solid transparent;
+    border-radius: $radius-control;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    font-size: $type-body-large;
+    &:hover { background-color: $color-hover; }
+    &:active { background-color: $color-pressed; }
+  }
+  stack:disabled button.pk-back { color: $color-text-disabled; }
+
+  // ---- categories ---------------------------------------------------------------
+
+  .pk-side {
+    border-right: 1px solid $color-stroke;
+    background-color: $color-layer;
+  }
+  list.pk-categories {
+    padding: $space-m $space-s;
+    background-color: transparent;
+
+    row {
+      margin: 1px 0;
+      padding: $space-s $space-m;
+      border-radius: $radius-row;
+      box-shadow: none;
+      color: $color-text;
+
+      &:hover { background-color: $color-item-hover; }
+      &:selected, &:selected:focus, &:selected:hover {
+        background-color: $color-selection;
+        color: $color-text;
+        label { color: $color-text; }
+        label.pk-count { color: $color-text-secondary; }
+        image { color: $color-accent-fill; }
+      }
+    }
+  }
+  button.pk-link {
+    margin: 0 $space-s $space-xs $space-s;
+    padding: 0 $space-m;
+    min-height: $height-command;
+    border: 1px solid transparent;
+    border-radius: $radius-control;
+    background-image: none;
+    background-color: transparent;
+    box-shadow: none;
+    > box { margin-left: 0; }
+    &:hover { background-color: $color-hover; }
+    &:active { background-color: $color-pressed; }
+  }
+  .pk-side-foot {
+    padding: $space-xs $space-s $space-xs $space-xl - 4px;
+    border-top: 1px solid $color-stroke;
+  }
+
+  // ---- the catalogue --------------------------------------------------------------
+
+  .pk-page { padding: $space-l + 4px $space-xl $space-xl $space-xl; }
+
+  .pk-banner {
+    padding: $space-s $space-xl;
+    border: 1px solid mix($color-accent, $color-card, 26%);
+    border-radius: $radius-card + 2px;
+    background-image: linear-gradient(105deg, mix($color-accent, #ffffff, 9%), mix($color-accent, #ffffff, 24%));
+    color: $color-text;
+  }
+  label.pk-banner-title { font-size: $type-title + 1pt; font-weight: $weight-strong; }
+  label.pk-banner-text { font-size: $type-body-large - 0.5pt; }
+
+  button.pk-card { padding: $space-l - 2px; }
+
+  .pk-chip {
+    min-height: 18px;
+    padding: 0 $space-s;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    label { font-size: $type-caption; font-weight: $weight-strong; }
+  }
+  .pk-chip-install { border-color: $color-accent-fill; label { color: $color-accent-fill; } }
+  .pk-chip-update { background-color: $color-accent-fill; label { color: #ffffff; } }
+  .pk-chip-installed {
+    padding: 0;
+    label { color: $color-text-secondary; }
+    image { color: $color-success; }
+  }
+
+  .pk-notice {
+    padding: $space-s $space-xl;
+    border-bottom: 1px solid $color-stroke;
+    background-color: mix($color-caution, #ffffff, 14%);
+    color: $color-text;
+  }
+
+  // ---- an application's page ----------------------------------------------------------
+
+  .pk-page-top { padding: $space-xs 0 $space-xl 0; }
+  label.pk-summary { font-size: $type-body-large; }
+  label.pk-description { margin-bottom: $space-m; font-size: $type-body + 0.5pt; }
+  .pk-here {
+    label { color: $color-text-secondary; font-size: $type-caption + 0.5pt; }
+    image { color: $color-success; }
+  }
+  .pk-shot {
+    padding: 1px;
+    border: 1px solid $color-stroke;
+    background-color: $color-stroke;
+  }
+  .pk-facts { padding: $space-s 0; }
+  .pk-fact { padding: $space-xs + 2px $space-l; }
+  label.pk-fact-name { color: $color-text-secondary; font-size: $type-caption + 0.5pt; }
+  label.pk-fact-value { font-size: $type-body; }
+  .pk-needs > .st-row { min-height: 26px; }
+  image.pk-need-here { color: $color-success; }
+  image.pk-need-new { color: $color-accent-fill; }
+
+  // ---- one thing in the middle ------------------------------------------------------------
+
+  .pk-empty, .pk-centre { padding: $space-xl; }
+  label.pk-empty-title { font-size: $type-title; font-weight: $weight-strong; }
+  label.pk-empty-text { color: $color-text-secondary; font-size: $type-body-large - 0.5pt; }
+  progressbar.pk-progress {
+    trough, progress { min-height: 6px; border-radius: 3px; }
+  }
+
+  // ---- the application manager ----------------------------------------------------------------
+
+  .pk-tabs {
+    button {
+      min-width: 92px;
+      min-height: $height-control - 2px;
+      padding: 0 $space-m;
+      border-radius: 0;
+      // The neighbour would cover a ring outside of the button.
+      outline-offset: -4px;
+      &:first-child { border-radius: $radius-control 0 0 $radius-control; }
+      &:last-child { border-left: none; border-radius: 0 $radius-control $radius-control 0; }
+      &:checked, &:checked:hover {
+        border-color: $color-accent-fill;
+        background-image: none;
+        background-color: $color-accent-fill;
+        color: #ffffff;
+        outline-color: #ffffff;
+      }
+    }
+  }
+  .pk-strip {
+    padding: $space-m $space-xl;
+    border-bottom: 1px solid $color-stroke;
+  }
+  label.pk-row-name { font-size: $type-body-large; font-weight: $weight-strong; }
+  .st-card > .pk-app + .pk-app { border-top: 1px solid $color-separator; }
+  .pk-more { padding: 0 $space-l $space-l 70px; }
+
+  // ---- dialogs ---------------------------------------------------------------------------------
+
+  .pk-dialog-body { padding: $space-xl; background-color: $color-card; }
+  label.pk-dialog-title { font-size: $type-subtitle + 1pt; font-weight: $weight-strong; }
+  label.pk-because { margin-left: $space-l; }
+  expander.pk-details { color: $color-text-secondary; }
+  label.pk-details-text { color: $color-text-secondary; font-size: $type-caption + 0.5pt; }
+}

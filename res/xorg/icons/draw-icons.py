@@ -278,6 +278,7 @@ PIXEL_FONT = {
 	'D': ['##.', '#.#', '#.#', '#.#', '##.'],
 	'E': ['###', '#..', '##.', '#..', '###'],
 	'F': ['###', '#..', '##.', '#..', '#..'],
+	'G': ['.##', '#..', '#.#', '#.#', '.##'],
 	'H': ['#.#', '#.#', '###', '#.#', '#.#'],
 	'I': ['###', '.#.', '.#.', '.#.', '###'],
 	'J': ['..#', '..#', '..#', '#.#', '.#.'],
@@ -304,6 +305,8 @@ VECTOR_FONT = {
 	'D': (3.8, 'M0 0v6h1.4C3.1 6 3.8 4.6 3.8 3S3.1 0 1.4 0Z'),
 	'E': (3.4, 'M3.4 0H0v6h3.4M0 3h2.8'),
 	'F': (3.4, 'M3.4 0H0v6M0 3h2.8'),
+	'G': (3.9, 'M3.7 0.9C3.3 0.3 2.7 0 2 0 0.7 0 0 1.4 0 3s0.7 3 2 3'
+		   'c1.1 0 1.8-0.8 1.8-2.6H2.3'),
 	'H': (3.8, 'M0 0v6M3.8 0v6M0 3h3.8'),
 	'I': (2.4, 'M1.2 0v6M0 0h2.4M0 6h2.4'),
 	'J': (3.2, 'M3.2 0v4.1C3.2 5.3 2.6 6 1.6 6 0.8 6 0.3 5.6 0 4.9'),
@@ -983,6 +986,30 @@ def c_glyph(colour, glyph):
 		sw = cv.pick(None, cv.u(1), cv.u(1.5), 2.4)
 		glyph(cv, cx, cy, h, sw, colour)
 	return f
+
+
+def c_package(cv, box):
+	"""A closed box, seen from a corner: a LikeOS package."""
+	x0, y0, x1, y1 = box
+	if cv.px == 16:
+		x0, y0, x1, y1 = cv.u(4), cv.u(3), cv.u(12), cv.u(9.5)
+	cx = (x0 + x1) / 2
+	h = y1 - y0
+	w = min((x1 - x0) / 2, h * 0.52)
+	q = w * 0.5
+	mid = y0 + 2 * q
+	cv.path(poly([(cx - w, y0 + q), (cx, mid), (cx, y1), (cx - w, y1 - q)]),
+		fill=cv.vgrad(y0, y1, '#5a9ff5', '#2a6fdc'))
+	cv.path(poly([(cx + w, y0 + q), (cx, mid), (cx, y1), (cx + w, y1 - q)]),
+		fill=cv.vgrad(y0, y1, '#2f74df', '#1a4fae'))
+	cv.path(poly([(cx, y0), (cx + w, y0 + q), (cx, mid), (cx - w, y0 + q)]),
+		fill='#93c1fa')
+	if cv.px != 16:
+		# The tape over the lid.
+		cv.path(poly([(cx - w * 0.64, y0 + q * 1.36),
+			      (cx - w * 0.36, y0 + q * 1.64),
+			      (cx + w * 0.64, y0 + q * 0.64),
+			      (cx + w * 0.36, y0 + q * 0.36)]), fill='#eaf3ff')
 
 
 def c_picture(cv, box, on_page=True):
@@ -2715,6 +2742,8 @@ ICONS = {
 					    band_glyph=bg_note),
 		'application-pdf': doc_icon(T_PDF, 'PDF', c_lines(T_PDF)),
 		'package-x-generic': compressed_folder,
+		'application-x-likeos-package': doc_icon(T_DOC, 'PKG',
+							 c_package),
 		'application-x-executable': doc_icon(T_SLATE, 'APP',
 						     c_gear(T_SLATE)),
 		'application-x-sharedlib': doc_icon(T_SLATE, 'LIB',

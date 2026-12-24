@@ -116,6 +116,10 @@ video/x-matroska=mediaplayer.desktop
 video/webm=mediaplayer.desktop
 video/ogg=mediaplayer.desktop
 
+# A LikeOS package opens in the Package Installer, which shows what it is and
+# installs it.  It is a ZIP archive too, so "Open With" offers the Archiver.
+application/x-likeos-package=likeos-package-installer.desktop
+
 # Archives and compressed files open in the LikeOS Archiver's viewer
 # (likeos-archiver --open, in Explorer's meson project): every type its
 # desktop entry claims.  Explorer and the PCManFM desktop both ask this file

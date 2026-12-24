@@ -10,6 +10,12 @@
 # has been built is staged and what has not is skipped.  An image without GTK3
 # is a working image; one that silently half-contains it is not.
 #
+# The programs people use and may want to remove -- Chromium, Claws Mail,
+# HexChat, Mousepad, Galculator, Xfce Terminal -- and the libraries only they
+# need are NOT staged here.  They are packages (packages/), which the top-level
+# Makefile installs into the staging tree afterwards; ../packaged.sh names what
+# of the sysroot is theirs.
+#
 # Usage:  stage.sh <staging-root>
 #
 # Copyright (C) 2026 The LikeOS Project
@@ -23,6 +29,8 @@ HOSTTOOLS="$here/../.hosttools"
 DEST=${1:?usage: stage.sh <staging-root>}
 
 [ -d "$SYSROOT/usr/lib" ] || exit 0
+
+. "$here/../packaged.sh"
 
 mkdir -p "$DEST/lib" "$DEST/usr/bin" "$DEST/usr/local/bin"
 
@@ -165,31 +173,17 @@ for b in glxinfo glxgears glxgears_fbconfig eglinfo eglgears_x11 \
 	fi
 done
 
-# Claws Mail's own dependencies: TLS, the mail protocols, spell checking, and
-# the protocol that tells the window manager an application is starting.
+# TLS and spell checking.
 for l in libgmp libnettle libhogweed libtasn1 libgnutls; do stage_lib "$l"; done
 
-# MPFR, for gdb.  Not a Claws dependency and not staged with the TLS chain
-# above for that reason -- it is here because this is the script that puts
-# sysroot libraries on the image, and gdb records a NEEDED on it.  Without this
-# gdb is copied onto the image and then refuses to start, naming a library
-# nothing else on the system uses.
+# MPFR, for gdb, which records a NEEDED on it: without the library gdb is
+# copied onto the image and then refuses to start.  It is here because this is
+# the script that puts sysroot libraries on the image.
 stage_lib libmpfr
-stage_lib libetpan
 stage_lib libenchant-2
 stage_lib libhunspell-1.7
-stage_lib libstartup-notification-1
 
-# Mousepad: the editing widget and the XML parser it reads its syntax
-# definitions with.  libmousepad is the program itself -- the binary in
-# /usr/bin is a main() and nothing else, with every line of the editor in this
-# library beside it.
 stage_lib libxml2
-stage_lib libgtksourceview-4
-stage_lib libmousepad
-# Mousepad scans its plugin directory at start and says so when it is
-# missing; no plugin is built (see build.sh), so it is there and empty.
-mkdir -p "$DEST/usr/lib/mousepad/plugins"
 
 # PCManFM: the file-management library, its GTK half, the XML/string helpers
 # shared with menu-cache, and menu-cache itself.
@@ -198,35 +192,7 @@ stage_lib libfm-gtk3
 stage_lib libfm-extra
 stage_lib libmenu-cache
 
-# GTK 2, for HexChat -- whose stable line is a GTK+ 2 program and has been for
-# its whole life.  Only the two toolkit libraries are new: everything below
-# them (GLib, Pango, Cairo, ATK, gdk-pixbuf) is shared with GTK 3 and is
-# already staged above.
-stage_lib libgtk-x11-2.0
-stage_lib libgdk-x11-2.0
-
-# xfce4-terminal, from the bottom up.
-#
-# VTE is the terminal emulator proper -- the escape-sequence parser, the screen
-# model, the selection and the scrollback -- and the three below it are its
-# own dependencies: lz4 compresses the scrollback in memory, simdutf validates
-# every byte arriving from the child, and fmt is the C++ formatting library
-# its code is written against.
-stage_lib liblz4
-stage_lib libsimdutf
-stage_lib libfmt
-stage_lib libvte-2.91
-
-# The Xfce libraries above VTE: helpers, the settings client, the shared
-# widgets, and the accelerator handling the terminal binds its keys with.
-stage_lib libxfce4util
-stage_lib libxfconf-0
-stage_lib libxfce4ui-2
-stage_lib libxfce4kbd-private-3
-
-# The session bus.  xfconf is a daemon and a client library that find each
-# other over it; with no bus the terminal warns once and forgets every
-# preference it is given.
+# The session bus: programs and the services they use find each other over it.
 stage_lib libdbus-1
 
 # The WebKit platform, bottom up: Unicode, storage, image and font
@@ -270,60 +236,29 @@ stage_lib libwebkit2gtk-4.1
 stage_lib libxklavier
 stage_lib liblightdm-gobject-1
 
-# Chromium's system libraries.
-#
 # Accessibility: the AT-SPI client library and the bridge that publishes an
 # ATK tree on the accessibility bus (ATK itself is staged with the toolkit
 # above).
 stage_lib libatspi
 stage_lib libatk-bridge-2.0
-#
-# NSPR and NSS: the certificate database and client certificates.  Both
-# projects name their libraries without a version (SONAME libnss3.so, and so
-# on), so stage_lib's .so.* pattern does not match them and each is copied by
-# its plain name.  Three of them are never a DT_NEEDED of anything and are
-# loaded by NSS itself, from the directory libnss3.so was loaded from:
-# libsoftokn3.so (the software token -- the keys and the database),
-# libfreeblpriv3.so (the cryptography under it; libfreebl3.so is the older
-# name's loader) and libnssckbi.so (the built-in root certificates, which
-# Chromium loads as the "Root Certs" module).  libnsssysinit.so is the module
-# that points NSS at a system-wide database when a program asks for one.
-for l in libnspr4 libplc4 libplds4 libnss3 libnssutil3 libsmime3 libssl3 \
-	libsoftokn3 libfreebl3 libfreeblpriv3 libnssckbi libnsssysinit; do
-	[ -f "$SYSROOT/usr/lib/$l.so" ] || continue
-	cp "$SYSROOT/usr/lib/$l.so" "$DEST/lib/$l.so"
-	staged=$((staged + 1))
-done
 
 # ---------------------------------------------------------------------------
 # Programs.
 # ---------------------------------------------------------------------------
-if [ -f "$SYSROOT/usr/bin/claws-mail" ]; then
-	cp "$SYSROOT/usr/bin/claws-mail" "$DEST/usr/bin/claws-mail"
-	staged=$((staged + 1))
-fi
-
-# The file manager, the editor, and the two small programs libfm installs
+# The file manager, and the two small programs libfm installs
 # beside itself: libfm-pref-apps sets which application opens which kind of
 # file, and lxshortcut edits a .desktop entry -- both are reachable from
 # PCManFM's own menus, so leaving either out turns a menu item into nothing
 # happening.
-for b in pcmanfm mousepad libfm-pref-apps lxshortcut; do
+for b in pcmanfm libfm-pref-apps lxshortcut; do
 	[ -f "$SYSROOT/usr/bin/$b" ] || continue
 	cp "$SYSROOT/usr/bin/$b" "$DEST/usr/bin/$b"
 	staged=$((staged + 1))
 done
 
-# The desktop applications this port exists for beside Claws: a
-# calculator, a terminal emulator and an IRC client; and the shell's media
-# player and image viewer (user/bin/shell, which the top-level Makefile builds
-# and installs into this sysroot after the port).
-#
-# xfconf-query is the settings store's command-line face -- the only way to
-# read or set a preference without the dialog that owns it, and the first
-# thing to reach for when a setting does not stick.
-for b in galculator xfce4-terminal hexchat xfconf-query mediaplayer \
-	imageviewer; do
+# The shell's media player and image viewer (user/bin/shell, which the
+# top-level Makefile builds and installs into this sysroot after the port).
+for b in mediaplayer imageviewer; do
 	[ -f "$SYSROOT/usr/bin/$b" ] || continue
 	cp "$SYSROOT/usr/bin/$b" "$DEST/usr/bin/$b"
 	staged=$((staged + 1))
@@ -360,6 +295,17 @@ if [ -f "$SYSROOT/usr/bin/likeos-deviceviewer" ]; then
 	cp "$SYSROOT/usr/bin/likeos-deviceviewer" "$DEST/usr/bin/likeos-deviceviewer"
 	staged=$((staged + 1))
 fi
+
+# The Package Installer and the Application Manager
+# (user/bin/shell/likeos-packages, installed into the sysroot like the
+# viewers): what can be installed, what is, and its updates.  Their desktop
+# entries and icons arrive like the viewers', the type of package files with
+# the MIME database.
+for b in likeos-package-installer likeos-application-manager; do
+	[ -f "$SYSROOT/usr/bin/$b" ] || continue
+	cp "$SYSROOT/usr/bin/$b" "$DEST/usr/bin/$b"
+	staged=$((staged + 1))
+done
 
 # The database shell for the storage WebKit keeps in SQLite.
 for b in sqlite3; do
@@ -445,19 +391,6 @@ if [ -d "$SYSROOT/usr/libexec" ]; then
 	done
 fi
 
-# The settings daemon, at the path its D-Bus service file names.
-#
-# Nothing on the image starts xfconfd.  The bus does, the first time anything
-# asks for org.xfce.Xfconf -- which is what xfce4-terminal does as it starts.
-# The path in org.xfce.Xfconf.service is absolute and compiled in, so this
-# keeps the layout it was built with rather than moving to /usr/bin.
-if [ -f "$SYSROOT/usr/lib/xfce4/xfconf/xfconfd" ]; then
-	mkdir -p "$DEST/usr/lib/xfce4/xfconf"
-	cp "$SYSROOT/usr/lib/xfce4/xfconf/xfconfd" \
-		"$DEST/usr/lib/xfce4/xfconf/xfconfd"
-	staged=$((staged + 1))
-fi
-
 # The accessibility bus, at the paths compiled into its service files.
 #
 # Nothing on the image starts these.  A program that turns accessibility on
@@ -525,6 +458,11 @@ if [ -d "$SYSROOT/usr/lib/gio/modules" ]; then
 	mkdir -p "$DEST/usr/lib/gio/modules"
 	for m in "$SYSROOT"/usr/lib/gio/modules/*.so; do
 		[ -f "$m" ] || continue
+		# Settings in Xfconf: in the package of the Xfce libraries it
+		# needs.
+		case "$m" in
+		*/libxfconfgsettingsbackend.so) continue ;;
+		esac
 		cp "$m" "$DEST/usr/lib/gio/modules/"
 		staged=$((staged + 1))
 	done
@@ -562,42 +500,6 @@ if [ -d "$SYSROOT/usr/share/hyphen" ]; then
 	staged=$((staged + 1))
 fi
 
-# Claws Mail's plugins -- fancy (the WebKit HTML viewer) is why the directory
-# exists.  Loaded by the path recorded in the user's clawsrc; the skeleton
-# configuration below names fancy.so, so a fresh account starts with HTML
-# mail rendering.
-if [ -d "$SYSROOT/usr/lib/claws-mail/plugins" ]; then
-	mkdir -p "$DEST/usr/lib/claws-mail/plugins"
-	for m in "$SYSROOT"/usr/lib/claws-mail/plugins/*.so; do
-		[ -f "$m" ] || continue
-		cp "$m" "$DEST/usr/lib/claws-mail/plugins/"
-		staged=$((staged + 1))
-	done
-fi
-
-# ...and fancy's OTHER half.  The plugin above runs in the claws process; this
-# runs inside the WebKit web process, which is a separate program, and fancy
-# refuses to load without it:
-#
-#   Error: Failed to find the companion WebKit extension
-#   /usr/lib/claws-mail/web_extensions/fancywebextension.so
-#   Plugin is not functional.
-#
-# Staging the plugins directory alone is not enough, because the two halves
-# live in different directories and only one of them is a "plugin" by claws'
-# own naming.  Nothing else in this tree uses web_extensions, so the loop is
-# written the same way rather than folded into the one above -- the message
-# claws prints names this exact path, and a reader who greps for it should
-# land here.
-if [ -d "$SYSROOT/usr/lib/claws-mail/web_extensions" ]; then
-	mkdir -p "$DEST/usr/lib/claws-mail/web_extensions"
-	for m in "$SYSROOT"/usr/lib/claws-mail/web_extensions/*.so; do
-		[ -f "$m" ] || continue
-		cp "$m" "$DEST/usr/lib/claws-mail/web_extensions/"
-		staged=$((staged + 1))
-	done
-fi
-
 # ---------------------------------------------------------------------------
 # D-Bus: the configuration, and the services the bus can start.
 #
@@ -609,8 +511,7 @@ fi
 #                              an <includedir> that does not exist is an
 #                              error, so it is created even when empty.
 #   .../dbus-1/services        one file per activatable service, naming the
-#                              program to run.  org.xfce.Xfconf.service is
-#                              what makes the settings daemon appear.
+#                              program to run.  Packages add theirs.
 #
 # The same for the system bus (dbus-daemon --system, which init starts for
 # the graphical login): /usr/share/dbus-1/system.conf is its configuration
@@ -633,6 +534,7 @@ if [ -d "$SYSROOT/usr/share/dbus-1" ]; then
 		"$DEST/usr/share/dbus-1/system.d"
 	for f in "$SYSROOT"/usr/share/dbus-1/services/*.service; do
 		[ -f "$f" ] || continue
+		case "$f" in */org.xfce.Xfconf.service) continue ;; esac
 		cp "$f" "$DEST/usr/share/dbus-1/services/"
 	done
 	for f in "$SYSROOT"/usr/share/dbus-1/session.conf \
@@ -724,14 +626,15 @@ fi
 #
 # Compiled HERE with the host's glib-compile-schemas -- the port's own, built
 # from the same GLib tarball as the target library -- because the compiled form
-# is what GTK reads and nothing on the image can produce it.  The XML sources
-# are shipped alongside so that a schema can be inspected on the running
-# system.
+# is what GTK reads.  The XML sources are shipped alongside so that a schema
+# can be inspected on the running system, and because all of them are compiled
+# again when a package brings one.
 # ---------------------------------------------------------------------------
 if [ -d "$SYSROOT/usr/share/glib-2.0/schemas" ]; then
 	mkdir -p "$DEST/usr/share/glib-2.0/schemas"
 	cp "$SYSROOT"/usr/share/glib-2.0/schemas/*.xml \
 		"$DEST/usr/share/glib-2.0/schemas/" 2>/dev/null || true
+	rm -f "$DEST/usr/share/glib-2.0/schemas/org.xfce.mousepad.gschema.xml"
 	if [ -x "$HOSTTOOLS/bin/glib-compile-schemas" ]; then
 		"$HOSTTOOLS/bin/glib-compile-schemas" \
 			"$DEST/usr/share/glib-2.0/schemas" >/dev/null
@@ -804,6 +707,7 @@ done
 if [ -d "$SYSROOT/usr/share/icons/hicolor" ]; then
 	mkdir -p "$DEST/usr/share/icons"
 	cp -a "$SYSROOT/usr/share/icons/hicolor" "$DEST/usr/share/icons/"
+	remove_packaged_icons "$DEST/usr/share/icons/hicolor"
 	staged=$((staged + 1))
 fi
 if [ -d "$SYSROOT/usr/share/icons/Adwaita" ]; then
@@ -835,6 +739,7 @@ fi
 if [ -f "$root/res/xorg/icons/LikeOS/index.theme" ]; then
 	mkdir -p "$DEST/usr/share/icons/LikeOS"
 	cp -a "$root"/res/xorg/icons/LikeOS/. "$DEST/usr/share/icons/LikeOS/"
+	remove_packaged_icons "$DEST/usr/share/icons/LikeOS"
 	staged=$((staged + 1))
 fi
 
@@ -846,6 +751,7 @@ if [ -f "$root/res/xorg/icons/LikeOS-CDE/index.theme" ]; then
 	rm -rf "$DEST/usr/share/icons/LikeOS-CDE"
 	mkdir -p "$DEST/usr/share/icons"
 	cp -a "$root/res/xorg/icons/LikeOS-CDE" "$DEST/usr/share/icons/"
+	remove_packaged_icons "$DEST/usr/share/icons/LikeOS-CDE"
 	staged=$((staged + 1))
 fi
 
@@ -870,6 +776,17 @@ fi
 if [ -d "$SYSROOT/usr/share/mime" ]; then
 	mkdir -p "$DEST/usr/share"
 	cp -a "$SYSROOT/usr/share/mime" "$DEST/usr/share/"
+
+	# The types of LikeOS's own files, package files (*.lpkg).  Added here
+	# and compiled into the image's copy, so that a new type does not need
+	# the shared-mime-info port built again; that port already requires
+	# the host's update-mime-database.
+	mkdir -p "$DEST/usr/share/mime/packages"
+	cp "$root/user/bin/shell/likeos-packages/data/likeos-package.xml" \
+		"$DEST/usr/share/mime/packages/likeos-package.xml"
+	# (XDG_DATA_DIRS: no note that the image is not this machine's.)
+	XDG_DATA_DIRS="$DEST/usr/share" PKGSYSTEM_ENABLE_FSYNC=0 \
+		update-mime-database "$DEST/usr/share/mime"
 	staged=$((staged + 1))
 fi
 
@@ -890,37 +807,6 @@ if [ -d "$SYSROOT/usr/share/zoneinfo" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Data the three new applications read at run time.
-#
-# Each of these is a program that starts and then does nothing useful without
-# its own files:
-#
-#   galculator/ui       the whole interface.  Galculator builds its window
-#                       from GtkBuilder .ui files at startup rather than in
-#                       code; with the directory missing it exits with
-#                       "couldn't load ui file".
-#   xfce4/terminal      the colour schemes offered in the preferences dialog.
-#   hexchat/plugins     the two plugins built here -- checksum for DCC
-#                       transfers, fishlim for encrypted channels.  Loaded by
-#                       path at startup.
-# ---------------------------------------------------------------------------
-for d in galculator xfce4/terminal; do
-	[ -d "$SYSROOT/usr/share/$d" ] || continue
-	mkdir -p "$DEST/usr/share/$(dirname "$d")"
-	cp -a "$SYSROOT/usr/share/$d" "$DEST/usr/share/$(dirname "$d")/"
-	staged=$((staged + 1))
-done
-
-if [ -d "$SYSROOT/usr/lib/hexchat/plugins" ]; then
-	mkdir -p "$DEST/usr/lib/hexchat/plugins"
-	for m in "$SYSROOT"/usr/lib/hexchat/plugins/*.so; do
-		[ -f "$m" ] || continue
-		cp "$m" "$DEST/usr/lib/hexchat/plugins/"
-	done
-	staged=$((staged + 1))
-fi
-
-# ---------------------------------------------------------------------------
 # What can OPEN it: the desktop entries.
 #
 # One file per installed application, and the only place the system records
@@ -936,140 +822,23 @@ if [ -d "$SYSROOT/usr/share/applications" ]; then
 	mkdir -p "$DEST/usr/share/applications"
 	cp "$SYSROOT"/usr/share/applications/*.desktop \
 		"$DEST/usr/share/applications/" 2>/dev/null || true
+	for e in $packaged_entries; do
+		rm -f "$DEST/usr/share/applications/$e"
+	done
 	staged=$((staged + 1))
 fi
 
 # Entries for programs this image does not install.
 #
 # libxfce4ui installs an "About Xfce" launcher along with the widget library
-# xfce4-terminal links.  The program behind it is a dialog describing the Xfce
+# Xfce Terminal links.  The program behind it is a dialog describing the Xfce
 # desktop -- its version, its components, its licence -- and this is not an
-# Xfce desktop: the terminal is here, the desktop it came from is not.  Left
-# in, the applications menu offers to tell the user about a desktop
-# environment they are not running.
+# Xfce desktop.  Left in, the applications menu offers to tell the user about
+# a desktop environment they are not running.
 #
 # Removed rather than not built: it comes out of the same `make install' as
 # the library, and a configure switch to leave it behind does not exist.
 rm -f "$DEST/usr/share/applications/xfce4-about.desktop"
-
-# Give the entries that came from a package the names this desktop uses.
-#
-# Has to run HERE: the entries written for this image are copied by the X.Org
-# port's staging script, the ones above come from the sysroot, and this is the
-# first moment both are in one directory.  See res/xorg/applications/renames
-# for why they are renamed rather than replaced.
-#
-# Only the unlocalised Name= is touched, and only the first one -- a .desktop
-# file can hold several groups (Desktop Action blocks each have their own
-# Name), and rewriting all of them would rename the actions too.
-renames="$root/res/xorg/applications/renames"
-if [ -f "$renames" ] && [ -d "$DEST/usr/share/applications" ]; then
-	while read -r df newname; do
-		case "$df" in '' | '#'*) continue ;; esac
-		[ -n "$newname" ] || continue
-		target="$DEST/usr/share/applications/$df"
-		[ -f "$target" ] || continue
-		awk -v want="$newname" '
-			!done && /^Name[ \t]*=/ { print "Name=" want; done = 1; next }
-			{ print }
-		' "$target" >"$target.new" && mv "$target.new" "$target"
-	done <"$renames"
-	staged=$((staged + 1))
-fi
-
-# How the mail program takes attachments, for LikeOS Explorer's Share (the
-# X-LikeOS-Attach key; %F stands for the files).  Added to the package's own
-# entry, in its [Desktop Entry] group, rather than replacing the entry --
-# for the reason renames gives.  Explorer reads the key from whichever
-# program is the default for mailto:, so it names no mail program itself.
-mailer="$DEST/usr/share/applications/claws-mail.desktop"
-if [ -f "$mailer" ] && ! grep -q '^X-LikeOS-Attach=' "$mailer"; then
-	awk '
-		{ print }
-		/^\[Desktop Entry\]/ && !done { print "X-LikeOS-Attach=claws-mail --attach %F"; done = 1 }
-	' "$mailer" >"$mailer.new" && mv "$mailer.new" "$mailer"
-fi
-
-# ---------------------------------------------------------------------------
-# Chromium (ports/xorg/chromium), from its build directory: gn and ninja
-# build it in the tree and install nothing into the sysroot.  Staged only
-# when the browser is built, and then all of it: the program and what it
-# loads from its own directory --
-#
-#   chrome                     the browser (every process runs it)
-#   *.pak, locales/*.pak       its resources and the translations of its UI
-#   icudtl.dat                 the Unicode and locale data
-#   v8_context_snapshot.bin    the JavaScript engine's start-up snapshot
-#   libEGL.so, libGLESv2.so    the names programs built against Chromium's
-#                              OpenGL ES expect beside it (the drawing code
-#                              itself is linked into chrome)
-#   libvk_swiftshader.so and vk_swiftshader_icd.json
-#                              the CPU Vulkan driver of the build; LikeOS has
-#                              no Vulkan loader, and nothing starts it unless
-#                              --enable-unsafe-swiftshader is given
-#   MEIPreload/                the sites allowed to play sound on their own
-#                              from the first visit
-#   chrome_crashpad_handler    the crash reporter, if the build has one
-#
-# -- into /usr/lib/chromium, the launcher (res/xorg/chromium/chromium.sh) as
-# /usr/bin/chromium and its desktop entry, before the index below is made:
-# the entry's MimeType line is what offers Chromium for web pages and links.
-#
-# Stripped of its symbol table too, as Chromium's own packages are: the
-# build has no debug information (symbol_level 0), so --strip-debug would
-# leave chrome at 530MB, and the static symbol table is 200MB of it.  The
-# dynamic symbols stay.  NO_STRIP=1 or NO_STRIP_USER=1 keeps everything.
-# ---------------------------------------------------------------------------
-chromium_port="$here/../chromium"
-chromium_version=$(awk '$2 == "chromium" { print $3 }' \
-	"$chromium_port/packages.list" 2>/dev/null)
-chromium_out="$chromium_port/chromium-$chromium_version/.likeos-build"
-if [ -n "$chromium_version" ] && [ -x "$chromium_out/chrome" ]; then
-	lib="$DEST/usr/lib/chromium"
-	rm -rf "$lib"
-	mkdir -p "$lib/locales"
-	strip_all=1
-	if [ "${NO_STRIP:-0}" = 1 ] || [ -n "${NO_STRIP_USER:-}" ]; then
-		strip_all=0
-	fi
-	for f in chrome chrome_crashpad_handler libEGL.so libGLESv2.so \
-		libvk_swiftshader.so; do
-		[ -f "$chromium_out/$f" ] || continue
-		if [ "$strip_all" = 1 ]; then
-			strip --strip-all -o "$lib/$f" "$chromium_out/$f"
-		else
-			cp "$chromium_out/$f" "$lib/$f"
-		fi
-		chmod 0755 "$lib/$f"
-	done
-	for f in "$chromium_out"/*.pak icudtl.dat v8_context_snapshot.bin \
-		vk_swiftshader_icd.json; do
-		case "$f" in /*) ;; *) f="$chromium_out/$f" ;; esac
-		[ -f "$f" ] || continue
-		install -m 0644 "$f" "$lib/"
-	done
-	for f in "$chromium_out"/locales/*.pak; do
-		[ -f "$f" ] && install -m 0644 "$f" "$lib/locales/"
-	done
-	if [ -d "$chromium_out/MEIPreload" ]; then
-		mkdir -p "$lib/MEIPreload"
-		install -m 0644 "$chromium_out"/MEIPreload/* "$lib/MEIPreload/"
-	fi
-	for f in chrome icudtl.dat v8_context_snapshot.bin resources.pak \
-		locales/en-US.pak; do
-		[ -f "$lib/$f" ] || {
-			echo "stage.sh: Chromium is built but $f is missing" >&2
-			exit 1
-		}
-	done
-	find "$lib" -type d -exec chmod 0755 {} +
-	install -m 0755 "$root/res/xorg/chromium/chromium.sh" \
-		"$DEST/usr/bin/chromium"
-	mkdir -p "$DEST/usr/share/applications"
-	install -m 0644 "$root/res/xorg/chromium/chromium.desktop" \
-		"$DEST/usr/share/applications/chromium.desktop"
-	staged=$((staged + 1))
-fi
 
 # The index of that directory, WITHOUT which none of it has any effect.
 #
@@ -1085,6 +854,7 @@ fi
 # per MIME type naming the desktop files that claim it, and the output of this
 # is compared against that tool's byte for byte in the repository's own
 # checks.  Only Type=Application entries count, which is what the tool does.
+# Installing a package writes it again, with the package's entries.
 if [ -d "$DEST/usr/share/applications" ]; then
 	(
 		cd "$DEST/usr/share/applications" || exit 0
@@ -1153,14 +923,12 @@ fi
 #                images it draws its own placeholders from, and the two lists
 #                that tell it how to run an archiver and how to run a terminal.
 #   pcmanfm/     the same for PCManFM's windows.
-#   gtksourceview-4/  the syntax definitions and colour schemes -- 172 language
-#                files, and the reason Mousepad can highlight anything.
 #
-# All three are looked for under the compiled-in datadir, so they keep their
+# Both are looked for under the compiled-in datadir, so they keep their
 # names; a GTK program whose .ui file is missing fails when the menu item that
 # opens that dialog is clicked, not at start-up.
 # ---------------------------------------------------------------------------
-for d in libfm pcmanfm gtksourceview-4; do
+for d in libfm pcmanfm; do
 	[ -d "$SYSROOT/usr/share/$d" ] || continue
 	mkdir -p "$DEST/usr/share"
 	cp -a "$SYSROOT/usr/share/$d" "$DEST/usr/share/"
@@ -1386,9 +1154,9 @@ if [ "${NO_STRIP:-0}" != "1" ] && [ "$staged" -gt 0 ]; then
 		"$DEST/usr/lib/gtk-3.0" "$DEST/usr/lib/enchant-2" \
 		"$DEST/usr/lib/libfm" "$DEST/usr/libexec" \
 		"$DEST/usr/lib/webkit2gtk-4.1" "$DEST/usr/lib/gio" \
-		"$DEST/usr/lib/claws-mail" "$DEST/usr/lib/gstreamer-1.0" \
-		"$DEST/usr/lib/dri" "$DEST/usr/lib/gbm" "$DEST/usr/lib/xfce4" \
-		"$DEST/usr/lib/hexchat" "$DEST/usr/lib/lightdm-webkit2-greeter" \
+		"$DEST/usr/lib/gstreamer-1.0" \
+		"$DEST/usr/lib/dri" "$DEST/usr/lib/gbm" \
+		"$DEST/usr/lib/lightdm-webkit2-greeter" \
 		-type f \
 		\( -name '*.so*' -o -perm -u+x \) \
 		-exec strip --strip-debug {} + 2>/dev/null || true

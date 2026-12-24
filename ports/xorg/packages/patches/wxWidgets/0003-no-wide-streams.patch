@@ -1,0 +1,21 @@
+LikeOS: no operator<< for std::wostream
+
+libstdc++ on LikeOS has no wide streams (see wide-string.h), so the
+operators wxString has for them would be undefined symbols in the base
+library.  The ones for narrow streams stay.
+
+--- a/include/wx/defs.h
++++ b/include/wx/defs.h
+@@ -536,9 +536,10 @@
+ 
+ #ifndef HAVE_WOSTREAM
+     /*
+-        Cygwin is the only platform which doesn't have std::wostream
++        Cygwin and LikeOS are the only platforms which don't have
++        std::wostream
+      */
+-    #if !defined(__CYGWIN__)
++    #if !defined(__CYGWIN__) && !defined(__LIKEOS__)
+         #define HAVE_WOSTREAM
+     #endif
+ #endif /* HAVE_WOSTREAM */

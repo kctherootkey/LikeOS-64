@@ -47,6 +47,17 @@ RTLD="$ROOT/user/lib/rtld"
 LDS="$ROOT/user/bin/user_dyn.lds"
 CRT1="$LIBC/crt1.o"
 SYSROOT="${LIKEOS_SYSROOT:-$ROOT/build/xorg-sysroot}"
+
+# The second sysroot of ports/xorg/packages; see likeos-cc.
+OVERLAY="${LIKEOS_OVERLAY_SYSROOT:-}"
+OVERLAY_INC=""
+OVERLAY_LIB=""
+OVERLAY_RPATH=""
+if [ -n "$OVERLAY" ]; then
+	OVERLAY_INC="-isystem $OVERLAY/usr/include"
+	OVERLAY_LIB="-L$OVERLAY/usr/lib"
+	OVERLAY_RPATH=":$OVERLAY/usr/lib"
+fi
 ZLIB="$ROOT/ports/lib/zlib-1.3.1"
 OPENSSL="$ROOT/ports/openssl-3.5.6"
 
@@ -131,7 +142,7 @@ if [ -d "$cxxroot" ]; then
 	fi
 fi
 
-INCLUDES="-nostdinc $CXX_INC \
+INCLUDES="-nostdinc $CXX_INC $OVERLAY_INC \
   -isystem $SYSROOT/usr/include \
   -isystem $LIBC/include \
   -isystem $ZLIB \
@@ -183,9 +194,9 @@ if [ "$is_link" = "0" ]; then
 	exec "$CXX" $INCLUDES $COMPILE_FLAGS "$@" $NOT_FATAL
 fi
 
-LIBDIRS="-L$LIBC -L$RTLD -L$SYSROOT/usr/lib -L$ROOT/build -L$OPENSSL"
+LIBDIRS="-L$LIBC -L$RTLD -L$SYSROOT/usr/lib -L$ROOT/build -L$OPENSSL $OVERLAY_LIB"
 NO_HOST_LIBS="-Wl,--sysroot=$SYSROOT"
-RPATH_LINK="-Wl,-rpath-link,$LIBC:$RTLD:$SYSROOT/usr/lib:$ROOT/build:$OPENSSL"
+RPATH_LINK="-Wl,-rpath-link,$LIBC:$RTLD:$SYSROOT/usr/lib:$ROOT/build:$OPENSSL$OVERLAY_RPATH"
 
 # -lgcc_eh, not -lgcc_s: the shared form is the build host's, and linking it
 # would pull the host C library in behind it.  The archive needs only malloc,

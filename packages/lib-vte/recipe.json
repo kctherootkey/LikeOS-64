@@ -1,0 +1,52 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.vte",
+  "name": "VTE",
+  "version": "0.84.1-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "vte" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "The screen of a terminal window",
+  "description": [
+    "Understands what programs in a terminal window print, draws it, and keeps what has scrolled away.",
+    "The package also holds the libraries only VTE uses: LZ4, which compresses the scrolled text, and simdutf, which checks it."
+  ],
+  "homepage": "https://gitlab.gnome.org/GNOME/vte",
+  "license": "LGPL-3.0-or-later AND GPL-3.0-or-later AND BSD-2-Clause AND MIT",
+  "license_files": [ "vte-COPYING.LGPL3", "vte-COPYING.GPL3", "vte-COPYING.XTERM",
+                     "lz4-LICENSE", "simdutf-LICENSE-MIT", "fmt-LICENSE" ],
+  "dependencies": [
+    { "name": "org.likeos.atk", "version": ">=2.10" },
+    { "name": "org.likeos.cairo", "version": ">=1.14" },
+    { "name": "org.likeos.glib", "version": ">=2.88" },
+    { "name": "org.likeos.gnutls", "version": ">=3.7" },
+    { "name": "org.likeos.gtk3", "version": ">=3.24" },
+    { "name": "org.likeos.libintl", "version": ">=0.19" },
+    { "name": "org.likeos.libstdcxx", "version": ">=13" },
+    { "name": "org.likeos.pango", "version": ">=1.44" },
+    { "name": "org.likeos.pcre2", "version": ">=10.30" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/lib/libvte-2.91.so.*", "to": "lib/", "links": "keep",
+      "comment": "With the parts of fmt it uses compiled in, hence that licence; libfmt itself is used by nothing." },
+    { "from": "sysroot:usr/lib/liblz4.so.*", "to": "lib/", "links": "keep" },
+    { "from": "sysroot:usr/lib/libsimdutf.so.*", "to": "lib/", "links": "keep" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/vte-[0-9]*.tar.xz",
+    "ports/xorg/gtk3/patches/vte",
+    "ports/xorg/gtk3/lz4-[0-9]*.tar.gz",
+    "ports/xorg/gtk3/simdutf-[0-9]*.tar.gz",
+    "ports/xorg/gtk3/fmt-[0-9]*.tar.gz",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

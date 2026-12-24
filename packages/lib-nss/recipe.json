@@ -1,0 +1,48 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.nss",
+  "name": "Network Security Services",
+  "version": "3.135-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "nss" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "Certificates and encryption for web browsers",
+  "description": "The certificate database, encrypted connections and the built-in list of certificate authorities, made for the Mozilla programs and used by Chromium too.  With NSPR, the library it is built on.",
+  "homepage": "https://firefox-source-docs.mozilla.org/security/nss/",
+  "license": "MPL-2.0",
+  "license_files": [ "nss-COPYING", "nspr-LICENSE" ],
+  "dependencies": [
+    { "name": "org.likeos.sqlite", "version": ">=3.35" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/lib/libnspr4.so", "to": "lib/" },
+    { "from": "sysroot:usr/lib/libplc4.so", "to": "lib/" },
+    { "from": "sysroot:usr/lib/libplds4.so", "to": "lib/" },
+    { "from": "sysroot:usr/lib/libnss3.so", "to": "lib/" },
+    { "from": "sysroot:usr/lib/libnssutil3.so", "to": "lib/" },
+    { "from": "sysroot:usr/lib/libsmime3.so", "to": "lib/" },
+    { "from": "sysroot:usr/lib/libssl3.so", "to": "lib/" },
+    { "from": "sysroot:usr/lib/libsoftokn3.so", "to": "lib/",
+      "comment": "This and the ones below are named by no program: NSS loads them itself, from the directory libnss3.so was loaded from.  The keys and the database," },
+    { "from": "sysroot:usr/lib/libfreeblpriv3.so", "to": "lib/", "comment": "the cryptography under it," },
+    { "from": "sysroot:usr/lib/libfreebl3.so", "to": "lib/", "comment": "the same by its older name," },
+    { "from": "sysroot:usr/lib/libnssckbi.so", "to": "lib/", "comment": "the certificate authorities," },
+    { "from": "sysroot:usr/lib/libnsssysinit.so", "to": "lib/", "comment": "and a database for the whole system." }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/nss-[0-9]*.tar.gz",
+    "ports/xorg/gtk3/patches/nss",
+    "ports/xorg/gtk3/nspr-[0-9]*.tar.gz",
+    "ports/xorg/gtk3/patches/nspr",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

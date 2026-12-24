@@ -322,6 +322,29 @@ else
 	bad "terminal, Classic"; ls "$FX"; cat "$T/.config/likeos/theme-xfce4-terminal"
 fi
 
+# A theme applied while the terminal is not installed: made up for when it is.
+MISSED="$T/.config/likeos/theme-xfce4-terminal-missed"
+term_progs() { HOME="$T" XDG_CONFIG_HOME= FAKE_XFCONF="$FX" "$OUT/themed" --programs; }
+rm -f "$FX"/_*
+"$OUT/theme-save" cde "$pal" "$bd"
+mv "$OUT/xfconf-query" "$OUT/xfconf-query.away"
+term
+st=0; term_progs || st=$?
+[ $st = 3 ] && [ -e "$MISSED" ] && [ ! -e "$FX/_font-name" ] &&
+	ok "terminal not installed: the theme waits for it" ||
+	bad "terminal not installed (exit $st)"
+mv "$OUT/xfconf-query.away" "$OUT/xfconf-query"
+term_progs || true
+# It is brought in step by a child in the background.
+n=0
+while ! grep -q "^/font-name=" "$T/.config/likeos/theme-xfce4-terminal" &&
+      [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+[ "$(cat "$FX/_font-name" 2>/dev/null)" = "DejaVu Sans Mono 10" ] &&
+	[ "$(cat "$FX/_color-foreground" 2>/dev/null)" = "$fg1" ] &&
+	[ ! -e "$MISSED" ] &&
+	ok "terminal installed again: it has the theme's colours and font" ||
+	bad "terminal installed again"
+
 # The terminal under every palette: xterm's resources and xfce4-terminal's
 # settings the same colours, and every ANSI colour readable on the ground.
 # ls draws directories in bold blue, and bold takes the bright colours

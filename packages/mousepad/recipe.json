@@ -1,0 +1,71 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.mousepad",
+  "name": "Mousepad",
+  "version": "0.7.0-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "mousepad" },
+  "type": "application",
+  "category": "Utilities",
+  "summary": "A simple and fast text editor",
+  "description": [
+    "Mousepad opens at once and stays out of your way: notes, lists, settings files and program code, each in its own tab or window.",
+    "It colours the syntax of many programming languages, finds and replaces with patterns, shows line numbers, and brings back what was open the last time if you want it to."
+  ],
+  "homepage": "https://docs.xfce.org/apps/mousepad/start",
+  "license": "GPL-2.0-or-later",
+  "license_files": [ "COPYING" ],
+  "metadata": {
+    "icon": "tree:res/xorg/icons/LikeOS/128x128/apps/mousepad.png",
+    "icon_cde": "tree:res/xorg/icons/LikeOS-CDE/128x128/apps/mousepad.png"
+  },
+  "entrypoint": "bin/mousepad",
+  "desktop_entry": "org.xfce.mousepad.desktop",
+  "icon": "org.xfce.mousepad",
+  "dependencies": [
+    { "name": "org.likeos.glib", "version": ">=2.88" },
+    { "name": "org.likeos.lib.mousepad", "version": "=0.7.0" },
+    { "name": "org.likeos.libintl", "version": ">=0.19" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/bin/mousepad", "to": "bin/" },
+    { "from": "plugins-README", "to": "lib/mousepad/plugins/README",
+      "comment": "No plugin is built, but Mousepad says so at every start when the directory is not there." },
+    { "from": "sysroot:usr/share/applications/org.xfce.mousepad.desktop", "to": "share/applications/" },
+    { "from": "sysroot:usr/share/applications/org.xfce.mousepad-settings.desktop", "to": "share/applications/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/mousepad.desktop" },
+    { "from": "sysroot:usr/share/glib-2.0/schemas/org.xfce.mousepad.gschema.xml", "to": "share/glib-2.0/schemas/" },
+    { "from": "tree:res/man/mousepad.1", "to": "share/man/man1/" },
+    { "from": "sysroot:usr/share/icons/hicolor/*/apps/org.xfce.mousepad.*", "to": "share/icons/hicolor/" },
+    { "from": "tree:res/xorg/icons/LikeOS/*/apps/mousepad.png", "to": "share/icons/LikeOS/" },
+    { "from": "tree:res/xorg/icons/LikeOS/*/apps/org.xfce.mousepad.png", "to": "share/icons/LikeOS/" },
+    { "from": "tree:res/xorg/icons/LikeOS-CDE/*/apps/mousepad.png", "to": "share/icons/LikeOS-CDE/" },
+    { "from": "tree:res/xorg/icons/LikeOS-CDE/*/apps/org.xfce.mousepad.png", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/mousepad", "source": "bin/mousepad" },
+    { "kind": "link", "path": "/usr/lib/mousepad", "source": "lib/mousepad" },
+    { "kind": "copy", "path": "/usr/share/applications/",
+      "source": "share/applications/*.desktop" },
+    { "kind": "copy", "path": "/usr/share/glib-2.0/schemas/org.xfce.mousepad.gschema.xml",
+      "source": "share/glib-2.0/schemas/org.xfce.mousepad.gschema.xml" },
+    { "kind": "link", "path": "/usr/share/man/man1/mousepad.1",
+      "source": "share/man/man1/mousepad.1" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*" },
+    { "kind": "shortcut", "path": "mousepad.desktop",
+      "source": "share/desktop/mousepad.desktop" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/mousepad-[0-9]*.tar.xz",
+    "ports/xorg/gtk3/patches/mousepad",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

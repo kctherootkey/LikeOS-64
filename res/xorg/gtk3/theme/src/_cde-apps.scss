@@ -175,6 +175,85 @@ popover.lx-flyout { border-color: $cde-window-ts $cde-window-bs $cde-window-bs $
   }
 }
 
+/*************************************
+ * Package installer and app manager *
+ *************************************/
+.pk-window {
+  label.pk-dim, label.pk-count, label.pk-fact-name, label.pk-details-text,
+  label.pk-empty-text, expander.pk-details { color: $fg_color; }
+  // No fixed red and green: they have to be read on every palette's window
+  // colour.
+  label.pk-error, label.st-status.st-status-ok { color: $fg_color; font-weight: bold; }
+
+  button.pk-back, button.pk-link { @include cde-tool; color: $fg_color; }
+  .pk-side {
+    border-right: 2px groove $cde-window-bs;
+    background-color: $bg_color;
+    scrolledwindow { @include cde-well; margin: $space-s; }
+  }
+  list.pk-categories {
+    padding: 2px;
+    background-color: $base_color;
+    row {
+      margin: 0;
+      color: $text_color;
+      image, label.pk-count { color: $text_color; }
+      &:hover { background-color: transparent; }
+      &:selected, &:selected:focus, &:selected:hover {
+        background-color: $cde-select-bg;
+        color: $cde-select-fg;
+        label, label.pk-count, image { color: $cde-select-fg; }
+      }
+    }
+  }
+  .pk-side-foot { border-top: 2px groove $cde-window-bs; }
+
+  // The banner lies in the front panel's colour.
+  .pk-banner {
+    border: 2px solid;
+    border-color: $cde-panel-ts $cde-panel-bs $cde-panel-bs $cde-panel-ts;
+    background-image: none;
+    background-color: $cde-panel-bg;
+    color: $cde-panel-fg;
+  }
+  .pk-chip {
+    min-height: 16px;
+    border: 2px solid transparent;
+    label { color: $fg_color; }
+  }
+  .pk-chip-install { border: 1px solid $fg_color; }
+  .pk-chip-update {
+    border-color: $cde-select-ts $cde-select-bs $cde-select-bs $cde-select-ts;
+    background-color: $cde-select-bg;
+    label { color: $cde-select-fg; }
+  }
+  .pk-chip-installed image, .pk-here image, .pk-here label,
+  image.pk-need-here, image.pk-need-new { color: $fg_color; }
+  .pk-notice {
+    border-bottom: 2px groove $cde-window-bs;
+    background-color: $bg_color;
+    color: $fg_color;
+  }
+  .pk-shot {
+    padding: 0;
+    border: 2px solid;
+    border-color: $cde-window-bs $cde-window-ts $cde-window-ts $cde-window-bs;
+  }
+  progressbar.pk-progress { @include cde-progress; }
+
+  .pk-tabs {
+    @include cde-segments;
+    button, button:checked, button:checked:hover { outline-color: $fg_color; }
+    button { min-width: 92px; padding: 0 $space-m; }
+    button:disabled, button:checked:disabled { color: $insensitive_fg_color; }
+    button:last-child { border-left: 2px solid $cde-window-ts; }
+    button:last-child:checked { border-left-color: $cde-window-bs; }
+  }
+  .pk-strip { border-bottom: 2px groove $cde-window-bs; }
+  .st-card > .pk-app + .pk-app { border-top: 2px groove $cde-window-bs; }
+  .pk-dialog-body { background-color: $bg_color; }
+}
+
 /************
  * Explorer *
  ************/

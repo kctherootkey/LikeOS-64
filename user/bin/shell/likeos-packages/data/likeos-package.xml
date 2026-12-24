@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The type of LikeOS packages, for /usr/share/mime/packages.
+     Such a file is a ZIP archive whose first entry is manifest.json: the
+     name starts at byte 30 and is 13 bytes long, as byte 26 says.
+     Copyright (C) 2026 The LikeOS Project -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-likeos-package">
+    <comment>LikeOS package</comment>
+    <sub-class-of type="application/zip"/>
+    <generic-icon name="package-x-generic"/>
+    <magic priority="80">
+      <match type="string" value="PK\003\004" offset="0">
+        <match type="little16" value="13" offset="26">
+          <match type="string" value="manifest.json" offset="30"/>
+        </match>
+      </match>
+    </magic>
+    <glob pattern="*.lpkg" weight="80"/>
+  </mime-type>
+</mime-info>

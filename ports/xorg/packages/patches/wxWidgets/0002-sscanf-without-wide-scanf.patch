@@ -1,0 +1,22 @@
+Use wx's own wide sscanf where the C library has none.
+
+wxcrt.cpp has a replacement for vswscanf() on systems without it, by way of
+the narrow one.  The header uses it only where wprintf() is missing as well;
+a C library with wide output but no wide input fell through to swscanf().
+
+--- a/include/wx/wxcrtvararg.h
++++ b/include/wx/wxcrtvararg.h
+@@ -223,7 +223,13 @@
+     int wxCRT_FscanfW(FILE *stream, const wchar_t *format, ...);
+ #else
+     #define wxCRT_ScanfW     wxVMS_USE_STD wscanf
++#ifdef wxNEED_VSWSCANF
++    // Without vswscanf() there is no swscanf() either.  Exported because the
++    // wxSscanf() templates below call it from the code that uses them.
++    int WXDLLIMPEXP_BASE wxCRT_SscanfW(const wchar_t *str, const wchar_t *format, ...);
++#else
+     #define wxCRT_SscanfW    wxVMS_USE_STD swscanf
++#endif
+     #define wxCRT_FscanfW    wxVMS_USE_STD fwscanf
+ #endif
+ #ifdef wxNEED_VSWSCANF

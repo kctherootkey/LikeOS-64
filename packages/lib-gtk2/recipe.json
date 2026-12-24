@@ -1,0 +1,42 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.gtk2",
+  "name": "GTK 2",
+  "version": "2.24.33-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "gtk+" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "Windows, menus and dialogs for older programs",
+  "description": "The previous generation of the GTK toolkit, for programs that have not moved to GTK 3.  LikeOS itself does not need it.",
+  "homepage": "https://www.gtk.org/",
+  "license": "LGPL-2.0-or-later",
+  "license_files": [ "COPYING" ],
+  "dependencies": [
+    { "name": "org.likeos.atk", "version": ">=2.10" },
+    { "name": "org.likeos.cairo", "version": ">=1.14" },
+    { "name": "org.likeos.fontconfig", "version": ">=2.12" },
+    { "name": "org.likeos.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.likeos.glib", "version": ">=2.88" },
+    { "name": "org.likeos.libintl", "version": ">=0.19" },
+    { "name": "org.likeos.libx11", "version": ">=1.6" },
+    { "name": "org.likeos.pango", "version": ">=1.44" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/lib/libgtk-x11-2.0.so.*", "to": "lib/", "links": "keep" },
+    { "from": "sysroot:usr/lib/libgdk-x11-2.0.so.*", "to": "lib/", "links": "keep" },
+    { "from": "sysroot:usr/lib/libgailutil.so.*", "to": "lib/", "links": "keep" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/gtk+-[0-9]*.tar.xz",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

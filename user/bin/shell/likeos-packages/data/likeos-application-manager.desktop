@@ -1,0 +1,19 @@
+[Desktop Entry]
+# LikeOS Application Manager: what is installed, updates, uninstalling
+# (user/bin/shell/likeos-packages).  Settings opens it with Applications.
+# One window per session: starting it again brings the running window
+# forward.
+#
+# Copyright (C) 2026 The LikeOS Project
+Type=Application
+Version=1.0
+Name=Installed Applications
+GenericName=LikeOS Application Manager
+Comment=Update and uninstall applications
+Exec=likeos-application-manager
+TryExec=likeos-application-manager
+Icon=likeos-application-manager
+Terminal=false
+StartupNotify=false
+Categories=System;Settings;PackageManager;GTK;
+Keywords=manager;uninstall;remove;delete;update;updates;upgrade;application;applications;package;packages;program;software;

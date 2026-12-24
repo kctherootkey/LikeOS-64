@@ -1,0 +1,4 @@
+Mousepad looks for its plugins in this directory (lib*.so).  LikeOS builds it
+without any.
+
+Copyright (C) 2026 The LikeOS Project

@@ -1,8 +1,8 @@
 [Desktop Entry]
 # Desktop entry for the Chromium web browser (/usr/bin/chromium, the launcher
 # res/xorg/chromium/chromium.sh).  Installed as
-# /usr/share/applications/chromium.desktop by ports/xorg/gtk3/stage.sh, and
-# only when the browser itself is staged.
+# /usr/share/applications/chromium.desktop by the browser's package
+# (packages/chromium).
 #
 # The MimeType line makes Chromium one of the programs that can open web
 # pages and http(s) links: it is offered under "Open With", and the user can

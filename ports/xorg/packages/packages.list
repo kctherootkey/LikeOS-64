@@ -1,0 +1,44 @@
+# Manifest of the ports that exist only for packages -- one line per package,
+# in DEPENDENCY ORDER.
+#
+#   <section>  <name>  <version>  [explicit-URL]  [gitlab-repo]
+#
+# Same format as ../packages.list, and read by the same fetch.sh, unpack.sh and
+# clean.sh.  build.sh is this directory's own: what it builds is compiled
+# against the shared sysroot (build/xorg-sysroot) but installed into
+# .sysroot/ here, and from there only into the *.lpkg files.
+# Nothing of it reaches the image.
+#
+# The NAME must match the directory the tarball unpacks into (unpack.sh sees to
+# it), because build.sh finds a package's tree by that name.
+#
+# Build order matters.  Do not sort this file.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+# ---- the toolkit --------------------------------------------------------
+# FileZilla's user interface is wxWidgets, which here draws through GTK 3.
+# 3.2 is the stable series and the only one FileZilla accepts: its configure
+# refuses 3.3.
+-         wxWidgets          3.2.12     https://github.com/wxWidgets/wxWidgets/releases/download/v%VERSION%/wxWidgets-%VERSION%.tar.bz2
+
+# ---- FileZilla's libraries ----------------------------------------------
+# FileZilla's own site refuses automated downloads, so the tarballs of its
+# three parts come from the Debian pool, which carries the upstream files
+# unchanged under another name.  (SHA-512 of the client's compared with the
+# one Gentoo records for the upstream file: identical.)
+#
+# libfilezilla is the event loop, sockets, TLS and file layer everything
+# below stands on; fzssh the SSH and SFTP implementation the client uses.
+-         libfilezilla       0.59.0     https://deb.debian.org/debian/pool/main/libf/libfilezilla/libfilezilla_%VERSION%.orig.tar.xz
+# Password hashing for PuTTY's newer private key files, which fzssh reads.
+-         argon2             20190702   https://github.com/P-H-C/phc-winner-argon2/archive/refs/tags/%VERSION%.tar.gz
+-         fzssh              1.5.2      https://deb.debian.org/debian/pool/main/f/fzssh/fzssh_%VERSION%.orig.tar.xz
+
+# ---- FileZilla ----------------------------------------------------------
+# Boost.Regex alone, which needs nothing else of Boost when it is included
+# with BOOST_REGEX_STANDALONE: FileZilla's filters and search use it because
+# libstdc++'s own <regex> overflows the stack on long input (GCC bug 86164).
+# Headers only; nothing of it is packaged.
+-         boost-regex        1.90.0     https://github.com/boostorg/regex/archive/refs/tags/boost-%VERSION%.tar.gz
+-         filezilla          3.72.1     https://deb.debian.org/debian/pool/main/f/filezilla/filezilla_%VERSION%.orig.tar.xz

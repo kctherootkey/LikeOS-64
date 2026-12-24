@@ -1,0 +1,78 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.xfce4-terminal",
+  "name": "Xfce Terminal",
+  "version": "1.2.0-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "xfce4-terminal" },
+  "type": "application",
+  "category": "System",
+  "summary": "A terminal window with tabs",
+  "description": [
+    "Xfce Terminal is the window for the command line: several shells in tabs, as much text to scroll back to as you like, searching in it, and links that open with a click.",
+    "Fonts, colours, keyboard shortcuts and the tool bar are set in its preferences; the colours follow the theme of the desktop until you choose your own."
+  ],
+  "homepage": "https://docs.xfce.org/apps/terminal/start",
+  "license": "GPL-2.0-or-later",
+  "license_files": [ "COPYING" ],
+  "metadata": {
+    "icon": "tree:res/xorg/icons/LikeOS/128x128/apps/org.xfce.terminal.png",
+    "icon_cde": "tree:res/xorg/icons/LikeOS-CDE/128x128/apps/org.xfce.terminal.png"
+  },
+  "entrypoint": "bin/xfce4-terminal",
+  "desktop_entry": "xfce4-terminal.desktop",
+  "icon": "org.xfce.terminal",
+  "dependencies": [
+    { "name": "org.likeos.atk", "version": ">=2.10" },
+    { "name": "org.likeos.cairo", "version": ">=1.14" },
+    { "name": "org.likeos.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.likeos.glib", "version": ">=2.88" },
+    { "name": "org.likeos.gtk3", "version": ">=3.24" },
+    { "name": "org.likeos.lib.vte", "version": ">=0.84" },
+    { "name": "org.likeos.lib.xfce", "version": ">=4.20" },
+    { "name": "org.likeos.libx11", "version": ">=1.6" },
+    { "name": "org.likeos.pango", "version": ">=1.44" },
+    { "name": "org.likeos.pcre2", "version": ">=10.30" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/bin/xfce4-terminal", "to": "bin/" },
+    { "from": "sysroot:usr/share/xfce4/terminal", "to": "share/xfce4/terminal/",
+      "comment": "The colour schemes the preferences offer." },
+    { "from": "sysroot:usr/share/applications/xfce4-terminal.desktop", "to": "share/applications/",
+      "replace": [ [ "\nName=Xfce Terminal\n", "\nName=Terminal\n" ] ],
+      "comment": "The plain name for the terminal to open; the other one is called Xterm." },
+    { "from": "sysroot:usr/share/applications/xfce4-terminal-settings.desktop", "to": "share/applications/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/xfce4-terminal.desktop" },
+    { "from": "tree:res/man/xfce4-terminal.1", "to": "share/man/man1/" },
+    { "from": "sysroot:usr/share/icons/hicolor/*/apps/org.xfce.terminal.*", "to": "share/icons/hicolor/" },
+    { "from": "sysroot:usr/share/icons/hicolor/*/apps/org.xfce.terminal-settings.*", "to": "share/icons/hicolor/" },
+    { "from": "tree:res/xorg/icons/LikeOS/*/apps/org.xfce.terminal.png", "to": "share/icons/LikeOS/" },
+    { "from": "tree:res/xorg/icons/LikeOS/*/apps/org.xfce.terminal-settings.png", "to": "share/icons/LikeOS/" },
+    { "from": "tree:res/xorg/icons/LikeOS-CDE/*/apps/org.xfce.terminal.png", "to": "share/icons/LikeOS-CDE/" },
+    { "from": "tree:res/xorg/icons/LikeOS-CDE/*/apps/org.xfce.terminal-settings.png", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/xfce4-terminal", "source": "bin/xfce4-terminal" },
+    { "kind": "link", "path": "/usr/share/xfce4", "source": "share/xfce4" },
+    { "kind": "copy", "path": "/usr/share/applications/",
+      "source": "share/applications/*.desktop" },
+    { "kind": "link", "path": "/usr/share/man/man1/xfce4-terminal.1",
+      "source": "share/man/man1/xfce4-terminal.1" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*" },
+    { "kind": "shortcut", "path": "xfce4-terminal.desktop",
+      "source": "share/desktop/xfce4-terminal.desktop" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/xfce4-terminal-[0-9]*.tar.xz",
+    "ports/xorg/gtk3/patches/xfce4-terminal",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

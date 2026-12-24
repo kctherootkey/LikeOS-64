@@ -43,6 +43,22 @@ RTLD="$ROOT/user/lib/rtld"
 LDS="$ROOT/user/bin/user_dyn.lds"
 CRT1="$LIBC/crt1.o"
 SYSROOT="${LIKEOS_SYSROOT:-$ROOT/build/xorg-sysroot}"
+
+# A second sysroot, searched beside the first.
+#
+# ports/xorg/packages builds against the shared sysroot but must not add to it:
+# what it makes goes into packages, not into the image.  Its libraries and
+# headers live in a tree of their own, named here.  Unset, which is the case
+# for every other port, nothing below changes.
+OVERLAY="${LIKEOS_OVERLAY_SYSROOT:-}"
+OVERLAY_INC=""
+OVERLAY_LIB=""
+OVERLAY_RPATH=""
+if [ -n "$OVERLAY" ]; then
+	OVERLAY_INC="-isystem $OVERLAY/usr/include"
+	OVERLAY_LIB="-L$OVERLAY/usr/lib"
+	OVERLAY_RPATH=":$OVERLAY/usr/lib"
+fi
 ZLIB="$ROOT/ports/lib/zlib-1.3.1"
 # The X server wants a SHA-1 implementation; OpenSSL is already ported, so use
 # that rather than adding another crypto library to the tree.
@@ -50,7 +66,7 @@ OPENSSL="$ROOT/ports/openssl-3.5.6"
 
 GCC_INC="$(gcc -print-file-name=include)"
 
-INCLUDES="-nostdinc \
+INCLUDES="-nostdinc $OVERLAY_INC \
   -isystem $SYSROOT/usr/include \
   -isystem $LIBC/include \
   -isystem $ZLIB \
@@ -143,7 +159,7 @@ if [ "$is_link" = "0" ]; then
 fi
 
 # Shared library or executable?  Both need the sysroot on the library path.
-LIBDIRS="-L$LIBC -L$RTLD -L$SYSROOT/usr/lib -L$ROOT/build -L$OPENSSL"
+LIBDIRS="-L$LIBC -L$RTLD -L$SYSROOT/usr/lib -L$ROOT/build -L$OPENSSL $OVERLAY_LIB"
 
 # Stop -lfoo from ever reaching a build-host library.
 #
@@ -168,7 +184,7 @@ NO_HOST_LIBS="-Wl,--sysroot=$SYSROOT"
 # script while trying to satisfy our libraries' need for "libc.so", and pulls
 # the host C library into the link.  The failure names errno and TLS sections
 # and says nothing about the real cause.
-RPATH_LINK="-Wl,-rpath-link,$LIBC:$RTLD:$SYSROOT/usr/lib:$ROOT/build:$OPENSSL"
+RPATH_LINK="-Wl,-rpath-link,$LIBC:$RTLD:$SYSROOT/usr/lib:$ROOT/build:$OPENSSL$OVERLAY_RPATH"
 
 if [ "$is_shared" = "1" ]; then
 	# -Bsymbolic-functions: bind a library's own calls internally, which

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- LikeOS icon: application-x-likeos-package, 16 pixels.
+     Drawn by res/xorg/icons/draw-icons.py: edit that, not this file.
+     Copyright (C) 2026 The LikeOS Project -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<defs><linearGradient id="g1" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="60"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#f2f5fa"/></linearGradient><linearGradient id="g2" gradientUnits="userSpaceOnUse" x1="36" y1="20" x2="45.6" y2="10.4"><stop offset="0" stop-color="#f4f6fa"/><stop offset="1" stop-color="#d9dfe9"/></linearGradient><linearGradient id="g3" gradientUnits="userSpaceOnUse" x1="0" y1="40" x2="0" y2="52"><stop offset="0" stop-color="#446fdc"/><stop offset="1" stop-color="#2754c6"/></linearGradient><linearGradient id="g4" gradientUnits="userSpaceOnUse" x1="0" y1="12" x2="0" y2="38"><stop offset="0" stop-color="#5a9ff5"/><stop offset="1" stop-color="#2a6fdc"/></linearGradient><linearGradient id="g5" gradientUnits="userSpaceOnUse" x1="0" y1="12" x2="0" y2="38"><stop offset="0" stop-color="#2f74df"/><stop offset="1" stop-color="#1a4fae"/></linearGradient></defs>
+<g transform="scale(0.25)">
+<path d="M16 4H36L52 20V56A4 4 0 0 1 48 60H16A4 4 0 0 1 12 56V8A4 4 0 0 1 16 4Z" fill="#b9c1ce"/>
+<path d="M16 8H34.4L48 21.6V56A0 0 0 0 1 48 56H16A0 0 0 0 1 16 56V8A0 0 0 0 1 16 8Z" fill="url(#g1)"/>
+<path d="M36 4V20Q36 20 36 20H52Z" fill="#b9c1ce"/>
+<path d="M40 13.6V16Q40 16 40 16H42.4Z" fill="url(#g2)"/>
+<path d="M16 40H48V52H16Z" fill="url(#g3)"/>
+<path d="M18.48 18.76L32 25.52L32 38L18.48 31.24Z" fill="url(#g4)"/>
+<path d="M45.52 18.76L32 25.52L32 38L45.52 31.24Z" fill="url(#g5)"/>
+<path d="M32 12L45.52 18.76L32 25.52L18.48 18.76Z" fill="#93c1fa"/>
+</g>
+</svg>

@@ -1,0 +1,10 @@
+# A Type=Link shortcut, not a copy of the application's own desktop entry --
+# see res/etc/skel/Desktop/xterm.desktop for why that distinction matters to
+# PCManFM.
+#
+# Copyright (C) 2026 The LikeOS Project
+[Desktop Entry]
+Type=Link
+Name=Text Editor
+Icon=org.xfce.mousepad
+URL=/usr/share/applications/org.xfce.mousepad.desktop

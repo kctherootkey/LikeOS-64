@@ -1,0 +1,92 @@
+#!/bin/sh
+# Install packages into a staging tree of the image.
+#
+# The tree gets what the package manager needs on a running system (its
+# directories, the repository list, the trusted key, the list of what LikeOS
+# provides itself) and then the packages, with the package manager itself: its
+# build for this machine installs into the tree as it would into /, so the
+# image starts with a true database, and every program of these packages can be
+# removed, updated and installed again like one the user chose.
+#
+# Usage:
+#   stage-packages.sh -l LIKEPKG -c GLIB-COMPILE-SCHEMAS -r DIR -k KEY.pub \
+#           -s SYSTEM.json STAGING-ROOT NAME...
+#
+#   -r  the directory with the packages and their index (packages/out)
+#   -s  written by "lpkg-build.py system"
+#
+# NAME is the file name of a package without .lpkg.  The named packages are
+# recorded as chosen by the user, the libraries they need as needed by them.
+# One that is not there is left out with a message: an image without a browser
+# is a working image.
+#
+# SOURCE_DATE_EPOCH, when set, is the time the database records.  Can be
+# repeated on the same tree.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+set -eu
+umask 022
+
+here=$(cd "$(dirname "$0")" && pwd)
+conf=$here/../res/etc/likeos/packages/repositories.conf
+likepkg= compile= out= key= system=
+while getopts l:c:r:k:s: o; do
+	case $o in
+	l) likepkg=$OPTARG ;;
+	c) compile=$OPTARG ;;
+	r) out=$(cd "$OPTARG" && pwd) ;;
+	k) key=$OPTARG ;;
+	s) system=$OPTARG ;;
+	*) exit 2 ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -ge 1 ] && [ -n "$likepkg" ] && [ -n "$compile" ] && [ -n "$out" ] &&
+	[ -n "$key" ] && [ -n "$system" ] || {
+	echo "usage: stage-packages.sh -l LIKEPKG -c GLIB-COMPILE-SCHEMAS" \
+		"-r DIR -k KEY.pub -s SYSTEM.json STAGING-ROOT NAME..." >&2
+	exit 2
+}
+root=$1
+shift
+
+# The library directory of the packages is there from the start: the program
+# loader looks into it, installed packages or not.
+etc=$root/etc/likeos/packages
+install -d -m 0755 "$root/etc/likeos" "$etc" "$etc/keys" \
+	"$root/usr/share/likeos" "$root/usr/share/likeos/packages" \
+	"$root/usr/lib/likeos" "$root/usr/lib/likeos/lib" \
+	"$root/Applications" "$root/var/lib" "$root/etc/skel/Desktop" \
+	"$root/root/Desktop"
+install -m 0644 "$key" "$etc/keys/"
+install -m 0644 "$system" "$root/usr/share/likeos/packages/system.json"
+
+ids=
+for name in "$@"; do
+	if [ -f "$out/$name.lpkg" ]; then
+		ids="$ids org.likeos.$name"
+	else
+		echo "stage-packages.sh: no $out/$name.lpkg:" \
+			"the image is made without it" >&2
+	fi
+done
+
+run() {
+	"$likepkg" --root "$root" --tool "glib-compile-schemas=$compile" "$@"
+}
+
+if [ -n "$ids" ]; then
+	# The directory serves as the repository, so that the libraries are
+	# found, and recorded, as what the programs need.
+	trap 'install -m 0644 "$conf" "$etc/repositories.conf"' EXIT
+	echo "url = file://$out/" >"$etc/repositories.conf"
+	run refresh
+	run install -y $ids
+	run verify
+	# What was fetched came from that directory, not from the repository
+	# of a running system.
+	find "$root/var/lib/likepkg/cache" -type f -exec rm -f {} +
+else
+	install -m 0644 "$conf" "$etc/repositories.conf"
+fi

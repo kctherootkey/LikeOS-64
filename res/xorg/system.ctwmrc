@@ -469,6 +469,9 @@ Button2 =	: frame		: f.raiselower
 #
 # When a program is added to ports/xorg/packages.list and staged, add it here.
 #
+# Programs that are packages, and so can be uninstalled, are started through
+# likeos-launch, which then opens the package installer at them instead.
+#
 # The browser is named the way res/xorg/applications/renames names it:
 # program and role together, so the entry says what it opens.
 #
@@ -477,11 +480,11 @@ menu "defops" ("#141a24":"#eef3fd")
     "LikeOS"		f.title
     "Xterm"		!"xterm&"
     "LikeOS Explorer"	!"likeos-explorer &"
-    "Editor"		!"mousepad &"
-    "Mail"		!"claws-mail &"
-    "Chromium Web Browser"	!"chromium &"
+    "Editor"		!"/usr/libexec/likeos-launch org.likeos.mousepad mousepad &"
+    "Mail"		!"/usr/libexec/likeos-launch org.likeos.claws-mail claws-mail &"
+    "Chromium Web Browser"	!"/usr/libexec/likeos-launch org.likeos.chromium chromium &"
     "LikeOS Media Player"	!"mediaplayer &"
-    "Calculator"	!"galculator &"
+    "Calculator"	!"/usr/libexec/likeos-launch org.likeos.galculator galculator &"
     ""			f.separator
     "Restart session"	f.restart
     "Exit session"	f.function "exit-session"

@@ -1,0 +1,154 @@
+LIKEPKG(1)                       User Commands                      LIKEPKG(1)
+
+NAME
+       likepkg - install, update and remove programs
+
+SYNOPSIS
+       likepkg install [--reinstall] name|file.lpkg...
+       likepkg remove [--keep-dependencies] [--force] name...
+       likepkg update [name...]
+       likepkg upgrade
+       likepkg rollback name
+       likepkg autoremove
+       likepkg list [--available|--updates] [--libraries] [--json]
+       likepkg search text
+       likepkg info name|file.lpkg
+       likepkg files name
+       likepkg owner path
+       likepkg verify [name...]
+       likepkg refresh
+       likepkg recover
+
+DESCRIPTION
+       likepkg manages the programs that are packages.  It does what the pack-
+       age  installer  and  the  application manager of the desktop do, from a
+       terminal and also without a desktop.
+
+       A name is the full name of a  package  (org.likeos.hexchat),  the  last
+       part  of  it (hexchat) or the name likepkg list shows.  Before anything
+       is changed, likepkg says what will be installed and removed and asks.
+
+       Only the administrator can change packages.  For everybody else likepkg
+       asks for the administrator's password  and  has  the  package  service,
+       likepkgd,  do  the  work;  the password is not asked for again for five
+       minutes in the same login.  Looking (list, search, info, files,  owner)
+       needs no password.
+
+   Dependencies
+       What  a program needs is installed with it.  When a program is removed,
+       the packages that were installed only because  of  it  are  removed  as
+       well,  but  never  one  that another installed program still needs, and
+       never one that was installed by name.  Installing  a  package  by  name
+       that is already there as a dependency makes it one that stays.
+
+   Interrupted changes
+       A  change  is  made  completely  or  not  at all.  When the computer is
+       switched off in the middle, the next start finishes the change or takes
+       it back.
+
+COMMANDS
+       install
+              Install packages from the repository, or from package files.
+
+       remove Remove packages, and what only they needed.  Settings  files  in
+              /etc  that were changed stay, and so do the files in home direc-
+              tories.
+
+       update Install the newer versions of the named packages, or of all.
+
+       upgrade
+              refresh, then update of everything.
+
+       rollback
+              Go back to the version a package had before its last update.
+
+       autoremove
+              Remove dependencies that nothing needs any more.
+
+       list   The installed programs; with --available what the repository of-
+              fers, with --updates what has a newer version.
+
+       search Packages with the text in their name or description.
+
+       info   Version, publisher, licence, size, what it needs and what  needs
+              it.
+
+       files  The files a package put on the system.
+
+       owner  The package a file belongs to.
+
+       verify Compare  the  installed  files with the lists signed by the pub-
+              lisher and name every difference.
+
+       refresh
+              Fetch the list of packages from the repository.
+
+       recover
+              Finish or undo an interrupted change.  Runs at  every  start  of
+              the system.
+
+OPTIONS
+       -y, --yes
+              Do not ask before changing something.
+
+       --keep-dependencies
+              Remove  only  the named packages and keep what only they needed.
+              autoremove removes it later.
+
+       --reinstall
+              Install a package again that is already there in the  same  ver-
+              sion.
+
+       --force
+              Also when programs of the package are running.  For root only.
+
+       --libraries
+              Show libraries, too.
+
+       --json Print list, search and info in a form for other programs.
+
+       --root dir
+              Work  on the LikeOS system in this directory instead of the run-
+              ning one.
+
+       --keys dir
+              Trust the public keys in this directory.
+
+       --tool name=path
+              Where  glib-compile-schemas  or  update-mime-database  is,  with
+              --root.
+
+FILES
+       /Applications
+              The installed programs, one directory each.
+
+       /usr/lib/likeos
+              The libraries that came with packages.
+
+       /etc/likeos/packages/repositories.conf
+              Where packages come from, see likepkg.conf(5).
+
+       /etc/likeos/packages/keys
+              The keys of the publishers this system trusts.
+
+       /var/lib/likepkg
+              The record of all installed packages and files, and downloads.
+
+EXIT STATUS
+       0  when  it is done or there was nothing to do, 1 when something failed
+       or was declined, 2 for a wrong command line.
+
+EXAMPLES
+       likepkg install filezilla
+              Install FileZilla and the libraries it needs.
+
+       likepkg remove hexchat
+              Remove HexChat and what nothing else uses.
+
+       likepkg upgrade
+              Bring all programs up to date.
+
+SEE ALSO
+       likepkg.conf(5)
+
+LikeOS                           December 2026                      LIKEPKG(1)

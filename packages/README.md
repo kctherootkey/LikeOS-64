@@ -1,0 +1,165 @@
+# Making LikeOS packages
+
+Copyright (C) 2026 The LikeOS Project
+
+A package is made from a recipe, `packages/<name>/recipe.json`, by
+`host/lpkg-build.py`.  What comes out is described in [FORMAT.md](FORMAT.md).
+This file is about what goes in.
+
+## The builder
+
+    host/lpkg-build.py keygen
+    host/lpkg-build.py build packages/<name>... --system-libs DIR...
+    host/lpkg-build.py index packages/out
+    host/lpkg-build.py sources packages/out
+    host/lpkg-build.py verify packages/out/*.lpkg
+    host/lpkg-build.py system OUT
+
+It needs Python 3.12 and, for Ed25519, either the Python package
+`cryptography` or the `openssl` command.
+
+**keygen** makes the release key, once.  The private half goes to
+`$LIKEPKG_SIGNING_DIR` (`~/.config/likeos-signing` if that is not set),
+readable by its owner only; the public half to
+`res/etc/likeos/packages/keys/likeos.pub`, which is in the tree and in every
+image.  An existing key is never replaced.  When the tree has a public key and
+the private one is missing or a different one, it stops: every LikeOS system
+out there trusts the key in the tree, so the right thing is to bring back the
+private key from its backup.  **Keep a backup of that directory.  Without the
+key no installed system accepts another update.**
+
+**build** collects the files, checks them, strips them (`NO_STRIP=1` or
+`NO_STRIP_USER=1` keeps the symbols), signs the package and writes it to
+`packages/out` (`--out`).  The same recipe, files and `SOURCE_DATE_EPOCH` give
+the same bytes.  `--system-libs` names the directories with the libraries
+LikeOS itself has, normally `build/ext4_staging/lib`.  `--source NAME=DIR`
+moves one of the sources below.
+
+**index** checks every package in a directory and writes `index.json`, its
+signature, `icons/` and `screenshots/`.  That directory is what is uploaded to
+the repository.  The serial of the index rises when the packages change and
+stays when they do not.
+
+**sources** writes `sources/<package>-<version>.tar` beside the packages: the
+unchanged upstream archives, the patches and the build scripts of every
+package whose recipe has `sources`.  Most of these programs are under the GNU
+licences: whoever passes on the packages has to offer this source code too, so
+the directory is uploaded with them.  Chromium's upstream archive (4.8 GB) is
+not in its file, `packages.list` in there says where it is.
+
+**verify** reads packages back with none of the code that wrote them, as
+strictly as the format allows.  `--keys` names the trusted keys.
+
+**system** writes `system.json` from `system-provides.json`: the parts of
+LikeOS packages may depend on, by name and version.  The versions come from
+the port manifests, so they cannot be forgotten.  LikeOS's own version is
+`LIKEOS_VERSION`; in a package version `-` starts the revision, so
+`0.2.9-HEAD` is written `0.2.9~HEAD`, which sorts before `0.2.9`.
+
+## In the build
+
+`packages/packages.mk`, a part of the top-level Makefile, runs all of this:
+
+- `make` (or only `make packages`) builds the packages that are missing in
+  `packages/out` and leaves the others alone, whatever changed in their
+  sources; it says which ones are older than what they are made from.
+  `make clean` keeps them, `make distclean` deletes them.
+- To build one again, delete its file and run `make`.
+- `make BUILD_PACKAGES=1` builds all of them again, FileZilla and its
+  libraries from source.
+- The first build makes the signing key.  On a second computer, bring the
+  key's directory along: the public key in the tree and it belong together.
+
+The packages named in `PACKAGES_PREINSTALLED` are on the image from the
+start: `host/stage-packages.sh` installs them into the staging tree with
+likepkg itself.  What the image's ports install for them is kept out of the
+system by `ports/xorg/packaged.sh`.  `host/test-packages.sh` checks all of it
+on a copy of the staged image.
+
+**A new version**: raise `version` in the recipe (the part after `-` when only
+the package changes), delete the old file, run `make packages`, upload
+`packages/out`.
+
+## The recipe
+
+JSON, unknown members are errors, and a `"comment"` is allowed nearly
+everywhere.  The members with the meaning they have in the manifest:
+
+`id`, `name`, `version`, `architecture` (`x86_64` if missing), `type`,
+`publisher` (The LikeOS Project), `summary`, `description` (a text, or a list
+of paragraphs), `category`, `homepage`, `license`, `provides`, `conflicts`,
+`entrypoint`, `desktop_entry`, `icon`.
+
+And these:
+
+| Member | Meaning |
+|---|---|
+| `upstream` | `{"list": "ports/.../packages.list", "package": "name"}`: the version without its revision has to be the one this port manifest builds |
+| `license_files` | the licence texts, put together as `metadata/LICENSE` |
+| `metadata` | `{"icon", "icon_cde", "screenshot"}`: PNG files; the icons 128x128 |
+| `files` | the package's tree, see below |
+| `install` | the manifest's list; a `source` may be a pattern, then `path` ends in `/` and gets the part below the fixed start of the pattern |
+| `dependencies` | `[{"name", "version", "reason"}]`, see below |
+| `sources` | patterns, from the top of the tree, of what has to be offered as the source code |
+| `private_libraries` | patterns of files in `lib/` of a library package that other packages are not to use |
+
+Raise the revision (`3.72.1-1`, `3.72.1-2`) when a package changes and its
+upstream version does not: an update is only offered for a higher version.
+
+### Sources
+
+A file is named `SOURCE:path`.  Without a source it is in the recipe's
+directory.
+
+| Source | Directory |
+|---|---|
+| `tree` | the source tree |
+| `sysroot` | `build/xorg-sysroot`, where the X.Org and GTK3 ports are installed |
+| `openssh` | `build/openssh` |
+| `overlay` | `ports/xorg/packages/.sysroot`, the ports made only for packages |
+| `chromium` | the output directory of the Chromium build |
+
+### files
+
+    { "from": "overlay:usr/bin/filezilla", "to": "bin/" }
+    { "from": "overlay:usr/lib/libfoo.so.*", "to": "lib/", "links": "keep" }
+    { "link": "lib/libfoo.so.1", "target": "libfoo.so.1.2" }
+
+`from` is a file, a directory (with all below it) or a pattern with `*`, `?`,
+`[...]` and `**`.  `to` is the new name, or a directory when it ends in `/`;
+files found by a pattern or in a directory keep the path they have below its
+fixed part.  Optional members: `exclude` (patterns, a directory's name leaves
+out all of it), `optional` (nothing found is not an error), `mode` (`"0644"`
+or `"0755"`; otherwise 0755 for what is executable and 0644 for the rest),
+`strip` (`false` leaves a file alone), `links` (`"keep"`; otherwise a link is
+replaced by what it points to) and `replace` (`[["old", "new"], ...]`, each of
+which must occur).
+
+### Libraries
+
+Every shared library directly in `lib/` of a library package gets its link
+`/usr/lib/likeos/lib/<soname>` in the manifest by itself.
+
+The builder refuses a package when
+
+- a library a program or library names (`DT_NEEDED`) is not in the package
+  where the loader finds it, not in a package it depends on, and not in
+  LikeOS;
+- that library belongs to a package, or to a part of LikeOS listed in
+  `system-provides.json`, which is not among the dependencies;
+- a dependency with libraries is there and nothing uses it.  A program that is
+  started, or a module that is loaded at run time, cannot be seen: say so with
+  `"reason"`;
+- a dependency does not accept the version there is;
+- a symbol is used that no library defines.
+
+## Ports that exist only as packages
+
+`ports/xorg/packages` builds wxWidgets, libfilezilla, Argon2, fzssh and
+FileZilla into a directory of its own (`fetch.sh`, then `build.sh`), so that
+nothing of them gets into the image.  The icons of FileZilla are drawn by
+`filezilla/draw-icons.py`.
+
+fzssh is under the GNU Affero General Public License with additional terms
+(`lib-fzssh/NOTICE`): whoever passes on the package has to offer the source
+too, and the notice in it has to stay.

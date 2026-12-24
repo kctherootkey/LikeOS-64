@@ -1,0 +1,40 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.filezilla",
+  "name": "libfilezilla",
+  "version": "0.59.0-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "libfilezilla" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "Sockets, TLS, events and files for FileZilla",
+  "description": "The base library of the FileZilla programs: an event system, sockets with TLS, rate limits, files, processes and text conversion.",
+  "homepage": "https://lib.filezilla-project.org/",
+  "license": "GPL-2.0-or-later",
+  "license_files": [ "COPYING" ],
+  "dependencies": [
+    { "name": "org.likeos.gmp", "version": ">=6.2" },
+    { "name": "org.likeos.gnutls", "version": ">=3.8" },
+    { "name": "org.likeos.libiconv" },
+    { "name": "org.likeos.libstdcxx", "version": ">=13" },
+    { "name": "org.likeos.nettle", "version": ">=3.10" }
+  ],
+  "files": [
+    { "from": "overlay:usr/lib/libfilezilla.so*", "to": "lib/", "links": "keep",
+      "exclude": [ "libfilezilla.so" ] },
+    { "from": "overlay:usr/share/locale/**/libfilezilla.mo", "to": "share/locale/" }
+  ],
+  "sources": [
+    "ports/xorg/packages/libfilezilla-[0-9]*.tar.xz",
+    "ports/xorg/packages/packages.list",
+    "ports/xorg/packages/checksums.sha256",
+    "ports/xorg/packages/fetch.sh",
+    "ports/xorg/packages/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/packages/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py",
+    "ports/xorg/packages/wide-string.cpp",
+    "ports/xorg/packages/wide-string.h"
+  ]
+}

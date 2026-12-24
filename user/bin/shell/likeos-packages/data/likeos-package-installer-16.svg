@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<!-- LikeOS Package Installer: the application icon at 16 pixels.
+     Drawn by data/draw-svg.py.
+     Copyright (C) 2026 The LikeOS Project -->
+<defs><linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="1" y1="1" x2="9" y2="15"><stop offset="0" stop-color="#4a9bf5"/><stop offset="1" stop-color="#1c50b4"/></linearGradient></defs>
+<path d="M4.5 1H11.5A3.5 3.5 0 0 1 15 4.5V11.5A3.5 3.5 0 0 1 11.5 15H4.5A3.5 3.5 0 0 1 1 11.5V4.5A3.5 3.5 0 0 1 4.5 1Z" fill="url(#tile)"/>
+<path d="M7 3H9V6H11L8 9L5 6H7Z" fill="#ffd45e"/>
+<path d="M3 8H4.5V11H11.5V8H13V13H3Z" fill="#ffffff"/>
+</svg>

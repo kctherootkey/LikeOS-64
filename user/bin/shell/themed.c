@@ -53,7 +53,8 @@
  *       their defaults or at what was written here last, so a terminal
  *       setting the user chose stays (~/.config/likeos/
  *       theme-xfce4-terminal records what was written, and what was there
- *       before, which Classic gives back);
+ *       before, which Classic gives back); a theme applied while the
+ *       terminal is not installed is made up for when it is;
  *     and Classic gives back exactly the system defaults.  Anything the user
  *     changes afterwards -- a wallpaper of their own -- is left alone until
  *     the theme changes again.
@@ -164,6 +165,7 @@ static char path_rc[PATH_MAX], path_rc_tmp[PATH_MAX], path_xres[PATH_MAX],
 	path_pcmanfm_user[PATH_MAX], path_galc[PATH_MAX],
 	path_galc_tmp[PATH_MAX], path_claws[PATH_MAX], path_claws_tmp[PATH_MAX],
 	path_claws_ours[PATH_MAX], path_term_ours[PATH_MAX],
+	path_term_missed[PATH_MAX],
 	path_config[PATH_MAX], path_gtk_dir[PATH_MAX];
 
 static void join(char *buf, size_t cap, const char *a, const char *b);
@@ -1523,8 +1525,14 @@ static void term_run(int wait)
 	const char *vals[TERM_PROPS];
 	pid_t pid;
 
-	if (access(XFCONF_QUERY, X_OK) != 0)
+	if (access(XFCONF_QUERY, X_OK) != 0) {
+		/* Not installed now: apps_step() makes up for it once it is. */
+		mkdirs_for(path_term_missed);
+		close(open(path_term_missed, O_WRONLY | O_CREAT | O_CLOEXEC,
+			   0644));
 		return;
+	}
+	unlink(path_term_missed);
 	term_values(v);
 	for (size_t i = 0; i < TERM_PROPS; i++)
 		vals[i] = v[i];
@@ -2153,6 +2161,13 @@ static void apps_step(void)
 		}
 		replace_file(stamp_path, tmp, line, (size_t)n);
 	}
+	/* A theme was applied while the terminal was not installed. */
+	if (access(path_term_missed, F_OK) == 0) {
+		if (access(XFCONF_QUERY, X_OK) == 0)
+			term_apply();
+		else
+			apps_pending++;
+	}
 }
 
 /* --- applying a theme ------------------------------------------------------------ */
@@ -2266,6 +2281,8 @@ static void paths(void)
 	     "/.config/likeos/theme-claws-mail");
 	join(path_term_ours, sizeof(path_term_ours), home,
 	     "/.config/likeos/theme-xfce4-terminal");
+	join(path_term_missed, sizeof(path_term_missed), home,
+	     "/.config/likeos/theme-xfce4-terminal-missed");
 	join(path_config, sizeof(path_config), conf, "");
 	join(path_gtk_dir, sizeof(path_gtk_dir), conf, "/gtk-3.0");
 }

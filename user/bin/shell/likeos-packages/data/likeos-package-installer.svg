@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<!-- LikeOS Package Installer: the application icon, master drawing.
+     Drawn by data/draw-svg.py.
+     Copyright (C) 2026 The LikeOS Project -->
+<defs><filter id="f1" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="1.3"/></filter><linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="4" y1="4" x2="36" y2="60"><stop offset="0" stop-color="#4a9bf5"/><stop offset="1" stop-color="#1c50b4"/></linearGradient><linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="0" y1="4" x2="0" y2="60"><stop offset="0" stop-color="#ffffff" stop-opacity="0.45"/><stop offset="0.5" stop-color="#ffffff" stop-opacity="0.08"/><stop offset="1" stop-color="#000000" stop-opacity="0.12"/></linearGradient><linearGradient id="l" gradientUnits="userSpaceOnUse" x1="14" y1="34" x2="32" y2="54"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#dce9fb"/></linearGradient><linearGradient id="r" gradientUnits="userSpaceOnUse" x1="32" y1="34" x2="50" y2="54"><stop offset="0" stop-color="#c4d9f7"/><stop offset="1" stop-color="#a3c2ee"/></linearGradient><linearGradient id="a" gradientUnits="userSpaceOnUse" x1="32" y1="10" x2="32" y2="36"><stop offset="0" stop-color="#ffe08a"/><stop offset="1" stop-color="#f5ae2c"/></linearGradient></defs>
+<path d="M17 4H47A13 13 0 0 1 60 17V47A13 13 0 0 1 47 60H17A13 13 0 0 1 4 47V17A13 13 0 0 1 17 4Z" fill="#0b1730" opacity="0.28" transform="translate(0 1.4)" filter="url(#f1)"/>
+<path d="M17 4H47A13 13 0 0 1 60 17V47A13 13 0 0 1 47 60H17A13 13 0 0 1 4 47V17A13 13 0 0 1 17 4Z" fill="url(#tile)"/>
+<path d="M17 4.5H47A12.5 12.5 0 0 1 59.5 17V47A12.5 12.5 0 0 1 47 59.5H17A12.5 12.5 0 0 1 4.5 47V17A12.5 12.5 0 0 1 17 4.5Z" fill="none" stroke="url(#rim)" stroke-width="1"/>
+<path d="M17 4H47A13 13 0 0 1 60 17V26C44 22 20 32 4 30V17A13 13 0 0 1 17 4Z" fill="#ffffff" opacity="0.08"/>
+<path d="M16 31.5L32 24L48 31.5L32 39Z" fill="#12397f" />
+<path d="M16 31.5L32 24L28 19.5L11 27Z" fill="#e4eefc" />
+<path d="M48 31.5L32 24L36 19.5L53 27Z" fill="#d2e2f9" />
+<path d="M28.5 10.5H35.5V23H41L32 33.5L23 23H28.5Z" fill="url(#a)" stroke="#c47d10" stroke-width="0.8" stroke-linejoin="round"/>
+<path d="M16 31.5L32 39L32 54L16 46.5Z" fill="url(#l)" />
+<path d="M48 31.5L32 39L32 54L48 46.5Z" fill="url(#r)" />
+<path d="M16 31.5L32 39L27.5 43.5L11 35.5Z" fill="#ffffff" />
+<path d="M48 31.5L32 39L36.5 43.5L53 35.5Z" fill="#e8f1fd" />
+</svg>

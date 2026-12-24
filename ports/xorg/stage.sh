@@ -22,6 +22,8 @@ DEST=${1:?usage: stage.sh <staging-root>}
 	exit 1
 }
 
+. "$here/packaged.sh"
+
 mkdir -p "$DEST/lib" "$DEST/usr/bin" "$DEST/etc/X11" \
 	"$DEST/usr/lib/xorg/modules" "$DEST/usr/share/X11" \
 	"$DEST/usr/share/fonts/X11/misc" "$DEST/var/log"
@@ -33,9 +35,11 @@ mkdir -p "$DEST/lib" "$DEST/usr/bin" "$DEST/etc/X11" \
 # libraries and what every binary here is linked with (-rpath /lib).  Only the
 # real files and their SONAME links are copied: the unversioned .so symlinks
 # exist for the linker at build time and nothing loads them at runtime.
+# Libraries that come with a package are left out (packaged.sh).
 # ---------------------------------------------------------------------------
 for f in "$SYSROOT"/usr/lib/*.so.*; do
 	[ -e "$f" ] || continue
+	packaged_lib "$f" && continue
 	# libstdc++ installs a debugger script beside the library, named
 	# libstdc++.so.<version>-gdb.py, which this glob matches.  It teaches gdb
 	# to print an std::string readably and is of no use to a system with

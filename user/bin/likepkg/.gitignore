@@ -1,0 +1,4 @@
+/likepkg
+*.o
+*.d
+/host-build/

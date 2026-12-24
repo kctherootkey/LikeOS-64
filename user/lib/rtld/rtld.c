@@ -3895,6 +3895,14 @@ static dso_t *rtld_try_list(const char *list, const char *seps,
 	return NULL;
 }
 
+/* Where the package manager links the shared libraries of installed library
+ * packages, by soname.  Searched after /lib, so a package never replaces a
+ * library of the system.  Only root can write there, so set-id programs may
+ * use it too.  (The host test gives a directory of its own.) */
+#ifndef RTLD_PACKAGE_LIB_DIR
+#define RTLD_PACKAGE_LIB_DIR "/usr/lib/likeos/lib/"
+#endif
+
 /* Load `name' on behalf of `loader' (the object that needs it, or the caller
  * of dlopen; NULL for none), or find it already loaded.
  *
@@ -3905,9 +3913,12 @@ static dso_t *rtld_try_list(const char *list, const char *seps,
  *      DT_RUNPATH, and skipping any object that has one;
  *   2. LD_LIBRARY_PATH, unless the program is set-id;
  *   3. the DT_RUNPATH of `loader' (only its own: it is not inherited);
- *   4. /lib, then the root. */
+ *   4. /lib, then the libraries of installed packages, then the root. */
 static dso_t *rtld_load_library(const char *name, dso_t *loader)
 {
+	static const char sys_dirs[][sizeof(RTLD_PACKAGE_LIB_DIR)] = {
+		"/lib/", RTLD_PACKAGE_LIB_DIR, "/"
+	};
 	int slash = rtld_has_slash(name);
 
 	/* A bare name already loaded under that name or soname is that object.
@@ -3968,21 +3979,21 @@ static dso_t *rtld_load_library(const char *name, dso_t *loader)
 	    (d = rtld_try_list(loader->runpath, ":", loader, name, loader)))
 		return d;
 
-	/* "/lib/" + name.  Names are short as a rule, so a small buffer on the
-	 * stack serves; a longer one (up to a whole path) gets pages for the
-	 * duration of the search rather than a PATH_MAX array on the stack of
-	 * whichever thread called dlopen. */
+	/* The directory + name.  Names are short as a rule, so a small buffer
+	 * on the stack serves; a longer one (up to a whole path) gets pages for
+	 * the duration of the search rather than a PATH_MAX array on the stack
+	 * of whichever thread called dlopen. */
 	char sbuf[256];
 	char *path = sbuf;
 	size_t map_len = 0;
-	size_t n = rtld_strlen(name);
+	size_t need = rtld_strlen(name) + sizeof(sys_dirs[0]);
 
-	if (n + sizeof("/lib/") > RTLD_PATH_LIMIT) {
+	if (need > RTLD_PATH_LIMIT) {
 		rtld_load_why("file name too long", 2);
 		return NULL; /* no such path can be opened */
 	}
-	if (n + sizeof("/lib/") > sizeof(sbuf)) {
-		map_len = rtld_page_round(n + sizeof("/lib/"));
+	if (need > sizeof(sbuf)) {
+		map_len = rtld_page_round(need);
 		path = rtld_mmap(NULL, map_len, PROT_READ | PROT_WRITE,
 				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (path == MAP_FAILED) {
@@ -3991,11 +4002,10 @@ static dso_t *rtld_load_library(const char *name, dso_t *loader)
 		}
 	}
 
-	rtld_strcpy(path, "/lib/");
-	rtld_strcat(path, name);
-	d = rtld_load_dso_from_file(path, name, loader);
-	if (!d) {
-		rtld_strcpy(path, "/");
+	d = NULL;
+	for (size_t i = 0; !d && i < sizeof(sys_dirs) / sizeof(sys_dirs[0]);
+	     i++) {
+		rtld_strcpy(path, sys_dirs[i]);
 		rtld_strcat(path, name);
 		d = rtld_load_dso_from_file(path, name, loader);
 	}

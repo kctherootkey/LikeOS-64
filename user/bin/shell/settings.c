@@ -211,6 +211,11 @@ static const struct area {
 	  "theme themes appearance look colour color colours colors palette "
 	  "backdrop wallpaper background cde classic motif fonts",
 	  "/usr/bin/likeos-theme-settings", theme_state, NULL },
+	{ "Applications", "likeos-application-manager", "Applications",
+	  "Uninstall programs, install updates and new programs",
+	  "applications apps programs software packages install uninstall "
+	  "remove update updates upgrade version likepkg",
+	  "/usr/bin/likeos-application-manager", NULL, NULL },
 };
 
 #define NAREAS G_N_ELEMENTS(areas)

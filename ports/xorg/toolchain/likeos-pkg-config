@@ -22,6 +22,13 @@ ROOT=$(cd "$TOOLCHAIN/../../.." && pwd)
 SYSROOT="${LIKEOS_SYSROOT:-$ROOT/build/xorg-sysroot}"
 
 PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/pkgconfig:$SYSROOT/usr/share/pkgconfig"
+# The second sysroot of ports/xorg/packages (see likeos-cc), when there is one.
+# The paths its .pc files name come out below the FIRST sysroot, where nothing
+# is found and nothing is harmed: the compiler wrappers search the overlay's
+# own include and library directories by themselves.
+if [ -n "${LIKEOS_OVERLAY_SYSROOT:-}" ]; then
+	PKG_CONFIG_LIBDIR="$LIKEOS_OVERLAY_SYSROOT/usr/lib/pkgconfig:$PKG_CONFIG_LIBDIR"
+fi
 export PKG_CONFIG_LIBDIR
 unset PKG_CONFIG_PATH
 

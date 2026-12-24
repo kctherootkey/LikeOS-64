@@ -1,0 +1,78 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.claws-mail",
+  "name": "Claws Mail",
+  "version": "4.4.0-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "claws-mail" },
+  "type": "application",
+  "category": "Office",
+  "summary": "Read, write and sort your e-mail",
+  "description": [
+    "Claws Mail is a mail program that stays quick with tens of thousands of messages.  It works with several accounts at once, over IMAP and POP3, and reads newsgroups and news feeds as well.",
+    "Filters sort incoming mail into folders, templates and actions save typing, the spelling is checked while you write, and messages with pictures and formatting are shown the way they were made.  Plugins against spam, for mailing lists and for sieve filters on the server are included."
+  ],
+  "homepage": "https://www.claws-mail.org/",
+  "license": "GPL-3.0-or-later",
+  "license_files": [ "COPYING" ],
+  "metadata": {
+    "icon": "tree:res/xorg/icons/LikeOS/128x128/apps/claws-mail.png",
+    "icon_cde": "tree:res/xorg/icons/LikeOS-CDE/128x128/apps/claws-mail.png"
+  },
+  "entrypoint": "bin/claws-mail",
+  "desktop_entry": "claws-mail.desktop",
+  "icon": "claws-mail",
+  "dependencies": [
+    { "name": "org.likeos.cairo", "version": ">=1.14" },
+    { "name": "org.likeos.curl", "version": ">=8.0" },
+    { "name": "org.likeos.expat", "version": ">=2.4" },
+    { "name": "org.likeos.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.likeos.glib", "version": ">=2.88" },
+    { "name": "org.likeos.gnutls", "version": ">=3.7" },
+    { "name": "org.likeos.gtk3", "version": ">=3.24" },
+    { "name": "org.likeos.lib.etpan", "version": ">=1.10" },
+    { "name": "org.likeos.lib.startup-notification", "version": ">=0.12" },
+    { "name": "org.likeos.libiconv", "version": ">=1.15" },
+    { "name": "org.likeos.libintl", "version": ">=0.19" },
+    { "name": "org.likeos.nettle", "version": ">=3.9 <4" },
+    { "name": "org.likeos.pango", "version": ">=1.44" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/bin/claws-mail", "to": "bin/" },
+    { "from": "sysroot:usr/lib/claws-mail/plugins/*.so", "to": "lib/claws-mail/plugins/" },
+    { "from": "sysroot:usr/lib/claws-mail/web_extensions/*.so", "to": "lib/claws-mail/web_extensions/",
+      "comment": "The other half of the plugin that shows HTML mail (fancy): it runs in the web view's own process, and the plugin does not load without it." },
+    { "from": "sysroot:usr/share/applications/claws-mail.desktop", "to": "share/applications/",
+      "replace": [ [ "[Desktop Entry]\n", "[Desktop Entry]\nX-LikeOS-Attach=claws-mail --attach %F\n" ] ],
+      "comment": "The key tells LikeOS Explorer's Share how this program takes attachments (%F: the files); Explorer reads it from whichever program is the default for mail." },
+    { "from": "shortcut.desktop", "to": "share/desktop/claws-mail.desktop" },
+    { "from": "tree:res/man/claws-mail.1", "to": "share/man/man1/" },
+    { "from": "sysroot:usr/share/icons/hicolor/*/apps/claws-mail.png", "to": "share/icons/hicolor/" },
+    { "from": "tree:res/xorg/icons/LikeOS/*/apps/claws-mail.png", "to": "share/icons/LikeOS/" },
+    { "from": "tree:res/xorg/icons/LikeOS-CDE/*/apps/claws-mail.png", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/claws-mail", "source": "bin/claws-mail" },
+    { "kind": "link", "path": "/usr/lib/claws-mail", "source": "lib/claws-mail" },
+    { "kind": "copy", "path": "/usr/share/applications/claws-mail.desktop",
+      "source": "share/applications/claws-mail.desktop" },
+    { "kind": "link", "path": "/usr/share/man/man1/claws-mail.1",
+      "source": "share/man/man1/claws-mail.1" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*" },
+    { "kind": "shortcut", "path": "claws-mail.desktop",
+      "source": "share/desktop/claws-mail.desktop" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/claws-mail-[0-9]*.tar.xz",
+    "ports/xorg/gtk3/patches/claws-mail",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

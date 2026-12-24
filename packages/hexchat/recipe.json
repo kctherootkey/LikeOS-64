@@ -1,0 +1,73 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.hexchat",
+  "name": "HexChat",
+  "version": "2.16.2-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "hexchat" },
+  "type": "application",
+  "category": "Network",
+  "summary": "Chat with other people on IRC",
+  "description": [
+    "HexChat connects you to Internet Relay Chat, where people meet in channels to talk, to get help and to work together.  Many networks are set up already: choose a nickname, pick one and join a channel.",
+    "Be in several networks and channels at once, talk to somebody alone, send files, and be told when your name is mentioned.  Connections can be encrypted."
+  ],
+  "homepage": "https://hexchat.github.io/",
+  "license": "GPL-2.0-or-later",
+  "license_files": [ "COPYING" ],
+  "metadata": {
+    "icon": "tree:res/xorg/icons/LikeOS/128x128/apps/hexchat.png",
+    "icon_cde": "tree:res/xorg/icons/LikeOS-CDE/128x128/apps/hexchat.png"
+  },
+  "entrypoint": "bin/hexchat",
+  "desktop_entry": "io.github.Hexchat.desktop",
+  "icon": "io.github.Hexchat",
+  "dependencies": [
+    { "name": "org.likeos.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.likeos.glib", "version": ">=2.88" },
+    { "name": "org.likeos.lib.gtk2", "version": ">=2.24" },
+    { "name": "org.likeos.libintl", "version": ">=0.19" },
+    { "name": "org.likeos.libx11", "version": ">=1.6" },
+    { "name": "org.likeos.openssl", "version": ">=3.5 <4" },
+    { "name": "org.likeos.pango", "version": ">=1.44" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/bin/hexchat", "to": "bin/" },
+    { "from": "sysroot:usr/lib/hexchat/plugins/*.so", "to": "lib/hexchat/plugins/",
+      "comment": "Checksums for received files, and encrypted channels." },
+    { "from": "sysroot:usr/share/applications/io.github.Hexchat.desktop", "to": "share/applications/",
+      "replace": [ [ "\nName=HexChat\n", "\nName=Hexchat IRC Client\n" ] ],
+      "comment": "The name alone tells nobody what the program does." },
+    { "from": "shortcut.desktop", "to": "share/desktop/hexchat.desktop" },
+    { "from": "tree:res/man/hexchat.1", "to": "share/man/man1/" },
+    { "from": "sysroot:usr/share/icons/hicolor/*/apps/io.github.Hexchat.*", "to": "share/icons/hicolor/" },
+    { "from": "tree:res/xorg/icons/LikeOS/*/apps/hexchat.png", "to": "share/icons/LikeOS/" },
+    { "from": "tree:res/xorg/icons/LikeOS/*/apps/io.github.Hexchat.png", "to": "share/icons/LikeOS/" },
+    { "from": "tree:res/xorg/icons/LikeOS-CDE/*/apps/hexchat.png", "to": "share/icons/LikeOS-CDE/" },
+    { "from": "tree:res/xorg/icons/LikeOS-CDE/*/apps/io.github.Hexchat.png", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/hexchat", "source": "bin/hexchat" },
+    { "kind": "link", "path": "/usr/lib/hexchat", "source": "lib/hexchat" },
+    { "kind": "copy", "path": "/usr/share/applications/io.github.Hexchat.desktop",
+      "source": "share/applications/io.github.Hexchat.desktop" },
+    { "kind": "link", "path": "/usr/share/man/man1/hexchat.1",
+      "source": "share/man/man1/hexchat.1" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*" },
+    { "kind": "shortcut", "path": "hexchat.desktop",
+      "source": "share/desktop/hexchat.desktop" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/hexchat-[0-9]*.tar.xz",
+    "ports/xorg/gtk3/patches/hexchat",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

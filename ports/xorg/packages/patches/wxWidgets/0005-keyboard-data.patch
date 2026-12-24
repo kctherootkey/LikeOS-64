@@ -1,0 +1,76 @@
+LikeOS: no crash without keyboard data
+
+What a key would give on a US keyboard is looked up with libxkbcommon.  When
+that finds no keyboard data, its functions were called with a null pointer.
+Look where LikeOS has the data, and do without the lookup if there is none.
+
+--- a/src/gtk/window.cpp
++++ b/src/gtk/window.cpp
+@@ -262,18 +262,30 @@
+         m_ctx = NULL;
+         m_keymap = NULL;
+         m_state = NULL;
++        m_tried = false;
+     }
+ 
+-    // Get the state pointer allocating it on demand if necessary.
++    // Get the state pointer allocating it on demand if necessary.  NULL if
++    // there is no keyboard data.
+     xkb_state* GetState()
+     {
+-        if ( !m_state )
++        if ( !m_state && !m_tried )
+         {
++            m_tried = true;
++#ifdef __LIKEOS__
++            m_ctx = xkb_context_new(XKB_CONTEXT_NO_DEFAULT_INCLUDES);
++            if ( m_ctx )
++                xkb_context_include_path_append(m_ctx, "/usr/share/X11/xkb");
++#else
+             m_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
++#endif
++            if ( !m_ctx )
++                return NULL;
+             struct xkb_rule_names names = {0};
+             names.layout = "us";
+             m_keymap = xkb_keymap_new_from_names(m_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+-            m_state = xkb_state_new(m_keymap);
++            if ( m_keymap )
++                m_state = xkb_state_new(m_keymap);
+         }
+ 
+         return m_state;
+@@ -299,12 +311,15 @@
+             xkb_context_unref(m_ctx);
+             m_ctx = NULL;
+         }
++
++        m_tried = false;
+     }
+ 
+ private:
+     xkb_context *m_ctx;
+     xkb_keymap *m_keymap;
+     xkb_state *m_state;
++    bool m_tried;
+ 
+     wxDECLARE_NO_COPY_CLASS(XkbData);
+ };
+@@ -1164,11 +1179,12 @@
+         else
+         {
+ #ifdef wxHAS_XKB
+-            char key_code_str[64];
+-            xkb_state_key_get_utf8(gs_xkbData.GetState(),
+-                                   gdk_event->hardware_keycode,
+-                                   key_code_str,
+-                                   sizeof(key_code_str));
++            char key_code_str[64] = "";
++            if ( xkb_state* const state = gs_xkbData.GetState() )
++                xkb_state_key_get_utf8(state,
++                                       gdk_event->hardware_keycode,
++                                       key_code_str,
++                                       sizeof(key_code_str));
+             if ( strlen(key_code_str) == 1 )
+             {
+                 extraTraceInfo = " [XKB]";

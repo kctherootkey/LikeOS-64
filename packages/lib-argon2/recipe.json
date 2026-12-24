@@ -1,0 +1,29 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.argon2",
+  "name": "Argon2",
+  "version": "20190702-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "argon2" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "Password hashing",
+  "description": "The Argon2 password hash, winner of the Password Hashing Competition.  Protected SSH key files use it.",
+  "homepage": "https://github.com/P-H-C/phc-winner-argon2",
+  "license": "CC0-1.0 OR Apache-2.0",
+  "license_files": [ "LICENSE" ],
+  "files": [
+    { "from": "overlay:usr/lib/libargon2.so.1", "to": "lib/" }
+  ],
+  "sources": [
+    "ports/xorg/packages/argon2-[0-9]*.tar.gz",
+    "ports/xorg/packages/packages.list",
+    "ports/xorg/packages/checksums.sha256",
+    "ports/xorg/packages/fetch.sh",
+    "ports/xorg/packages/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/packages/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

@@ -1021,6 +1021,8 @@ static const char *const g_default_favorites[] = {
 	"org.xfce.mousepad.desktop", "mediaplayer.desktop",
 	"claws-mail.desktop", "io.github.Hexchat.desktop",
 	"galculator.desktop", "xterm.desktop",
+	"likeos-package-installer.desktop",
+	"likeos-application-manager.desktop",
 	"likeos-settings.desktop", NULL
 };
 
@@ -7969,6 +7971,71 @@ static void popups_close(void)
 	launcher_close();
 }
 
+/* --- installed applications change --------------------------------------- */
+
+/* The package manager adds and removes desktop entries while the session
+ * runs.  The directories are watched, and the applications are read again
+ * once they are quiet: the pinned buttons follow, and an open launcher is
+ * left alone (it reads them itself every time it opens). */
+#define APPS_SETTLE_MS 700
+
+static struct {
+	GPtrArray *mon;		/* GFileMonitor * */
+	guint settle;
+} g_appwatch;
+
+static gboolean apps_settled(gpointer data)
+{
+	(void)data;
+	if (P.up || F.up || launcher_is_up())
+		return G_SOURCE_CONTINUE;	/* once it is closed */
+	g_appwatch.settle = 0;
+	/* An icon theme notices new files only when it is asked again. */
+	gtk_icon_theme_rescan_if_needed(gtk_icon_theme_get_default());
+	apps_load();
+	buttons_rebuild();
+	bar_rehover();
+	gtk_widget_queue_draw(g_area);
+	return G_SOURCE_REMOVE;
+}
+
+static void on_apps_changed(GFileMonitor *m, GFile *file, GFile *other,
+			    GFileMonitorEvent ev, gpointer data)
+{
+	(void)m;
+	(void)file;
+	(void)other;
+	(void)ev;
+	(void)data;
+	if (g_appwatch.settle)
+		g_source_remove(g_appwatch.settle);
+	g_appwatch.settle = g_timeout_add(APPS_SETTLE_MS, apps_settled, NULL);
+}
+
+static void apps_watch_dir(const char *data_dir)
+{
+	char *path = g_build_filename(data_dir, "applications", NULL);
+	GFile *f = g_file_new_for_path(path);
+	GFileMonitor *m = g_file_monitor_directory(f, G_FILE_MONITOR_WATCH_MOVES,
+						   NULL, NULL);
+
+	if (m) {
+		g_signal_connect(m, "changed", G_CALLBACK(on_apps_changed),
+				 NULL);
+		g_ptr_array_add(g_appwatch.mon, m);
+	}
+	g_object_unref(f);
+	g_free(path);
+}
+
+static void apps_watch(void)
+{
+	g_appwatch.mon = g_ptr_array_new_with_free_func(g_object_unref);
+	apps_watch_dir(g_get_user_data_dir());
+	for (const char *const *d = g_get_system_data_dirs(); *d; d++)
+		apps_watch_dir(*d);
+}
+
 static gboolean popup_owner_up(int hit)
 {
 	if (hit == HIT_NONE)
@@ -10318,7 +10385,8 @@ static void app_button_wire(GtkWidget *b, const struct app *a)
 		gtk_widget_set_tooltip_text(b, a->comment);
 }
 
-/* A favourite's tile: the icon at 40 pixels over the name on one line. */
+/* A favourite's tile: the icon at 40 pixels over the name, on two lines when
+ * one is too short for it. */
 static GtkWidget *app_tile(const struct app *a)
 {
 	GtkWidget *b = gtk_button_new();
@@ -10327,7 +10395,11 @@ static GtkWidget *app_tile(const struct app *a)
 
 	gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
 	gtk_label_set_max_width_chars(GTK_LABEL(l), 12);
-	gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+	gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
+	gtk_label_set_lines(GTK_LABEL(l), 2);
+	gtk_label_set_justify(GTK_LABEL(l), GTK_JUSTIFY_CENTER);
+	/* From the top, so that the icons of a row line up. */
+	gtk_widget_set_valign(box, GTK_ALIGN_START);
 	gtk_box_pack_start(GTK_BOX(box),
 			   image_from_pixbuf(app_icon(a, 40), 40), FALSE, FALSE,
 			   0);
@@ -13584,6 +13656,7 @@ int main(int argc, char **argv)
 	g_signal_connect(gdk_display_get_default_screen(disp), "size-changed",
 			 G_CALLBACK(on_monitors_changed), NULL);
 
+	apps_watch();
 	gtk_main();
 	return 0;
 }

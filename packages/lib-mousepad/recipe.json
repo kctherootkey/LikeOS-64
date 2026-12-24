@@ -1,0 +1,39 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.mousepad",
+  "name": "Mousepad library",
+  "version": "0.7.0-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "mousepad" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "The editor that the program Mousepad starts",
+  "description": "Mousepad keeps nearly all of itself in a library; its program only starts it.  Nothing else uses this package.",
+  "homepage": "https://docs.xfce.org/apps/mousepad/start",
+  "license": "GPL-2.0-or-later",
+  "license_files": [ "COPYING" ],
+  "dependencies": [
+    { "name": "org.likeos.glib", "version": ">=2.88" },
+    { "name": "org.likeos.gtk3", "version": ">=3.24" },
+    { "name": "org.likeos.lib.gtksourceview4", "version": ">=4.8 <5" },
+    { "name": "org.likeos.libintl", "version": ">=0.19" },
+    { "name": "org.likeos.pango", "version": ">=1.44" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/lib/libmousepad.so.*", "to": "lib/", "links": "keep",
+      "comment": "A package of its own because the program loader looks for shared libraries in library packages only." }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/mousepad-[0-9]*.tar.xz",
+    "ports/xorg/gtk3/patches/mousepad",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

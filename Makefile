@@ -1512,7 +1512,8 @@ ROOT_SBIN_LINKS = mkfs.ext2:mke2fs mkfs.ext3:mke2fs mkfs.ext4:mke2fs \
 	dosfslabel:fatlabel mkfs.ntfs:mkntfs
 ROOT_LIBS = ld-likeos.so libc.so ncurses.so libevent.so libcrypto.so.3 libssl.so.3 \
 	libz.so.1 libnghttp2.so.14 libcurl.so.4 libtestlib.so libcrypt.so libpam.so \
-	libdlbase.so libdlchain.so libaudio.so libudev.so.1 libnetmgr.so
+	libdlbase.so libdlchain.so libaudio.so libudev.so.1 libnetmgr.so \
+	liblikepkg-client.so
 # Audio tools -> /usr/bin, the audio service -> /usr/sbin
 USR_BIN_AUDIO_PROGS = audioctl audioplay audiotest audioinfo eventsound
 # The device manager's client -> /usr/bin, the device manager (devd) -> /usr/sbin
@@ -1564,7 +1565,6 @@ RES_PREREQS = res/Uni2-Terminus16.psf res/left_ptr res/nanorc \
 	$(wildcard res/man/*.1) $(wildcard res/etc/*) \
 	$(wildcard res/etc/ssl/certs/*) $(wildcard res/xorg/*) \
 	$(wildcard res/xorg/applications/*) \
-	$(wildcard res/xorg/chromium/*) \
 	$(wildcard res/xorg/gtk3/*) \
 	$(wildcard res/xorg/gtk3/fonts/*) \
 	res/xorg/themes/cde/ctwmrc.in \
@@ -1640,7 +1640,7 @@ GTK3_TESTCXX = $(BUILD_DIR)/testcxx
 # Chromium (ports/xorg/chromium; the ports-chromium rule below).  Its build
 # lives in the tree, chromium-<version>/.likeos-build, and its stamp in
 # ports/xorg/chromium/.stamps -- both outside build/, so `make clean' leaves
-# them alone and the next image takes the browser that is already built.
+# them alone, as it does the package made from it (packages/packages.mk).
 # Only `make distclean' removes them (ports/xorg/chromium/clean.sh).
 CHROMIUM_DIR = ports/xorg/chromium
 CHROMIUM_VERSION := $(shell awk '$$2 == "chromium" { print $$3 }' $(CHROMIUM_DIR)/packages.list 2>/dev/null)
@@ -1673,7 +1673,7 @@ GTK3_BAR_PROGS = $(BUILD_DIR)/datetime $(BUILD_DIR)/load $(BUILD_DIR)/taskbar \
 # The shell's meson programs (user/bin/shell/<name>/), built like the bar
 # widgets against the GTK3 sysroot and installed into it; see their rule.
 SHELL_MESON_PROGS = gst-likeos-audio likeos-mediaplayer likeos-imageviewer \
-	likeos-explorer likeos-taskviewer likeos-deviceviewer
+	likeos-explorer likeos-taskviewer likeos-deviceviewer likeos-packages
 SHELL_MESON_STAMPS = $(patsubst %,$(BUILD_DIR)/shell-meson/%.installed,$(SHELL_MESON_PROGS))
 
 GPT_PREREQS = $(addprefix $(BUILD_DIR)/,$(ROOT_BIN_PROGS) $(ROOT_SBIN_PROGS) $(ROOT_LIBS) $(ROOT_USRLOCAL_BINS)) \
@@ -1681,11 +1681,9 @@ GPT_PREREQS = $(addprefix $(BUILD_DIR)/,$(ROOT_BIN_PROGS) $(ROOT_SBIN_PROGS) $(R
 	$(addprefix $(BUILD_DIR)/,$(USR_BIN_WIFI_PROGS) $(USR_BIN_HOSTAPD_PROGS)) \
 	$(WIFI_PORTS_STAGED) \
 	$(addprefix $(BUILD_DIR)/,$(USR_BIN_NETMGR_PROGS)) \
-	$(BUILD_DIR)/openssh/bin/ssh \
 	$(BUILD_DIR)/xorg-sysroot/usr/bin/Xorg \
 	$(GTK3_SENTINEL) \
 	$(GTK3_TESTCXX) \
-	$(CHROMIUM_STAMP) \
 	$(GTK3_BAR_PROGS) \
 	$(SHELL_MESON_STAMPS) \
 	$(KEYMAPS_STAMP) \
@@ -2663,6 +2661,17 @@ userland-libnetmgr: userland-libc
 
 $(BUILD_DIR)/libnetmgr.so: userland-libnetmgr | $(BUILD_DIR)
 	cp user/lib/libnetmgr/libnetmgr.so $@
+	$(USER_STRIP) --strip-unneeded $@
+
+# The client library of the package service (likepkgd), for the Package
+# Installer and the Application Manager; the service, the package engine and
+# the likepkg command are built by packages/packages.mk.
+.PHONY: userland-liblikepkg-client
+userland-liblikepkg-client: userland-libc
+	$(MAKE) -C user/lib/liblikepkg/client
+
+$(BUILD_DIR)/liblikepkg-client.so: userland-liblikepkg-client | $(BUILD_DIR)
+	cp user/lib/liblikepkg/client/liblikepkg-client.so $@
 	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/netmgrd: userland-libc userland-rtld | $(BUILD_DIR)
@@ -4036,9 +4045,22 @@ $(BUILD_DIR)/shell-meson/likeos-taskviewer.installed: \
 	$(call shell_meson_srcs,likeos-taskviewer)
 $(BUILD_DIR)/shell-meson/likeos-deviceviewer.installed: \
 	$(call shell_meson_srcs,likeos-deviceviewer)
+# The Package Installer and the Application Manager, which talk to likepkgd
+# through liblikepkg-client: its headers, library and .pc go into the sysroot
+# first (only what changed is copied).
+LIKEPKG_CLIENT_HDRS = \
+	user/lib/liblikepkg/client/include/likepkg/client.h \
+	user/lib/liblikepkg/include/likepkg/likepkg.h \
+	user/lib/liblikepkg/include/likepkg/proto.h
+SHELL_MESON_IMPORT_likeos-packages = LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/import-liblikepkg.sh >/dev/null
+$(BUILD_DIR)/shell-meson/likeos-packages.installed: \
+	$(call shell_meson_srcs,likeos-packages) $(LIKEPKG_CLIENT_HDRS) \
+	ports/xorg/import-liblikepkg.sh | $(BUILD_DIR)/liblikepkg-client.so
 
 $(BUILD_DIR)/shell-meson/%.installed: $(GTK3_SENTINEL) | $(BUILD_DIR)
 	@mkdir -p $(@D)
+	$(SHELL_MESON_IMPORT_$*)
 	@echo "  MESON   $(SHELL_MESON_DIR)/$* (log: $(@D)/$*.log)"
 	@( cd $(SHELL_MESON_DIR)/$* && rm -rf .likeos-build && \
 	   LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) && export LIKEOS_SYSROOT && \
@@ -4240,7 +4262,8 @@ $(GTK3_SENTINEL): ports-gtk3 | $(BUILD_DIR)
 # something it is built from changed (CHROMIUM_INPUTS above) or `chrome' is
 # missing; otherwise the stamp is current and ninja is not started at all.
 # build.sh --wait stays until the unit has ended and returns ninja's status,
-# so the image is staged from a finished build or not at all.
+# so the package is made from a finished build or not at all.  It is asked for
+# only when that package has to be made (packages/packages.mk).
 #
 # After the GTK3 port: Chromium links against GTK, GLib, NSS and the rest of
 # the sysroot, and against the C library and its runtime linker.  Order-only,
@@ -4594,6 +4617,8 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	cp res/Uni2-Terminus16.psf $(EXT4_STAGING)/res/Uni2-Terminus16.psf
 	cp res/left_ptr          $(EXT4_STAGING)/res/left_ptr
 	cp res/man/*.1           $(EXT4_STAGING)/usr/share/man/man1/
+	# ...without those that come with the program's package.
+	cd $(EXT4_STAGING)/usr/share/man/man1 && rm -f $(PACKAGES_MAN1)
 	# Intel graphics firmware.  Every blob the driver can ask for ships in
 	# res/firmware (i915/ for the display microcode and the GuC/HuC/GSC of
 	# the parts up to Meteor Lake and the newer display microcode, xe/ for
@@ -4777,20 +4802,16 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# and the services listed there.
 	cp res/etc/inittab       $(EXT4_STAGING)/etc/inittab
 	cp res/nanorc            $(EXT4_STAGING)/etc/nanorc
-	# --- OpenSSH: clients -> /usr/bin, daemon -> /usr/sbin, helpers -> /usr/libexec
-	for b in $(OPENSSH_UBIN); do cp $(BUILD_DIR)/openssh/bin/$$b $(EXT4_STAGING)/usr/bin/$$b; done
-	for b in $(OPENSSH_SBIN); do cp $(BUILD_DIR)/openssh/bin/$$b $(EXT4_STAGING)/usr/sbin/$$b; done
-	for b in $(OPENSSH_LIBX); do cp $(BUILD_DIR)/openssh/bin/$$b $(EXT4_STAGING)/usr/libexec/$$b; done
-	# OpenSSH config + moduli + host keys (private keys mode 0600)
-	cp $(BUILD_DIR)/openssh/etc/sshd_config $(EXT4_STAGING)/etc/ssh/sshd_config
-	cp $(BUILD_DIR)/openssh/etc/ssh_config  $(EXT4_STAGING)/etc/ssh/ssh_config
-	cp $(BUILD_DIR)/openssh/etc/moduli      $(EXT4_STAGING)/etc/ssh/moduli
+	# OpenSSH itself is a package (packages/openssh), its configuration
+	# with it.  The host keys are not: these are the live medium's (private
+	# keys mode 0600), an installed system makes its own
+	# (res/etc/likeos-ssh-hostkeys).
 	for t in rsa ecdsa ed25519; do \
 		cp $(BUILD_DIR)/openssh/etc/ssh_host_$${t}_key     $(EXT4_STAGING)/etc/ssh/; \
 		cp $(BUILD_DIR)/openssh/etc/ssh_host_$${t}_key.pub $(EXT4_STAGING)/etc/ssh/; \
 	done
 	chmod 0600 $(EXT4_STAGING)/etc/ssh/ssh_host_*_key
-	chmod 0644 $(EXT4_STAGING)/etc/ssh/ssh_host_*_key.pub $(EXT4_STAGING)/etc/ssh/sshd_config $(EXT4_STAGING)/etc/ssh/ssh_config
+	chmod 0644 $(EXT4_STAGING)/etc/ssh/ssh_host_*_key.pub
 	chmod 0700 $(EXT4_STAGING)/var/empty
 	# User/group/shadow databases (root:toor preconfigured, yescrypt hash)
 	cp res/etc/passwd        $(EXT4_STAGING)/etc/passwd
@@ -4812,7 +4833,8 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# Desktop shortcuts.  Into /etc/skel/Desktop so every new account gets
 	# them (adduser copies the skeleton recursively), and into /root/Desktop
 	# as well because root already exists and is never created by adduser.
-	# They are .desktop launchers for programs this image actually installs;
+	# They are .desktop launchers for programs this image actually installs
+	# (a package brings its own, see PACKAGES_STAGE);
 	# each Icon= name resolves to a PNG in the staged Adwaita/hicolor themes,
 	# which matters because there is no librsvg here and the SVG variants
 	# would not render.
@@ -4836,32 +4858,6 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	done
 	cp res/etc/skel/Desktop/*.desktop $(EXT4_STAGING)/etc/skel/Desktop/
 	cp res/etc/skel/Desktop/*.desktop $(EXT4_STAGING)/root/Desktop/
-	# Chromium's shortcut only in an image that carries Chromium: the
-	# same test ports/xorg/gtk3/stage.sh stages it by.
-	if ! ls ports/xorg/chromium/chromium-*/.likeos-build/chrome \
-		>/dev/null 2>&1; then \
-		rm -f $(EXT4_STAGING)/etc/skel/Desktop/chromium.desktop \
-		      $(EXT4_STAGING)/root/Desktop/chromium.desktop; \
-	fi
-	# The icons appear in modification-time order, oldest first: PCManFM's
-	# desktop defaults to sorting by mtime (desktop_sort_by, app-config.c),
-	# not by name.  cp gives every file the same timestamp, so the tie broke
-	# on name and the order was alphabetical -- which put a newly added
-	# Calculator at the very top.  Stamping them one second apart in the
-	# order below is what actually decides the layout, so it is written here
-	# rather than left to fall out of the filenames.  The two that do the
-	# same job are kept together and the preferred one first: Terminal
-	# before Xterm.
-	i=0; for f in explorer xfce4-terminal xterm mousepad chromium \
-	              hexchat claws-mail mediaplayer imageviewer galculator; do \
-		for d in $(EXT4_STAGING)/etc/skel/Desktop \
-		         $(EXT4_STAGING)/root/Desktop; do \
-			[ -f "$$d/$$f.desktop" ] && \
-				touch -d "2026-01-01 00:00:$$i UTC" \
-				      "$$d/$$f.desktop"; \
-		done; \
-		i=$$((i+1)); \
-	done; true
 	chmod 0644 $(EXT4_STAGING)/etc/skel/Desktop/*.desktop \
 	           $(EXT4_STAGING)/root/Desktop/*.desktop
 	chmod 0700 $(EXT4_STAGING)/root
@@ -4892,7 +4888,7 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	@# is the failure this whole chain exists to prevent, and a warning in
 	@# the middle of a long build is not seen.
 	ports/xorg/stage.sh $(EXT4_STAGING)
-	# --- GTK3 stack and Claws Mail, staged the same way and for the same
+	# --- The GTK3 stack, staged the same way and for the same
 	# reasons.  Every item inside is guarded on having been built, so this
 	# is a no-op until the port has produced something: an image without
 	# GTK3 is a working image, one that half-contains it is not.
@@ -4930,6 +4926,28 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	echo "Hello from USB mass storage" > $(EXT4_STAGING)/HELLO.TXT
 	# The installer's tools, which both systems have (user/bin/installer/installer.mk).
 	$(INSTALLER_STAGE_COMMON)
+	# The package manager, and the programs that are packages, installed
+	# with it (packages/packages.mk).
+	$(PACKAGES_STAGE)
+	# The icons appear in modification-time order, oldest first: PCManFM's
+	# desktop defaults to sorting by mtime (desktop_sort_by, app-config.c),
+	# not by name.  cp gives every file the same timestamp, so the tie broke
+	# on name and the order was alphabetical -- which put a newly added
+	# Calculator at the very top.  Stamping them one second apart in the
+	# order below is what actually decides the layout, so it is written here
+	# rather than left to fall out of the filenames.  The two that do the
+	# same job are kept together and the preferred one first: Terminal
+	# before Xterm.  Here, because most of them came with the packages.
+	i=0; for f in explorer xfce4-terminal xterm mousepad chromium \
+	              hexchat claws-mail mediaplayer imageviewer galculator; do \
+		for d in $(EXT4_STAGING)/etc/skel/Desktop \
+		         $(EXT4_STAGING)/root/Desktop; do \
+			[ -f "$$d/$$f.desktop" ] && \
+				touch -d "2026-01-01 00:00:$$i UTC" \
+				      "$$d/$$f.desktop"; \
+		done; \
+		i=$$((i+1)); \
+	done; true
 	# No umask leftovers (0775/0664) in either system: see STAGING_MODE_FIX.
 	$(call STAGING_MODE_FIX,$(EXT4_STAGING))
 	# The installed system's tree ($(ROOTFS_STAGING), packed into
@@ -5101,10 +5119,13 @@ clean:
 	$(MAKE) -C user/sbin/audiod clean
 	$(MAKE) -C user/sbin/devd clean
 	$(MAKE) -C user/lib/libnetmgr clean
+	$(MAKE) -C user/lib/liblikepkg/client clean
 	$(MAKE) -C user/sbin/netmgrd clean
 	$(MAKE) -C user/sbin/likeos-input-devices clean
 	$(MAKE) -C user/sbin/likeos-dm clean
 	$(MAKE) -C $(USER_DIR) clean
+	@# The package manager.  The packages stay (packages/packages.mk).
+	$(PACKAGES_CLEAN)
 	@# The shell's meson build directories (SHELL_MESON_PROGS).
 	rm -rf $(addsuffix /.likeos-build,$(addprefix $(SHELL_MESON_DIR)/,$(SHELL_MESON_PROGS)))
 
@@ -5149,6 +5170,8 @@ distclean: clean
 	# would make `make distclean && make` need a network connection.
 	# ports/xorg/clean.sh -a removes those too.
 	ports/xorg/clean.sh
+	# The packages, and the ports only they are made from.
+	$(PACKAGES_DISTCLEAN)
 
 # Regenerate res/man/bash.1 from the port's troff source.  man(1) reads
 # PRE-FORMATTED (catman) text, not troff, so the upstream doc/bash.1 has to be
@@ -5369,7 +5392,8 @@ xorg-manpages:
 # the rule -- building this stack leaves about fifty section 1 pages behind for
 # the tiff, jpeg, pcre2, gettext and enchant command-line tools, none of which
 # are staged.  A manual page for a command that does not exist is worse than no
-# page, so the list below is exactly the programs gtk3/stage.sh installs.
+# page, so the list below is exactly the programs that gtk3/stage.sh and the
+# packages (packages/) install.
 #
 # Most of them have no page at all: fontconfig and GLib are built with their
 # documentation off, since it needs a toolchain whose output nothing here
@@ -5461,6 +5485,9 @@ deps:
 	# dependency and nothing links against it; the port needs the program.
 	sudo apt install -y meson ninja-build libtool gperf xsltproc xfonts-utils \
 		bison flex cmake groff python3-pip shared-mime-info || true
+	# The package manager installs packages into the image with a build of
+	# itself for this machine (packages/packages.mk).
+	sudo apt install -y libsqlite3-dev libssl-dev zlib1g-dev || true
 	# zstd unpacks the Intel graphics firmware blobs, which the vendor
 	# firmware package stores compressed, at image-build time.
 	sudo apt install -y zstd || true
@@ -5619,9 +5646,10 @@ help:
 	@echo "  usb        - Build the live USB medium (alias for the default image)"
 	@echo "  usb-write  - dd the ext4 GPT USB disk to a real device (requires USB_DEVICE=/dev/sdX)"
 	@echo "  bash-manpage - Re-render res/man/bash.1 from the bash port's troff source (needs groff)"
-	@echo "  clean      - Clean build files (ports are preserved for fast incremental rebuild)"
-	@echo "  distclean  - Clean everything including ports (full rebuild next time)"
+	@echo "  clean      - Clean build files (ports and packages are preserved for fast incremental rebuild)"
+	@echo "  distclean  - Clean everything including ports and packages (full rebuild next time)"
 	@echo "  ports-chromium - Build Chromium if anything it is built from changed (clean keeps the build, distclean removes it)"
+	@echo "  packages   - Build the missing packages (packages/NAME) and the repository index into packages/out, which is what gets uploaded; the image build does this too"
 	@echo "  deps       - Install build dependencies"
 	@echo ""
 	@echo "Environment/Options:"
@@ -5632,6 +5660,7 @@ help:
 	@echo "  MAX_SCREEN_SIZE=WxH - Ceiling on the size the machine starts in on its own, e.g. MAX_SCREEN_SIZE=1920x1080 picks 1920x1080 instead of 1920x1200; a saved Display setting is not held to it (default: no ceiling)"
 	@echo "  ADD_USER=<name>     - The live medium ships an ordinary account <name> (password likeos), made as adduser makes one; not in likeos-rootfs.tar.zst (the installer makes the accounts)"
 	@echo "  NO_DISKINSTALLER=1  - Faster live medium: do not pack likeos-rootfs.tar.zst and leave /install empty (the installer then has nothing to install), e.g. make usb-write NO_DISKINSTALLER=1 USB_DEVICE=/dev/sdX"
+	@echo "  BUILD_PACKAGES=1    - Build all packages again, FileZilla and its libraries from source; without it only missing ones are built (delete packages/out/NAME.lpkg to build one again)"
 	@echo "  ROOTFS_ZSTD_LEVEL=N - zstd level of likeos-rootfs.tar.zst (default: 19; lower packs faster, e.g. 3 for a quick test build)"
 	@echo "  ROOTFS_ZSTD_THREADS=N - zstd threads for likeos-rootfs.tar.zst (default: 0 = one per CPU; the archive is the same for any count)"
 	@echo "  SOURCE_DATE_EPOCH=N - Latest time stamp in likeos-rootfs.tar.zst and its build date (default: the time of the last commit)"
@@ -5656,6 +5685,10 @@ usb: $(GPT_DISK)
 
 # Installer: libgpt, backend, GTK3 frontend, CLI, release image (user/bin/installer/installer.mk).
 include user/bin/installer/installer.mk
+
+# Packages: the programs that likepkg manages, the package manager itself and
+# what it needs on the image.
+include packages/packages.mk
 
 # Feed back the header dependencies recorded by -MMD (see DEPFLAGS above).
 #

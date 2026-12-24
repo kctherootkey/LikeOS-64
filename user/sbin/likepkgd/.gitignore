@@ -1,0 +1,4 @@
+/likepkgd
+*.o
+*.d
+/host-build/

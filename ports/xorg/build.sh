@@ -772,7 +772,12 @@ meson_opts() {
 		      -Dgtk=disabled -Dlibpng=disabled"
 		;;
 	libxkbcommon)
-		echo "-Denable-docs=false -Denable-wayland=false \
+		# Where the keyboard data is on LikeOS.  Its own default is the
+		# directory in the sysroot, which only the build host has.
+		echo "-Dxkb-config-root=/usr/share/X11/xkb \
+		      -Dxkb-config-versioned-extensions-path=/usr/share/xkeyboard-config-2.d \
+		      -Dxkb-config-unversioned-extensions-path=/usr/share/xkeyboard-config.d \
+		      -Denable-docs=false -Denable-wayland=false \
 		      -Denable-xkbregistry=false -Denable-tools=false \
 		      -Denable-bash-completion=false"
 		;;
@@ -1548,6 +1553,7 @@ kept_header_dirs() {
 	case "$1" in
 	glib) echo "usr/include/glib-2.0 usr/include/gio-unix-2.0 usr/lib/glib-2.0/include" ;;
 	gtk) echo "usr/include/gtk-3.0 usr/include/gail-3.0" ;;
+	libxkbcommon) echo "usr/include/xkbcommon" ;;
 	esac
 }
 

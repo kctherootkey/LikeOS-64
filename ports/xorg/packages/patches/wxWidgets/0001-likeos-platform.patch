@@ -1,0 +1,108 @@
+Know LikeOS as a platform.
+
+configure decides three things by the name of the system: which toolkit is
+the default, whether pkg-config can be asked when cross-compiling, and how a
+shared library gets its soname and version links.  And a cross build appends
+the host triple to every library's name; the libraries made here are the
+system's own, so they get the plain names (libwx_baseu-3.2.so.0).
+
+configure is changed beside configure.in so that it need not be regenerated.
+
+--- a/configure
++++ b/configure
+@@ -3871,6 +3871,9 @@
+ if test "$cross_compiling" != "no"; then
+     HOST_PREFIX="${host_alias}-"
+     HOST_SUFFIX="-$host_alias"
++    case "$host_alias" in
++        *likeos*) HOST_SUFFIX= ;;
++    esac
+ else
+     HOST_PREFIX=
+     HOST_SUFFIX=
+@@ -3959,6 +3962,9 @@
+ 
+             CPPFLAGS="-D_HPUX_SOURCE $CPPFLAGS"
+   ;;
++  *-*-likeos* )
++    DEFAULT_DEFAULT_wxUSE_GTK=1
++  ;;
+   *-*-linux* )
+     USE_LINUX=1
+     $as_echo "#define __LINUX__ 1" >>confdefs.h
+@@ -25948,7 +25954,7 @@
+ 
+ if test "$build" != "$host"; then
+             case "${host}" in
+-        *-linux-*)
++        *-linux-* | *-likeos*)
+             ;;
+ 
+         * )
+@@ -44662,6 +44668,7 @@
+       ;;
+ 
+       powerpc-apple-macos* | \
++      *-*-likeos* | \
+       *-*-freebsd* | *-*-openbsd* | *-*-haiku* | *-*-netbsd* | *-*-gnu* | *-*-k*bsd*-gnu | \
+       *-*-mirbsd* | \
+       *-*-sunos4* | \
+@@ -44702,7 +44709,7 @@
+     SONAME_FLAG=
+ 
+     case "${BAKEFILE_HOST}" in
+-      *-*-linux* | *-*-freebsd* | *-*-openbsd* | *-*-haiku* | *-*-netbsd* | \
++      *-*-likeos* | *-*-linux* | *-*-freebsd* | *-*-openbsd* | *-*-haiku* | *-*-netbsd* | \
+       *-*-k*bsd*-gnu | *-*-mirbsd* | *-*-gnu* )
+         if test "x$SUNCXX" = "xyes"; then
+             SONAME_FLAG="-h "
+--- a/configure.in
++++ b/configure.in
+@@ -29,6 +29,9 @@
+ if test "$cross_compiling" != "no"; then
+     HOST_PREFIX="${host_alias}-"
+     HOST_SUFFIX="-$host_alias"
++    case "$host_alias" in
++        *likeos*) HOST_SUFFIX= ;;
++    esac
+ else
+     HOST_PREFIX=
+     HOST_SUFFIX=
+@@ -159,6 +162,9 @@
+     dnl _HPUX_SOURCE is defined, see stdsyms(5)
+     CPPFLAGS="-D_HPUX_SOURCE $CPPFLAGS"
+   ;;
++  *-*-likeos* )
++    DEFAULT_DEFAULT_wxUSE_GTK=1
++  ;;
+   *-*-linux* )
+     USE_LINUX=1
+     AC_DEFINE(__LINUX__)
+@@ -2396,7 +2402,7 @@
+     dnl Assume that using pkg-config does work when cross-compiling to another
+     dnl Linux system, e.g. when targeting ARM Linux from x86_64 system.
+     case "${host}" in
+-        *-linux-*)
++        *-linux-* | *-likeos*)
+             ;;
+ 
+         * )
+--- a/build/aclocal/bakefile.m4
++++ b/build/aclocal/bakefile.m4
+@@ -350,6 +350,7 @@
+       ;;
+ 
+       powerpc-apple-macos* | \
++      *-*-likeos* | \
+       *-*-freebsd* | *-*-openbsd* | *-*-haiku* | *-*-netbsd* | *-*-gnu* | *-*-k*bsd*-gnu | \
+       *-*-mirbsd* | \
+       *-*-sunos4* | \
+@@ -400,7 +401,7 @@
+     SONAME_FLAG=
+ 
+     case "${BAKEFILE_HOST}" in
+-      *-*-linux* | *-*-freebsd* | *-*-openbsd* | *-*-haiku* | *-*-netbsd* | \
++      *-*-likeos* | *-*-linux* | *-*-freebsd* | *-*-openbsd* | *-*-haiku* | *-*-netbsd* | \
+       *-*-k*bsd*-gnu | *-*-mirbsd* | *-*-gnu* )
+         if test "x$SUNCXX" = "xyes"; then
+             SONAME_FLAG="-h "

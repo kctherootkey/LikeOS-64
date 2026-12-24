@@ -1,0 +1,18 @@
+LikeOS: find the icon of an application that was installed just now
+
+GtkIconTheme looks for new files at most every five seconds.  A shortcut that
+appeared on the desktop within them got the stand-in icon and kept it.
+
+--- a/src/gtk/fm-icon-pixbuf.c
++++ b/src/gtk/fm-icon-pixbuf.c
+@@ -108,6 +108,10 @@
+ 
+     /* not found! load the icon from disk */
+     ii = gtk_icon_theme_lookup_by_gicon(gtk_icon_theme_get_default(), G_ICON(icon), size, GTK_ICON_LOOKUP_FORCE_SIZE);
++    /* An application that was installed a moment ago: the theme looks for new
++       icons every few seconds only, unless it is told to. */
++    if(!ii && gtk_icon_theme_rescan_if_needed(gtk_icon_theme_get_default()))
++        ii = gtk_icon_theme_lookup_by_gicon(gtk_icon_theme_get_default(), G_ICON(icon), size, GTK_ICON_LOOKUP_FORCE_SIZE);
+     if(ii)
+     {
+         pix = gtk_icon_info_load_icon(ii, NULL);

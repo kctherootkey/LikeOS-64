@@ -1,0 +1,35 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.etpan",
+  "name": "libEtPan!",
+  "version": "1.10.1-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "libetpan" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "Mail protocols and mail folders for programs",
+  "description": "Speaks the languages of mail servers (IMAP, POP3, SMTP and NNTP) and reads mail kept in files.",
+  "homepage": "https://www.etpan.org/libetpan.html",
+  "license": "BSD-3-Clause",
+  "license_files": [ "COPYRIGHT" ],
+  "dependencies": [
+    { "name": "org.likeos.libiconv", "version": ">=1.15" },
+    { "name": "org.likeos.openssl", "version": ">=3.5 <4" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/lib/libetpan.so.*", "to": "lib/", "links": "keep" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/libetpan-[0-9]*.tar.gz",
+    "ports/xorg/gtk3/patches/libetpan",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

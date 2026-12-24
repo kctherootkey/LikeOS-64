@@ -1,0 +1,32 @@
+LikeOS: the text of selected rows in lists and trees in the theme's colour for them
+
+The background of a selected row is painted with the theme's style for lists.
+The text took the colour for selected text in entry fields while the list has
+the focus: white on light blue, where the theme has dark blue text for rows.
+
+--- a/src/generic/listctrl.cpp
++++ b/src/generic/listctrl.cpp
+@@ -700,6 +700,10 @@
+             colText = *wxWHITE;
+         else
+             colText = *wxBLACK;
++#elif defined(__WXGTK3__)
++        // The row is drawn with the theme's selection for lists, with the focus
++        // or without; the colour for selected text in entries does not go with it.
++        colText = wxSystemSettings::GetColour(wxSYS_COLOUR_LISTBOXHIGHLIGHTTEXT);
+ #else
+         if ( hasFocus )
+             colText = wxSystemSettings::GetColour(wxSYS_COLOUR_HIGHLIGHTTEXT);
+--- a/src/generic/treectlg.cpp
++++ b/src/generic/treectlg.cpp
+@@ -2826,6 +2826,10 @@
+         {
+ #ifdef __WXMAC__
+             colText = *wxWHITE;
++#elif defined(__WXGTK3__)
++            // The row is drawn with the theme's selection for lists, with the focus
++            // or without; the colour for selected text in entries does not go with it.
++            colText = wxSystemSettings::GetColour(wxSYS_COLOUR_LISTBOXHIGHLIGHTTEXT);
+ #else
+             if (m_hasFocus)
+                 colText = wxSystemSettings::GetColour(wxSYS_COLOUR_HIGHLIGHTTEXT);

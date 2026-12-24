@@ -1,0 +1,33 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.startup-notification",
+  "name": "startup-notification",
+  "version": "0.12-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "startup-notification" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "Tells the desktop that a program is starting",
+  "description": "With this library a program announces its start and says when its window is ready, so that the desktop can show a busy pointer in between.",
+  "homepage": "https://www.freedesktop.org/wiki/Software/startup-notification/",
+  "license": "LGPL-2.0-or-later AND MIT",
+  "license_files": [ "COPYING" ],
+  "dependencies": [
+    { "name": "org.likeos.libx11", "version": ">=1.6" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/lib/libstartup-notification-1.so.*", "to": "lib/", "links": "keep" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/startup-notification-[0-9]*.tar.gz",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

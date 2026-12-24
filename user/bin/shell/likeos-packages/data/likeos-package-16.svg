@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<!-- A package: the general picture at 16 pixels.
+     Drawn by data/draw-svg.py.
+     Copyright (C) 2026 The LikeOS Project -->
+<defs></defs>
+<path d="M2 4.5L8 7.5L8 15L2 12Z" fill="#3f86ea" />
+<path d="M14 4.5L8 7.5L8 15L14 12Z" fill="#1f5cc4" />
+<path d="M8 1.5L14 4.5L8 7.5L2 4.5Z" fill="#93c1fa" />
+<path d="M4 5.5L6 6.5L12 3.5L10 2.5Z" fill="#eaf3ff" />
+</svg>

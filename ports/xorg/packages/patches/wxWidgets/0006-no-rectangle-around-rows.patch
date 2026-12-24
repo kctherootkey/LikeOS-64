@@ -1,0 +1,39 @@
+LikeOS: no rectangle around the current row of lists and trees
+
+A selected row is highlighted already, and around one that is not selected the
+rectangle only looks lost.
+
+--- a/src/generic/listctrl.cpp
++++ b/src/generic/listctrl.cpp
+@@ -2230,7 +2230,8 @@
+     // DrawFocusRect() is unusable under Mac, it draws outside of the highlight
+     // rectangle somehow and so leaves traces when the item is not selected any
+     // more, see #12229.
+-#ifndef __WXMAC__
++    // LikeOS marks a row by its background alone.
++#if !defined(__WXMAC__) && !defined(__LIKEOS__)
+     if ( HasCurrent() )
+     {
+         int flags = 0;
+@@ -2240,7 +2241,7 @@
+         wxRendererNative::Get().
+             DrawFocusRect(this, dc, GetLineHighlightRect(m_current), flags);
+     }
+-#endif // !__WXMAC__
++#endif // !__WXMAC__ && !__LIKEOS__
+ }
+ 
+ void wxListMainWindow::HighlightAll( bool on )
+--- a/src/gtk/renderer.cpp
++++ b/src/gtk/renderer.cpp
+@@ -926,8 +926,10 @@
+ #endif
+     }
+ 
++#ifndef __LIKEOS__
+     if ((flags & wxCONTROL_CURRENT) && (flags & wxCONTROL_FOCUSED))
+         DrawFocusRect(win, dc, rect, flags);
++#endif
+ }
+ 
+ void wxRendererGTK::DrawFocusRect(wxWindow* win, wxDC& dc, const wxRect& rect, int flags)

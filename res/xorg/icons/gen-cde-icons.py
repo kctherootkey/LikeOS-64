@@ -951,6 +951,23 @@ def m_package(d, zip_=False):
     d.rect(10.5, 10.5, 3, 17, hexrgb("#e9dcb0"))
 
 
+def small_box(d, x, y, w, h):
+    """The cardboard box of m_package() as a part of another picture."""
+    dx = w * 0.22
+    d.box3(x, y, w - dx, h - dx, dx, dx, CARD)
+    if d.size >= 24:
+        d.rect(x + (w - dx) * 0.38, y + dx + d.line, (w - dx) * 0.2,
+               h * 0.32, hexrgb("#e9dcb0"))
+
+
+def m_likeos_package(d):
+    if d.size < 24:
+        page(d, lambda d: d.box(9, 12, 14, 12, CARD))
+        return
+    page(d, lambda d: (small_box(d, 9, 10, 15, 13),
+                       g_lines(d, 9, 25, 13, 2, GRAPHITE, n=1)))
+
+
 def m_octet(d):
     def gl(d):
         s = max(1.6, 1.0 / d.k)
@@ -990,6 +1007,7 @@ MIMETYPES = {
     "application-x-sharedlib": m_sharedlib,
     "package-x-generic": m_package,
     "application-octet-stream": m_octet,
+    "application-x-likeos-package": m_likeos_package,
 }
 
 
@@ -1133,6 +1151,31 @@ def a_deviceviewer(d):
     g_magnifier(d, 22, 22, 4.5)
 
 
+def a_package_installer(d):
+    """An open box and an arrow into it."""
+    if d.size < 24:
+        d.box(4, 15, 24, 14, CARD)
+        g_arrow_down(d, 16, 9, 15, GREEN)
+        return
+    d.poly([(4, 15), (8, 10), (24, 10), (28, 15)], hexrgb("#6e4e26"))
+    d.poly([(4, 15), (8, 10), (5, 7), (1, 12)], top(CARD))
+    d.poly([(28, 15), (24, 10), (27, 7), (31, 12)], side(CARD))
+    g_arrow_down(d, 16, 8.5, 14, GREEN)
+    d.box(4, 15, 24, 14, CARD)
+    d.rect(13.5, 15 + d.line, 5, 6, hexrgb("#e9dcb0"))
+
+
+def a_application_manager(d):
+    """Four applications in a window, one of them checked."""
+    d.box(2, 3, 28, 26, STEEL)
+    d.rect(2 + d.line, 3 + d.line, 28 - 2 * d.line, 4, BLUE)
+    for i, colour in enumerate((TEAL, ORANGE, PURPLE, GREEN)):
+        d.box(6 + (i % 2) * 11, 9.5 + (i // 2) * 9.5, 9, 8, colour)
+    if d.size >= 24:
+        d.stroke([(19, 23), (21, 25), (24.5, 20.5)], WHITE, 1.3,
+                 cairo.LINE_CAP_BUTT)
+
+
 def a_keyboard(d):
     dv_keyboard(d, hexrgb("#c9c3b4"))
 
@@ -1157,6 +1200,9 @@ APPS = {
     "likeos-taskviewer": a_taskviewer,
     "likeos-deviceviewer": a_deviceviewer,
     "likeos-network-settings": p_workgroup,
+    "likeos-package-installer": a_package_installer,
+    "likeos-application-manager": a_application_manager,
+    "likeos-package": m_package,
 }
 
 # Application names that are not in the LikeOS theme's aliases but are used

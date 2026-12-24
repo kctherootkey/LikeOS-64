@@ -1,0 +1,68 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.galculator",
+  "name": "Galculator",
+  "version": "2.1.4-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "galculator" },
+  "type": "application",
+  "category": "Utilities",
+  "summary": "A calculator with scientific functions",
+  "description": [
+    "Galculator adds up as simply as a pocket calculator and turns into a scientific one when you need it: powers, roots, logarithms, trigonometry, constants and functions of your own.",
+    "It counts in decimal, hexadecimal, octal and binary, understands reverse Polish notation, and has a paper mode that keeps every calculation in view."
+  ],
+  "homepage": "http://galculator.mnim.org/",
+  "license": "GPL-2.0-or-later",
+  "license_files": [ "COPYING" ],
+  "metadata": {
+    "icon": "tree:res/xorg/icons/LikeOS/128x128/apps/galculator.png",
+    "icon_cde": "tree:res/xorg/icons/LikeOS-CDE/128x128/apps/galculator.png"
+  },
+  "entrypoint": "bin/galculator",
+  "desktop_entry": "galculator.desktop",
+  "icon": "galculator",
+  "dependencies": [
+    { "name": "org.likeos.glib", "version": ">=2.88" },
+    { "name": "org.likeos.gtk3", "version": ">=3.24" },
+    { "name": "org.likeos.libintl", "version": ">=0.19" },
+    { "name": "org.likeos.pango", "version": ">=1.44" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/bin/galculator", "to": "bin/" },
+    { "from": "sysroot:usr/share/galculator", "to": "share/galculator/",
+      "comment": "The whole window is built from these files." },
+    { "from": "sysroot:usr/share/applications/galculator.desktop", "to": "share/applications/",
+      "replace": [ [ "\nName=Galculator\n", "\nName=Calculator\n" ] ],
+      "comment": "Shown by what it is; the only calculator there is." },
+    { "from": "shortcut.desktop", "to": "share/desktop/galculator.desktop" },
+    { "from": "tree:res/man/galculator.1", "to": "share/man/man1/" },
+    { "from": "sysroot:usr/share/icons/hicolor/*/apps/galculator.*", "to": "share/icons/hicolor/" },
+    { "from": "tree:res/xorg/icons/LikeOS/*/apps/galculator.png", "to": "share/icons/LikeOS/" },
+    { "from": "tree:res/xorg/icons/LikeOS-CDE/*/apps/galculator.png", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/galculator", "source": "bin/galculator" },
+    { "kind": "link", "path": "/usr/share/galculator", "source": "share/galculator" },
+    { "kind": "copy", "path": "/usr/share/applications/galculator.desktop",
+      "source": "share/applications/galculator.desktop" },
+    { "kind": "link", "path": "/usr/share/man/man1/galculator.1",
+      "source": "share/man/man1/galculator.1" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*" },
+    { "kind": "shortcut", "path": "galculator.desktop",
+      "source": "share/desktop/galculator.desktop" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/galculator-[0-9]*.tar.gz",
+    "ports/xorg/gtk3/patches/galculator",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

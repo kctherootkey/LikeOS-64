@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Written by packages/filezilla/draw-icons.py.
+     Copyright (C) 2026 The LikeOS Project -->
+<FileZilla3>
+  <Theme>
+    <Name>LikeOS CDE</Name>
+    <Author>The LikeOS Project</Author>
+    <size>12x12</size>
+    <size>16x16</size>
+    <size>20x20</size>
+    <size>22x22</size>
+    <size primary="1">24x24</size>
+    <size>32x32</size>
+    <size>48x48</size>
+    <size>64x64</size>
+    <size>96x96</size>
+    <size>128x128</size>
+    <size>256x256</size>
+  </Theme>
+</FileZilla3>

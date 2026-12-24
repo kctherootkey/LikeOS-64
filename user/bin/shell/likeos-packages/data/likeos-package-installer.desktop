@@ -1,0 +1,19 @@
+[Desktop Entry]
+# LikeOS Package Installer: applications to install, and package files
+# (user/bin/shell/likeos-packages).  One window per session: starting it
+# again brings the running window forward.
+#
+# Copyright (C) 2026 The LikeOS Project
+Type=Application
+Version=1.0
+Name=Get Applications
+GenericName=LikeOS Package Installer
+Comment=Find applications for LikeOS and install them
+Exec=likeos-package-installer %f
+TryExec=likeos-package-installer
+Icon=likeos-package-installer
+Terminal=false
+StartupNotify=false
+Categories=System;PackageManager;GTK;
+MimeType=application/x-likeos-package;
+Keywords=installer;catalogue;install;download;application;applications;package;packages;program;software;store;update;lpkg;

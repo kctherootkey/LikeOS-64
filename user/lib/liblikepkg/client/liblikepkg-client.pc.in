@@ -1,0 +1,17 @@
+# pkg-config metadata for liblikepkg-client, the client library of the LikeOS
+# package service.  @VERSION@ is LPC_VERSION_MAJOR.LPC_VERSION_MINOR of
+# likepkg/client.h, filled in when the library is put into the sysroot.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+prefix=/usr
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: liblikepkg-client
+Description: LikeOS package service client library (talks to likepkgd)
+Version: @VERSION@
+Requires:
+Libs: -L${libdir} -llikepkg-client
+Cflags: -I${includedir}

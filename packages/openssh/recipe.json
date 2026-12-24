@@ -1,0 +1,57 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.openssh",
+  "name": "OpenSSH",
+  "version": "10.4p1-1",
+  "type": "application",
+  "category": "Network",
+  "summary": "Work on other computers over an encrypted connection",
+  "description": [
+    "With ssh you log in to another computer and work on it as if you sat in front of it; scp and sftp copy files there and back.  Everything sent is encrypted, and both sides prove who they are.  These programs run in a terminal window.",
+    "The other direction works too: sshd lets you log in to this computer from elsewhere.  It is off until you enable it in /etc/inittab."
+  ],
+  "homepage": "https://www.openssh.com/",
+  "license": "BSD-2-Clause AND BSD-3-Clause AND ISC AND MIT",
+  "license_files": [ "tree:ports/openssh-10.4p1/LICENCE" ],
+  "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
+  "dependencies": [
+    { "name": "org.likeos.openssl", "version": ">=3.5 <4" }
+  ],
+  "files": [
+    { "from": "openssh:bin/ssh", "to": "bin/" },
+    { "from": "openssh:bin/scp", "to": "bin/" },
+    { "from": "openssh:bin/sftp", "to": "bin/" },
+    { "from": "openssh:bin/ssh-add", "to": "bin/" },
+    { "from": "openssh:bin/ssh-agent", "to": "bin/" },
+    { "from": "openssh:bin/ssh-keygen", "to": "bin/" },
+    { "from": "openssh:bin/ssh-keyscan", "to": "bin/" },
+    { "from": "openssh:bin/sshd", "to": "sbin/" },
+    { "from": "openssh:bin/sshd-session", "to": "libexec/",
+      "comment": "sshd and ssh start this and the other helpers by their paths in /usr/libexec." },
+    { "from": "openssh:bin/sshd-auth", "to": "libexec/" },
+    { "from": "openssh:bin/sftp-server", "to": "libexec/" },
+    { "from": "openssh:bin/ssh-keysign", "to": "libexec/" },
+    { "from": "openssh:bin/ssh-pkcs11-helper", "to": "libexec/" },
+    { "from": "openssh:bin/ssh-sk-helper", "to": "libexec/" },
+    { "from": "openssh:etc/sshd_config", "to": "share/defaults/ssh/", "mode": "0644",
+      "comment": "Never the ssh_host_* keys beside it: every computer makes its own." },
+    { "from": "openssh:etc/ssh_config", "to": "share/defaults/ssh/", "mode": "0644" },
+    { "from": "openssh:etc/moduli", "to": "share/defaults/ssh/", "mode": "0644" },
+    { "from": "tree:res/man/ssh.1", "to": "share/man/man1/" },
+    { "from": "tree:res/man/scp.1", "to": "share/man/man1/" },
+    { "from": "tree:res/man/sftp.1", "to": "share/man/man1/" },
+    { "from": "tree:res/man/ssh-*.1", "to": "share/man/man1/" },
+    { "from": "tree:res/man/ssh_config.1", "to": "share/man/man1/" },
+    { "from": "tree:res/man/sshd.1", "to": "share/man/man1/" },
+    { "from": "tree:res/man/sshd_config.1", "to": "share/man/man1/" },
+    { "from": "tree:res/man/sftp-server.1", "to": "share/man/man1/" },
+    { "from": "tree:res/man/moduli.1", "to": "share/man/man1/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/", "source": "bin/*" },
+    { "kind": "link", "path": "/usr/sbin/sshd", "source": "sbin/sshd" },
+    { "kind": "link", "path": "/usr/libexec/", "source": "libexec/*" },
+    { "kind": "config", "path": "/etc/ssh/", "source": "share/defaults/ssh/*" },
+    { "kind": "link", "path": "/usr/share/man/man1/", "source": "share/man/man1/*" }
+  ]
+}

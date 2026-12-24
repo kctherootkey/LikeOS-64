@@ -175,6 +175,12 @@
 /ports/xorg/chromium/.likeos-build/
 /ports/xorg/chromium/.logs/
 /ports/xorg/chromium/.stamps/
+#     The ports built only for packages (FileZilla and its libraries), the
+#     same three rules again: scripts, manifest, tarballs and patches/ are
+#     tracked; source trees and the overlay sysroot (.sysroot/) are not.
+!/ports/xorg/packages/
+/ports/xorg/packages/*/
+!/ports/xorg/packages/patches/
 #     Not listed, therefore tracked, and all required to build from a clone:
 #     packages.list (the manifest), fetch/unpack/build/stage/clean.sh, and
 #     checksums.sha256 (records which upstream bytes a build used).
@@ -220,8 +226,15 @@
 !/user/bin/shell/likeos-mediaplayer/
 !/user/bin/shell/likeos-taskviewer/
 !/user/bin/shell/likeos-deviceviewer/
+!/user/bin/shell/likeos-packages/
 /user/bin/shell/*/.likeos-build/
 #     The installer (backend, front ends, tools, its makefile); its own
 #     .gitignore files name the build outputs inside it.
 !/user/bin/installer/
+#     The package command; its own .gitignore names the built files.
+!/user/bin/likepkg/
+# --- Packages: the built *.lpkg files, the index and
+#     the staging directories they are made from.
+/packages/out/
+/packages/.work/
 /tmp/

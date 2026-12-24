@@ -1,0 +1,45 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.gtksourceview4",
+  "name": "GtkSourceView 4",
+  "version": "4.8.4-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "gtksourceview" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "A text editing area with coloured syntax",
+  "description": "The part of a text editor that shows and edits the text: syntax colouring for many programming languages, colour schemes, line numbers and searching.",
+  "homepage": "https://gitlab.gnome.org/GNOME/gtksourceview",
+  "license": "LGPL-2.1-or-later",
+  "license_files": [ "COPYING" ],
+  "dependencies": [
+    { "name": "org.likeos.atk", "version": ">=2.10" },
+    { "name": "org.likeos.cairo", "version": ">=1.14" },
+    { "name": "org.likeos.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.likeos.glib", "version": ">=2.88" },
+    { "name": "org.likeos.gtk3", "version": ">=3.24" },
+    { "name": "org.likeos.libintl", "version": ">=0.19" },
+    { "name": "org.likeos.libxml2", "version": ">=2.14" },
+    { "name": "org.likeos.pango", "version": ">=1.44" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/lib/libgtksourceview-4.so.*", "to": "lib/", "links": "keep" },
+    { "from": "sysroot:usr/share/gtksourceview-4", "to": "share/gtksourceview-4/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/share/gtksourceview-4",
+      "source": "share/gtksourceview-4" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/gtksourceview-[0-9]*.tar.xz",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

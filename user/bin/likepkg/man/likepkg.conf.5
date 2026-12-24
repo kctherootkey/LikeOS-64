@@ -1,0 +1,51 @@
+.\" likepkg.conf.5 - manual page for the package manager's configuration.
+.\"
+.\" The troff source.  man(1) on this system reads pre-formatted pages; the
+.\" installed copy is res/man5/likepkg.conf.5, rendered from this file by
+.\" "make likepkg-manpages" (packages/packages.mk).
+.\"
+.\" Copyright (C) 2026 The LikeOS Project
+.TH LIKEPKG.CONF 5 "December 2026" "LikeOS" "File Formats"
+.SH NAME
+likepkg.conf \- repositories and trusted keys of the package manager
+.SH SYNOPSIS
+.I /etc/likeos/packages/repositories.conf
+.br
+.I /etc/likeos/packages/keys/*.pub
+.SH DESCRIPTION
+.I repositories.conf
+names the places
+.BR likepkg (1)
+gets packages from, one on a line:
+.PP
+.nf
+    url = https://packages.systemtrap.com/
+.fi
+.PP
+Empty lines and lines beginning with # are ignored.  The address has to begin
+with https:.  A directory of this computer can be named with file:, for
+example a copy of a repository on a USB drive:
+.PP
+.nf
+    url = file:///media/usb/packages/
+.fi
+.PP
+Every
+.I .pub
+file in
+.I keys
+is the public key of a publisher this system trusts:
+.PP
+.nf
+    likeos-key 1
+    name The LikeOS Project
+    id 0123456789abcdef
+    key <the key, base64>
+.fi
+.PP
+A package or a package list that is not signed with one of these keys is
+refused, wherever it comes from.  The files must belong to root and must not
+be writable for others.  Adding a key means trusting its owner with the whole
+system.
+.SH SEE ALSO
+.BR likepkg (1)

@@ -1,0 +1,38 @@
+LIKEPKG.CONF(5)                  File Formats                  LIKEPKG.CONF(5)
+
+NAME
+       likepkg.conf - repositories and trusted keys of the package manager
+
+SYNOPSIS
+       /etc/likeos/packages/repositories.conf
+       /etc/likeos/packages/keys/*.pub
+
+DESCRIPTION
+       repositories.conf  names  the places likepkg(1) gets packages from, one
+       on a line:
+
+           url = https://packages.systemtrap.com/
+
+       Empty lines and lines beginning with # are ignored.  The address has to
+       begin with https:.  A directory of this  computer  can  be  named  with
+       file:, for example a copy of a repository on a USB drive:
+
+           url = file:///media/usb/packages/
+
+       Every  .pub  file  in keys is the public key of a publisher this system
+       trusts:
+
+           likeos-key 1
+           name The LikeOS Project
+           id 0123456789abcdef
+           key <the key, base64>
+
+       A package or a package list that is not signed with one of  these  keys
+       is  refused, wherever it comes from.  The files must belong to root and
+       must not be writable for others.  Adding a key means trusting its owner
+       with the whole system.
+
+SEE ALSO
+       likepkg(1)
+
+LikeOS                           December 2026                 LIKEPKG.CONF(5)

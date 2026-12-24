@@ -235,6 +235,8 @@ MIMETYPES = {
 			       'application-vnd.ms-cab-compressed',
 			       'application-x-lha', 'application-x-lzh-compressed',
 			       'application-x-arj']),
+	'application-x-likeos-package':
+		(A('mimetypes/application-x-likeos-package'), []),
 	'application-x-executable': (A('mimetypes/application-x-executable'),
 				     ['application-x-pie-executable',
 				      'gnome-fs-executable', 'exec',
@@ -662,10 +664,11 @@ def fetch(sources):
 # ---------------------------------------------------------------------------
 class Sources:
 	def __init__(self, root):
-		self.fl = os.path.join(root, 'fluentui-svg-icons', 'package',
-				       'icons')
+		# None: only the drawings of the tree are needed.
+		self.fl = root and os.path.join(root, 'fluentui-svg-icons',
+						'package', 'icons')
 		for d in (self.fl, ART):
-			if not os.path.isdir(d):
+			if d and not os.path.isdir(d):
 				sys.exit('gen-icons: missing %s (run --fetch, '
 					 'draw-icons.py)' % d)
 
@@ -905,13 +908,39 @@ def build(src, out):
 	      (len(seen), len(dirs), out))
 
 
+def build_one(name, out):
+	"""Add or renew one full-colour icon of an existing theme, from its
+	drawing in the tree; everything else stays as it is."""
+	for ctx, table in (('places', PLACES), ('devices', DEVICES),
+			   ('mimetypes', MIMETYPES), ('apps', APPS),
+			   ('status', STATUS)):
+		if name in table:
+			break
+	else:
+		sys.exit('gen-icons: there is no icon %s' % name)
+	spec, aliases = table[name]
+	for size in COLOUR_SIZES:
+		path = os.path.join(out, '%dx%d' % (size, size), ctx)
+		save(render(Sources(None), spec, size),
+		     os.path.join(path, name + '.png'))
+		for a in aliases:
+			link(path, a, name)
+
+
 def main():
 	ap = argparse.ArgumentParser()
-	ap.add_argument('--sources', required=True)
+	ap.add_argument('--sources')
+	ap.add_argument('--only', metavar='NAME',
+			help='renew just this full-colour icon (no --sources)')
 	ap.add_argument('--fetch', action='store_true')
 	ap.add_argument('--out', default=os.path.join(
 		os.path.dirname(os.path.abspath(__file__)), 'LikeOS'))
 	a = ap.parse_args()
+	if a.only:
+		build_one(a.only, a.out)
+		return
+	if not a.sources:
+		ap.error('--sources is needed')
 	if a.fetch:
 		fetch(a.sources)
 		return

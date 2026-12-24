@@ -1,0 +1,154 @@
+LikeOS: host names, first start, translations, sound
+
+- Host names with letters beyond ASCII are converted by GLib.
+- The download folder in user-dirs.dirs is read without wordexp(), which the
+  C library does not have.
+- The welcome dialog does not open by itself, neither at the first start nor
+  after an update.  It is still in the Help menu.
+- The translations of wxWidgets and libfilezilla are looked for where the
+  packages of these libraries have them.
+- The sound after the last transfer is played by audioplay, the system's
+  player: wx's own sound classes know audio devices LikeOS does not have.
+
+--- a/src/commonui/fz_paths.cpp
++++ b/src/commonui/fz_paths.cpp
+@@ -16,7 +16,9 @@
+ 	#include <objbase.h>
+ #else
+ 	#include <unistd.h>
+-	#include <wordexp.h>
++	#ifndef __LIKEOS__
++		#include <wordexp.h>
++	#endif
+ #endif
+ 
+ using namespace std::literals;
+@@ -508,6 +510,40 @@
+ #elif !defined(FZ_WINDOWS)
+ 
+ namespace {
++#ifdef __LIKEOS__
++// LikeOS: the C library has no wordexp().  This reads the one form values in
++// user-dirs.dirs have: a path in double quotes, absolute or below $HOME, with
++// a backslash before characters special to the shell.
++std::string ShellUnescape(std::string const& path)
++{
++	std::string ret;
++
++	size_t const last = path.find_last_not_of(" \t\r");
++	if (last == std::string::npos || last < 2 || path[0] != '"' || path[last] != '"') {
++		return ret;
++	}
++
++	size_t i = 1;
++	if (!path.compare(i, 5, "$HOME") && (path[i + 5] == '/' || i + 5 == last)) {
++		char const* home = getenv("HOME");
++		if (!home || *home != '/') {
++			return ret;
++		}
++		ret = home;
++		i += 5;
++	}
++	else if (path[i] != '/') {
++		return ret;
++	}
++	for (; i < last; ++i) {
++		if (path[i] == '\\' && ++i == last) {
++			return std::string();
++		}
++		ret += path[i];
++	}
++	return ret;
++}
++#else
+ std::string ShellUnescape(std::string const& path)
+ {
+ 	std::string ret;
+@@ -523,6 +559,7 @@
+ 
+ 	return ret;
+ }
++#endif
+ 
+ size_t next_line(fz::file& f, fz::buffer& buf, size_t maxlen = 16 * 1024)
+ {
+--- a/src/engine/controlsocket.cpp
++++ b/src/engine/controlsocket.cpp
+@@ -25,7 +25,9 @@
+ 	#define mutex mutex_override // Sadly on some platforms system headers include conflicting names
+ 	#include <netdb.h>
+ 	#undef mutex
+-	#ifndef AI_IDN
++	#ifdef __LIKEOS__
++		#include <glib.h>
++	#elif !defined(AI_IDN)
+ 		#include <idna.h>
+ 		extern "C" {
+ 			#include <idn-free.h>
+@@ -273,6 +275,17 @@
+ 	std::wstring ret(output);
+ 	delete [] output;
+ 	return ret;
++#elif defined(__LIKEOS__)
++	// LikeOS: GLib has the conversion, and the program needs GLib anyway.
++	gchar* output = g_hostname_to_ascii(fz::to_utf8(domain).c_str());
++	if (!output) {
++		log(logmsg::debug_warning, L"Could not convert domain name");
++		return domain;
++	}
++
++	std::wstring const result = fz::to_wstring(std::string(output));
++	g_free(output);
++	return result;
+ #elif defined(AI_IDN)
+ 	return domain;
+ #else
+--- a/src/interface/FileZilla.cpp
++++ b/src/interface/FileZilla.cpp
+@@ -284,6 +284,10 @@
+ 		wxFileTranslationsLoader::AddCatalogLookupPathPrefix(m_localesDir.GetPath());
+ 	}
+ 
++	// LikeOS: the libraries are packages with directories of their own.
++	wxFileTranslationsLoader::AddCatalogLookupPathPrefix(L"/usr/lib/likeos/filezilla/current/share/locale");
++	wxFileTranslationsLoader::AddCatalogLookupPathPrefix(L"/usr/lib/likeos/wxwidgets-3.2/current/share/locale");
++
+ 	SetLocale(GetTranslationName(wxUILocale::GetCurrent().GetLocaleId()), nullptr);
+ }
+ 
+@@ -321,6 +325,7 @@
+ 		ts->SetLanguage(language);
+ 		ts->AddCatalog(L"filezilla");
+ 		ts->AddCatalog(L"libfilezilla");
++		ts->AddStdCatalog();
+ 		wxTranslations::Set(ts);
+ 		return true;
+ 	}
+--- a/src/interface/QueueView.cpp
++++ b/src/interface/QueueView.cpp
+@@ -2746,8 +2746,10 @@
+ 		}
+ 		case ActionAfterState::PlaySound:
+ 		{
+-			wxSound sound(wxGetApp().GetResourceDir().GetPath() + _T("finished.wav"));
+-			sound.Play(wxSOUND_ASYNC);
++			// LikeOS: wx has no way to the system's audio service.
++			std::wstring const file = wxGetApp().GetResourceDir().GetPath() + L"finished.wav";
++			wchar_t const* const argv[] = { L"/usr/bin/audioplay", L"-q", file.c_str(), nullptr };
++			wxExecute(argv, wxEXEC_ASYNC);
+ 			break;
+ 		}
+ #ifdef __WXMSW__
+--- a/src/interface/welcome_dialog.cpp
++++ b/src/interface/welcome_dialog.cpp
+@@ -50,6 +50,10 @@
+ 		if (greetingVersion.empty() && !options_.get_int(OPTION_DEFAULT_KIOSKMODE)) {
+ 			options_.set(OPTION_PROMPTPASSWORDSAVE, 1);
+ 		}
++
++		// LikeOS: no greeting in front of the window at the first start
++		// and after an update.  It stays in the Help menu.
++		return true;
+ 	}
+ 
+ 

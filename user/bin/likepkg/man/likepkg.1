@@ -1,0 +1,206 @@
+.\" likepkg.1 - manual page for likepkg.
+.\"
+.\" The troff source.  man(1) on this system reads pre-formatted pages; the
+.\" installed copy is res/man/likepkg.1, rendered from this file by
+.\" "make likepkg-manpages" (packages/packages.mk).
+.\"
+.\" Copyright (C) 2026 The LikeOS Project
+.TH LIKEPKG 1 "December 2026" "LikeOS" "User Commands"
+.SH NAME
+likepkg \- install, update and remove programs
+.SH SYNOPSIS
+.B likepkg install
+.RB [ \-\-reinstall ]
+.IR name | file.lpkg ...
+.br
+.B likepkg remove
+.RB [ \-\-keep\-dependencies ]
+.RB [ \-\-force ]
+.IR name ...
+.br
+.B likepkg update
+.RI [ name ...]
+.br
+.B likepkg upgrade
+.br
+.B likepkg rollback
+.I name
+.br
+.B likepkg autoremove
+.br
+.B likepkg list
+.RB [ \-\-available | \-\-updates ]
+.RB [ \-\-libraries ]
+.RB [ \-\-json ]
+.br
+.B likepkg search
+.I text
+.br
+.B likepkg info
+.IR name | file.lpkg
+.br
+.B likepkg files
+.I name
+.br
+.B likepkg owner
+.I path
+.br
+.B likepkg verify
+.RI [ name ...]
+.br
+.B likepkg refresh
+.br
+.B likepkg recover
+.SH DESCRIPTION
+.B likepkg
+manages the programs that are packages.  It does what the package installer
+and the application manager of the desktop do, from a terminal and also
+without a desktop.
+.PP
+A
+.I name
+is the full name of a package
+.RB ( org.likeos.hexchat ),
+the last part of it
+.RB ( hexchat )
+or the name
+.B likepkg list
+shows.  Before anything is changed,
+.B likepkg
+says what will be installed and removed and asks.
+.PP
+Only the administrator can change packages.  For everybody else
+.B likepkg
+asks for the administrator's password and has the package service,
+.BR likepkgd ,
+do the work; the password is not asked for again for five minutes in the same
+login.  Looking (list, search, info, files, owner) needs no password.
+.SS Dependencies
+What a program needs is installed with it.  When a program is removed, the
+packages that were installed only because of it are removed as well, but
+never one that another installed program still needs, and never one that was
+installed by name.  Installing a package by name that is already there as a
+dependency makes it one that stays.
+.SS Interrupted changes
+A change is made completely or not at all.  When the computer is switched off
+in the middle, the next start finishes the change or takes it back.
+.SH COMMANDS
+.TP
+.B install
+Install packages from the repository, or from package files.
+.TP
+.B remove
+Remove packages, and what only they needed.  Settings files in /etc that were
+changed stay, and so do the files in home directories.
+.TP
+.B update
+Install the newer versions of the named packages, or of all.
+.TP
+.B upgrade
+.BR refresh ,
+then
+.B update
+of everything.
+.TP
+.B rollback
+Go back to the version a package had before its last update.
+.TP
+.B autoremove
+Remove dependencies that nothing needs any more.
+.TP
+.B list
+The installed programs; with
+.B \-\-available
+what the repository offers, with
+.B \-\-updates
+what has a newer version.
+.TP
+.B search
+Packages with the text in their name or description.
+.TP
+.B info
+Version, publisher, licence, size, what it needs and what needs it.
+.TP
+.B files
+The files a package put on the system.
+.TP
+.B owner
+The package a file belongs to.
+.TP
+.B verify
+Compare the installed files with the lists signed by the publisher and name
+every difference.
+.TP
+.B refresh
+Fetch the list of packages from the repository.
+.TP
+.B recover
+Finish or undo an interrupted change.  Runs at every start of the system.
+.SH OPTIONS
+.TP
+.BR \-y ", " \-\-yes
+Do not ask before changing something.
+.TP
+.B \-\-keep\-dependencies
+Remove only the named packages and keep what only they needed.
+.B autoremove
+removes it later.
+.TP
+.B \-\-reinstall
+Install a package again that is already there in the same version.
+.TP
+.B \-\-force
+Also when programs of the package are running.  For root only.
+.TP
+.B \-\-libraries
+Show libraries, too.
+.TP
+.B \-\-json
+Print
+.BR list ,
+.B search
+and
+.B info
+in a form for other programs.
+.TP
+.BI \-\-root " dir"
+Work on the LikeOS system in this directory instead of the running one.
+.TP
+.BI \-\-keys " dir"
+Trust the public keys in this directory.
+.TP
+.BI \-\-tool " name" = path
+Where glib\-compile\-schemas or update\-mime\-database is, with
+.BR \-\-root .
+.SH FILES
+.TP
+.I /Applications
+The installed programs, one directory each.
+.TP
+.I /usr/lib/likeos
+The libraries that came with packages.
+.TP
+.I /etc/likeos/packages/repositories.conf
+Where packages come from, see
+.BR likepkg.conf (5).
+.TP
+.I /etc/likeos/packages/keys
+The keys of the publishers this system trusts.
+.TP
+.I /var/lib/likepkg
+The record of all installed packages and files, and downloads.
+.SH EXIT STATUS
+0 when it is done or there was nothing to do, 1 when something failed or was
+declined, 2 for a wrong command line.
+.SH EXAMPLES
+.TP
+.B likepkg install filezilla
+Install FileZilla and the libraries it needs.
+.TP
+.B likepkg remove hexchat
+Remove HexChat and what nothing else uses.
+.TP
+.B likepkg upgrade
+Bring all programs up to date.
+.SH SEE ALSO
+.BR likepkg.conf (5)

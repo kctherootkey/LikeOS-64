@@ -96,6 +96,8 @@ int tmain(int argc, char **argv, char **envp)
 	t_check("LD_LIBRARY_PATH searched before DT_RUNPATH",
 		call(t_dlopen("libprec.so", RTLD_NOW), "prec_which") == 2);
 #endif
+	t_check("a package's library found through its link",
+		call(t_dlopen("libpkg1.so.1", RTLD_NOW), "pkg1_val") == 21);
 	t_check("RTLD_NOLOAD of an unloaded library loads nothing",
 		t_dlopen("libnever.so", RTLD_NOLOAD) == NULL);
 	return t_fails ? 1 : 0;

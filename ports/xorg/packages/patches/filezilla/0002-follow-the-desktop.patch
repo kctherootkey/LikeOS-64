@@ -1,0 +1,1631 @@
+LikeOS: follow the theme of the desktop
+
+- Icon set "automatic", the default: likeos-classic, or likeos-cde when the
+  GTK theme is one of LikeOS CDE's.  Another set can be chosen as before.
+- When the GTK theme or the icon theme changes, everything that holds icons
+  or colours loads them again: tool bar, status bar, lists, trees, queue,
+  buttons and the window's icon.
+- Files have the icons the desktop shows for their type.
+- Tabs and the progress bar of a transfer are painted by the GTK theme
+  (gtkstyle.h).
+- Fixed colours for text are shifted until they can be read on the theme's
+  background; lines that were always black take the theme's colours.
+- A theme can bring another font as well: labels, lists, tabs, messages and
+  open dialogs are measured and laid out again, once the theme is in place.
+- Columns are at least as wide as their names.
+
+--- a/src/include/optionsbase.h
++++ b/src/include/optionsbase.h
+@@ -215,6 +215,15 @@
+ 		set(mapOption(opt), value);
+ 	}
+ 
++	// LikeOS: notifies those watching the option although its value is the
++	// same, because what the value stands for has changed.
++	template<typename T>
++	void touch(T opt)
++	{
++		fz::scoped_write_lock l(mtx_);
++		set_changed(mapOption(opt));
++	}
++
+ 	template<typename Opt, typename Handler>
+ 	void watch(Opt opt, Handler* handler)
+ 	{
+--- a/src/interface/aui_notebook_ex.cpp
++++ b/src/interface/aui_notebook_ex.cpp
+@@ -1,13 +1,19 @@
+ #include "filezilla.h"
+ #include "aui_notebook_ex.h"
+ #include "themeprovider.h"
++#ifdef __WXGTK3__
++#include "gtkstyle.h"
++#endif
+ 
+ #include "filezillaapp.h"
+ 
+ #include <wx/aui/aui.h>
++#include <wx/control.h>
+ #include <wx/dcmirror.h>
+ #include <wx/graphics.h>
++#include <wx/renderer.h>
+ 
++#include <algorithm>
+ #include <memory>
+ 
+ #ifdef __WXMSW__
+@@ -125,10 +131,78 @@
+ 		return size;
+ 	}
+ 
++#ifdef __WXGTK3__
++	// LikeOS: the theme's tabs and the strip they stand on.  The ones of wx
++	// have gradients and round corners whatever the theme is.
++	virtual void DrawBackground(wxDC& dc, wxWindow*, wxRect const& rect) override
++	{
++		CGtkStyle({{"notebook", nullptr}, {"header", side()}}).Draw(dc, rect);
++	}
++
++	void DrawThemedTab(wxDC& dc, wxWindow* wnd, wxAuiNotebookPage const& page, wxRect const& in_rect, int close_button_state, wxRect* out_tab_rect, wxRect* out_button_rect, int* x_extent, wxColour const& tint)
++	{
++		wxSize const size = GetTabSize(dc, wnd, page.caption, page.bitmap, page.active, close_button_state, x_extent);
++		wxRect const tab(in_rect.x, in_rect.y, size.x, in_rect.height);
++
++		wxDCClipper clip(dc, tab.Intersect(in_rect));
++
++		CGtkStyle const style({{"notebook", nullptr}, {"header", side()}, {"tabs", nullptr}, {"tab", nullptr}},
++			page.active ? GTK_STATE_FLAG_CHECKED : GTK_STATE_FLAG_NORMAL);
++		style.Draw(dc, tab);
++		if (tint.IsOk()) {
++			if (auto cr = static_cast<cairo_t*>(dc.GetImpl()->GetCairoContext())) {
++				gdk_cairo_set_source_rgba(cr, tint);
++				cairo_rectangle(cr, tab.x, tab.y, tab.width, tab.height);
++				cairo_fill(cr);
++			}
++		}
++
++		int const padding = wnd->FromDIP(8);
++		int x = tab.x + padding;
++		int right = tab.GetRight() + 1 - padding / 2;
++
++		if (close_button_state != wxAUI_BUTTON_STATE_HIDDEN) {
++			bool const active = close_button_state == wxAUI_BUTTON_STATE_HOVER || close_button_state == wxAUI_BUTTON_STATE_PRESSED;
++			wxBitmap const bmp = (active ? m_activeCloseBmp : m_disabledCloseBmp).GetBitmapFor(wnd);
++			wxSize const s = bmp.GetLogicalSize();
++			right -= s.x;
++			wxRect const button(right, tab.y + (tab.height - s.y) / 2, s.x, s.y);
++			int const pressed = close_button_state == wxAUI_BUTTON_STATE_PRESSED ? 1 : 0;
++			dc.DrawBitmap(bmp, button.x + pressed, button.y + pressed, true);
++			if (out_button_rect) {
++				*out_button_rect = button;
++			}
++		}
++
++		if (page.bitmap.IsOk()) {
++			wxBitmap const bmp = page.bitmap.GetBitmapFor(wnd);
++			dc.DrawBitmap(bmp, x, tab.y + (tab.height - bmp.GetLogicalHeight()) / 2, true);
++			x += bmp.GetLogicalWidth() + wnd->FromDIP(3);
++		}
++
++		dc.SetFont(page.active ? m_selectedFont : m_normalFont);
++		wxString const text = wxControl::Ellipsize(page.caption, dc, wxELLIPSIZE_END, std::max(right - x, 0));
++		dc.SetTextForeground(style.GetForeground());
++		dc.DrawText(text, x, tab.y + (tab.height - dc.GetTextExtent(text).y) / 2);
++
++		if (page.active && wnd->FindFocus() == wnd) {
++			wxRect focus = tab;
++			wxRendererNative::Get().DrawFocusRect(wnd, dc, focus.Deflate(3), 0);
++		}
++
++		if (out_tab_rect) {
++			*out_tab_rect = tab;
++		}
++	}
++#endif
++
+ 	virtual void DrawTab(wxDC &dc, wxWindow *wnd, const wxAuiNotebookPage &page, const wxRect &rect, int close_button_state, wxRect *out_tab_rect, wxRect *out_button_rect, int *x_extent) override
+ 	{
+ 		wxColour const tint = m_pNotebook->GetTabColour(page.window);
+ 
++#ifdef __WXGTK3__
++		DrawThemedTab(dc, wnd, page, rect, close_button_state, out_tab_rect, out_button_rect, x_extent, tint);
++#else
+ 		if (tint.IsOk()) {
+ 
+ #if !defined(__WXGTK__) || !defined(wxHAS_NATIVE_TABART)
+@@ -175,10 +249,28 @@
+ 		else {
+ 			TabArtBase::DrawTab(dc, wnd, page, rect, close_button_state, out_tab_rect, out_button_rect, x_extent);
+ 		}
++#endif
+ 	}
+ 
+ protected:
+ 
++#ifdef __WXGTK3__
++	char const* side() const
++	{
++		return (m_flags & wxAUI_NB_BOTTOM) ? "bottom" : "top";
++	}
++
++	virtual void UpdateColoursFromSystem() override
++	{
++		TabArtBase::UpdateColoursFromSystem();
++		wxFont const font = wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
++		SetNormalFont(font);
++		SetSelectedFont(font.Bold());
++		SetMeasuringFont(font.Bold());
++		m_data->maxSizes.clear();
++	}
++#endif
++
+ #if USE_PREPARED_ICONS
+ 	virtual void UpdateColoursFromSystem() override
+ 	{
+@@ -239,6 +331,13 @@
+ void wxAuiNotebookEx::SetExArtProvider()
+ {
+ 	SetArtProvider(new wxAuiTabArtEx(this, std::make_shared<wxAuiTabArtExData>()));
++#ifdef __WXGTK3__
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& evt) {
++		// Once the tabs have their new font
++		CallAfter([this]() { UpdateTabCtrlHeight(); });
++		evt.Skip();
++	});
++#endif
+ }
+ 
+ bool wxAuiNotebookEx::SetPageText(size_t page_idx, const wxString& text)
+--- a/src/interface/customheightlistctrl.cpp
++++ b/src/interface/customheightlistctrl.cpp
+@@ -71,7 +71,7 @@
+ 
+ 	for (auto const& selected : m_selectedLines) {
+ 		if (selected == m_focusedLine) {
+-			dc.SetPen(wxPen(wxColour(0, 0, 0), 1, wxPENSTYLE_DOT));
++			dc.SetPen(wxPen(wxSystemSettings::GetColour(wxSYS_COLOUR_HIGHLIGHTTEXT), 1, wxPENSTYLE_DOT));
+ 		}
+ 		else {
+ 			dc.SetPen(*wxTRANSPARENT_PEN);
+@@ -80,7 +80,7 @@
+ 	}
+ 	if (m_focusedLine != npos && m_selectedLines.find(m_focusedLine) == m_selectedLines.end()) {
+ 		dc.SetBrush(wxBrush(wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW)));
+-		dc.SetPen(wxPen(wxColour(0, 0, 0), 1, wxPENSTYLE_DOT));
++		dc.SetPen(wxPen(wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOWTEXT), 1, wxPENSTYLE_DOT));
+ 		dc.DrawRectangle(0, m_lineHeight * m_focusedLine, size.GetWidth(), m_lineHeight);
+ 	}
+ }
+--- a/src/interface/fileexistsdlg.cpp
++++ b/src/interface/fileexistsdlg.cpp
+@@ -2,6 +2,7 @@
+ #include "fileexistsdlg.h"
+ #include "file_utils.h"
+ #include "Options.h"
++#include "systemimagelist.h"
+ #include "timeformatting.h"
+ #include "themeprovider.h"
+ #include "xrc_helper.h"
+@@ -138,7 +139,14 @@
+ 	xrc_call(*this, left ? "ID_FILE1_SIZE" : "ID_FILE2_SIZE", &wxStaticText::SetLabel, sizeStr);
+ 	xrc_call(*this, left ? "ID_FILE1_TIME" : "ID_FILE2_TIME", &wxStaticText::SetLabel, timeStr);
+ 
+-	LoadIcon(left ? XRCID("ID_FILE1_ICON") : XRCID("ID_FILE2_ICON"), iconFile);
++	int const icon = left ? XRCID("ID_FILE1_ICON") : XRCID("ID_FILE2_ICON");
++	LoadIcon(icon, iconFile);
++#ifdef __WXGTK3__
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this, icon, iconFile](wxSysColourChangedEvent& evt) {
++		LoadIcon(icon, iconFile);
++		evt.Skip();
++	});
++#endif
+ }
+ 
+ bool CFileExistsDlg::SetupControls()
+@@ -196,6 +204,16 @@
+ 	}
+ #else
+ 	std::wstring ext = GetExtension(file);
++#ifdef __WXGTK3__
++	// LikeOS: the file lists' icon in this size.
++	if (!ext.empty() && ext != L".") {
++		wxBitmap const bmp = DesktopFileIcon(ext, size.x);
++		if (bmp.IsOk()) {
++			pStatBmp->SetBitmap(bmp);
++			return;
++		}
++	}
++#else
+ 	if (!ext.empty() && ext != L".") {
+ 		std::unique_ptr<wxFileType> pType(wxTheMimeTypesManager->GetFileTypeFromExtension(ext));
+ 		if (pType) {
+@@ -234,6 +252,7 @@
+ 		}
+ 	}
+ #endif
++#endif
+ 
+ 	pStatBmp->SetBitmap(MakeBmpBundle(CThemeProvider::Get()->CreateBitmap(_T("ART_FILE"), wxART_OTHER, size)));
+ }
+--- a/src/interface/filelistctrl.cpp
++++ b/src/interface/filelistctrl.cpp
+@@ -1245,6 +1245,9 @@
+ template<class CFileData> void CFileListCtrl<CFileData>::OnColorChange(wxSysColourChangedEvent & ev)
+ {
+ 	InitColors();
++#ifndef __WXMSW__
++	m_dropHighlightAttribute.SetBackgroundColour(wxSystemSettings::GetColour(wxSYS_COLOUR_BTNSHADOW));
++#endif
+ 	Refresh();
+ 	ev.Skip();
+ }
+--- a/src/interface/graphics.cpp
++++ b/src/interface/graphics.cpp
+@@ -5,6 +5,9 @@
+ #include <wx/combobox.h>
+ #include <wx/listctrl.h>
+ 
++#include <algorithm>
++#include <cmath>
++
+ namespace {
+ wxColour const background_colors[] = {
+ 	wxColour(),
+@@ -37,9 +40,11 @@
+ 	m_wnd.Unbind(wxEVT_SYS_COLOUR_CHANGED, &CWindowTinter::OnColorChange, this);
+ }
+ 
+-void CWindowTinter::OnColorChange(wxSysColourChangedEvent &)
++void CWindowTinter::OnColorChange(wxSysColourChangedEvent & evt)
+ {
+ 	SetBackgroundTint(site_colour_to_wx(tint_));
++	// LikeOS: the window itself has something to do, too.
++	evt.Skip();
+ }
+ 
+ void CWindowTinter::SetBackgroundTint(site_colour tint)
+@@ -91,6 +96,48 @@
+ 	}
+ }
+ 
++namespace {
++double Luminance(wxColour const& c)
++{
++	auto linear = [](unsigned char v) {
++		double const s = v / 255.;
++		return s <= 0.03928 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
++	};
++	return 0.2126 * linear(c.Red()) + 0.7152 * linear(c.Green()) + 0.0722 * linear(c.Blue());
++}
++
++double Contrast(wxColour const& a, wxColour const& b)
++{
++	double const la = Luminance(a);
++	double const lb = Luminance(b);
++	return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
++}
++}
++
++wxColour ReadableColour(wxColour const& wanted, wxColour const& background)
++{
++	if (!wanted.IsOk() || !background.IsOk()) {
++		return wanted;
++	}
++
++	// 3.9 is what pure red has on white.  Some backgrounds are so much in
++	// the middle that not even black or white gets far beyond it; keep
++	// some of the hue there.
++	double const black = Contrast(*wxBLACK, background);
++	double const white = Contrast(*wxWHITE, background);
++	double const enough = std::min(3.9, 0.8 * std::max(black, white));
++	unsigned char const end = white > black ? 255 : 0;
++
++	wxColour c = wanted;
++	for (int i = 1; i <= 20 && Contrast(c, background) < enough; ++i) {
++		double const keep = 1. - i / 20.;
++		c.Set(wxColour::AlphaBlend(wanted.Red(), end, keep),
++			wxColour::AlphaBlend(wanted.Green(), end, keep),
++			wxColour::AlphaBlend(wanted.Blue(), end, keep));
++	}
++	return c;
++}
++
+ void Overlay(wxBitmap& bg, wxBitmap const& fg)
+ {
+ 	if (!bg.IsOk() || !fg.IsOk()) {
+--- a/src/interface/graphics.h
++++ b/src/interface/graphics.h
+@@ -58,6 +58,10 @@
+ 	);
+ }
+ 
++// LikeOS: the wanted colour, made darker or lighter until text in it can be
++// read on the background.  Fixed colours fit one theme's background only.
++wxColour ReadableColour(wxColour const& wanted, wxColour const& background);
++
+ void Overlay(wxBitmap& bg, wxBitmap const& fg);
+ 
+ wxColour site_colour_to_wx(site_colour);
+--- /dev/null
++++ b/src/interface/gtkstyle.h
+@@ -0,0 +1,105 @@
++#ifndef FILEZILLA_INTERFACE_GTKSTYLE_HEADER
++#define FILEZILLA_INTERFACE_GTKSTYLE_HEADER
++
++// LikeOS: draws parts of the program's own controls the way the GTK theme
++// draws its own widgets.
++//
++// Tabs and the transfer progress bar are no GTK widgets here, they are
++// painted by hand.  With the theme's CSS nodes for them the paint comes from
++// the theme, so it has the same shape and colours as in every other program
++// and changes with the theme.
++//
++// Copyright (C) 2026 The LikeOS Project
++
++#include <wx/dc.h>
++
++#include <gtk/gtk.h>
++
++#include <initializer_list>
++
++class CGtkStyle final
++{
++public:
++	struct node
++	{
++		char const* name;
++		char const* style_class;
++	};
++
++	// The nodes from the outermost to the one that is drawn; the state is
++	// that of the last one.
++	CGtkStyle(std::initializer_list<node> nodes, GtkStateFlags state = GTK_STATE_FLAG_NORMAL)
++	{
++		GtkWidgetPath* path = gtk_widget_path_new();
++		size_t left = nodes.size();
++		for (auto const& n : nodes) {
++			gtk_widget_path_append_type(path, G_TYPE_NONE);
++			gtk_widget_path_iter_set_object_name(path, -1, n.name);
++			if (n.style_class) {
++				gtk_widget_path_iter_add_class(path, -1, n.style_class);
++			}
++			GtkStateFlags const s = --left ? GTK_STATE_FLAG_NORMAL : state;
++			gtk_widget_path_iter_set_state(path, -1, s);
++
++			// Every node needs a context of its own with its parent:
++			// inherited values such as the text colour come through
++			// the contexts and not through the path.
++			GtkStyleContext* context = gtk_style_context_new();
++			gtk_style_context_set_path(context, path);
++			gtk_style_context_set_state(context, s);
++			if (context_) {
++				gtk_style_context_set_parent(context, context_);
++				g_object_unref(context_);
++			}
++			context_ = context;
++		}
++		gtk_widget_path_unref(path);
++	}
++
++	~CGtkStyle()
++	{
++		g_object_unref(context_);
++	}
++
++	CGtkStyle(CGtkStyle const&) = delete;
++	CGtkStyle& operator=(CGtkStyle const&) = delete;
++
++	void Draw(wxDC& dc, wxRect const& r) const
++	{
++		auto cr = static_cast<cairo_t*>(dc.GetImpl()->GetCairoContext());
++		if (!cr || r.width <= 0 || r.height <= 0) {
++			return;
++		}
++		cairo_save(cr);
++		gtk_render_background(context_, cr, r.x, r.y, r.width, r.height);
++		gtk_render_frame(context_, cr, r.x, r.y, r.width, r.height);
++		cairo_restore(cr);
++	}
++
++	wxColour GetForeground() const
++	{
++		GdkRGBA c;
++		gtk_style_context_get_color(context_, gtk_style_context_get_state(context_), &c);
++		return wxColour(c);
++	}
++
++	// Not ok if the theme gives the node no plain colour.
++	wxColour GetBackground() const
++	{
++		wxColour ret;
++		GdkRGBA* c{};
++		gtk_style_context_get(context_, gtk_style_context_get_state(context_), GTK_STYLE_PROPERTY_BACKGROUND_COLOR, &c, nullptr);
++		if (c) {
++			if (c->alpha > 0.5) {
++				ret = wxColour(*c);
++			}
++			gdk_rgba_free(c);
++		}
++		return ret;
++	}
++
++private:
++	GtkStyleContext* context_{};
++};
++
++#endif
+--- a/src/interface/led.cpp
++++ b/src/interface/led.cpp
+@@ -21,10 +21,20 @@
+ 	wxSize const& size = CThemeProvider::GetIconSize(IconSize::tiny);
+ 	Create(parent, -1, wxDefaultPosition, size);
+ 
++	LoadBitmaps();
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& evt) {
++		LoadBitmaps();
++		evt.Skip();
++	});
++}
++
++void CLed::LoadBitmaps()
++{
++	wxSize const& size = CThemeProvider::GetIconSize(IconSize::tiny);
+ 	wxBitmap bmp = CThemeProvider::Get()->CreateBitmap(L"ART_LEDS", wxART_OTHER, size * 2);
+ 	if (bmp.IsOk()) {
+-		m_leds[0] = bmp.GetSubBitmap(wxRect(size.x, index * size.y, size.x, size.y));
+-		m_leds[1] = bmp.GetSubBitmap(wxRect(0, index * size.y, size.x, size.y));
++		m_leds[0] = bmp.GetSubBitmap(wxRect(size.x, m_index * size.y, size.x, size.y));
++		m_leds[1] = bmp.GetSubBitmap(wxRect(0, m_index * size.y, size.x, size.y));
+ 		m_loaded = true;
+ 	}
+ }
+--- a/src/interface/led.h
++++ b/src/interface/led.h
+@@ -22,6 +22,8 @@
+ 	wxBitmap m_leds[2];
+ 	bool m_loaded{};
+ 
++	void LoadBitmaps();
++
+ 	DECLARE_EVENT_TABLE()
+ 	void OnPaint(wxPaintEvent& event);
+ };
+--- a/src/interface/listctrlex.cpp
++++ b/src/interface/listctrlex.cpp
+@@ -67,6 +67,16 @@
+ #endif
+ 
+ 	m_blockedLabelEditing = false;
++
++#ifndef __WXMSW__
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& evt) {
++		ReloadSystemImages();
++		if (m_header_icon_index.up != -1) {
++			InitHeaderSortImageList();
++		}
++		evt.Skip();
++	});
++#endif
+ }
+ 
+ wxListCtrlEx::~wxListCtrlEx()
+@@ -600,6 +610,14 @@
+ 
+ void wxListCtrlEx::AddColumn(const wxString& name, int align, int initialWidth, bool fixed)
+ {
++#ifdef __WXGTK3__
++	// LikeOS: the widths fit one font; the name is readable in any.
++	int const nameWidth = GetTextExtent(name).x + FromDIP(16);
++	if (initialWidth != -1 && static_cast<int>(initialWidth) < nameWidth) {
++		initialWidth = nameWidth;
++	}
++#endif
++
+ 	wxASSERT(!GetColumnCount());
+ 
+ 	t_columnInfo info;
+@@ -938,9 +956,19 @@
+ 		wxBitmap bmp;
+ 
+ 		bmp = CThemeProvider::Get()->CreateBitmap(_T("ART_SORT_UP_") + lightness, wxART_OTHER, IconSize::small);
+-		m_header_icon_index.up = imageList->Add(bmp);
++		if (m_header_icon_index.up != -1) {
++			imageList->Replace(m_header_icon_index.up, bmp);
++		}
++		else {
++			m_header_icon_index.up = imageList->Add(bmp);
++		}
+ 		bmp = CThemeProvider::Get()->CreateBitmap(_T("ART_SORT_DOWN_") + lightness, wxART_OTHER, IconSize::small);
+-		m_header_icon_index.down = imageList->Add(bmp);
++		if (m_header_icon_index.down != -1) {
++			imageList->Replace(m_header_icon_index.down, bmp);
++		}
++		else {
++			m_header_icon_index.down = imageList->Add(bmp);
++		}
+ 	}
+ #endif
+ }
+--- a/src/interface/list_search_panel.cpp
++++ b/src/interface/list_search_panel.cpp
+@@ -59,6 +59,11 @@
+ 	// close button
+ 	wxBitmap closeBmp = CThemeProvider::Get()->CreateBitmap(L"ART_CLOSE", wxART_OTHER, IconSize::tiny);
+ 	auto closeButton = new wxBitmapButton(this, ID_CLOSE_BUTTON, closeBmp, wxDefaultPosition, bs);
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this, closeButton](wxSysColourChangedEvent& evt) {
++		m_optionsButton->SetBitmap(CThemeProvider::Get()->CreateBitmap(L"ART_DROPDOWN", wxART_OTHER, IconSize::tiny));
++		closeButton->SetBitmap(CThemeProvider::Get()->CreateBitmap(L"ART_CLOSE", wxART_OTHER, IconSize::tiny));
++		evt.Skip();
++	});
+ 	closeButton->SetToolTip(_("Close"));
+ 	sizer->Add(closeButton, 0, wxTOP | wxBOTTOM | wxRIGHT, 5);
+ 
+--- a/src/interface/LocalListView.cpp
++++ b/src/interface/LocalListView.cpp
+@@ -287,7 +287,7 @@
+ 	m_state.RegisterHandler(this, STATECHANGE_LOCAL_REFRESH_FILE);
+ 	m_state.RegisterHandler(this, STATECHANGE_SERVER);
+ 
+-	const unsigned long widths[4] = { 170, 80, 120, 120 };
++	const unsigned long widths[4] = { 170, 80, 120, 140 };
+ 
+ 	AddColumn(_("Filename"), wxLIST_FORMAT_LEFT, widths[0], true);
+ 	AddColumn(_("Filesize"), wxLIST_FORMAT_RIGHT, widths[1]);
+--- a/src/interface/LocalTreeView.cpp
++++ b/src/interface/LocalTreeView.cpp
+@@ -255,6 +255,12 @@
+ 	state.RegisterHandler(this, STATECHANGE_SERVER);
+ 
+ 	SetImageList(GetSystemImageList());
++#ifndef __WXMSW__
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& evt) {
++		ReloadSystemImages();
++		evt.Skip();
++	});
++#endif
+ 
+ 	UpdateSortMode();
+ 	options_.watch(OPTION_FILELIST_NAMESORT, this);
+--- a/src/interface/Mainfrm.cpp
++++ b/src/interface/Mainfrm.cpp
+@@ -2944,6 +2944,12 @@
+ 		UpdateLayout();
+ 	}
+ 
++	if (options.test(OPTION_ICONS_THEME)) {
++#ifndef __WXMSW__
++		SetIcons(CThemeProvider::GetIconBundle(_T("ART_FILEZILLA")));
++#endif
++	}
++
+ 	if (options.test(OPTION_ICONS_THEME) || options.test(OPTION_ICONS_SCALE)) {
+ 		CreateMainToolBar();
+ 		if (m_pToolBar) {
+--- a/src/interface/Options.cpp
++++ b/src/interface/Options.cpp
+@@ -74,8 +74,8 @@
+ 		{ "File associations (v2)", L"", option_flags::platform },
+ 		{ "Comparison mode", 1, option_flags::normal, 0, 1 },
+ 		{ "Site Manager position", L"", option_flags::normal },
+-		{ "Icon theme", L"default", option_flags::normal },
+-		{ "Icon scale", 125, option_flags::numeric_clamp, 25, 400 },
++		{ "Icon theme", L"automatic", option_flags::normal },
++		{ "Icon scale", 150, option_flags::numeric_clamp, 25, 400 },
+ 		{ "Timestamp in message log", false, option_flags::normal },
+ 		{ "Sitemanager last selected", L"", option_flags::normal },
+ 		{ "Local filelist shown columns", L"", option_flags::normal },
+--- a/src/interface/queue.cpp
++++ b/src/interface/queue.cpp
+@@ -916,14 +916,21 @@
+ 	m_pQueue = parent;
+ 
+ 	// Create and assign the image list for the queue
+-	wxSize s = CThemeProvider::GetIconSize(IconSize::small);
+-	wxImageList* pImageList = new wxImageList(s.x, s.y);
++	auto assignImages = [this]() {
++		wxSize s = CThemeProvider::GetIconSize(IconSize::small);
++		wxImageList* pImageList = new wxImageList(s.x, s.y);
+ 
+-	pImageList->Add(CThemeProvider::Get()->CreateBitmap(_T("ART_SERVER"), wxART_OTHER, IconSize::small, true));
+-	pImageList->Add(CThemeProvider::Get()->CreateBitmap(_T("ART_FILE"), wxART_OTHER, IconSize::small, true));
+-	pImageList->Add(CThemeProvider::Get()->CreateBitmap(_T("ART_FOLDER"), wxART_OTHER, IconSize::small, true));
++		pImageList->Add(CThemeProvider::Get()->CreateBitmap(_T("ART_SERVER"), wxART_OTHER, IconSize::small, true));
++		pImageList->Add(CThemeProvider::Get()->CreateBitmap(_T("ART_FILE"), wxART_OTHER, IconSize::small, true));
++		pImageList->Add(CThemeProvider::Get()->CreateBitmap(_T("ART_FOLDER"), wxART_OTHER, IconSize::small, true));
+ 
+-	AssignImageList(pImageList, wxIMAGE_LIST_SMALL);
++		AssignImageList(pImageList, wxIMAGE_LIST_SMALL);
++	};
++	assignImages();
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [assignImages](wxSysColourChangedEvent& evt) {
++		assignImages();
++		evt.Skip();
++	});
+ 
+ 	m_filecount_delay_timer.SetOwner(this);
+ }
+--- a/src/interface/quickconnectbar.cpp
++++ b/src/interface/quickconnectbar.cpp
+@@ -83,7 +83,16 @@
+ #else
+ 	wxSize dropdownSize(-1, -1);
+ #endif
+-	connectSizer->Add(new wxBitmapButton(this, XRCID("ID_QUICKCONNECT_DROPDOWN"), MakeBmpBundle(bmp), wxDefaultPosition, dropdownSize, wxBU_AUTODRAW | wxBU_EXACTFIT), flags);
++	auto dropdown = new wxBitmapButton(this, XRCID("ID_QUICKCONNECT_DROPDOWN"), MakeBmpBundle(bmp), wxDefaultPosition, dropdownSize, wxBU_AUTODRAW | wxBU_EXACTFIT);
++	connectSizer->Add(dropdown, flags);
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this, dropdown](wxSysColourChangedEvent& evt) {
++		dropdown->SetBitmap(MakeBmpBundle(CThemeProvider::Get()->CreateBitmap(L"ART_DROPDOWN", wxART_OTHER, IconSize::tiny)));
++#ifdef __WXGTK3__
++		// The frame gives the bar its width only.
++		SetSize(-1, -1, GetSize().x, GetSizer()->ComputeFittingWindowSize(this).y);
++#endif
++		evt.Skip();
++	});
+ 
+ #ifdef __WXMAC__
+ 	// Under OS X default buttons are toplevel window wide, where under Windows / GTK they stop at the parent panel.
+--- a/src/interface/recursive_operation_status.cpp
++++ b/src/interface/recursive_operation_status.cpp
+@@ -43,6 +43,10 @@
+ 	s.IncBy(s.GetHeight() / 2);
+ 	auto button = new wxBitmapButton(this, wxID_ANY, bmp, wxPoint(10, (size.GetHeight() - s.GetHeight()) / 2), s);
+ 	button->SetToolTip(_("Stop recursive operation"));
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [button](wxSysColourChangedEvent& evt) {
++		button->SetBitmap(CThemeProvider::Get()->CreateBitmap(_T("ART_CANCEL"), wxART_OTHER, IconSize::subnormal));
++		evt.Skip();
++	});
+ 
+ 	// Position labels
+ 	m_pTextCtrl[0]->SetPosition(wxPoint(20 + s.GetWidth(), textHeight /2));
+--- a/src/interface/RemoteListView.cpp
++++ b/src/interface/RemoteListView.cpp
+@@ -334,7 +334,7 @@
+ 
+ 	m_pDirectoryListing = nullptr;
+ 
+-	const unsigned long widths[6] = { 150, 75, 80, 100, 80, 85 };
++	const unsigned long widths[6] = { 150, 75, 80, 140, 80, 85 };
+ 
+ 	AddColumn(_("Filename"), wxLIST_FORMAT_LEFT, widths[0], true);
+ 	AddColumn(_("Filesize"), wxLIST_FORMAT_RIGHT, widths[1]);
+--- a/src/interface/RemoteTreeView.cpp
++++ b/src/interface/RemoteTreeView.cpp
+@@ -246,6 +246,13 @@
+ 	state.RegisterHandler(this, STATECHANGE_SERVER);
+ 
+ 	CreateImageList();
++#ifndef __WXMSW__
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& evt) {
++		ReloadSystemImages();
++		CreateImageList();
++		evt.Skip();
++	});
++#endif
+ 
+ 	UpdateSortMode();
+ 	options_.watch(OPTION_FILELIST_NAMESORT, this);
+@@ -479,6 +486,7 @@
+ 	// wxSystemSettings cannot return the correct size due to a bug in
+ 	// Windows. On Vista and possibly 7, the documentation does not
+ 	// match Windows' actual behavior.
++	wxImageList* const old = m_pImageList;
+ 	m_pImageList = new wxImageList(s.x, s.y, true, 4);
+ 
+ 	m_pImageList->Add(dirIcon);
+@@ -490,6 +498,7 @@
+ 	m_pImageList->Add(CreateIcon(index, _T("ART_UNKNOWN")));
+ 
+ 	SetImageList(m_pImageList);
++	delete old;
+ }
+ 
+ bool CRemoteTreeView::HasSubdirs(const CDirectoryListing& listing, const CFilterManager& filter)
+--- a/src/interface/settings/settingsdialog.cpp
++++ b/src/interface/settings/settingsdialog.cpp
+@@ -230,6 +230,31 @@
+ 
+ 	GetSizer()->Fit(this);
+ 
++#ifdef __WXGTK3__
++	// LikeOS: the same once more when the theme has another font.  The
++	// dialog itself grows after this.
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& evt) {
++		wxSize treeSize = tree_->GetMinSize();
++		treeSize.x = std::max(treeSize.x, tree_->GetBestSize().x + wxSystemSettings::GetMetric(wxSYS_VSCROLL_X, tree_) + 2);
++		tree_->SetMinSize(treeSize);
++
++		wxSize size = pagePanel_->GetClientSize();
++		for (auto const& page : m_pages) {
++			if (page.page->GetSizer()) {
++				size.IncTo(page.page->GetSizer()->GetMinSize());
++			}
++		}
++		pagePanel_->SetMinSize(size + wxSize(1, 0));
++		for (auto const& page : m_pages) {
++			if (page.page->GetSizer()) {
++				page.page->GetSizer()->SetMinSize(size);
++				page.page->GetSizer()->Fit(page.page);
++			}
++		}
++		evt.Skip();
++	});
++#endif
++
+ 	for (auto const& page : m_pages) {
+ 		page.page->Hide();
+ 	}
+--- a/src/interface/statusbar.cpp
++++ b/src/interface/statusbar.cpp
+@@ -340,6 +340,14 @@
+ 	// Reload icons
+ 	options_.watch(OPTION_ICONS_THEME, this);
+ 
++#ifdef __WXGTK__
++	// LikeOS: another font needs another amount of room.
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& evt) {
++		MeasureQueueSizeWidth();
++		evt.Skip();
++	});
++#endif
++
+ 	CContextManager::Get()->RegisterHandler(this, STATECHANGE_SERVER, true);
+ 	CContextManager::Get()->RegisterHandler(this, STATECHANGE_CHANGEDCONTEXT, false);
+ 	CContextManager::Get()->RegisterHandler(this, STATECHANGE_ENCRYPTION, true);
+--- a/src/interface/statuslinectrl.cpp
++++ b/src/interface/statuslinectrl.cpp
+@@ -2,6 +2,10 @@
+ #include "queue.h"
+ #include "statuslinectrl.h"
+ #include "Options.h"
++#include "graphics.h"
++#ifdef __WXGTK3__
++#include "gtkstyle.h"
++#endif
+ #include "themeprovider.h"
+ 
+ #include "../include/sizeformatting.h"
+@@ -39,6 +43,16 @@
+ 
+ 	InitFieldOffsets();
+ 
++	// LikeOS: the text is drawn into a bitmap once and changes in parts.
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& evt) {
++		m_initialized = false;
++		InitFieldOffsets();
++		m_mdc.reset();
++		m_data = wxBitmap();
++		Refresh(false);
++		evt.Skip();
++	});
++
+ 	ClearTransferStatus();
+ }
+ 
+@@ -54,7 +68,8 @@
+ 	dc.SetFont(GetFont());
+ 
+ 	double scale = CThemeProvider::GetUIScaleFactor();
+-	m_barWidth *= scale;
++	static int const barWidth = m_barWidth;
++	m_barWidth = barWidth * scale;
+ 
+ 	wxCoord w, h;
+ 	wxTimeSpan elapsed(100, 0, 0);
+@@ -348,6 +363,15 @@
+ 	wxASSERT(bar_split != -1);
+ 	wxASSERT(permill != -1);
+ 
++#ifdef __WXGTK3__
++	// LikeOS: the theme's progress bar, as high as the line.
++	CGtkStyle const trough({{"progressbar", "horizontal"}, {"trough", nullptr}});
++	CGtkStyle const progress({{"progressbar", "horizontal"}, {"trough", nullptr}, {"progress", "left"}});
++	trough.Draw(dc, wxRect(x, y, m_barWidth, height));
++	if (bar_split > 0) {
++		progress.Draw(dc, wxRect(x, y, std::min(bar_split + 2, m_barWidth), height));
++	}
++#else
+ 	// Draw right part
+ 	dc.SetPen(*wxTRANSPARENT_PEN);
+ 	dc.SetBrush(wxSystemSettings::GetColour(wxSYS_COLOUR_BTNFACE));
+@@ -371,6 +395,7 @@
+ 	dc.SetPen(wxSystemSettings::GetColour(wxSYS_COLOUR_BTNSHADOW));
+ 	dc.SetBrush(*wxTRANSPARENT_BRUSH);
+ 	dc.DrawRectangle(x, y, m_barWidth, height);
++#endif
+ 
+ 	// Draw percentage-done text
+ 	wxString text;
+@@ -383,7 +408,25 @@
+ 
+ 	wxCoord w, h;
+ 	dc.GetTextExtent(text, &w, &h);
++#ifdef __WXGTK3__
++	// The text lies partly on the filled part and partly beside it.
++	wxPoint const pos(x + m_barWidth / 2 - w / 2, y + height / 2 - h / 2);
++	wxColour const colour = dc.GetTextForeground();
++	int const filled = std::max(bar_split, 0);
++	{
++		wxDCClipper clip(dc, wxRect(x, y, filled + 1, height));
++		dc.SetTextForeground(ReadableColour(colour, progress.GetBackground()));
++		dc.DrawText(text, pos);
++	}
++	{
++		wxDCClipper clip(dc, wxRect(x + filled + 1, y, std::max(m_barWidth - filled - 1, 1), height));
++		dc.SetTextForeground(ReadableColour(colour, trough.GetBackground()));
++		dc.DrawText(text, pos);
++	}
++	dc.SetTextForeground(colour);
++#else
+ 	dc.DrawText(text, x + m_barWidth / 2 - w / 2, y + height / 2 - h / 2);
++#endif
+ }
+ 
+ wxFileOffset CStatusLineCtrl::GetAverageSpeed(int elapsed_milli_seconds)
+--- a/src/interface/StatusView.cpp
++++ b/src/interface/StatusView.cpp
+@@ -1,5 +1,6 @@
+ #include "filezilla.h"
+ #include "StatusView.h"
++#include "graphics.h"
+ #include "Options.h"
+ #include "state.h"
+ 
+@@ -8,6 +9,8 @@
+ #include <wx/dcclient.h>
+ #include <wx/menu.h>
+ 
++#include <algorithm>
++
+ #define MAX_LINECOUNT 1000
+ #define LINECOUNT_REMOVAL 10
+ 
+@@ -115,7 +118,11 @@
+ #endif
+ 
+ 	InitDefAttr();
+-	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent&) { InitDefAttr(); });
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& evt) {
++		InitDefAttr();
++		RecolourLines();
++		evt.Skip();
++	});
+ 
+ 	m_shown = IsShown();
+ 
+@@ -276,6 +283,28 @@
+ 	}
+ }
+ 
++// LikeOS: the lines already there have the colours and tabs of the old theme.
++void CStatusView::RecolourLines()
++{
++#ifdef __WXGTK__
++	long pos{};
++	for (int const length : m_lineLengths) {
++		wxString const start = m_pTextCtrl->GetRange(pos, pos + std::min(length, 80));
++		for (auto const& entry : m_attributeCache) {
++			// After the time stamp, if there is one
++			size_t const at = entry.prefix.empty() ? wxString::npos : start.find(entry.prefix);
++			if (at == 0 || (at != wxString::npos && at <= 9 && start[at - 1] == '\t')) {
++				wxTextAttr attr = m_pTextCtrl->GetDefaultStyle();
++				attr.SetTextColour(entry.attr.GetTextColour());
++				m_pTextCtrl->SetStyle(pos, pos + length, attr);
++				break;
++			}
++		}
++		pos += length + 1;
++	}
++#endif
++}
++
+ void CStatusView::InitDefAttr()
+ {
+ 	m_showTimestamps = options_.get_int(OPTION_MESSAGELOG_TIMESTAMP) != 0;
+@@ -343,6 +372,13 @@
+ 	wxTextAttr defAttr;
+ 	defAttr.SetTabs(array);
+ 	defAttr.SetLeftIndent(0, maxWidth);
++#ifdef __WXGTK__
++	// LikeOS: what is not named here is kept from the style before, which
++	// has the colours and the font of the old theme.
++	defAttr.SetBackgroundColour(wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW));
++	defAttr.SetTextColour(wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOWTEXT));
++	defAttr.SetFont(m_pTextCtrl->GetFont());
++#endif
+ 	m_pTextCtrl->SetDefaultStyle(defAttr);
+ #ifdef __WXMSW__
+ 	m_pTextCtrl->SetStyle(0, 0, defAttr);
+@@ -367,24 +403,24 @@
+ 		switch (1ull << i) {
+ 		case logmsg::error:
+ 			entry.prefix = _("Error:").ToStdWstring();
+-			entry.attr.SetTextColour(wxColour(255, 0, 0));
++			entry.attr.SetTextColour(ReadableColour(*wxRED, background));
+ 			break;
+ 		case logmsg::command:
+ 			entry.prefix = _("Command:").ToStdWstring();
+ 			if (is_dark) {
+-				entry.attr.SetTextColour(wxColour(128, 128, 255));
++				entry.attr.SetTextColour(ReadableColour(wxColour(128, 128, 255), background));
+ 			}
+ 			else {
+-				entry.attr.SetTextColour(wxColour(0, 0, 128));
++				entry.attr.SetTextColour(ReadableColour(wxColour(0, 0, 128), background));
+ 			}
+ 			break;
+ 		case logmsg::reply:
+ 			entry.prefix = _("Response:").ToStdWstring();
+ 			if (is_dark) {
+-				entry.attr.SetTextColour(wxColour(128, 255, 128));
++				entry.attr.SetTextColour(ReadableColour(wxColour(128, 255, 128), background));
+ 			}
+ 			else {
+-				entry.attr.SetTextColour(wxColour(0, 128, 0));
++				entry.attr.SetTextColour(ReadableColour(wxColour(0, 128, 0), background));
+ 			}
+ 			break;
+ 		case logmsg::debug_warning:
+@@ -393,19 +429,19 @@
+ 		case logmsg::debug_debug:
+ 			entry.prefix = _("Trace:").ToStdWstring();
+ 			if (is_dark) {
+-				entry.attr.SetTextColour(wxColour(255, 128, 255));
++				entry.attr.SetTextColour(ReadableColour(wxColour(255, 128, 255), background));
+ 			}
+ 			else {
+-				entry.attr.SetTextColour(wxColour(128, 0, 128));
++				entry.attr.SetTextColour(ReadableColour(wxColour(128, 0, 128), background));
+ 			}
+ 			break;
+ 		case logmsg::listing:
+ 			entry.prefix = _("Listing:").ToStdWstring();
+ 			if (is_dark) {
+-				entry.attr.SetTextColour(wxColour(128, 255, 255));
++				entry.attr.SetTextColour(ReadableColour(wxColour(128, 255, 255), background));
+ 			}
+ 			else {
+-				entry.attr.SetTextColour(wxColour(0, 128, 128));
++				entry.attr.SetTextColour(ReadableColour(wxColour(0, 128, 128), background));
+ 			}
+ 			break;
+ 		default:
+--- a/src/interface/StatusView.h
++++ b/src/interface/StatusView.h
+@@ -44,6 +44,8 @@
+ 	std::list<int> m_lineLengths;
+ 	std::list<int> m_unusedLineLengths;
+ 
++	void RecolourLines();
++
+ 	struct t_attributeCache
+ 	{
+ 		std::wstring prefix;
+--- a/src/interface/systemimagelist.cpp
++++ b/src/interface/systemimagelist.cpp
+@@ -8,6 +8,9 @@
+ #else
+ #include <wx/mimetype.h>
+ #include "graphics.h"
++#ifdef __WXGTK3__
++#include <gtk/gtk.h>
++#endif
+ #endif
+ 
+ wxImageListEx::wxImageListEx()
+@@ -35,6 +38,37 @@
+ 	wxBitmap overlay = CThemeProvider::Get()->CreateBitmap(_T("ART_SYMLINK"),  wxART_OTHER, wxSize(bmp.GetScaledWidth(), bmp.GetScaledHeight()));
+ 	Overlay(bmp, overlay);
+ }
++
++#ifdef __WXGTK3__
++wxBitmap DesktopFileIcon(std::wstring const& ext, int size)
++{
++	std::string const name = "x." + fz::to_utf8(ext.front() == '.' ? ext.substr(1) : ext);
++	gchar* type = g_content_type_guess(name.c_str(), nullptr, 0, nullptr);
++	if (!type) {
++		return wxBitmap();
++	}
++	if (g_content_type_is_unknown(type)) {
++		g_free(type);
++		return wxBitmap();
++	}
++
++	wxBitmap ret;
++	GIcon* icon = g_content_type_get_icon(type);
++	GtkIconInfo* info = gtk_icon_theme_lookup_by_gicon(gtk_icon_theme_get_default(), icon, size, GTK_ICON_LOOKUP_FORCE_SIZE);
++	if (info) {
++		GdkPixbuf* pixbuf = gtk_icon_info_load_icon(info, nullptr);
++		if (pixbuf) {
++			// The icon theme keeps this one, the bitmap needs its own.
++			ret = wxBitmap(gdk_pixbuf_copy(pixbuf));
++			g_object_unref(pixbuf);
++		}
++		g_object_unref(info);
++	}
++	g_object_unref(icon);
++	g_free(type);
++	return ret;
++}
++#endif
+ #endif
+ 
+ CSystemImageList::CSystemImageList(int size)
+@@ -89,24 +123,66 @@
+ 	m_pImageList = new wxImageListEx(reinterpret_cast<WXHIMAGELIST>(imageList), wxSize{size, size});
+ #else
+ 	m_pImageList = new wxImageListEx(size, size);
+-
+-	wxBitmap file = CThemeProvider::Get()->CreateBitmap(L"ART_FILE",  wxART_OTHER, wxSize(size, size));
+-	wxBitmap folderclosed = CThemeProvider::Get()->CreateBitmap(L"ART_FOLDERCLOSED",  wxART_OTHER, wxSize(size, size));
+-	wxBitmap folder = CThemeProvider::Get()->CreateBitmap(L"ART_FOLDER",  wxART_OTHER, wxSize(size, size));
+-	m_pImageList->Add(file);
+-	m_pImageList->Add(folderclosed);
+-	m_pImageList->Add(folder);
+-	OverlaySymlink(file);
+-	OverlaySymlink(folderclosed);
+-	OverlaySymlink(folder);
+-	m_pImageList->Add(file);
+-	m_pImageList->Add(folderclosed);
+-	m_pImageList->Add(folder);
++	m_size = size;
++	LoadBasicIcons(false);
+ #endif
+ 
+ 	return true;
+ }
+ 
++#ifndef __WXMSW__
++void CSystemImageList::LoadBasicIcons(bool replace)
++{
++	wxSize const s(m_size, m_size);
++	wxBitmap icons[6];
++	icons[0] = CThemeProvider::Get()->CreateBitmap(L"ART_FILE", wxART_OTHER, s);
++	icons[1] = CThemeProvider::Get()->CreateBitmap(L"ART_FOLDERCLOSED", wxART_OTHER, s);
++	icons[2] = CThemeProvider::Get()->CreateBitmap(L"ART_FOLDER", wxART_OTHER, s);
++	for (int i = 0; i < 3; ++i) {
++		icons[i + 3] = icons[i];
++		OverlaySymlink(icons[i + 3]);
++	}
++	for (int i = 0; i < 6; ++i) {
++		if (!replace) {
++			m_pImageList->Add(icons[i]);
++		}
++		else if (icons[i].IsOk()) {
++			m_pImageList->Replace(i, icons[i]);
++		}
++	}
++}
++#endif
++
++void CSystemImageList::ReloadSystemImages()
++{
++#ifndef __WXMSW__
++	if (!m_pImageList) {
++		return;
++	}
++
++	LoadBasicIcons(true);
++#ifdef __WXGTK3__
++	auto reload = [this](std::map<std::wstring, int> const& cache, bool symlink) {
++		for (auto const& [ext, index] : cache) {
++			if (index < 6) {
++				continue;
++			}
++			wxBitmap bmp = DesktopFileIcon(ext, m_size);
++			if (!bmp.IsOk()) {
++				bmp = m_pImageList->GetBitmap(0);
++			}
++			if (symlink) {
++				OverlaySymlink(bmp);
++			}
++			m_pImageList->Replace(index, bmp);
++		}
++	};
++	reload(m_iconCache, false);
++	reload(m_iconSymlinkCache, true);
++#endif
++#endif
++}
++
+ CSystemImageList::~CSystemImageList()
+ {
+ 	if (!m_pImageList) {
+@@ -195,6 +271,20 @@
+ 		}
+ 	}
+ 
++#ifdef __WXGTK3__
++	wxBitmap themed = DesktopFileIcon(ext, m_size);
++	if (themed.IsOk()) {
++		if (symlink) {
++			OverlaySymlink(themed);
++		}
++		int const index = m_pImageList->Add(themed);
++		if (index > 0) {
++			icon = index;
++		}
++	}
++	(symlink ? m_iconSymlinkCache : m_iconCache)[ext] = icon;
++	return icon;
++#else
+ 	wxFileType *pType = wxTheMimeTypesManager->GetFileTypeFromExtension(ext);
+ 	if (!pType) {
+ 		if (symlink) {
+@@ -232,6 +322,7 @@
+ 	}
+ 	return icon;
+ #endif
++#endif
+ 	return -1;
+ }
+ 
+--- a/src/interface/systemimagelist.h
++++ b/src/interface/systemimagelist.h
+@@ -31,6 +31,12 @@
+ #endif
+ };
+ 
++#ifdef __WXGTK3__
++// LikeOS: the icon the desktop shows for files with this extension.  Not ok if
++// their type is not known.
++wxBitmap DesktopFileIcon(std::wstring const& ext, int size);
++#endif
++
+ class CSystemImageList
+ {
+ public:
+@@ -44,6 +50,9 @@
+ 
+ 	wxImageList* GetSystemImageList() { return m_pImageList; }
+ 
++	// LikeOS: loads all the icons again, each keeps its index.
++	void ReloadSystemImages();
++
+ 	int GetIconIndex(iconType type, std::wstring const& fileName = std::wstring(), bool physical = true, bool symlink = false);
+ 
+ #ifdef __WXMSW__
+@@ -56,6 +65,9 @@
+ #ifndef __WXMSW__
+ 	std::map<std::wstring, int> m_iconCache;
+ 	std::map<std::wstring, int> m_iconSymlinkCache;
++	int m_size{};
++
++	void LoadBasicIcons(bool replace);
+ #endif
+ };
+ 
+--- a/src/interface/themeprovider.cpp
++++ b/src/interface/themeprovider.cpp
+@@ -9,6 +9,10 @@
+ #include <libfilezilla/format.hpp>
+ #include <libfilezilla/local_filesys.hpp>
+ 
++#include <wx/generic/treectlg.h>
++
++#include <algorithm>
++
+ #include <utility>
+ 
+ #ifdef __WXGTK__
+@@ -17,6 +21,21 @@
+ 
+ static CThemeProvider* instance = 0;
+ 
++namespace {
++std::wstring const automaticTheme = L"automatic";
++}
++
++#ifdef __WXGTK__
++extern "C" {
++static void desktop_look_changed(GObject*, GParamSpec*, void* options)
++{
++	// The notification arrives through the event loop.  By then GTK has
++	// taken over all the settings that change together.
++	static_cast<COptionsBase*>(options)->touch(OPTION_ICONS_THEME);
++}
++}
++#endif
++
+ bool CTheme::cacheEntry::empty() const
+ {
+ 	if (!images_.empty() || !bitmaps_.empty()) {
+@@ -293,24 +312,61 @@
+ 		themes_[L"default"] = std::move(defaultTheme);
+ 	}
+ 
+-	std::wstring name = options_.get_string(OPTION_ICONS_THEME);
+-	if (name != L"default") {
+-		CTheme theme;
+-		if (theme.Load(name)) {
+-			themes_[name] = theme;
+-		}
+-	}
++	LoadActiveTheme();
+ 
+ 	options_.watch(OPTION_ICONS_THEME, this);
+ 	options_.watch(OPTION_ICONS_SCALE, this);
+ 
++#ifdef __WXGTK__
++	auto settings = gtk_settings_get_default();
++	themeSignals_[0] = g_signal_connect(settings, "notify::gtk-theme-name", G_CALLBACK(desktop_look_changed), &options_);
++	themeSignals_[1] = g_signal_connect(settings, "notify::gtk-icon-theme-name", G_CALLBACK(desktop_look_changed), &options_);
++	themeSignals_[2] = g_signal_connect(settings, "notify::gtk-font-name", G_CALLBACK(desktop_look_changed), &options_);
++	look_ = CurrentLook();
++#endif
++
+ 	if (!instance) {
+ 		instance = this;
+ 	}
+ }
+ 
++std::wstring CThemeProvider::ResolveTheme(std::wstring const& theme)
++{
++	if (theme != automaticTheme) {
++		return theme;
++	}
++
++	bool cde{};
++#ifdef __WXGTK__
++	gchar* name{};
++	g_object_get(gtk_settings_get_default(), "gtk-theme-name", &name, nullptr);
++	cde = name && g_str_has_prefix(name, "LikeOS-CDE");
++	g_free(name);
++#endif
++	return cde ? L"likeos-cde" : L"likeos-classic";
++}
++
++void CThemeProvider::LoadActiveTheme()
++{
++	activeTheme_ = ResolveTheme(options_.get_string(OPTION_ICONS_THEME));
++	if (themes_.find(activeTheme_) == themes_.end()) {
++		CTheme theme;
++		if (theme.Load(activeTheme_)) {
++			themes_[activeTheme_] = theme;
++		}
++	}
++}
++
+ CThemeProvider::~CThemeProvider()
+ {
++#ifdef __WXGTK__
++	for (auto id : themeSignals_) {
++		g_signal_handler_disconnect(gtk_settings_get_default(), id);
++	}
++	if (settle_) {
++		g_source_remove(settle_);
++	}
++#endif
+ 	options_.unwatch_all(this);
+ 	if (instance == this) {
+ 		instance = 0;
+@@ -368,7 +424,7 @@
+ 
+ 		wxLogNull logNull;
+ 
+-		std::wstring const theme = options_.get_string(OPTION_ICONS_THEME);
++		std::wstring const theme = activeTheme_;
+ 		if (!theme.empty() && theme != L"default") {
+ 			tryTheme(theme);
+ 		}
+@@ -423,7 +479,7 @@
+ 
+ 	wxLogNull logNull;
+ 
+-	std::wstring const theme = options_.get_string(OPTION_ICONS_THEME);
++	std::wstring const theme = activeTheme_;
+ 	if (!theme.empty() && theme != L"default") {
+ 		tryTheme(theme);
+ 	}
+@@ -451,11 +507,15 @@
+ 		}
+ 	}
+ 
++	std::sort(themes.begin(), themes.end());
++	themes.insert(themes.begin(), automaticTheme);
++
+ 	return themes;
+ }
+ 
+-std::vector<wxBitmap> CThemeProvider::GetAllImages(std::wstring const& theme, wxSize const& size)
++std::vector<wxBitmap> CThemeProvider::GetAllImages(std::wstring const& name, wxSize const& size)
+ {
++	std::wstring const theme = ResolveTheme(name);
+ 	auto it = themes_.find(theme);
+ 	if (it == themes_.end()) {
+ 		CTheme t;
+@@ -471,6 +531,14 @@
+ 
+ bool CThemeProvider::GetThemeData(std::wstring const& theme, std::wstring & name, std::wstring & author, std::wstring & email)
+ {
++	if (theme == automaticTheme) {
++		if (!GetThemeData(ResolveTheme(theme), name, author, email)) {
++			return false;
++		}
++		name = _("Automatic (as the desktop)").ToStdWstring();
++		return true;
++	}
++
+ 	auto it = themes_.find(theme);
+ 	if (it == themes_.end()) {
+ 		CTheme t;
+@@ -511,18 +579,138 @@
+ 
+ void CThemeProvider::OnOptionsChanged(watched_options const&)
+ {
+-	std::wstring name = options_.get_string(OPTION_ICONS_THEME);
+-	if (themes_.find(name) == themes_.end()) {
+-		CTheme theme;
+-		if (theme.Load(name)) {
+-			themes_[name] = theme;
+-		}
+-	}
++	LoadActiveTheme();
+ 
+ 	wxArtProvider::Remove(this);
+ 	wxArtProvider::Push(this);
++
++#ifdef __WXGTK__
++	// LikeOS: GTK gives its widgets the new styles with the next frame it
++	// draws.  Before that they still tell the old colours and sizes.
++	if (!settle_) {
++		settle_ = g_timeout_add_full(G_PRIORITY_LOW, 100, &CThemeProvider::OnLookSettled, this, nullptr);
++	}
++#endif
+ }
+ 
++#ifdef __WXGTK__
++int CThemeProvider::OnLookSettled(void* self)
++{
++	auto& provider = *static_cast<CThemeProvider*>(self);
++	provider.settle_ = 0;
++	provider.RefreshWindows();
++	return G_SOURCE_REMOVE;
++}
++
++CThemeProvider::look CThemeProvider::CurrentLook()
++{
++	look ret;
++	ret.font = wxSystemSettings::GetFont(wxSYS_DEFAULT_GUI_FONT);
++	ret.background[0] = wxSystemSettings::GetColour(wxSYS_COLOUR_LISTBOX);
++	ret.background[1] = wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOW);
++	ret.background[2] = wxSystemSettings::GetColour(wxSYS_COLOUR_BTNFACE);
++	ret.foreground[0] = wxSystemSettings::GetColour(wxSYS_COLOUR_LISTBOXTEXT);
++	ret.foreground[1] = wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOWTEXT);
++	ret.foreground[2] = wxSystemSettings::GetColour(wxSYS_COLOUR_BTNTEXT);
++	return ret;
++}
++
++void CThemeProvider::Refresh(wxWindow& win, look const& now) const
++{
++	// A window without a font of its own already names the new one.  Only
++	// the tree keeps a copy of the old one nevertheless.
++	wxFont font = win.GetFont();
++	if (font != now.font && font.GetFaceName() == look_.font.GetFaceName()) {
++		wxFont f = now.font;
++		f.SetPointSize(std::max(now.font.GetPointSize() + font.GetPointSize() - look_.font.GetPointSize(), 1));
++		f.SetWeight(font.GetWeight());
++		f.SetStyle(font.GetStyle());
++		f.SetUnderlined(font.GetUnderlined());
++		win.SetFont(f);
++	}
++	else if (font == now.font && dynamic_cast<wxGenericTreeCtrl*>(&win)) {
++		win.SetFont(now.font);
++	}
++
++	if (win.UseBackgroundColour()) {
++		for (size_t i = 0; i < 3; ++i) {
++			if (win.GetBackgroundColour() == look_.background[i]) {
++				win.SetOwnBackgroundColour(now.background[i]);
++				break;
++			}
++		}
++	}
++	if (win.UseForegroundColour()) {
++		for (size_t i = 0; i < 3; ++i) {
++			if (win.GetForegroundColour() == look_.foreground[i]) {
++				win.SetOwnForegroundColour(now.foreground[i]);
++				break;
++			}
++		}
++	}
++	win.InvalidateBestSize();
++
++	for (auto child : win.GetChildren()) {
++		if (!child->IsTopLevel()) {
++			Refresh(*child, now);
++		}
++	}
++
++	// Pages of a dialog have been given the size that all of them fit into.
++	wxSize min = win.GetMinSize();
++	if (win.GetSizer() && !win.IsTopLevel() && (min.x > 0 || min.y > 0)) {
++		min.IncTo(win.GetSizer()->ComputeFittingWindowSize(&win));
++		win.SetMinSize(min);
++	}
++}
++
++namespace {
++void LayoutAll(wxWindow& win)
++{
++	if (win.GetSizer()) {
++		win.Layout();
++	}
++	for (auto child : win.GetChildren()) {
++		if (!child->IsTopLevel()) {
++			LayoutAll(*child);
++		}
++	}
++}
++}
++
++void CThemeProvider::RefreshWindows()
++{
++	look const now = CurrentLook();
++
++	for (auto node = wxTopLevelWindows.GetFirst(); node; node = node->GetNext()) {
++		wxWindow* const win = node->GetData();
++		Refresh(*win, now);
++
++		// This is what makes the windows load their icons again.  wx sent
++		// the event when the GTK theme changed, but before the icon set
++		// was switched and the new colours were known.
++		wxSysColourChangedEvent event;
++		event.SetEventObject(win);
++		win->HandleWindowEvent(event);
++
++		// Text in another font needs another amount of room.
++		if (win->GetSizer()) {
++			wxSize const fitting = win->GetSizer()->ComputeFittingWindowSize(win);
++			wxSize size = win->GetSize();
++			size.IncTo(fitting);
++			if (size != win->GetSize()) {
++				win->SetSize(size);
++			}
++		}
++		LayoutAll(*win);
++		win->SendSizeEvent();
++		win->Refresh();
++	}
++
++	look_ = now;
++}
++#endif
++
+ wxSize CThemeProvider::GetIconSize(IconSize size)
+ {
+ 	int s;
+--- a/src/interface/themeprovider.h
++++ b/src/interface/themeprovider.h
+@@ -117,6 +117,33 @@
+ 
+ 	virtual void OnOptionsChanged(watched_options const& options) override;
+ 
++	// LikeOS: the set called "automatic" is the one of the desktop's look.
++	static std::wstring ResolveTheme(std::wstring const& theme);
++	void LoadActiveTheme();
++
++#ifdef __WXGTK__
++	// Fonts and colours that windows were given when they were made are the
++	// ones the desktop had then.
++	struct look
++	{
++		wxFont font;
++		wxColour background[3];
++		wxColour foreground[3];
++	};
++	static look CurrentLook();
++	void Refresh(wxWindow& win, look const& now) const;
++	void RefreshWindows();
++	static int OnLookSettled(void* self);
++
++	look look_;
++	unsigned int settle_{};
++#endif
++
++	std::wstring activeTheme_;
++#ifdef __WXGTK__
++	unsigned long themeSignals_[3]{};
++#endif
++
+ 	COptionsBase& options_;
+ 	CLocalPath cacheDir_;
+ 	std::map<std::wstring, CTheme> themes_;
+--- a/src/interface/verifycertdialog.cpp
++++ b/src/interface/verifycertdialog.cpp
+@@ -1,6 +1,7 @@
+ #include "filezilla.h"
+ #include "filezillaapp.h"
+ #include "verifycertdialog.h"
++#include "graphics.h"
+ #include "dialogex.h"
+ #include "Options.h"
+ #include "timeformatting.h"
+@@ -93,7 +94,7 @@
+ 		}
+ 	}
+ 	impl_->validity_->SetLabel(label);
+-	impl_->validity_->SetForegroundColour(valid_date ? wxColour() : wxColour(255, 0, 0));
++	impl_->validity_->SetForegroundColour(valid_date ? wxColour() : ReadableColour(*wxRED, GetBackgroundColour()));
+ 
+ 
+ 	if (!cert.get_serial().empty()) {
+@@ -175,7 +176,7 @@
+ 	layout().gbAdd(sizer, text);
+ 
+ 	if (insecure) {
+-		text->SetForegroundColour(wxColour(255, 0, 0));
++		text->SetForegroundColour(ReadableColour(*wxRED, GetBackgroundColour()));
+ 	}
+ }
+ 
+@@ -355,7 +356,7 @@
+ 		wxStaticText* host = new wxStaticText(box, nullID, wxString());
+ 		if (info.mismatched_hostname()) {
+ 			host->SetLabel(wxString::Format(_("%s:%d - Hostname does not match certificate"), LabelEscape(fz::to_wstring_from_utf8(info.get_host())), info.get_port()));
+-			host->SetForegroundColour(wxColour(255, 0, 0));
++			host->SetForegroundColour(ReadableColour(*wxRED, GetBackgroundColour()));
+ 		}
+ 		else {
+ 			host->SetLabel(wxString::Format(L"%s:%d", LabelEscape(fz::to_wstring_from_utf8(info.get_host())), info.get_port()));
+--- a/src/interface/verifyhostkeydialog.cpp
++++ b/src/interface/verifyhostkeydialog.cpp
+@@ -1,6 +1,7 @@
+ #include "filezilla.h"
+ #include "filezillaapp.h"
+ #include "verifyhostkeydialog.h"
++#include "graphics.h"
+ #include "dialogex.h"
+ #include "themeprovider.h"
+ 
+@@ -83,11 +84,11 @@
+ 	auto fp = new wxStaticText(box, nullID, LabelEscape(fz::to_wstring_from_utf8(key.fingerprint())));
+ 	inner->Add(fp);
+ 	if (flags & verification_flags::changed) {
+-		fp->SetForegroundColour(wxColour(255, 0, 0));
++		fp->SetForegroundColour(ReadableColour(*wxRED, dlg.GetBackgroundColour()));
+ 
+ 		inner->Add(new wxStaticText(box, nullID, L""));
+ 		auto c = new wxStaticText(box, nullID, _("(changed)"));
+-		c->SetForegroundColour(wxColour(255, 0, 0));
++		c->SetForegroundColour(ReadableColour(*wxRED, dlg.GetBackgroundColour()));
+ 		inner->Add(c);
+ 	}
+ 
+@@ -104,7 +105,7 @@
+ 			}
+ 			auto label = new wxStaticText(box, nullID, t);
+ 			if (insecure_alg) {
+-				label->SetForegroundColour(wxColour(255, 0, 0));
++				label->SetForegroundColour(ReadableColour(*wxRED, dlg.GetBackgroundColour()));
+ 			}
+ 			inner->Add(label);
+ 		};
+--- a/src/interface/viewheader.cpp
++++ b/src/interface/viewheader.cpp
+@@ -100,6 +100,17 @@
+ #endif
+ 
+ 	m_windowTinter = std::make_unique<CWindowTinter>(*m_pComboBox);
++
++#ifdef __WXGTK3__
++	// LikeOS: another font needs another amount of room.
++	Bind(wxEVT_SYS_COLOUR_CHANGED, [this](wxSysColourChangedEvent& evt) {
++		SetLabel(GetLabel());
++		SetSize(-1, -1, GetSize().x, m_pComboBox->GetBestSize().GetHeight() + border_offset);
++		SendSizeEvent();
++		GetParent()->SendSizeEvent();
++		evt.Skip();
++	});
++#endif
+ }
+ 
+ void CViewHeader::OnSize(wxSizeEvent&)
+@@ -239,7 +250,7 @@
+ {
+ 	wxRect rect = GetClientRect();
+ 	wxPaintDC dc(this);
+-	dc.SetPen(*wxBLACK_PEN);
++	dc.SetPen(wxPen(wxSystemSettings::GetColour(wxSYS_COLOUR_BTNSHADOW)));
+ 	dc.SetTextForeground(wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOWTEXT));
+ 
+ #ifdef __WXMSW__

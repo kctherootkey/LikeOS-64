@@ -1,0 +1,10 @@
+#!/bin/sh
+# likeos-ssh-hostkeys - make the SSH host keys this computer does not have yet
+#
+# Run once at every start by init (/etc/inittab).  OpenSSH is a package that
+# can be uninstalled; without its ssh-keygen there is nothing to do.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+[ -x /usr/bin/ssh-keygen ] || exit 0
+exec /usr/bin/ssh-keygen -A

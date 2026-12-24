@@ -1,0 +1,61 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.xfce",
+  "name": "Xfce libraries",
+  "version": "4.20.2-1",
+  "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "libxfce4ui" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "What programs of the Xfce desktop have in common",
+  "description": "Widgets, keyboard shortcuts and helpers for programs of the Xfce desktop, and Xfconf, which keeps their settings: libxfce4ui 4.20.2, libxfce4util 4.20.1 and Xfconf 4.20.0.",
+  "homepage": "https://www.xfce.org/",
+  "license": "LGPL-2.0-or-later AND GPL-2.0-only",
+  "license_files": [ "COPYING.LIB", "COPYING" ],
+  "dependencies": [
+    { "name": "org.likeos.atk", "version": ">=2.10" },
+    { "name": "org.likeos.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.likeos.glib", "version": ">=2.88" },
+    { "name": "org.likeos.gtk3", "version": ">=3.24" },
+    { "name": "org.likeos.lib.startup-notification", "version": ">=0.12" },
+    { "name": "org.likeos.libintl", "version": ">=0.19" },
+    { "name": "org.likeos.libx11", "version": ">=1.6" }
+  ],
+  "files": [
+    { "from": "sysroot:usr/lib/libxfce4util.so.*", "to": "lib/", "links": "keep" },
+    { "from": "sysroot:usr/lib/libxfconf-0.so.*", "to": "lib/", "links": "keep" },
+    { "from": "sysroot:usr/lib/libxfce4ui-2.so.*", "to": "lib/", "links": "keep" },
+    { "from": "sysroot:usr/lib/libxfce4kbd-private-3.so.*", "to": "lib/", "links": "keep" },
+    { "from": "sysroot:usr/bin/xfconf-query", "to": "bin/",
+      "comment": "Reads and changes a setting from the command line.  The desktop's theme gives the terminal its colours with it." },
+    { "from": "sysroot:usr/lib/xfce4/xfconf/xfconfd", "to": "lib/xfce4/xfconf/",
+      "comment": "The settings service.  The session bus starts it, by the path in the service file, when a program asks for it." },
+    { "from": "sysroot:usr/share/dbus-1/services/org.xfce.Xfconf.service", "to": "share/dbus-1/services/" },
+    { "from": "sysroot:usr/lib/gio/modules/libxfconfgsettingsbackend.so", "to": "lib/gio/modules/",
+      "comment": "Lets GSettings keep its settings in Xfconf, for whoever asks for that with GSETTINGS_BACKEND=xfconf and GIO_EXTRA_MODULES naming this directory.  Not linked into /usr/lib/gio/modules, which belongs to LikeOS." },
+    { "from": "sysroot:usr/share/icons/hicolor/*/apps/org.xfce.about.*", "to": "share/icons/hicolor/" },
+    { "from": "sysroot:usr/share/icons/hicolor/*/apps/xfce4-logo.*", "to": "share/icons/hicolor/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/xfconf-query", "source": "bin/xfconf-query" },
+    { "kind": "link", "path": "/usr/lib/xfce4", "source": "lib/xfce4" },
+    { "kind": "copy", "path": "/usr/share/dbus-1/services/org.xfce.Xfconf.service",
+      "source": "share/dbus-1/services/org.xfce.Xfconf.service" },
+    { "kind": "link", "path": "/usr/share/icons/hicolor/",
+      "source": "share/icons/hicolor/*/apps/*" }
+  ],
+  "sources": [
+    "ports/xorg/gtk3/libxfce4util-[0-9]*.tar.bz2",
+    "ports/xorg/gtk3/xfconf-[0-9]*.tar.bz2",
+    "ports/xorg/gtk3/libxfce4ui-[0-9]*.tar.bz2",
+    "ports/xorg/gtk3/packages.list",
+    "ports/xorg/gtk3/checksums.sha256",
+    "ports/xorg/gtk3/fetch.sh",
+    "ports/xorg/gtk3/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/gtk3/build.sh",
+    "ports/xorg/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

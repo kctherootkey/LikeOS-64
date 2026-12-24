@@ -1,0 +1,13 @@
+/* What liblikepkg-client.so offers; the rest stays inside.
+ * Copyright (C) 2026 The LikeOS Project */
+{
+	global:
+		lpc_*;
+		lp_package_free;
+		lp_package_list_free;
+		lp_strings_free;
+		lp_strerror;
+		lp_status_name;
+	local:
+		*;
+};

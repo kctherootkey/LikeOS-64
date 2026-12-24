@@ -11177,6 +11177,260 @@ color: #b39559;
 background-color: #b39559;
 border-color: #b39559;
 }
+.pk-window label.pk-dim, .pk-window label.pk-count {
+color: #e6e6da;
+font-size: 9pt;
+}
+.pk-window label.pk-error {
+color: #c02c2c;
+font-size: 10pt;
+}
+.pk-window button.pk-wide {
+min-width: 96px;
+}
+.pk-window button.pk-back {
+margin-left: -8px;
+padding: 0 12px 0 8px;
+min-height: 34px;
+border: 1px solid transparent;
+border-radius: 0;
+background-image: none;
+background-color: transparent;
+box-shadow: none;
+font-size: 11pt;
+}
+.pk-window button.pk-back:hover {
+background-color: transparent;
+}
+.pk-window button.pk-back:active {
+background-color: #787a49;
+}
+.pk-window stack:disabled button.pk-back {
+color: #c0c1a2;
+}
+.pk-window .pk-side {
+border-right: 1px solid #494a2c;
+background-color: #8d8f56;
+}
+.pk-window list.pk-categories {
+padding: 12px 8px;
+background-color: transparent;
+}
+.pk-window list.pk-categories row {
+margin: 1px 0;
+padding: 8px 12px;
+border-radius: 0;
+box-shadow: none;
+color: #ffffff;
+}
+.pk-window list.pk-categories row:hover {
+background-color: transparent;
+}
+.pk-window list.pk-categories row:selected, .pk-window list.pk-categories row:selected:focus, .pk-window list.pk-categories row:selected:hover {
+background-color: #b39559;
+color: #ffffff;
+}
+.pk-window list.pk-categories row:selected label, .pk-window list.pk-categories row:selected:focus label, .pk-window list.pk-categories row:selected:hover label {
+color: #ffffff;
+}
+.pk-window list.pk-categories row:selected label.pk-count, .pk-window list.pk-categories row:selected:focus label.pk-count, .pk-window list.pk-categories row:selected:hover label.pk-count {
+color: #e6e6da;
+}
+.pk-window list.pk-categories row:selected image, .pk-window list.pk-categories row:selected:focus image, .pk-window list.pk-categories row:selected:hover image {
+color: #b39559;
+}
+.pk-window button.pk-link {
+margin: 0 8px 4px 8px;
+padding: 0 12px;
+min-height: 34px;
+border: 1px solid transparent;
+border-radius: 0;
+background-image: none;
+background-color: transparent;
+box-shadow: none;
+}
+.pk-window button.pk-link > box {
+margin-left: 0;
+}
+.pk-window button.pk-link:hover {
+background-color: transparent;
+}
+.pk-window button.pk-link:active {
+background-color: #787a49;
+}
+.pk-window .pk-side-foot {
+padding: 4px 8px 4px 20px;
+border-top: 1px solid #494a2c;
+}
+.pk-window .pk-page {
+padding: 20px 24px 24px 24px;
+}
+.pk-window .pk-banner {
+padding: 8px 24px;
+border: 1px solid #d1ca9c;
+border-radius: 0;
+background-image: linear-gradient(105deg, #f8f5f0, #ede6d7);
+color: #ffffff;
+}
+.pk-window label.pk-banner-title {
+font-size: 15pt;
+font-weight: bold;
+}
+.pk-window label.pk-banner-text {
+font-size: 10.5pt;
+}
+.pk-window button.pk-card {
+padding: 14px;
+}
+.pk-window .pk-chip {
+min-height: 18px;
+padding: 0 8px;
+border: 1px solid transparent;
+border-radius: 0;
+}
+.pk-window .pk-chip label {
+font-size: 8.5pt;
+font-weight: bold;
+}
+.pk-window .pk-chip-install {
+border-color: #b39559;
+}
+.pk-window .pk-chip-install label {
+color: #b39559;
+}
+.pk-window .pk-chip-update {
+background-color: #b39559;
+}
+.pk-window .pk-chip-update label {
+color: #ffffff;
+}
+.pk-window .pk-chip-installed {
+padding: 0;
+}
+.pk-window .pk-chip-installed label {
+color: #e6e6da;
+}
+.pk-window .pk-chip-installed image {
+color: #1d8a4a;
+}
+.pk-window .pk-notice {
+padding: 8px 24px;
+border-bottom: 1px solid #494a2c;
+background-color: #f7eedb;
+color: #ffffff;
+}
+.pk-window .pk-page-top {
+padding: 4px 0 24px 0;
+}
+.pk-window label.pk-summary {
+font-size: 11pt;
+}
+.pk-window label.pk-description {
+margin-bottom: 12px;
+font-size: 10.5pt;
+}
+.pk-window .pk-here label {
+color: #e6e6da;
+font-size: 9pt;
+}
+.pk-window .pk-here image {
+color: #1d8a4a;
+}
+.pk-window .pk-shot {
+padding: 1px;
+border: 1px solid #494a2c;
+background-color: #494a2c;
+}
+.pk-window .pk-facts {
+padding: 8px 0;
+}
+.pk-window .pk-fact {
+padding: 6px 16px;
+}
+.pk-window label.pk-fact-name {
+color: #e6e6da;
+font-size: 9pt;
+}
+.pk-window label.pk-fact-value {
+font-size: 10pt;
+}
+.pk-window .pk-needs > .st-row {
+min-height: 26px;
+}
+.pk-window image.pk-need-here {
+color: #1d8a4a;
+}
+.pk-window image.pk-need-new {
+color: #b39559;
+}
+.pk-window .pk-empty, .pk-window .pk-centre {
+padding: 24px;
+}
+.pk-window label.pk-empty-title {
+font-size: 14pt;
+font-weight: bold;
+}
+.pk-window label.pk-empty-text {
+color: #e6e6da;
+font-size: 10.5pt;
+}
+.pk-window progressbar.pk-progress trough, .pk-window progressbar.pk-progress progress {
+min-height: 6px;
+border-radius: 0;
+}
+.pk-window .pk-tabs button {
+min-width: 92px;
+min-height: 28px;
+padding: 0 12px;
+border-radius: 0;
+outline-offset: -4px;
+}
+.pk-window .pk-tabs button:first-child {
+border-radius: 0;
+}
+.pk-window .pk-tabs button:last-child {
+border-left: none;
+border-radius: 0;
+}
+.pk-window .pk-tabs button:checked, .pk-window .pk-tabs button:checked:hover {
+border-color: #b39559;
+background-image: none;
+background-color: #b39559;
+color: #ffffff;
+outline-color: #ffffff;
+}
+.pk-window .pk-strip {
+padding: 12px 24px;
+border-bottom: 1px solid #494a2c;
+}
+.pk-window label.pk-row-name {
+font-size: 11pt;
+font-weight: bold;
+}
+.pk-window .st-card > .pk-app + .pk-app {
+border-top: 1px solid #494a2c;
+}
+.pk-window .pk-more {
+padding: 0 16px 16px 70px;
+}
+.pk-window .pk-dialog-body {
+padding: 24px;
+background-color: #dcdcb4;
+}
+.pk-window label.pk-dialog-title {
+font-size: 13pt;
+font-weight: bold;
+}
+.pk-window label.pk-because {
+margin-left: 16px;
+}
+.pk-window expander.pk-details {
+color: #e6e6da;
+}
+.pk-window label.pk-details-text {
+color: #e6e6da;
+font-size: 9pt;
+}
 window.likeos-launcher {
 background: none;
 color: #ffffff;
@@ -13696,6 +13950,171 @@ color: #ffffff;
 }
 .st-window button.st-hub-card:hover image.st-card-chevron {
 color: #ffffff;
+}
+.pk-window label.pk-dim, .pk-window label.pk-count, .pk-window label.pk-fact-name, .pk-window label.pk-details-text,
+.pk-window label.pk-empty-text, .pk-window expander.pk-details {
+color: #ffffff;
+}
+.pk-window label.pk-error, .pk-window label.st-status.st-status-ok {
+color: #ffffff;
+font-weight: bold;
+}
+.pk-window button.pk-back, .pk-window button.pk-link {
+border: 2px solid transparent;
+background-image: none;
+color: #ffffff;
+}
+.pk-window button.pk-back:hover, .pk-window button.pk-link:hover {
+border-color: #cdceb5 #494a2c #494a2c #cdceb5;
+background-image: none;
+background-color: transparent;
+}
+.pk-window button.pk-back:active, .pk-window button.pk-back:checked, .pk-window button.pk-back:checked:hover, .pk-window button.pk-link:active, .pk-window button.pk-link:checked, .pk-window button.pk-link:checked:hover {
+border-color: #494a2c #cdceb5 #cdceb5 #494a2c;
+background-image: none;
+background-color: #787a49;
+color: #ffffff;
+}
+.pk-window button.pk-back:disabled, .pk-window button.pk-link:disabled {
+border-color: transparent;
+background-color: transparent;
+}
+.pk-window .pk-side {
+border-right: 2px groove #494a2c;
+background-color: #8d8f56;
+}
+.pk-window .pk-side scrolledwindow {
+border: 2px solid;
+border-color: #494a2c #cdceb5 #cdceb5 #494a2c;
+background-color: #dcdcb4;
+color: #000000;
+margin: 8px;
+}
+.pk-window list.pk-categories {
+padding: 2px;
+background-color: #dcdcb4;
+}
+.pk-window list.pk-categories row {
+margin: 0;
+color: #000000;
+}
+.pk-window list.pk-categories row image, .pk-window list.pk-categories row label.pk-count {
+color: #000000;
+}
+.pk-window list.pk-categories row:hover {
+background-color: transparent;
+}
+.pk-window list.pk-categories row:selected, .pk-window list.pk-categories row:selected:focus, .pk-window list.pk-categories row:selected:hover {
+background-color: #b39559;
+color: #000000;
+}
+.pk-window list.pk-categories row:selected label, .pk-window list.pk-categories row:selected label.pk-count, .pk-window list.pk-categories row:selected image, .pk-window list.pk-categories row:selected:focus label, .pk-window list.pk-categories row:selected:focus label.pk-count, .pk-window list.pk-categories row:selected:focus image, .pk-window list.pk-categories row:selected:hover label, .pk-window list.pk-categories row:selected:hover label.pk-count, .pk-window list.pk-categories row:selected:hover image {
+color: #000000;
+}
+.pk-window .pk-side-foot {
+border-top: 2px groove #494a2c;
+}
+.pk-window .pk-banner {
+border: 2px solid;
+border-color: #cdceb5 #494a2c #494a2c #cdceb5;
+background-image: none;
+background-color: #8d8f56;
+color: #ffffff;
+}
+.pk-window .pk-chip {
+min-height: 16px;
+border: 2px solid transparent;
+}
+.pk-window .pk-chip label {
+color: #ffffff;
+}
+.pk-window .pk-chip-install {
+border: 1px solid #ffffff;
+}
+.pk-window .pk-chip-update {
+border-color: #ded0b6 #5c4d2e #5c4d2e #ded0b6;
+background-color: #b39559;
+}
+.pk-window .pk-chip-update label {
+color: #000000;
+}
+.pk-window .pk-chip-installed image, .pk-window .pk-here image, .pk-window .pk-here label,
+.pk-window image.pk-need-here, .pk-window image.pk-need-new {
+color: #ffffff;
+}
+.pk-window .pk-notice {
+border-bottom: 2px groove #494a2c;
+background-color: #8d8f56;
+color: #ffffff;
+}
+.pk-window .pk-shot {
+padding: 0;
+border: 2px solid;
+border-color: #494a2c #cdceb5 #cdceb5 #494a2c;
+}
+.pk-window progressbar.pk-progress.horizontal trough, .pk-window progressbar.pk-progress trough {
+min-height: 12px;
+border: 2px solid;
+border-color: #494a2c #cdceb5 #cdceb5 #494a2c;
+background-color: #dcdcb4;
+}
+.pk-window progressbar.pk-progress progress {
+min-height: 12px;
+background-color: #b39559;
+}
+.pk-window .pk-tabs {
+padding: 0;
+border: none;
+background-color: transparent;
+}
+.pk-window .pk-tabs button {
+border: 2px solid;
+border-color: #cdceb5 #494a2c #494a2c #cdceb5;
+background-image: none;
+background-color: #8d8f56;
+color: #ffffff;
+margin: 0;
+}
+.pk-window .pk-tabs button:hover {
+border-color: #cdceb5 #494a2c #494a2c #cdceb5;
+background-color: #8d8f56;
+}
+.pk-window .pk-tabs button:active, .pk-window .pk-tabs button:checked {
+border-color: #494a2c #cdceb5 #cdceb5 #494a2c;
+background-color: #787a49;
+}
+.pk-window .pk-tabs button:checked, .pk-window .pk-tabs button:checked:hover {
+border-color: #494a2c #cdceb5 #cdceb5 #494a2c;
+background-color: #787a49;
+color: #ffffff;
+}
+.pk-window .pk-tabs button:checked image {
+color: #ffffff;
+}
+.pk-window .pk-tabs button, .pk-window .pk-tabs button:checked, .pk-window .pk-tabs button:checked:hover {
+outline-color: #ffffff;
+}
+.pk-window .pk-tabs button {
+min-width: 92px;
+padding: 0 12px;
+}
+.pk-window .pk-tabs button:disabled, .pk-window .pk-tabs button:checked:disabled {
+color: #c0c1a2;
+}
+.pk-window .pk-tabs button:last-child {
+border-left: 2px solid #cdceb5;
+}
+.pk-window .pk-tabs button:last-child:checked {
+border-left-color: #494a2c;
+}
+.pk-window .pk-strip {
+border-bottom: 2px groove #494a2c;
+}
+.pk-window .st-card > .pk-app + .pk-app {
+border-top: 2px groove #494a2c;
+}
+.pk-window .pk-dialog-body {
+background-color: #8d8f56;
 }
 window.likeos-explorer {
 background-color: #8d8f56;

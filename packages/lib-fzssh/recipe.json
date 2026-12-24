@@ -1,0 +1,39 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "org.likeos.lib.fzssh",
+  "name": "fzssh",
+  "version": "1.5.2-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "fzssh" },
+  "type": "library",
+  "category": "Libraries",
+  "summary": "SSH and SFTP for FileZilla",
+  "description": [
+    "The client side of the SSH protocol as a library, with SFTP, keys and agents.",
+    "This software incorporates components from fzssh, copyright (c) 2025-2026 Tim Kosse and Business Follows Srl"
+  ],
+  "homepage": "https://fzssh.filezilla-project.org/",
+  "license": "AGPL-3.0-or-later",
+  "license_files": [ "NOTICE", "agpl3.txt" ],
+  "dependencies": [
+    { "name": "org.likeos.gmp", "version": ">=6.2" },
+    { "name": "org.likeos.lib.argon2", "version": ">=20190702" },
+    { "name": "org.likeos.lib.filezilla", "version": ">=0.59 <0.60" },
+    { "name": "org.likeos.libstdcxx", "version": ">=13" },
+    { "name": "org.likeos.nettle", "version": ">=3.10" }
+  ],
+  "files": [
+    { "from": "overlay:usr/lib/libfzssh*.so.*", "to": "lib/", "links": "keep" }
+  ],
+  "sources": [
+    "ports/xorg/packages/fzssh-[0-9]*.tar.xz",
+    "ports/xorg/packages/packages.list",
+    "ports/xorg/packages/checksums.sha256",
+    "ports/xorg/packages/fetch.sh",
+    "ports/xorg/packages/unpack.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/packages/build.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

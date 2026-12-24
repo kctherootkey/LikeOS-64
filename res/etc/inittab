@@ -37,6 +37,11 @@
 # is added by the daemon below.
 wait	/usr/sbin/likeos-input-devices
 
+# The package manager finishes, or undoes, an installation the computer was
+# switched off in the middle of: before any program of a package starts.
+# Without one it returns at once and says nothing.
+wait	/usr/bin/likepkg recover
+
 # The system message bus: how the login screen (LightDM) and the sessions it
 # starts talk to each other.  --nofork keeps it in the foreground for init,
 # and --nopidfile leaves out the pid file, which init has no use for and a
@@ -63,7 +68,8 @@ respawn	/usr/sbin/likeos-dm
 # none, so that no two computers share keys: an installed system makes its
 # own at its first start.  "once" does not hold up the start-up (sshd, when
 # enabled below, may have to be restarted once by init on that first start).
-once	/usr/bin/ssh-keygen -A
+# OpenSSH is a package: without it the script does nothing.
+once	/usr/libexec/likeos-ssh-hostkeys
 
 # Secure shell daemon.  -D keeps it in the foreground: without it sshd forks
 # into the background and exits, init would see that as a crash and start it
@@ -89,6 +95,12 @@ respawn	/usr/sbin/devd -f
 # The wifi command and the desktop talk to it.  -f keeps it in the
 # foreground for init.  It runs as root: it configures the interfaces.
 respawn	/usr/sbin/netmgrd -f
+
+# Package service: installs, updates and removes applications for the package
+# installer, the application manager and the likepkg command, after the
+# administrator's password.  -f keeps it in the foreground for init.  It runs
+# as root: it writes /Applications and the links to it.
+respawn	/usr/sbin/likepkgd -f
 
 # Touchpads for the X server: writes /etc/X11/xorg.conf.d/50-likeos-touchpads.conf
 # for the touchpads the kernel reports (and removes it when there is none),

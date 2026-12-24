@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- System-wide defaults of FileZilla.
+
+     The program is updated by the package manager, so its own check for new
+     versions stays off.  What else can be set here is described at
+     https://wiki.filezilla-project.org/Client_Configuration
+
+     Copyright (C) 2026 The LikeOS Project -->
+<FileZilla3>
+  <Settings>
+    <Setting name="Disable update check">1</Setting>
+  </Settings>
+</FileZilla3>

@@ -50,7 +50,8 @@ grep -q 'movq    \$158, %rax' $T/rtld/rtld_entry.S || {
 }
 RCF="-Wall -Wextra -Werror -O2 -fPIC -fno-builtin -fstack-protector-strong \
  -nostdlib -nostdinc -ffreestanding -mno-red-zone -mcmodel=small \
- -fvisibility=hidden -DRTLD_LIB_BASE=0x200000000000ULL"
+ -fvisibility=hidden -DRTLD_LIB_BASE=0x200000000000ULL \
+ -DRTLD_PACKAGE_LIB_DIR=\"$T/pkg/\""
 (cd $T/rtld &&
  run cc $RCF -c -o rtld.o rtld.c &&
  run cc $RCF -c -o rtld_stack_chk.o rtld_stack_chk.c &&
@@ -99,6 +100,11 @@ lib $T/ru/libru1.so $S/ru_lib.c
 lib $T/ru/sub/libru3.so $S/paths_lib.c -DFN=ru3_val -DVAL=3
 lib $T/ru/libru1b.so $S/paths_lib.c -DFN=ru1b_val -DVAL=4 \
 	-L$T/ru/sub -lru3 -Wl,--enable-new-dtags,-rpath,'${ORIGIN}/sub'
+# The directory of installed packages' libraries: a link by soname, as the
+# package manager makes it, to the library in the package's own directory.
+mkdir -p $T/pkg $T/pkgs/one
+lib $T/pkgs/one/libpkg1.so.1.2 $S/paths_lib.c -DFN=pkg1_val -DVAL=21
+ln -s ../pkgs/one/libpkg1.so.1.2 $T/pkg/libpkg1.so.1
 prog $T/bin/t_rpath $S/t_paths.c -DRPATH_BUILD -L$T/rp -lrp1 \
 	$T/tok/libtok.so \
 	-Wl,--disable-new-dtags,-rpath,'$ORIGIN/../rp:$ORIGIN/../pa:$ORIGIN/../${LIB}/x'
