@@ -549,6 +549,42 @@ class Elf:
                 self.undefined.add(self._str(strtab, name))
 
 
+def check_segments(path, name):
+    """What is loaded has to be in a segment, and no two segments with
+    different rights in one memory page, which has those of one only."""
+    with open(path, 'rb') as f:
+        head = f.read(64)
+        phoff, shoff = struct.unpack_from('<QQ', head, 32)
+        phsize, phnum, shsize, shnum = struct.unpack_from('<HHHH', head, 54)
+        f.seek(phoff)
+        ph = f.read(phsize * phnum)
+        f.seek(shoff)
+        sh = f.read(shsize * shnum)
+    loads = []
+    for i in range(phnum):
+        kind, flags, _, addr, _, _, size, _ = struct.unpack_from(
+            '<IIQQQQQQ', ph, i * phsize)
+        if kind == 1 and size:              # PT_LOAD
+            loads.append((addr, addr + size, flags))
+    if not loads:                           # an object file
+        return
+    loads.sort()
+    for (_, end, flags), (start, _, other) in zip(loads, loads[1:]):
+        if flags != other and (end - 1) >> 12 >= start >> 12:
+            raise Fail('%s: two segments with different rights share the '
+                       'page at %#x' % (name, start & ~0xfff))
+    for i in range(shnum):
+        _, kind, flags, addr, _, size, _, _, _, _ = struct.unpack_from(
+            '<IIQQQQIIQQ', sh, i * shsize)
+        # SHF_ALLOC; of thread-local zeros (SHT_NOBITS, SHF_TLS) only the
+        # size is noted.
+        if not flags & 2 or not size or (kind == 8 and flags & 0x400):
+            continue
+        if not any(a <= addr and addr + size <= b for a, b, _ in loads):
+            raise Fail('%s: what belongs at %#x is in no segment' % (
+                name, addr))
+
+
 def is_elf(path):
     with open(path, 'rb') as f:
         return f.read(4) == b'\x7fELF'
@@ -1393,6 +1429,7 @@ def strip_files(files, work):
             out = os.path.join(work, 'copy-%d' % i)
             shutil.copyfile(e.src, out)
             hide_root(out)
+            check_segments(out, path)
             e.src = out
             continue
         o = elf(e.src)
@@ -1406,6 +1443,7 @@ def strip_files(files, work):
         except (OSError, subprocess.CalledProcessError) as x:
             raise Fail('strip %s: %s' % (path, x))
         hide_root(out)
+        check_segments(out, path)
         e.src = out
 
 

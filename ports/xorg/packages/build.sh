@@ -106,6 +106,11 @@ inputs_of() {
 		for p in "$here/patches/$1"/*; do
 			[ -f "$p" ] && cat "$p"
 		done
+		if [ "$1" = wordcraft ]; then
+			cat "$here/wordcraft"/* "$here/rust"/*.py \
+				"$root/packages/wordcraft/icons"/*/*/apps/*.png
+			grep ' craft-' "$list"
+		fi
 		cat "$here/wide-string.h" "$here/wide-string.cpp"
 	} | sha256sum | cut -d' ' -f1
 }
@@ -278,6 +283,18 @@ build_filezilla() {
 	sed -i '/^#define USED_CXXFLAGS /d' config/config.h &&
 		make -j"$jobs" LDFLAGS="$wide_ldflags -static" &&
 		make install LDFLAGS="$wide_ldflags -static" DESTDIR="$overlay"
+}
+
+# Only unpacked: WordCraft's build takes its fonts and translations from there.
+build_craft_fonts() {
+	[ -d fonts ]
+}
+build_craft_i18n() {
+	[ -n "$(ls)" ]
+}
+
+build_wordcraft() {
+	sh "$here/wordcraft/build.sh"
 }
 
 if [ "$dry" = 0 ] && ! build_wide_string; then

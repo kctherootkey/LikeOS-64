@@ -1,0 +1,16 @@
+# The colours of the WordCraft port, compiled alone: the real theme crate and
+# stand-ins for the rest (host/test-wordcraft.sh).
+#
+# Copyright (C) 2026 The LikeOS Project
+
+[package]
+name = "colours"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+craft = { path = "craft" }
+serde_json = "1"
+log = "0.4"
+
+[workspace]

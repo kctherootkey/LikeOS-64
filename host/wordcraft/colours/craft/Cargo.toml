@@ -1,0 +1,9 @@
+# Copyright (C) 2026 The LikeOS Project
+
+[package]
+name = "craft"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+craft-theme = { @CRAFT@ }

@@ -305,6 +305,17 @@ menu menuitem, popover modelbutton {
 /****************
  * Scroll bars  *
  ****************/
+@mixin cde-stepper($side) {
+  -gtk-icon-source: cde-asset('cde-arrow-#{$side}');
+  &:active { -gtk-icon-source: cde-asset('cde-arrow-#{$side}-pressed'); }
+}
+@mixin cde-steppers {
+  &.vertical button.up { @include cde-stepper('up'); }
+  &.vertical button.down { @include cde-stepper('down'); }
+  &.horizontal button.up { @include cde-stepper('left'); }
+  &.horizontal button.down { @include cde-stepper('right'); }
+}
+
 // A sunken trough, darker than the window, with a triangle arrow button at
 // each end and a raised slider between them.
 scrollbar {
@@ -362,18 +373,11 @@ scrollbar {
     &:hover, &:active, &:disabled, &:backdrop { border: none; background: none; box-shadow: none; }
     &:disabled { opacity: 0.5; }
   }
-  &.vertical button.up { -gtk-icon-source: cde-asset('cde-arrow-up'); }
-  &.vertical button.up:active { -gtk-icon-source: cde-asset('cde-arrow-up-pressed'); }
-  &.vertical button.down { -gtk-icon-source: cde-asset('cde-arrow-down'); }
-  &.vertical button.down:active { -gtk-icon-source: cde-asset('cde-arrow-down-pressed'); }
-  &.horizontal button.up { -gtk-icon-source: cde-asset('cde-arrow-left'); }
-  &.horizontal button.up:active { -gtk-icon-source: cde-asset('cde-arrow-left-pressed'); }
-  &.horizontal button.down { -gtk-icon-source: cde-asset('cde-arrow-right'); }
-  &.horizontal button.down:active { -gtk-icon-source: cde-asset('cde-arrow-right-pressed'); }
+  @include cde-steppers;
 
   // Where GTK lays a scroll bar over the content, it is still the whole
   // Motif bar (the session turns overlay scrolling off; this is for a
-  // program that asks for it itself).
+  // program that asks for it itself, or was started under Classic).
   &.overlay-indicator {
     &:not(.dragging):not(.hovering), &.dragging, &.hovering {
       background-color: $cde-trough-color;
@@ -391,7 +395,14 @@ scrollbar {
       }
       &.vertical slider { min-height: 24px; }
       &.horizontal slider { min-width: 24px; }
-      button { min-width: 15px; min-height: 15px; }
+      // Not the small dashes the bar otherwise has for them while the
+      // pointer is elsewhere.
+      button { border: none; border-radius: 0; background: none; }
+      &.vertical, &.horizontal {
+        slider { margin: 0; }
+        button { min-width: 15px; min-height: 15px; margin: 0; }
+      }
+      @include cde-steppers;
     }
   }
 }

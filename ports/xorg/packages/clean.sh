@@ -10,4 +10,6 @@
 
 here=$(cd "$(dirname "$0")" && pwd)
 rm -rf "$here/.sysroot"
+# The Rust crates cargo fetched are downloads like the tarballs.
+case " $* " in *" -a "*) rm -rf "$here/.cargo" ;; esac
 exec env LIKEOS_PORT_DIR="$here" "$here/../clean.sh" "$@"

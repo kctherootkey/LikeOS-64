@@ -12684,8 +12684,41 @@ scrollbar.overlay-indicator:not(.dragging):not(.hovering).horizontal slider, scr
 min-width: 24px;
 }
 scrollbar.overlay-indicator:not(.dragging):not(.hovering) button, scrollbar.overlay-indicator.dragging button, scrollbar.overlay-indicator.hovering button {
+border: none;
+border-radius: 0;
+background: none;
+}
+scrollbar.overlay-indicator:not(.dragging):not(.hovering).vertical slider, scrollbar.overlay-indicator:not(.dragging):not(.hovering).horizontal slider, scrollbar.overlay-indicator.dragging.vertical slider, scrollbar.overlay-indicator.dragging.horizontal slider, scrollbar.overlay-indicator.hovering.vertical slider, scrollbar.overlay-indicator.hovering.horizontal slider {
+margin: 0;
+}
+scrollbar.overlay-indicator:not(.dragging):not(.hovering).vertical button, scrollbar.overlay-indicator:not(.dragging):not(.hovering).horizontal button, scrollbar.overlay-indicator.dragging.vertical button, scrollbar.overlay-indicator.dragging.horizontal button, scrollbar.overlay-indicator.hovering.vertical button, scrollbar.overlay-indicator.hovering.horizontal button {
 min-width: 15px;
 min-height: 15px;
+margin: 0;
+}
+scrollbar.overlay-indicator:not(.dragging):not(.hovering).vertical button.up, scrollbar.overlay-indicator.dragging.vertical button.up, scrollbar.overlay-indicator.hovering.vertical button.up {
+-gtk-icon-source: -gtk-scaled(url("assets/cde-arrow-up.png"), url("assets/cde-arrow-up@2.png"));
+}
+scrollbar.overlay-indicator:not(.dragging):not(.hovering).vertical button.up:active, scrollbar.overlay-indicator.dragging.vertical button.up:active, scrollbar.overlay-indicator.hovering.vertical button.up:active {
+-gtk-icon-source: -gtk-scaled(url("assets/cde-arrow-up-pressed.png"), url("assets/cde-arrow-up-pressed@2.png"));
+}
+scrollbar.overlay-indicator:not(.dragging):not(.hovering).vertical button.down, scrollbar.overlay-indicator.dragging.vertical button.down, scrollbar.overlay-indicator.hovering.vertical button.down {
+-gtk-icon-source: -gtk-scaled(url("assets/cde-arrow-down.png"), url("assets/cde-arrow-down@2.png"));
+}
+scrollbar.overlay-indicator:not(.dragging):not(.hovering).vertical button.down:active, scrollbar.overlay-indicator.dragging.vertical button.down:active, scrollbar.overlay-indicator.hovering.vertical button.down:active {
+-gtk-icon-source: -gtk-scaled(url("assets/cde-arrow-down-pressed.png"), url("assets/cde-arrow-down-pressed@2.png"));
+}
+scrollbar.overlay-indicator:not(.dragging):not(.hovering).horizontal button.up, scrollbar.overlay-indicator.dragging.horizontal button.up, scrollbar.overlay-indicator.hovering.horizontal button.up {
+-gtk-icon-source: -gtk-scaled(url("assets/cde-arrow-left.png"), url("assets/cde-arrow-left@2.png"));
+}
+scrollbar.overlay-indicator:not(.dragging):not(.hovering).horizontal button.up:active, scrollbar.overlay-indicator.dragging.horizontal button.up:active, scrollbar.overlay-indicator.hovering.horizontal button.up:active {
+-gtk-icon-source: -gtk-scaled(url("assets/cde-arrow-left-pressed.png"), url("assets/cde-arrow-left-pressed@2.png"));
+}
+scrollbar.overlay-indicator:not(.dragging):not(.hovering).horizontal button.down, scrollbar.overlay-indicator.dragging.horizontal button.down, scrollbar.overlay-indicator.hovering.horizontal button.down {
+-gtk-icon-source: -gtk-scaled(url("assets/cde-arrow-right.png"), url("assets/cde-arrow-right@2.png"));
+}
+scrollbar.overlay-indicator:not(.dragging):not(.hovering).horizontal button.down:active, scrollbar.overlay-indicator.dragging.horizontal button.down:active, scrollbar.overlay-indicator.hovering.horizontal button.down:active {
+-gtk-icon-source: -gtk-scaled(url("assets/cde-arrow-right-pressed.png"), url("assets/cde-arrow-right-pressed@2.png"));
 }
 treeview ~ scrollbar.vertical {
 border-top: 2px solid #062e46;

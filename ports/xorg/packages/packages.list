@@ -42,3 +42,11 @@
 # Headers only; nothing of it is packaged.
 -         boost-regex        1.90.0     https://github.com/boostorg/regex/archive/refs/tags/boost-%VERSION%.tar.gz
 -         filezilla          3.72.1     https://deb.debian.org/debian/pool/main/f/filezilla/filezilla_%VERSION%.orig.tar.xz
+
+# ---- WordCraft ----------------------------------------------------------
+# A word processor in Rust.  wordcraft/update.sh takes a new release: it
+# changes the three lines below and the package's version.  The fonts and the
+# translations are the ones upstream's release is built with, by commit.
+-         craft-fonts        b076417b5880bd4154bd22f00695b1d28c6bea83  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
+-         craft-i18n         02f5956811881daad9ea25c87501671b1e140a97  https://github.com/storytold/craft-i18n/archive/%VERSION%.tar.gz
+-         wordcraft          0.22.0     https://github.com/storytold/wordcraft/archive/refs/tags/v%VERSION%.tar.gz

@@ -279,6 +279,50 @@ good "NO_STRIP" env NO_STRIP=1 $LPKG build "$T/r/good/lib-one" \
 [ "$(stat -c %s "$T/sym/lib-one.lpkg")" -gt \
 	"$(stat -c %s "$T/a/lib-one.lpkg")" ] || die "NO_STRIP has no effect"
 
+# A program part of which would not be loaded, or not with its rights.
+python3 - "$T" <<'PY'
+import importlib.util, struct, sys
+spec = importlib.util.spec_from_file_location('b', 'host/lpkg-build.py')
+b = importlib.util.module_from_spec(spec)
+sys.dont_write_bytecode = True
+spec.loader.exec_module(b)
+p = sys.argv[1] + '/segments'
+
+
+def program(segments, sections):
+    data = b'\x7fELF\x02\x01'.ljust(32, b'\0')
+    data += struct.pack('<QQIHHHHHH', 64, 64 + 56 * len(segments), 0, 64, 56,
+                        len(segments), 64, len(sections), 0)
+    for flags, addr, size in segments:
+        data += struct.pack('<IIQQQQQQ', 1, flags, addr, addr, addr, size,
+                            size, 0x1000)
+    for kind, flags, addr, size in sections:
+        data += struct.pack('<IIQQQQIIQQ', 0, kind, flags, addr, addr, size,
+                            0, 0, 0, 0)
+    open(p, 'wb').write(data)
+
+
+def refused(text):
+    try:
+        b.check_segments(p, 'files/bin/a')
+    except b.Fail as x:
+        assert text in str(x), x
+        return
+    raise SystemExit('accepted: ' + text)
+
+
+code = [(4, 0, 0x1000), (5, 0x1000, 0x800), (6, 0x2000, 0x100)]
+parts = [(4, 2, 0x200, 0x900), (1, 6, 0x1000, 0x800), (8, 0x403, 0x9000, 64),
+         (1, 0, 0, 0x5000)]
+program(code, parts)
+b.check_segments(p, 'files/bin/a')
+program([(4, 0, 0x1a48), (5, 0x1a50, 0x800)], [])
+refused('share the page at 0x1000')
+program([(4, 0, 0x200), (5, 0x1000, 0x800)], parts)
+refused('0x200 is in no segment')
+PY
+ok
+
 # The path of this tree, as a compiler leaves it in a message, is hidden in
 # programs and refused in every other file.
 cp "$T/src/lib/libone.so.1.2" "$T/hidden.so"
