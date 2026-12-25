@@ -23,14 +23,17 @@
 #
 # Copyright (C) 2026 The LikeOS Project
 
-# PDF goes to the browser: Chromium, the default browser, has its own PDF
-# viewer.  Nothing else on the image displays a PDF, so on an image built
-# without Chromium the test fails and there is no rule.  The quotes keep a
+# PDF goes to PdfCraft while its package is installed, else to the browser:
+# Chromium, the default browser, has its own PDF viewer.  Nothing else on the
+# image displays a PDF, so on an image built without Chromium both tests fail
+# and there is no rule.  The quotes keep a
 # saved path containing spaces as one argument.  Claws splits the command itself
 # (execute_command_line), not through a shell; the test does go through one
 # (system()).  Both spellings, because the reader's match is exact:
 # application/pdf is what a compliant sender uses, and application/x-pdf is
 # what enough others still send that a rule for one alone would be a prompt
 # on the other.
+application/pdf; pdfcraft '%s'; test=test -x /usr/bin/pdfcraft
 application/pdf; chromium '%s'; test=test -x /usr/bin/chromium
+application/x-pdf; pdfcraft '%s'; test=test -x /usr/bin/pdfcraft
 application/x-pdf; chromium '%s'; test=test -x /usr/bin/chromium

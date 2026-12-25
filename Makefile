@@ -4842,6 +4842,8 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# The file manager's "Create New" templates live in ~/Templates, and it
 	# warns at every start when the folder is missing.
 	mkdir -p $(EXT4_STAGING)/etc/skel/Templates $(EXT4_STAGING)/root/Templates
+	# An empty ~/Documents, for root and every new account.
+	mkdir -p $(EXT4_STAGING)/etc/skel/Documents $(EXT4_STAGING)/root/Documents
 	# ~/Videos, with the sample videos from res/videos/ (named with spaces,
 	# so the directory, not each file, is what the image depends on).
 	for d in $(EXT4_STAGING)/etc/skel $(EXT4_STAGING)/root; do \

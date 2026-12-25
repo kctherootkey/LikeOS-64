@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=PdfCraft
+GenericName=PDF Editor
+GenericName[de]=PDF-Editor
+Comment=Read, comment, fill in, sign and edit PDF files
+Comment[de]=PDF-Dateien lesen, kommentieren, ausfüllen, unterschreiben und bearbeiten
+Exec=pdfcraft %F
+TryExec=pdfcraft
+Icon=pdfcraft
+Terminal=false
+StartupNotify=true
+StartupWMClass=ai.storyteller.pdfcraft
+Categories=Office;Viewer;
+Keywords=pdf;viewer;reader;editor;annotate;comment;sign;form;merge;split;ocr;
+MimeType=application/pdf;

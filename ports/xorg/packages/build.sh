@@ -116,6 +116,11 @@ inputs_of() {
 				"$root/packages/gridcraft/icons"/*/*/apps/*.png
 			grep ' fonts-gridcraft ' "$list"
 		fi
+		if [ "$1" = pdfcraft ]; then
+			cat "$here/pdfcraft"/* "$here/rust"/*.py \
+				"$root/packages/pdfcraft/icons"/*/*/apps/*.png
+			grep -E ' (fonts|i18n)-pdfcraft ' "$list"
+		fi
 		cat "$here/wide-string.h" "$here/wide-string.cpp"
 	} | sha256sum | cut -d' ' -f1
 }
@@ -309,6 +314,18 @@ build_fonts_gridcraft() {
 
 build_gridcraft() {
 	sh "$here/gridcraft/build.sh"
+}
+
+# And PdfCraft's.
+build_fonts_pdfcraft() {
+	[ -d fonts ]
+}
+build_i18n_pdfcraft() {
+	[ -n "$(ls)" ]
+}
+
+build_pdfcraft() {
+	sh "$here/pdfcraft/build.sh"
 }
 
 if [ "$dry" = 0 ] && ! build_wide_string; then

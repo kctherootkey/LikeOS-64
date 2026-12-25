@@ -58,3 +58,12 @@
 # name of their own so that each of the two programs is updated by itself.
 -         fonts-gridcraft    b076417b5880bd4154bd22f00695b1d28c6bea83  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
 -         gridcraft          0.20.0     https://github.com/storytold/gridcraft/archive/refs/tags/v%VERSION%.tar.gz
+
+# ---- PdfCraft -----------------------------------------------------------
+# The sister for PDF files.  pdfcraft/update.sh takes a new release: it changes
+# the three lines below and the package's version.  Fonts and translations are
+# the ones upstream's release is built with, by commit, under names of their
+# own as above.
+-         fonts-pdfcraft     b076417b5880bd4154bd22f00695b1d28c6bea83  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
+-         i18n-pdfcraft      866aff71dd63d8369eb100b9c432b5af1400c22a  https://github.com/storytold/craft-i18n/archive/%VERSION%.tar.gz
+-         pdfcraft           0.23.2     https://github.com/storytold/pdfcraft/archive/refs/tags/v%VERSION%.tar.gz

@@ -10,8 +10,9 @@
 # writes to that file when "Open With..." is used with "Set as default"
 # ticked.  Nothing here is a choice the user is held to.
 #
-# The names are desktop-entry file names in this same directory, so a program
-# is only worth naming here if its .desktop file is installed.
+# The names are desktop-entry file names in this same directory.  Of several
+# for one type the first that is installed counts, so a program that comes and
+# goes with a package can stand before the one it takes the place of.
 #
 # Copyright (C) 2026 The LikeOS Project
 
@@ -86,12 +87,13 @@ image/x-icns=likeos-imageviewer.desktop
 image/x-quicktime=likeos-imageviewer.desktop
 image/qtif=likeos-imageviewer.desktop
 
-# PDF goes to the browser: Chromium is built with its PDF viewer
-# (enable_pdf), renders a PDF handed to it as a path or file:// URI, and
-# nothing else on the image reads one.  Assigned here because its desktop
-# entry does not claim the type.  Claws Mail does not consult this file for
-# attachments; /etc/mailcap carries the matching rule for it.
-application/pdf=chromium.desktop;
+# PDF goes to PdfCraft while its package is installed, else to the browser:
+# Chromium is built with its PDF viewer (enable_pdf), renders a PDF handed to
+# it as a path or file:// URI, and nothing else on the image reads one.
+# Assigned here because its desktop entry does not claim the type.  Claws Mail
+# does not consult this file for attachments; /etc/mailcap carries the
+# matching rules for it.
+application/pdf=ai.storyteller.pdfcraft.desktop;chromium.desktop;
 
 # Mail: a mailbox file, and the mailto: links every other program produces.
 application/mbox=claws-mail.desktop
