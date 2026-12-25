@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The files DeckCraft saves by itself.  Copyright (C) 2026 The LikeOS Project -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-deckcraft">
+    <comment>DeckCraft presentation</comment>
+    <comment xml:lang="de">DeckCraft-Präsentation</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.deckcraft"/>
+    <icon name="deckcraft"/>
+  </mime-type>
+</mime-info>

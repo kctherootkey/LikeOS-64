@@ -121,6 +121,12 @@ inputs_of() {
 				"$root/packages/pdfcraft/icons"/*/*/apps/*.png
 			grep -E ' (fonts|i18n)-pdfcraft ' "$list"
 		fi
+		if [ "$1" = deckcraft ]; then
+			find "$here/deckcraft" -type f | LC_ALL=C sort |
+				xargs -d '\n' cat "$here/rust"/*.py \
+				"$root/packages/deckcraft/icons"/*/*/apps/*.png
+			grep ' fonts-deckcraft ' "$list"
+		fi
 		cat "$here/wide-string.h" "$here/wide-string.cpp"
 	} | sha256sum | cut -d' ' -f1
 }
@@ -326,6 +332,15 @@ build_i18n_pdfcraft() {
 
 build_pdfcraft() {
 	sh "$here/pdfcraft/build.sh"
+}
+
+# And DeckCraft's.
+build_fonts_deckcraft() {
+	[ -d fonts ]
+}
+
+build_deckcraft() {
+	sh "$here/deckcraft/build.sh"
 }
 
 if [ "$dry" = 0 ] && ! build_wide_string; then

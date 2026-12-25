@@ -1,0 +1,60 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "ai.storyteller.deckcraft",
+  "name": "DeckCraft",
+  "version": "0.20.0-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "deckcraft" },
+  "type": "application",
+  "category": "Office",
+  "summary": "Create and show presentations, and open PowerPoint files",
+  "description": [
+    "DeckCraft is a presentation program.  It opens and saves PowerPoint presentations (.pptx, .potx, .ppsx) and its own .deckcraft files, and reads the older .ppt, .pps and .pot; slides can be exported as PDF and as pictures.",
+    "Themes, layouts, transitions, animations, tables, charts, diagrams, sound and video are where people who know other presentation programs look for them, and a show can be given with notes and a clock on a second screen.",
+    "DeckCraft is young and changes quickly: keep a copy of important presentations.",
+    "In its light appearance it has the colours of LikeOS Classic."
+  ],
+  "homepage": "https://getartcraft.com/apps/deckcraft",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "overlay:usr/share/doc/deckcraft/LICENSE-MIT",
+    "overlay:usr/share/doc/deckcraft/LICENSE-APACHE",
+    "overlay:usr/share/doc/deckcraft/NOTICE"
+  ],
+  "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
+  "entrypoint": "bin/deckcraft",
+  "desktop_entry": "ai.storyteller.deckcraft.desktop",
+  "icon": "deckcraft",
+  "dependencies": [
+    { "name": "org.freedesktop.fontconfig", "version": ">=2.13",
+      "reason": "Loaded by the program while it runs, to find fonts." },
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.x.libx11", "version": ">=1.6",
+      "reason": "Loaded by the program while it runs, for its window." }
+  ],
+  "files": [
+    { "from": "overlay:usr/bin/deckcraft", "to": "bin/" },
+    { "from": "overlay:usr/bin/deckcraft-cli", "to": "bin/" },
+    { "from": "overlay:usr/bin/deckcraft-desktop", "to": "bin/",
+      "comment": "The desktop's file dialogs; the program looks for it beside itself." },
+    { "from": "overlay:usr/share/doc/deckcraft", "to": "share/doc/deckcraft/",
+      "comment": "The licences of the fonts and of the libraries inside the program." },
+    { "from": "ai.storyteller.deckcraft.desktop", "to": "share/applications/" },
+    { "from": "deckcraft.xml", "to": "share/mime/packages/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/deckcraft.desktop" },
+    { "from": "icons/hicolor", "to": "share/icons/hicolor/" },
+    { "from": "icons/hicolor", "to": "share/icons/LikeOS/" },
+    { "from": "icons/LikeOS-CDE", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/deckcraft", "source": "bin/deckcraft" },
+    { "kind": "link", "path": "/usr/bin/deckcraft-cli", "source": "bin/deckcraft-cli" },
+    { "kind": "copy", "path": "/usr/share/applications/ai.storyteller.deckcraft.desktop",
+      "source": "share/applications/ai.storyteller.deckcraft.desktop" },
+    { "kind": "copy", "path": "/usr/share/mime/packages/ai.storyteller.deckcraft.xml",
+      "source": "share/mime/packages/deckcraft.xml" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*.png" },
+    { "kind": "shortcut", "path": "deckcraft.desktop",
+      "source": "share/desktop/deckcraft.desktop" }
+  ]
+}

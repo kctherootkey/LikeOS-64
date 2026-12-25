@@ -165,9 +165,10 @@ FileZilla into a directory of its own (`fetch.sh`, then `build.sh`), so that
 nothing of them gets into the image.  The icons of FileZilla are drawn by
 `filezilla/draw-icons.py`.
 
-WordCraft, GridCraft and PdfCraft are there too, Rust programs by the same
-makers.  They are compiled with the Rust compiler of the Chromium port, which
-is only read: the crates and LikeOS's changes to them are these ports' own
+WordCraft, GridCraft, PdfCraft and DeckCraft are there too, Rust programs by
+the same makers.  They are compiled with the Rust compiler of the Chromium
+port, which is only read: the crates and LikeOS's changes to them are these
+ports' own
 (`rust/adapt_crates.py`, and `adapt.py` in the directory of each port).  Their
 icons are drawn by the `draw-icons.py` of each package.
 
@@ -176,6 +177,7 @@ icons are drawn by the `draw-icons.py` of each package.
     ports/xorg/packages/wordcraft/update.sh --build
     ports/xorg/packages/gridcraft/update.sh --build
     ports/xorg/packages/pdfcraft/update.sh --build
+    ports/xorg/packages/deckcraft/update.sh --build
 
 which finds the newest stable release, puts it into the port, compiles it and
 makes and signs the package.  Without `--build` it stops before compiling, with
@@ -186,14 +188,19 @@ port as it was.  For a change of the package alone raise the revision in its
 `recipe.json`.
 
 They are linked with thin link-time optimisation, which takes a machine with
-12 GB of memory; `WORDCRAFT_LTO=false`, `GRIDCRAFT_LTO=false` or
-`PDFCRAFT_LTO=false` before the command does without.  After a build that was interrupted,
-`LIKEOS_KEEP_TREE=1 ./build.sh gridcraft` in `ports/xorg/packages` goes on with
+12 GB of memory; `WORDCRAFT_LTO=false`, `GRIDCRAFT_LTO=false`,
+`PDFCRAFT_LTO=false` or `DECKCRAFT_LTO=false` before the command does without.
+After a build that was interrupted, `LIKEOS_KEEP_TREE=1 ./build.sh gridcraft` in `ports/xorg/packages` goes on with
 what is compiled already.
 
 PdfCraft opens PDF files while it is installed: the image names it before
 Chromium in `res/xorg/applications/mimeapps.list` and `res/etc/mailcap`, and
 where it is not there the next one counts.
+
+Word documents, Excel workbooks and PowerPoint presentations attached to a mail
+open from Claws Mail in WordCraft, GridCraft and DeckCraft while those are
+installed, by rules in the same `mailcap`; without them Claws asks for a
+program.
 
 fzssh is under the GNU Affero General Public License with additional terms
 (`lib-fzssh/NOTICE`): whoever passes on the package has to offer the source

@@ -67,3 +67,11 @@
 -         fonts-pdfcraft     b076417b5880bd4154bd22f00695b1d28c6bea83  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
 -         i18n-pdfcraft      866aff71dd63d8369eb100b9c432b5af1400c22a  https://github.com/storytold/craft-i18n/archive/%VERSION%.tar.gz
 -         pdfcraft           0.23.2     https://github.com/storytold/pdfcraft/archive/refs/tags/v%VERSION%.tar.gz
+
+# ---- DeckCraft ----------------------------------------------------------
+# The sister for presentations.  deckcraft/update.sh takes a new release: it
+# changes the two lines below and the package's version.  The fonts are the
+# ones upstream's release is built with, by commit, under a name of their own
+# as above.
+-         fonts-deckcraft    37827adc41fd165f9a9234ac40f94dbad353aa69  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
+-         deckcraft          0.20.0     https://github.com/storytold/deckcraft/archive/refs/tags/v%VERSION%.tar.gz

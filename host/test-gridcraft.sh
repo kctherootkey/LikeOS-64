@@ -10,11 +10,12 @@
 #   4. what LikeOS adds to the window: every pair of text and background
 #      GridCraft cares about is readable in the colours of LikeOS, and nothing
 #      typed is lost.  Needs the same.  Takes some minutes the first time: the
-#      tests of GridCraft's window are compiled for it.
+#      tests of GridCraft's window are compiled for it;
+#   5. attachments of its types open in it from Claws Mail.
 #
 # What is not there is skipped and said so.
 #
-#   host/test-gridcraft.sh [places] [helper] [workbooks] [window]
+#   host/test-gridcraft.sh [places] [helper] [attachments] [workbooks] [window]
 #
 # Copyright (C) 2026 The LikeOS Project
 
@@ -25,7 +26,7 @@ root=$(pwd)
 port="$root/ports/xorg/packages"
 version=$(awk '$1 !~ /^#/ && $2 == "gridcraft" { print $3 }' "$port/packages.list")
 tree=${GRIDCRAFT_TREE:-$port/gridcraft-$version}
-want=${*:-places helper workbooks window}
+want=${*:-places helper attachments workbooks window}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
@@ -79,6 +80,21 @@ if wanted helper; then
 	else
 		echo "SKIP  the desktop helper: no GTK 3 for this machine"
 	fi
+fi
+
+# An attachment in Claws Mail opens in the program: a rule for every type of
+# its desktop entry, except text, which Claws gives to its editor.
+attachments() {
+	types=$(sed -n 's/^MimeType=//p' \
+		packages/gridcraft/ai.storyteller.gridcraft.desktop | tr ';' '\n' |
+		grep -v '^text/' | grep .) || return 1
+	for type in $types; do
+		grep -qxF "$type; gridcraft '%s'; test=test -x /usr/bin/gridcraft" \
+			res/etc/mailcap || { echo "no rule for $type"; return 1; }
+	done
+}
+if wanted attachments; then
+	part "attachments in Claws Mail" attachments
 fi
 
 cli=${GRIDCRAFT_CLI:-$tree/.likeos-host/release/gridcraft-cli}

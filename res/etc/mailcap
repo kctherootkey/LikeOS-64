@@ -37,3 +37,32 @@ application/pdf; pdfcraft '%s'; test=test -x /usr/bin/pdfcraft
 application/pdf; chromium '%s'; test=test -x /usr/bin/chromium
 application/x-pdf; pdfcraft '%s'; test=test -x /usr/bin/pdfcraft
 application/x-pdf; chromium '%s'; test=test -x /usr/bin/chromium
+
+# Word documents go to WordCraft, Excel workbooks to GridCraft and PowerPoint
+# presentations to DeckCraft while their packages are installed, with every
+# other document type their desktop entries claim.  Nothing else here shows
+# these, so without the package there is no rule and Claws asks.  Types under
+# text/ are left out: Claws opens those in its external editor and never looks
+# here for them.  An attachment sent under another name for its type is looked
+# up again by the ending of its file name.
+application/vnd.openxmlformats-officedocument.wordprocessingml.document; wordcraft '%s'; test=test -x /usr/bin/wordcraft
+application/vnd.ms-word.document.macroEnabled.12; wordcraft '%s'; test=test -x /usr/bin/wordcraft
+application/vnd.openxmlformats-officedocument.wordprocessingml.template; wordcraft '%s'; test=test -x /usr/bin/wordcraft
+application/vnd.ms-word.template.macroEnabled.12; wordcraft '%s'; test=test -x /usr/bin/wordcraft
+application/msword; wordcraft '%s'; test=test -x /usr/bin/wordcraft
+application/msword-template; wordcraft '%s'; test=test -x /usr/bin/wordcraft
+application/vnd.oasis.opendocument.text; wordcraft '%s'; test=test -x /usr/bin/wordcraft
+application/rtf; wordcraft '%s'; test=test -x /usr/bin/wordcraft
+application/vnd.openxmlformats-officedocument.spreadsheetml.sheet; gridcraft '%s'; test=test -x /usr/bin/gridcraft
+application/vnd.ms-excel.sheet.macroEnabled.12; gridcraft '%s'; test=test -x /usr/bin/gridcraft
+application/vnd.openxmlformats-officedocument.spreadsheetml.template; gridcraft '%s'; test=test -x /usr/bin/gridcraft
+application/vnd.ms-excel.template.macroEnabled.12; gridcraft '%s'; test=test -x /usr/bin/gridcraft
+application/vnd.ms-excel.sheet.binary.macroEnabled.12; gridcraft '%s'; test=test -x /usr/bin/gridcraft
+application/vnd.ms-excel; gridcraft '%s'; test=test -x /usr/bin/gridcraft
+application/vnd.oasis.opendocument.spreadsheet; gridcraft '%s'; test=test -x /usr/bin/gridcraft
+application/x-sylk; gridcraft '%s'; test=test -x /usr/bin/gridcraft
+application/x-deckcraft; deckcraft '%s'; test=test -x /usr/bin/deckcraft
+application/vnd.openxmlformats-officedocument.presentationml.presentation; deckcraft '%s'; test=test -x /usr/bin/deckcraft
+application/vnd.openxmlformats-officedocument.presentationml.template; deckcraft '%s'; test=test -x /usr/bin/deckcraft
+application/vnd.openxmlformats-officedocument.presentationml.slideshow; deckcraft '%s'; test=test -x /usr/bin/deckcraft
+application/vnd.ms-powerpoint; deckcraft '%s'; test=test -x /usr/bin/deckcraft

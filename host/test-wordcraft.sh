@@ -8,6 +8,7 @@
 #   4. documents: made, changed, saved and read again as .docx and other
 #      formats by a WordCraft compiled for this machine from the same tree.
 #      Needs WORDCRAFT_HOST=1 (ports/xorg/packages/wordcraft/build.sh).
+#   5. attachments of its types open in it from Claws Mail.
 #
 # What is not there is skipped and said so.
 #
@@ -105,6 +106,19 @@ if pkg-config --exists gtk+-3.0 gio-unix-2.0 x11 2>/dev/null; then
 else
 	echo "SKIP  the desktop helper: no GTK 3 for this machine"
 fi
+
+# An attachment in Claws Mail opens in the program: a rule for every type of
+# its desktop entry, except text, which Claws gives to its editor.
+attachments() {
+	types=$(sed -n 's/^MimeType=//p' \
+		packages/wordcraft/ai.storyteller.wordcraft.desktop | tr ';' '\n' |
+		grep -v '^text/' | grep .) || return 1
+	for type in $types; do
+		grep -qxF "$type; wordcraft '%s'; test=test -x /usr/bin/wordcraft" \
+			res/etc/mailcap || { echo "no rule for $type"; return 1; }
+	done
+}
+part "attachments in Claws Mail" attachments
 
 cli=${WORDCRAFT_CLI:-$tree/.likeos-host/release/wordcraft-cli}
 if [ -x "$cli" ]; then

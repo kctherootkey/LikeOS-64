@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=DeckCraft
+GenericName=Presentation
+GenericName[de]=Präsentation
+Comment=Create and show presentations; open and save PowerPoint files
+Comment[de]=Präsentationen erstellen und vorführen; PowerPoint-Dateien öffnen und speichern
+Exec=deckcraft %F
+TryExec=deckcraft
+Icon=deckcraft
+Terminal=false
+StartupNotify=true
+StartupWMClass=ai.storyteller.deckcraft
+Categories=Office;Presentation;
+Keywords=presentation;slides;slide show;deck;pptx;ppt;powerpoint;
+MimeType=application/x-deckcraft;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.openxmlformats-officedocument.presentationml.template;application/vnd.openxmlformats-officedocument.presentationml.slideshow;application/vnd.ms-powerpoint;
