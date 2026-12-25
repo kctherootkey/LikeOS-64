@@ -76,10 +76,10 @@ static const struct lp_package *find(const struct lp_package_list *l,
 
 static void waiting(const char *tool, const char *bad)
 {
-	static const char *const edit[] = { "org.likeos.edit" };
-	static const char *const gtk[] = { "org.likeos.lib.gtk" };
-	static const char *const both[] = { "org.likeos.edit",
-					    "org.likeos.tool" };
+	static const char *const edit[] = { "net.likeos.edit" };
+	static const char *const gtk[] = { "net.likeos.lib.gtk" };
+	static const char *const both[] = { "net.likeos.edit",
+					    "net.likeos.tool" };
 	const struct lp_package *q;
 	struct lp_package_list l;
 	struct lp_strings a, b;
@@ -100,12 +100,12 @@ static void waiting(const char *tool, const char *bad)
 
 	NEED(!lpc_list(c, NULL, LP_LIST_AVAILABLE | LP_LIST_LIBRARIES, &l));
 	NEED(l.n == 3);
-	q = find(&l, "org.likeos.edit");
+	q = find(&l, "net.likeos.edit");
 	NEED(q && q->kind == LP_APPLICATION && !q->installed && q->available &&
 	     !strcmp(q->category, "Office") && q->ndeps == 1 &&
-	     !strcmp(q->deps[0].name, "org.likeos.lib.gtk") &&
+	     !strcmp(q->deps[0].name, "net.likeos.lib.gtk") &&
 	     !q->deps[0].constraint[0] && !q->installed_version[0]);
-	NEED(find(&l, "org.likeos.lib.gtk")->kind == LP_LIBRARY);
+	NEED(find(&l, "net.likeos.lib.gtk")->kind == LP_LIBRARY);
 	lp_package_list_free(&l);
 	NEED(!lpc_list(c, "% =\n", LP_LIST_AVAILABLE, &l) && !l.n);
 	lp_package_list_free(&l);
@@ -114,9 +114,9 @@ static void waiting(const char *tool, const char *bad)
 	NEED(l.n == 1 && l.v[0].kind == LP_SYSTEM);
 	lp_package_list_free(&l);
 
-	NEED(lpc_info(c, "org.likeos.none", &p, &a, &b) == LP_ENOTFOUND);
+	NEED(lpc_info(c, "net.likeos.none", &p, &a, &b) == LP_ENOTFOUND);
 	NEED(lpc_errmsg(c)[0] && !p.id && !a.n && !b.n);
-	NEED(lpc_files(c, "org.likeos.edit", &a) == LP_ENOTFOUND && !a.n);
+	NEED(lpc_files(c, "net.likeos.edit", &a) == LP_ENOTFOUND && !a.n);
 	NEED(lpc_plan(c, LPC_INSTALL, NULL, 0, 0, &plan) == LPC_EPROTO &&
 	     !plan);
 	NEED(!lpc_get_state(c, &st));
@@ -159,13 +159,13 @@ static void waiting(const char *tool, const char *bad)
 	fd = open(tool, O_RDONLY | O_CLOEXEC);
 	NEED(!lpc_plan_file(c, fd, 0, &p, &plan));
 	NEED(!close(fd));
-	NEED(!strcmp(p.id, "org.likeos.tool") && plan->nops == 1);
+	NEED(!strcmp(p.id, "net.likeos.tool") && plan->nops == 1);
 	NEED(!lpc_commit(c, plan));
 	lp_package_free(&p);
 	lpc_plan_free(plan);
 	fd = open(bad, O_RDONLY | O_CLOEXEC);
 	NEED(lpc_plan_file(c, fd, LP_REINSTALL, &p, &plan) == LP_EDEPENDS);
-	NEED(!plan && !strcmp(p.id, "org.likeos.tool"));
+	NEED(!plan && !strcmp(p.id, "net.likeos.tool"));
 	lp_package_free(&p);
 	NEED(lpc_plan_file(c, fd, 0, NULL, &plan) == LP_ENOTHING);
 	close(fd);
@@ -229,7 +229,7 @@ static void loop(lpc_client *c, struct story *s)
 /* One answer leads to the next request. */
 static void next(lpc_client *c, struct lpc_result *r, void *data)
 {
-	static const char *const paint[] = { "org.likeos.paint" };
+	static const char *const paint[] = { "net.likeos.paint" };
 	struct story *s = data;
 	int fd = -1;
 
@@ -239,9 +239,9 @@ static void next(lpc_client *c, struct lpc_result *r, void *data)
 		NEED(!r->status && r->packages.n == 2 && !r->message[0]);
 		s->kept = r->packages;		/* taken away */
 		memset(&r->packages, 0, sizeof(r->packages));
-		NEED(!lpc_start_info(c, "org.likeos.none", next, s));
+		NEED(!lpc_start_info(c, "net.likeos.none", next, s));
 		NEED(lpc_is_running(c));
-		NEED(lpc_start_info(c, "org.likeos.none", next, s) ==
+		NEED(lpc_start_info(c, "net.likeos.none", next, s) ==
 		     LPC_EBUSYNOW);
 		break;
 	case 1:
@@ -263,7 +263,7 @@ static void next(lpc_client *c, struct lpc_result *r, void *data)
 	case 4:
 		NEED(!r->status);
 		lpc_plan_free(s->plan);
-		NEED(!lpc_start_files(c, "org.likeos.paint", next, s));
+		NEED(!lpc_start_files(c, "net.likeos.paint", next, s));
 		lpc_cancel(c);		/* cannot be: does nothing */
 		break;
 	case 5:
@@ -301,7 +301,7 @@ static void never(lpc_client *c, struct lpc_result *r, void *data)
 
 static void not_waiting(void)
 {
-	static const char *const paint[] = { "org.likeos.paint" };
+	static const char *const paint[] = { "net.likeos.paint" };
 	struct lpc_plan *plan;
 	lpc_client *c;
 

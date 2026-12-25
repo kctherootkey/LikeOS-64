@@ -504,7 +504,10 @@ def main():
     global failures
     before = snapshot()
     packages = manifests()
-    ids = ['org.likeos.' + n for n in NAMES]
+    ids = []
+    for n in NAMES:
+        with open('packages/%s/recipe.json' % n) as f:
+            ids.append(json.load(f)['id'])
     half = (len(ids) + 1) // 2
     parts = [start(image, packages, ids), start(repeated, packages, ids)]
     parts += [start(each, packages, ids, m)

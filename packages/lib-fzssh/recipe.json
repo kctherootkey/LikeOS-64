@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.lib.fzssh",
+  "id": "org.filezilla-project.fzssh",
   "name": "fzssh",
   "version": "1.5.2-1",
   "upstream": { "list": "ports/xorg/packages/packages.list", "package": "fzssh" },
@@ -15,11 +15,11 @@
   "license": "AGPL-3.0-or-later",
   "license_files": [ "NOTICE", "agpl3.txt" ],
   "dependencies": [
-    { "name": "org.likeos.gmp", "version": ">=6.2" },
-    { "name": "org.likeos.lib.argon2", "version": ">=20190702" },
-    { "name": "org.likeos.lib.filezilla", "version": ">=0.59 <0.60" },
-    { "name": "org.likeos.libstdcxx", "version": ">=13" },
-    { "name": "org.likeos.nettle", "version": ">=3.10" }
+    { "name": "org.gmplib.gmp", "version": ">=6.2" },
+    { "name": "io.github.p-h-c.argon2", "version": ">=20190702" },
+    { "name": "org.filezilla-project.libfilezilla", "version": ">=0.59 <0.60" },
+    { "name": "org.gnu.libstdcxx", "version": ">=13" },
+    { "name": "org.gnu.nettle", "version": ">=3.10" }
   ],
   "files": [
     { "from": "overlay:usr/lib/libfzssh*.so.*", "to": "lib/", "links": "keep" }

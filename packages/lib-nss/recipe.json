@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.lib.nss",
+  "id": "org.mozilla.nss",
   "name": "Network Security Services",
   "version": "3.135-1",
   "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "nss" },
@@ -12,7 +12,7 @@
   "license": "MPL-2.0",
   "license_files": [ "nss-COPYING", "nspr-LICENSE" ],
   "dependencies": [
-    { "name": "org.likeos.sqlite", "version": ">=3.35" }
+    { "name": "org.sqlite.sqlite", "version": ">=3.35" }
   ],
   "files": [
     { "from": "sysroot:usr/lib/libnspr4.so", "to": "lib/" },

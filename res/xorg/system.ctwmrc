@@ -480,11 +480,11 @@ menu "defops" ("#141a24":"#eef3fd")
     "LikeOS"		f.title
     "Xterm"		!"xterm&"
     "LikeOS Explorer"	!"likeos-explorer &"
-    "Editor"		!"/usr/libexec/likeos-launch org.likeos.mousepad mousepad &"
-    "Mail"		!"/usr/libexec/likeos-launch org.likeos.claws-mail claws-mail &"
-    "Chromium Web Browser"	!"/usr/libexec/likeos-launch org.likeos.chromium chromium &"
+    "Editor"		!"/usr/libexec/likeos-launch org.xfce.mousepad mousepad &"
+    "Mail"		!"/usr/libexec/likeos-launch org.claws-mail.claws-mail claws-mail &"
+    "Chromium Web Browser"	!"/usr/libexec/likeos-launch com.google.chromium chromium &"
     "LikeOS Media Player"	!"mediaplayer &"
-    "Calculator"	!"/usr/libexec/likeos-launch org.likeos.galculator galculator &"
+    "Calculator"	!"/usr/libexec/likeos-launch org.mnim.galculator galculator &"
     ""			f.separator
     "Restart session"	f.restart
     "Exit session"	f.function "exit-session"

@@ -41,10 +41,8 @@ gboolean pk_matches(const struct lp_package *p, const char *needle);
 int pk_compare(const struct lp_package *a, const struct lp_package *b);
 
 /* A name for people of something an application needs, from its id, for when
- * no package tells one: "org.likeos.gtk3" -> "GTK 3". */
+ * no package tells one: "org.gtk.gtk3" -> "GTK 3". */
 char *pk_dependency_name(const char *id);
-/* Part of LikeOS, not a package of its own. */
-gboolean pk_is_library_id(const char *id);
 
 /* "A", "A and B", "A, B and C"; at most `max' of them, then "and 4 more". */
 char *pk_join(const char *const *names, gsize n, gsize max);

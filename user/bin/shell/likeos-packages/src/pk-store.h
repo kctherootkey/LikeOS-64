@@ -16,7 +16,7 @@ typedef struct PkJob PkJob;
 
 typedef struct {
 	PkBackend *b;
-	struct lp_package_list all;	/* by name; libraries too */
+	struct lp_package_list all;	/* by name; libraries and LikeOS too */
 	gint64 index_time;		/* 0: there is no package list */
 	gboolean loaded;		/* the first answer is here */
 	gboolean lost;			/* the service is not there */
@@ -43,6 +43,8 @@ typedef struct {
 PkStore *pk_store_new(PkBackend *b, void (*changed)(gpointer), gpointer data);
 void pk_store_free(PkStore *s);
 const struct lp_package *pk_store_find(const PkStore *s, const char *id);
+/* Is it a part of LikeOS, not a package of its own? */
+gboolean pk_store_is_part(const PkStore *s, const char *id);
 /* The display name of a package or of a part of LikeOS. */
 char *pk_store_name(const PkStore *s, const char *id);
 /* Fetch the package list from the network. */

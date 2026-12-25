@@ -28,7 +28,7 @@
 #define LP_ENTRY_MAX 1024	/* a name or link target in an archive */
 #define LP_COPY_BUF 65536
 
-#define LP_SYSTEM_ID "org.likeos.system"
+#define LP_SYSTEM_ID "net.likeos.system"
 
 #define LP_STATE_DIR "/var/lib/likepkg"
 #define LP_DB_DIR LP_STATE_DIR "/database"
@@ -61,7 +61,7 @@ struct lp_ctx {
 	char *keys_dir;		/* of the machine; NULL: below the root */
 	char *tool_schemas, *tool_mime;
 	sqlite3 *db;		/* NULL: read only, and there is none yet */
-	struct lp_pkg *sys;	/* org.likeos.system, once read */
+	struct lp_pkg *sys;	/* net.likeos.system, once read */
 	struct lp_index *index;	/* what the repositories offer, once read */
 	uint64_t cache_reserve;
 	void (*warn)(void *data, const char *text);
@@ -280,7 +280,7 @@ int lp_manifest_parse(lp_ctx *lp, const struct lp_json *root, const char *what,
 		      int in_index, struct lp_pkg **out);
 int lp_manifest_read(lp_ctx *lp, const char *text, size_t n, const char *what,
 		     struct lp_pkg **out);
-/* /Applications/<id> or /usr/lib/likeos/<name>; NULL without memory. */
+/* /Applications/<id> or /usr/lib/likeos/<id>; NULL without memory. */
 char *lp_base_dir(const struct lp_package *p);
 /* <base>/versions/<version> */
 char *lp_version_dir(const struct lp_package *p, const char *version);

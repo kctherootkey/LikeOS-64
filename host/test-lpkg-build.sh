@@ -125,7 +125,7 @@ def put(group, name, recipe):
     png(d + '/small.png', 64)
 
 def lib(name, files, version='1.2-1'):
-    return {'id': 'org.likeos.lib.' + name, 'name': name,
+    return {'id': 'net.likeos.lib.' + name, 'name': name,
             'version': version, 'type': 'library', 'summary': 'A library',
             'description': 'Text.', 'license': 'MIT', 'files': files,
             'license_files': ['COPYING'], 'category': 'Libraries'}
@@ -134,15 +134,15 @@ one = lib('one', [{'from': 'overlay:lib/libone.so.*', 'to': 'lib/',
                    'links': 'keep'}])
 two = lib('two', [{'from': 'overlay:lib/libtwo.so.2', 'to': 'lib/'}])
 app = {
-    'id': 'org.likeos.app', 'name': 'App', 'version': '1.0-1',
+    'id': 'net.likeos.app', 'name': 'App', 'version': '1.0-1',
     'type': 'application', 'summary': 'A program',
     'description': ['First.', 'Second.'], 'license': 'MIT',
     'category': 'Utilities', 'license_files': ['COPYING'],
     'metadata': {'icon': 'icon.png'}, 'entrypoint': 'bin/app',
     'desktop_entry': 'app.desktop',
     'dependencies': [
-        {'name': 'org.likeos.lib.one', 'version': '>=1.2 <2'},
-        {'name': 'org.likeos.libpng', 'version': '>=1.6'}],
+        {'name': 'net.likeos.lib.one', 'version': '>=1.2 <2'},
+        {'name': 'org.libpng.libpng', 'version': '>=1.6'}],
     'files': [
         {'from': 'overlay:bin/app', 'to': 'bin/'},
         {'from': 'app.desktop', 'to': 'share/applications/',
@@ -174,12 +174,12 @@ put('family', 'lib-one', onex)
 variant('undeclared', lambda r: r['dependencies'].pop(0))
 variant('undeclared-system', lambda r: r['dependencies'].pop(1))
 variant('unused', lambda r: r['dependencies'].append(
-    {'name': 'org.likeos.lib.two'}))
+    {'name': 'net.likeos.lib.two'}))
 variant('unused-reason', lambda r: r['dependencies'].append(
-    {'name': 'org.likeos.lib.two', 'reason': 'loaded at run time'}))
+    {'name': 'net.likeos.lib.two', 'reason': 'loaded at run time'}))
 variant('version', lambda r: r['dependencies'][0].update(version='>=9'))
 variant('unknown-dep', lambda r: r['dependencies'].append(
-    {'name': 'org.likeos.nothing'}))
+    {'name': 'net.likeos.nothing'}))
 variant('nowhere', lambda r: r['files'].append(
     {'from': 'overlay:bin/hidden', 'to': 'bin/'}))
 variant('not-reachable', lambda r: r['files'].extend(
@@ -353,9 +353,9 @@ good "libraries of one package that need each other" \
 
 # ---- recipes that must be refused ----
 refuse() { bad "$1" "$2" build "$1" "$T/x" app; }
-refuse undeclared "libone.so.1 of the package org.likeos.lib.one"
-refuse undeclared-system "libpng16.so.16 of org.likeos.libpng"
-refuse unused "org.likeos.lib.two is not used"
+refuse undeclared "libone.so.1 of the package net.likeos.lib.one"
+refuse undeclared-system "libpng16.so.16 of org.libpng.libpng"
+refuse unused "net.likeos.lib.two is not used"
 good "a dependency with a reason" build unused-reason "$T/y" app
 refuse version "does not accept"
 refuse unknown-dep "neither a package nor a part"
@@ -469,7 +469,7 @@ cat "$T/out"
 
 # ---- the index ----
 good "index" $LPKG index "$T/a" --public-key "$PUB"
-[ -f "$T/a/icons/org.likeos.app.png" ] || die "no icon beside the index"
+[ -f "$T/a/icons/net.likeos.app.png" ] || die "no icon beside the index"
 cp "$T/a/index.json" "$T/1.json"
 good "index again" env SOURCE_DATE_EPOCH=1700009999 \
 	$LPKG index "$T/a" --public-key "$PUB"
@@ -515,7 +515,7 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d['format'] == 1 and d['version'] == '0.2.9~HEAD'
 names = [p['name'] for p in d['provides']]
-assert names == sorted(set(names)) and 'org.likeos.gtk3' in names
+assert names == sorted(set(names)) and 'org.gtk.gtk3' in names
 PY
 
 echo "lpkg-build: $passed checks passed"

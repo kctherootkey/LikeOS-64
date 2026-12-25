@@ -1,6 +1,6 @@
 // LikeOS Explorer: settings.
 //
-// GSettings (schema org.likeos.Explorer) when the schema is installed -- on
+// GSettings (schema net.likeos.Explorer) when the schema is installed -- on
 // LikeOS through the keyfile backend, ~/.config/glib-2.0/settings/keyfile.
 // Without it -- a run from the build tree -- the same keys live in memory
 // with the same defaults, rather than GSettings aborting the program.

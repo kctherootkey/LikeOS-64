@@ -12,9 +12,14 @@ of them is a bug.
 
 **Package id**: reverse domain order, `[a-z0-9]` first, then `[a-z0-9.-]`,
 at least one dot, no `..`, no `.` or `-` at the end, at most 100 bytes.
-`org.likeos.hexchat` is an application, `org.likeos.lib.gtk2` a library.  A
-library whose ABI versions can be installed side by side has the ABI in its
-id: `org.likeos.lib.wxwidgets-3.2`.  The display name is only text.
+It is the domain of whoever makes the program and then its name, whoever
+packages it: `com.google.chromium`, `io.github.hexchat`, and for a library
+`org.gtk.gtk2`.  `net.likeos.` is for what LikeOS itself is the origin of.
+Nothing in an id says whether it is an application or a library; `type` in the
+manifest does.  A library whose ABI versions can be installed side by side has
+the ABI in its id: `org.wxwidgets.wxwidgets-3.2`.  The parts of LikeOS that
+packages depend on are named by the same rule (`org.gtk.gtk3`).  The display
+name is only text.
 
 **Version**: `upstream[-revision]`, bytes `[0-9A-Za-z.+~]` in the upstream
 part, `[0-9]+` for the revision, first byte a digit, at most 64 bytes.  A
@@ -99,7 +104,7 @@ numbers only.  Unknown members are an error in format 1.
 
     {
       "format": 1,
-      "id": "org.likeos.filezilla",
+      "id": "org.filezilla-project.filezilla",
       "name": "FileZilla",
       "version": "3.72.1-1",
       "architecture": "x86_64",
@@ -113,10 +118,10 @@ numbers only.  Unknown members are an error in format 1.
       "built": 1798000000,
       "installed_size": 31457280,
       "dependencies": [
-        { "name": "org.likeos.gtk3", "version": ">=3.24" },
-        { "name": "org.likeos.lib.wxwidgets-3.2", "version": ">=3.2.12" }
+        { "name": "org.gtk.gtk3", "version": ">=3.24" },
+        { "name": "org.wxwidgets.wxwidgets-3.2", "version": ">=3.2.12" }
       ],
-      "provides": [ { "name": "org.likeos.ftp-client", "version": "1" } ],
+      "provides": [ { "name": "org.example.ftp-client", "version": "1" } ],
       "conflicts": [ "org.example.other" ],
       "entrypoint": "bin/filezilla",
       "desktop_entry": "filezilla.desktop",
@@ -186,7 +191,7 @@ A failing cache refresh is reported and does not undo the transaction.
 | Path | What |
 |---|---|
 | `/Applications/<id>/versions/<version>/` | the `files/` tree of an application |
-| `/usr/lib/likeos/<name>/versions/<version>/` | of a library; `<name>` is the id without `org.likeos.lib.`, or the whole id when it does not begin with that; never `lib` or `efi` |
+| `/usr/lib/likeos/<id>/versions/<version>/` | of a library; an id has a dot, so it is never `lib` or `efi` |
 | `.../current` | relative link `versions/<version>` |
 | `.../versions/<version>/.lpkg/` | the package's own `manifest.json`, `checksums`, `signature`, `metadata/` |
 | `/usr/lib/likeos/lib/` | links to the shared libraries of library packages, by soname; the program loader searches it after `/lib` |
@@ -201,8 +206,8 @@ A failing cache refresh is reported and does not undo the transaction.
 | `/var/run/likepkg/socket` | likepkgd |
 
 `system.json`: `{"format": 1, "version": "<LikeOS version>", "provides":
-[{"name": "org.likeos.gtk3", "version": "3.24.52"}, ...]}`.  It is shown as
-the package `org.likeos.system`, satisfies dependencies, and can be neither
+[{"name": "org.gtk.gtk3", "version": "3.24.52"}, ...]}`.  It is shown as
+the package `net.likeos.system`, satisfies dependencies, and can be neither
 removed nor replaced.
 
 ## 5. Rules
@@ -332,9 +337,8 @@ reported and does not undo anything; the next command or recovery writes it.
 Flat files below the repository URL: the packages, `index.json`,
 `index.json.sig` (the signature format above, over `LIKEOS-INDEX-1\n` and
 the bytes of `index.json`), `icons/<id>.png`, `icons/<id>-cde.png`,
-`screenshots/<id>.png`.  The file name of a package is its id without
-`org.likeos.`, a leading `lib.` written `lib-`: `chromium.lpkg`,
-`lib-gtk2.lpkg`.
+`screenshots/<id>.png`.  The index names the file of each package; it is
+called like the directory of its recipe: `chromium.lpkg`, `lib-gtk2.lpkg`.
 
     { "format": 1, "serial": 1798000000, "packages": [
       { "file": "hexchat.lpkg", "size": 1234, "sha256": "...",

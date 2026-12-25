@@ -85,7 +85,8 @@ static void load(PkStore *s)
 {
 	s->lists++;
 	pk_list(s->b,
-		LP_LIST_INSTALLED | LP_LIST_AVAILABLE | LP_LIST_LIBRARIES,
+		LP_LIST_INSTALLED | LP_LIST_AVAILABLE | LP_LIST_LIBRARIES |
+			LP_LIST_SYSTEM,
 		on_list, s);
 }
 
@@ -184,6 +185,22 @@ const struct lp_package *pk_store_find(const PkStore *s, const char *id)
 		if (!strcmp(s->all.v[i].id, id))
 			return &s->all.v[i];
 	return NULL;
+}
+
+gboolean pk_store_is_part(const PkStore *s, const char *id)
+{
+	for (size_t i = 0; i < s->all.n; i++) {
+		const struct lp_package *p = &s->all.v[i];
+
+		if (p->kind != LP_SYSTEM)
+			continue;
+		for (size_t k = 0; k < p->nprovides; k++)
+			if (!strcmp(p->provides[k].name, id))
+				return TRUE;
+		return !strcmp(p->id, id);
+	}
+	/* LikeOS is not in the list: what no package is called. */
+	return !pk_store_find(s, id);
 }
 
 char *pk_store_name(const PkStore *s, const char *id)

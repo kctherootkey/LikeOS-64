@@ -90,6 +90,11 @@ everywhere.  The members with the meaning they have in the manifest:
 of paragraphs), `category`, `homepage`, `license`, `provides`, `conflicts`,
 `entrypoint`, `desktop_entry`, `icon`.
 
+The `id` is the domain of whoever makes the program, reversed, and its name:
+`com.google.chromium`, `org.xfce.mousepad`; `net.likeos.<name>` only for what
+LikeOS itself is the origin of.  An id is never changed once people have the
+package: a different id is a different package.
+
 And these:
 
 | Member | Meaning |

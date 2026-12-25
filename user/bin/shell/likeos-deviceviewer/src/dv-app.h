@@ -12,7 +12,7 @@
 
 G_BEGIN_DECLS
 
-#define DV_APP_ID "org.likeos.DeviceViewer"
+#define DV_APP_ID "net.likeos.DeviceViewer"
 #define DV_TITLE "Device Viewer"
 
 /* The main window (dv-window.c). */

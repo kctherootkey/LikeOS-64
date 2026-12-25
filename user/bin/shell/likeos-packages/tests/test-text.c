@@ -82,8 +82,8 @@ static struct lp_package package(const char *id, const char *name)
 
 static void states(void)
 {
-	struct lp_package p = package("org.likeos.filezilla", "FileZilla");
-	struct lp_package q = package("org.likeos.claws-mail", "Claws Mail");
+	struct lp_package p = package("org.filezilla-project.filezilla", "FileZilla");
+	struct lp_package q = package("org.claws-mail.claws-mail", "Claws Mail");
 
 	g_assert_false(pk_is_application(&p));
 	p.available = 1;
@@ -111,12 +111,12 @@ static void names(void)
 {
 	static const char *const n[] = { "A", "B", "C", "D" };
 
-	same(pk_dependency_name("org.likeos.gtk3"), "GTK 3");
-	same(pk_dependency_name("org.likeos.libstdcxx"), "the C++ library");
-	same(pk_dependency_name("org.likeos.lib.new-thing"), "New thing");
-	same(pk_dependency_name("com.example.x"), "Com.example.x");
-	g_assert_true(pk_is_library_id("org.likeos.lib.nss"));
-	g_assert_false(pk_is_library_id("org.likeos.libpng"));
+	same(pk_dependency_name("org.gtk.gtk3"), "GTK 3");
+	same(pk_dependency_name("org.gnu.libstdcxx"), "the C++ library");
+	same(pk_dependency_name("io.github.libexpat"), "Expat");
+	same(pk_dependency_name("com.example.new-thing"), "New thing");
+	same(pk_dependency_name("org.wxwidgets.wxwidgets-3.2"),
+	     "Wxwidgets 3.2");
 	same(pk_join(n, 0, 3), "");
 	same(pk_join(n, 1, 3), "A");
 	same(pk_join(n, 2, 3), "A and B");

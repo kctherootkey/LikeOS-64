@@ -1,5 +1,5 @@
 /*
- * system.c - what LikeOS itself provides, as the package org.likeos.system
+ * system.c - what LikeOS itself provides, as the package net.likeos.system
  *
  * Copyright (C) 2026 The LikeOS Project
  */

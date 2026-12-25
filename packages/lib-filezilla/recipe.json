@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.lib.filezilla",
+  "id": "org.filezilla-project.libfilezilla",
   "name": "libfilezilla",
   "version": "0.59.0-1",
   "upstream": { "list": "ports/xorg/packages/packages.list", "package": "libfilezilla" },
@@ -12,11 +12,11 @@
   "license": "GPL-2.0-or-later",
   "license_files": [ "COPYING" ],
   "dependencies": [
-    { "name": "org.likeos.gmp", "version": ">=6.2" },
-    { "name": "org.likeos.gnutls", "version": ">=3.8" },
-    { "name": "org.likeos.libiconv" },
-    { "name": "org.likeos.libstdcxx", "version": ">=13" },
-    { "name": "org.likeos.nettle", "version": ">=3.10" }
+    { "name": "org.gmplib.gmp", "version": ">=6.2" },
+    { "name": "org.gnutls.gnutls", "version": ">=3.8" },
+    { "name": "org.gnu.libiconv" },
+    { "name": "org.gnu.libstdcxx", "version": ">=13" },
+    { "name": "org.gnu.nettle", "version": ">=3.10" }
   ],
   "files": [
     { "from": "overlay:usr/lib/libfilezilla.so*", "to": "lib/", "links": "keep",

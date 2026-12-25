@@ -17,9 +17,9 @@
 
 #include "pk-backend.h"
 
-#define EDIT "org.likeos.edit"
-#define GTK "org.likeos.lib.gtk"
-#define PAINT "org.likeos.paint"
+#define EDIT "net.likeos.edit"
+#define GTK "net.likeos.lib.gtk"
+#define PAINT "net.likeos.paint"
 
 typedef struct {
 	PkBackend *b;

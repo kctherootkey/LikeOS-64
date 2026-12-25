@@ -80,18 +80,10 @@ static Pkg *find(Mock *m, const char *id)
 	return NULL;
 }
 
-/* What a package needs, as an id: "gtk3" -> "org.likeos.gtk3". */
+/* The ids of what a package needs. */
 static char **needs(const Pkg *p)
 {
-	char **v = g_strsplit(p->s->deps, " ", -1);
-
-	for (char **d = v; *d; d++) {
-		char *id = g_strconcat("org.likeos.", *d, NULL);
-
-		g_free(*d);
-		*d = id;
-	}
-	return v;
+	return g_strsplit(p->s->deps, " ", -1);
 }
 
 static const char *available(Mock *m, const Pkg *p)
@@ -162,7 +154,47 @@ static void describe(Mock *m, const Pkg *p, struct lp_package *o)
 	o->icon_file = picture(p, FALSE);
 	o->icon_cde_file = picture(p, TRUE);
 	o->screenshot_file = g_strdup(
-		shot && !strcmp(p->s->id, "org.likeos.filezilla") ? shot : "");
+		shot && !strcmp(p->s->id, "org.filezilla-project.filezilla") ? shot : "");
+}
+
+static gboolean provides(const struct lp_package *o, const char *id)
+{
+	for (size_t i = 0; i < o->nprovides; i++)
+		if (!strcmp(o->provides[i].name, id))
+			return TRUE;
+	return FALSE;
+}
+
+/* LikeOS itself: it has whatever is needed and is no package. */
+static void describe_system(Mock *m, struct lp_package *o)
+{
+	static const MockSeed seed = {
+		.id = "net.likeos.system", .name = "LikeOS", .version = "0.2.9",
+		.installed = "0.2.9", .category = "System", .license = "",
+		.summary = "The operating system itself", .description = "",
+		.homepage = "", .desktop = "", .icon = "", .picture = "",
+		.deps = "",
+	};
+	Pkg p = { .s = &seed, .installed = (char *)seed.installed,
+		  .chosen = TRUE };
+
+	describe(m, &p, o);
+	o->kind = LP_SYSTEM;
+	o->available = o->update = 0;
+	for (guint i = 0; i < N; i++) {
+		char **deps = needs(&m->pkg[i]);
+
+		for (char **d = deps; *d; d++) {
+			if (find(m, *d) || provides(o, *d))
+				continue;
+			o->provides = realloc(o->provides,
+					      (o->nprovides + 1) *
+						      sizeof(*o->provides));
+			o->provides[o->nprovides].name = g_strdup(*d);
+			o->provides[o->nprovides++].constraint = g_strdup("1");
+		}
+		g_strfreev(deps);
+	}
 }
 
 static void answer_list(Mock *m, unsigned what)
@@ -170,7 +202,7 @@ static void answer_list(Mock *m, unsigned what)
 	struct lpc_result r = { 0 };
 
 	r.message = "";
-	r.packages.v = calloc(N, sizeof(*r.packages.v));
+	r.packages.v = calloc(N + 1, sizeof(*r.packages.v));
 	for (guint i = 0; i < N; i++) {
 		Pkg *p = &m->pkg[i];
 		gboolean want = (what & LP_LIST_INSTALLED && p->installed) ||
@@ -181,6 +213,8 @@ static void answer_list(Mock *m, unsigned what)
 			continue;
 		describe(m, p, &r.packages.v[r.packages.n++]);
 	}
+	if (what & LP_LIST_SYSTEM)
+		describe_system(m, &r.packages.v[r.packages.n++]);
 	pk_answer(&m->b, PK_LANE_LOOK, &r);
 	lp_package_list_free(&r.packages);
 }
@@ -378,7 +412,7 @@ static void answer_plan(Mock *m, PkRequest *rq)
 /* Any file is FileZilla's package, unless it is no package at all. */
 static void answer_file(Mock *m, int fd)
 {
-	Pkg *p = find(m, "org.likeos.filezilla");
+	Pkg *p = find(m, "org.filezilla-project.filezilla");
 	struct lpc_result r = { 0 };
 	char magic[4] = "";
 

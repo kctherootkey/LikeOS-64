@@ -25,7 +25,7 @@ CRASH = os.environ["LIKEPKG_CRASH"]
 
 
 def with_lib(s, version):
-    app(s, "ed", version, needs=["org.likeos.lib.x"],
+    app(s, "ed", version, needs=["net.likeos.lib.x"],
         more=[("copy", "/usr/share/man/man1/ed.1", "share/conf")]
         if version != "2.0" else [("link", "/usr/bin/ed2", "bin/ed")])
     s.publish("lib.x", version, {"lib/libx.so.1": ("elf " + version, PROG)},
@@ -36,7 +36,7 @@ def with_lib(s, version):
 def fresh(s):
     with_lib(s, "1.0")
     s.refresh()
-    return "install", "org.likeos.ed"
+    return "install", "net.likeos.ed"
 
 
 def installed(s):
@@ -58,38 +58,38 @@ def second_update(s):
     s.write("/etc/ed/ed.conf", "mine\n")
     with_lib(s, "3.0")
     s.refresh()
-    return "update", "org.likeos.ed"
+    return "update", "net.likeos.ed"
 
 
 def remove(s):
     second_update(s)
     s.yes("update")
-    return "remove", "org.likeos.ed"
+    return "remove", "net.likeos.ed"
 
 
 def keep(s):
     installed(s)
-    return "keep", "org.likeos.ed"
+    return "keep", "net.likeos.ed"
 
 
 def rollback(s):
     update(s)
     s.yes("update")
-    return "rollback", "org.likeos.ed"
+    return "rollback", "net.likeos.ed"
 
 
 def reinstall(s):
     installed(s)
     os.unlink(s.path("/usr/bin/ed"))
-    s.write("/Applications/org.likeos.ed/versions/1.0/bin/ed", "broken")
-    return "reinstall", "org.likeos.ed"
+    s.write("/Applications/net.likeos.ed/versions/1.0/bin/ed", "broken")
+    return "reinstall", "net.likeos.ed"
 
 
 def stranger(s):
     """Somebody's file in the version directory: file by file."""
     installed(s)
-    s.put("/Applications/org.likeos.ed/versions/1.0/lib/deep/notes")
-    return "remove", "org.likeos.ed"
+    s.put("/Applications/net.likeos.ed/versions/1.0/lib/deep/notes")
+    return "remove", "net.likeos.ed"
 
 
 def dropped(s):
@@ -97,16 +97,16 @@ def dropped(s):
     installed(s)
     app(s, "ed", "2.0", puts=[("link", "/usr/bin/ed", "bin/ed")])
     s.refresh()
-    return "update", "org.likeos.ed"
+    return "update", "net.likeos.ed"
 
 
 def cleared(s):
     """Installed again where only directories are left of the last time."""
     stranger(s)
     s.yes("remove", "ed")
-    os.unlink(s.path("/Applications/org.likeos.ed/versions/1.0/lib/deep/"
+    os.unlink(s.path("/Applications/net.likeos.ed/versions/1.0/lib/deep/"
                      "notes"))
-    return "install", "org.likeos.ed"
+    return "install", "net.likeos.ed"
 
 
 def tools(s):
@@ -114,7 +114,7 @@ def tools(s):
     p = s.make("lib.t", "1", {"a.xml": "<a/>", "b.xml": "<b/>"}, puts=[
         ("copy", "/usr/share/glib-2.0/schemas/a.xml", "a.xml"),
         ("copy", "/usr/share/mime/packages/b.xml", "b.xml")])
-    q = s.make("u", "1", needs=["org.likeos.lib.t"])
+    q = s.make("u", "1", needs=["net.likeos.lib.t"])
     return "install", q, p
 
 
@@ -127,7 +127,7 @@ CONF = ("CRASH_EDIT", "/etc/ed/ed.conf")
 
 def note(version):
     return ("CRASH_NOTE",
-            "/Applications/org.likeos.ed/versions/%s/lib/notes" % version)
+            "/Applications/net.likeos.ed/versions/%s/lib/notes" % version)
 
 
 EDITS = {"update-conf": (update, CONF), "keep-conf": (keep, CONF),

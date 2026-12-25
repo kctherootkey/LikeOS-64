@@ -14,7 +14,7 @@
 
 #include "window.h"
 
-#define FILEZILLA "org.likeos.filezilla"
+#define FILEZILLA "org.filezilla-project.filezilla"
 
 static void run_for(guint ms)
 {
@@ -58,7 +58,7 @@ static void first_list(void)
 
 	/* It is really not there. */
 	begin("new,fast");
-	show_package(&app, "org.likeos.nothing");
+	show_package(&app, "net.likeos.nothing");
 	UNTIL(on_page(&app, "result"));
 	g_assert_cmpint(seen[PK_DO_REFRESH], ==, 1);
 	g_assert_false(app.store->fetching);
@@ -123,7 +123,7 @@ static void try_again(void)
 	UNTIL(on_page(&app, "page"));
 	g_assert_cmpint(seen[PK_DO_REFRESH], ==, 3);
 	/* The list is there and says so. */
-	show_package(&app, "org.likeos.none");
+	show_package(&app, "net.likeos.none");
 	UNTIL(on_page(&app, "result"));
 	g_assert_true(says(app.result, "This application is not in the list"));
 	close_window();

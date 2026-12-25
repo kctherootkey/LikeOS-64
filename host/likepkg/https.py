@@ -142,7 +142,7 @@ def use(s, url):
 def fill(s):
     s.publish("app", files={"share/a": os.urandom(300000)})
     s.publish("small")
-    s.refresh(icons=["org.likeos.app"])     # from the directory
+    s.refresh(icons=["net.likeos.app"])     # from the directory
 
 
 def with_server(fn):
@@ -210,7 +210,7 @@ def t_bad_certificates(s, srv, ca):
     s.run("refresh", rc=1, env={"LIKEPKG_TEST_CA": "/dev/null"})
     s.run("refresh")
     need(old == s.serial, "the repository was not touched")
-    s.run("list", "--available", says="org.likeos.app")
+    s.run("list", "--available", says="net.likeos.app")
 
 
 def t_plain_http_refused(s):
@@ -304,7 +304,7 @@ def t_damaged(s, srv, ca):
             if odd is altered and name.endswith("sig"):
                 continue        # it is shorter than that
             s.run("refresh", rc=1)
-            s.run("list", "--available", says="org.likeos.app")
+            s.run("list", "--available", says="net.likeos.app")
     # The packages are still what the first list said.
     srv.odd = {}
     s.yes("install", "app")

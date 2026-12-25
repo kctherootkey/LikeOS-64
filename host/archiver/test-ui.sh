@@ -104,7 +104,7 @@ cat > "$XDG_CONFIG_HOME/mimeapps.list" <<EOF
 text/plain=ar-test-open.desktop
 image/png=ar-test-open.desktop
 EOF
-cp "$ROOT/user/bin/shell/likeos-explorer/data/org.likeos.Explorer.gschema.xml" "$W/schemas/"
+cp "$ROOT/user/bin/shell/likeos-explorer/data/net.likeos.Explorer.gschema.xml" "$W/schemas/"
 glib-compile-schemas "$W/schemas" && export GSETTINGS_SCHEMA_DIR="$W/schemas"
 export GSETTINGS_BACKEND=memory
 

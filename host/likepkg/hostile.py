@@ -217,7 +217,7 @@ def t_signature(s):
 def t_manifest(s):
     base = {"description": "x"}
     good = json.loads(json.dumps(dict(
-        format=1, id="org.likeos.bad", name="Bad", version="1",
+        format=1, id="net.likeos.bad", name="Bad", version="1",
         architecture="x86_64", type="application", publisher="T",
         summary="s", description="d", license="MIT", built=1,
         installed_size=208 - 0, dependencies=[], install=[])))
@@ -244,7 +244,7 @@ def t_manifest(s):
     case(s, "scripts", text=m(postinst="rm -rf /"), says="postinst")
     for k, v in (("format", 2), ("format", "1"), ("id", "bad"),
                  ("id", "org..bad"), ("id", "../bad"), ("id", "org.Bad"),
-                 ("id", "org.bad."), ("id", "org.likeos/x"),
+                 ("id", "org.bad."), ("id", "net.likeos/x"),
                  ("id", "org." + "a" * 100), ("version", ""),
                  ("version", "a1"), ("version", "1/2"), ("version", "1 "),
                  ("version", ".."), ("version", "1-"), ("version", "1-a"),
@@ -310,7 +310,7 @@ def t_install_list(s):
         ("link", "/usr/share/x/y", "share"),
         ("link", "/usr/share/icons/hicolor/index.theme", "share/t"),
         ("link", "/var/lib/likepkg/x", "bin/a"),
-        ("link", "/Applications/org.likeos.other/x", "bin/a"),
+        ("link", "/Applications/net.likeos.other/x", "bin/a"),
         ("copy", "/usr/bin/x", "bin/a"),
         ("copy", "/usr/share/applications/x.txt", "share/t"),
         ("copy", "/usr/share/applications/a/x.desktop", "share/t"),

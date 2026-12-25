@@ -25,7 +25,7 @@ from testlib import KEY, main, need         # noqa: E402
 @with_service()
 def t_real(s, svc):
     s.publish("lib.gtk", "3.24.1")
-    s.publish("edit", needs=["org.likeos.lib.gtk"], category="Office")
+    s.publish("edit", needs=["net.likeos.lib.gtk"], category="Office")
     s.publish("paint")
     s.refresh()
     # Large enough that a cancellation arrives while it is unpacked.
@@ -51,13 +51,13 @@ def t_first(s, svc):
     """An application asked for by name where no list was ever fetched, and
     a password that no request can carry, in the installer's window."""
     s.publish("lib.gtk", "3.24.1")
-    s.publish("edit", needs=["org.likeos.lib.gtk"], category="Office")
+    s.publish("edit", needs=["net.likeos.lib.gtk"], category="Office")
     mkpkg.repository(s.repo, s.offer, KEY)
     e = dict(svc.env, LIKEPKG_TEST_SOCKET=svc.socket,
              LIKEPKG_TEST_PEER="2000.100", ASAN_OPTIONS="detect_leaks=0")
     p = subprocess.run([sys.executable, HERE + "/display.py",
                         os.environ["PK_TEST_INSTALLER"], "--real",
-                        "org.likeos.edit", PASSWORD], env=e, text=True,
+                        "net.likeos.edit", PASSWORD], env=e, text=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     need(p.returncode == 0 and "passed\n" in p.stdout, p.stdout)
     need(s.installed() == {"edit": "explicit", "lib.gtk": "automatic"},

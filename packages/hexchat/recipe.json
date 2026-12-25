@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.hexchat",
+  "id": "io.github.hexchat",
   "name": "HexChat",
   "version": "2.16.2-1",
   "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "hexchat" },
@@ -22,13 +22,13 @@
   "desktop_entry": "io.github.Hexchat.desktop",
   "icon": "io.github.Hexchat",
   "dependencies": [
-    { "name": "org.likeos.gdk-pixbuf", "version": ">=2.36" },
-    { "name": "org.likeos.glib", "version": ">=2.88" },
-    { "name": "org.likeos.lib.gtk2", "version": ">=2.24" },
-    { "name": "org.likeos.libintl", "version": ">=0.19" },
-    { "name": "org.likeos.libx11", "version": ">=1.6" },
-    { "name": "org.likeos.openssl", "version": ">=3.5 <4" },
-    { "name": "org.likeos.pango", "version": ">=1.44" }
+    { "name": "org.gnome.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.gnome.glib", "version": ">=2.88" },
+    { "name": "org.gtk.gtk2", "version": ">=2.24" },
+    { "name": "org.gnu.libintl", "version": ">=0.19" },
+    { "name": "org.x.libx11", "version": ">=1.6" },
+    { "name": "org.openssl.openssl", "version": ">=3.5 <4" },
+    { "name": "org.gnome.pango", "version": ">=1.44" }
   ],
   "files": [
     { "from": "sysroot:usr/bin/hexchat", "to": "bin/" },

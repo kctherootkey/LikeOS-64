@@ -6,7 +6,7 @@
 
 #include <string.h>
 
-#define EX_SCHEMA "org.likeos.Explorer"
+#define EX_SCHEMA "net.likeos.Explorer"
 
 struct _ExSettings {
 	GObject parent;
@@ -20,7 +20,7 @@ enum { SIG_CHANGED, N_SIGS };
 static guint sigs[N_SIGS];
 
 /* The defaults, for a run without the schema.  The same as
- * data/org.likeos.Explorer.gschema.xml. */
+ * data/net.likeos.Explorer.gschema.xml. */
 static const struct {
 	const char *key;
 	const char *def; /* GVariant text form */

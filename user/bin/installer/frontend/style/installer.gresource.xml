@@ -2,7 +2,7 @@
 <!-- LikeOS installer: files built into the program.
      Copyright (C) 2026 The LikeOS Project -->
 <gresources>
-  <gresource prefix="/org/likeos/installer">
+  <gresource prefix="/net/likeos/installer">
     <file compressed="true">installer.css</file>
     <file compressed="true">help.txt</file>
     <file>likeos-logo.png</file>

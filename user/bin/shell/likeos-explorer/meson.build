@@ -192,7 +192,7 @@ install_data('data/likeos-archiver.desktop',
 
 install_data('data/likeos-explorer.desktop',
   install_dir : get_option('datadir') / 'applications')
-install_data('data/org.likeos.Explorer.gschema.xml',
+install_data('data/net.likeos.Explorer.gschema.xml',
   install_dir : get_option('datadir') / 'glib-2.0' / 'schemas')
 
 if get_option('tests')

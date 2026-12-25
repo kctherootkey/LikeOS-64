@@ -56,7 +56,7 @@ static const char g_usage[] =
 "  --tool NAME=PATH     run glib-compile-schemas or update-mime-database\n"
 "                       from PATH\n"
 "\n"
-"NAME is a package id (org.likeos.hexchat), its last part (hexchat) or the\n"
+"NAME is a package id (io.github.hexchat), its last part (hexchat) or the\n"
 "name shown by list.\n";
 
 static struct {
@@ -225,14 +225,21 @@ static int is_file_arg(const char *s)
 	return strchr(s, '/') || (n > 5 && !strcmp(s + n - 5, ".lpkg"));
 }
 
+/* Is the text the end of the id, from one of its dots on?  Not only the last:
+ * "org.wxwidgets.wxwidgets-3.2" is wxwidgets-3.2. */
+static int is_id_end(const char *id, const char *text)
+{
+	size_t n = strlen(id), k = strlen(text);
+
+	return k && k < n && id[n - k - 1] == '.' && !strcmp(id + n - k, text);
+}
+
 /*
  * The id for what somebody typed.  A free name when nothing matches is
  * left to the backend, whose error text then names it.
  */
 static int find_id(const char *text, char **id)
 {
-	static const char *const prefix[] = { "", "org.likeos.",
-					      "org.likeos.lib." };
 	struct lp_package_list l;
 	size_t hit = 0, hits = 0;
 	int r;
@@ -242,27 +249,20 @@ static int find_id(const char *text, char **id)
 		      LP_LIST_LIBRARIES | LP_LIST_SYSTEM, &l);
 	if (r)
 		return failed(r);
-	for (size_t k = 0; k < 3 && !hits; k++)
-		for (size_t i = 0; i < l.n; i++) {
-			size_t n = strlen(prefix[k]);
-
-			if (!strncmp(l.v[i].id, prefix[k], n) &&
-			    !strcmp(l.v[i].id + n, text)) {
-				hit = i;
-				hits = 1;
-				break;
-			}
+	for (size_t i = 0; i < l.n && !hits; i++)
+		if (!strcmp(l.v[i].id, text)) {
+			hit = i;
+			hits = 1;
 		}
-	if (!hits)
-		for (size_t i = 0; i < l.n; i++) {
-			const char *dot = strrchr(l.v[i].id, '.');
-
-			if (!strcasecmp(l.v[i].name, text) ||
-			    (dot && !strcmp(dot + 1, text))) {
+	/* An application goes before a library of the same name. */
+	for (int libs = 0; libs < 2 && !hits; libs++)
+		for (size_t i = 0; i < l.n; i++)
+			if ((l.v[i].kind != LP_APPLICATION) == libs &&
+			    (!strcasecmp(l.v[i].name, text) ||
+			     is_id_end(l.v[i].id, text))) {
 				hit = i;
 				hits++;
 			}
-		}
 	if (hits > 1)
 		say_error("%s is not clear; use the package id", text);
 	else

@@ -19,9 +19,9 @@ from testlib import STATE, main, need
 def shop(s):
     """Something to install."""
     s.publish("lib.gtk", "3.24.1")
-    s.publish("edit", needs=["org.likeos.lib.gtk"], category="Office")
+    s.publish("edit", needs=["net.likeos.lib.gtk"], category="Office")
     s.publish("paint")
-    s.refresh(icons=["org.likeos.edit"])
+    s.refresh(icons=["net.likeos.edit"])
 
 
 def same(s, before):
@@ -31,7 +31,7 @@ def same(s, before):
 
 
 def ids(a, word="PACKAGE"):
-    return sorted(p["id"].replace("org.likeos.", "") for p in a.all(word))
+    return sorted(p["id"].replace("net.likeos.", "") for p in a.all(word))
 
 
 # --- every request ----------------------------------------------------------
@@ -45,15 +45,15 @@ def t_requests(s, svc):
          ["edit", "lib.gtk", "paint"], "libraries")
     a = c.good("LIST what=installed libraries=1 system=1")
     need(ids(a) == ["system"] and
-         a.all("PROVIDES")[0]["name"] == "org.likeos.gtk3", a.lines)
+         a.all("PROVIDES")[0]["name"] == "org.gtk.gtk3", a.lines)
     need(ids(c.good("SEARCH text=EDI what=available,installed")) == ["edit"],
          "search")
     need(ids(c.good("SEARCH text=no%20such%0a what=available")) == [], "none")
     need(ids(c.good("LIST what=updates")) == [], "updates")
 
-    a = c.good("INFO id=org.likeos.edit")
+    a = c.good("INFO id=net.likeos.edit")
     p, = a.all("PACKAGE")
-    want = {"id": "org.likeos.edit", "name": "Edit", "version": "1.0",
+    want = {"id": "net.likeos.edit", "name": "Edit", "version": "1.0",
             "kind": "application", "category": "Office", "installed": "0",
             "available": "1", "available_version": "1.0", "license": "MIT",
             "update": "0", "is_explicit": "0", "installed_version": ""}
@@ -62,22 +62,22 @@ def t_requests(s, svc):
     st = os.stat(s.path(p["icon_file"]) if not
                  p["icon_file"].startswith(s.root) else p["icon_file"])
     need(st.st_mode & 0o777 == 0o644, "an icon that not all can read")
-    need(a.all("DEP") == [{"id": "org.likeos.edit",
-                           "name": "org.likeos.lib.gtk", "version": ""}],
+    need(a.all("DEP") == [{"id": "net.likeos.edit",
+                           "name": "net.likeos.lib.gtk", "version": ""}],
          a.lines)
-    c.bad("ENOTFOUND", "INFO id=org.likeos.nothing")
-    c.bad("ENOTFOUND", "FILES id=org.likeos.edit")
+    c.bad("ENOTFOUND", "INFO id=net.likeos.nothing")
+    c.bad("ENOTFOUND", "FILES id=net.likeos.edit")
 
     a = c.good("STATUS")
     need(a.values["busy"] == "0" and a.values["authorized"] == "0" and
          int(a.values["index"]) > 1600000000, a)
 
-    a = c.good("PLAN op=install id=org.likeos.edit")
+    a = c.good("PLAN op=install id=net.likeos.edit")
     ops = {o["id"]: o for o in a.all("OP")}
-    need(set(ops) == {"org.likeos.edit", "org.likeos.lib.gtk"}, ops)
-    need(ops["org.likeos.lib.gtk"]["automatic"] == "1" and
-         ops["org.likeos.edit"]["automatic"] == "0" and
-         ops["org.likeos.edit"]["kind"] == "install", ops)
+    need(set(ops) == {"net.likeos.edit", "net.likeos.lib.gtk"}, ops)
+    need(ops["net.likeos.lib.gtk"]["automatic"] == "1" and
+         ops["net.likeos.edit"]["automatic"] == "0" and
+         ops["net.likeos.edit"]["kind"] == "install", ops)
     need(int(a.values["download"]) == sum(int(o["download"])
                                           for o in ops.values()), a)
     n = a.values["plan"]
@@ -93,21 +93,21 @@ def t_requests(s, svc):
     s.check()
     c.bad("ESTALE", "COMMIT plan=" + n)     # it was carried out
 
-    a = c.good("FILES id=org.likeos.edit")
+    a = c.good("FILES id=net.likeos.edit")
     need(any(f["path"].endswith("/share/hello") for f in a.all("FILE")),
          a.lines)
-    a = c.good("INFO id=org.likeos.lib.gtk")
-    need(a.all("NEEDEDBY") == [{"id": "org.likeos.edit", "name": "Edit"}],
+    a = c.good("INFO id=net.likeos.lib.gtk")
+    need(a.all("NEEDEDBY") == [{"id": "net.likeos.edit", "name": "Edit"}],
          a.lines)
-    a = c.good("INFO id=org.likeos.system")
+    a = c.good("INFO id=net.likeos.system")
     need(a.all("PACKAGE")[0]["kind"] == "system", a.lines)
     need(a.all("PROVIDES") or a.all("PACKAGE")[0]["version"], a.lines)
 
-    c.bad("ENOTHING", "PLAN op=install id=org.likeos.edit")
-    c.bad("ENEEDED", "PLAN op=remove id=org.likeos.lib.gtk", says="Edit")
+    c.bad("ENOTHING", "PLAN op=install id=net.likeos.edit")
+    c.bad("ENEEDED", "PLAN op=remove id=net.likeos.lib.gtk", says="Edit")
     c.bad("ENOTHING", "PLAN op=autoremove")
     c.bad("ENOTHING", "PLAN op=update")
-    s.publish("edit", "2.0", needs=["org.likeos.lib.gtk"])
+    s.publish("edit", "2.0", needs=["net.likeos.lib.gtk"])
     s.refresh()
     need(ids(c.good("LIST what=updates")) == ["edit"], "update")
     c.commit(c.plan("update"))
@@ -115,14 +115,14 @@ def t_requests(s, svc):
     c.commit(c.plan("rollback", "edit"))
     need(s.version("edit") == "1.0", s.version("edit"))
     c.commit(c.plan("install", "edit", more=" reinstall=1"))
-    a = c.good("PLAN op=remove id=org.likeos.edit keep=1")
-    need([o["id"] for o in a.all("OP")] == ["org.likeos.edit"], a.lines)
-    a = c.good("PLAN op=remove id=org.likeos.edit")
+    a = c.good("PLAN op=remove id=net.likeos.edit keep=1")
+    need([o["id"] for o in a.all("OP")] == ["net.likeos.edit"], a.lines)
+    a = c.good("PLAN op=remove id=net.likeos.edit")
     need(len(a.all("OP")) == 2, a.lines)
     c.commit(a.values["plan"])
     need(not s.installed(), s.installed())
     c.commit(c.plan("install", "lib.gtk", "paint"))
-    a = c.good("PLAN op=remove id=org.likeos.paint")
+    a = c.good("PLAN op=remove id=net.likeos.paint")
     need(not a.all("KEPT"), a.lines)
     a = c.good("REFRESH")
     need(int(a.values["time"]) > 1600000000, a)
@@ -134,11 +134,11 @@ def t_requests(s, svc):
 @with_service()
 def t_kept(s, svc):
     shop(s)
-    s.publish("write", needs=["org.likeos.lib.gtk"])
+    s.publish("write", needs=["net.likeos.lib.gtk"])
     s.refresh()
     s.yes("install", "edit", "write")
-    a = Conn(svc).good("PLAN op=remove id=org.likeos.edit")
-    need(a.all("KEPT") == [{"id": "org.likeos.lib.gtk", "name": "Gtk",
+    a = Conn(svc).good("PLAN op=remove id=net.likeos.edit")
+    need(a.all("KEPT") == [{"id": "net.likeos.lib.gtk", "name": "Gtk",
                             "by": "Write"}], a.lines)
 
 
@@ -165,14 +165,14 @@ def t_malformed(s, svc):
     for line in (b"STATUS\0\n", b"STATUS\r\n", b"ST\xffATUS\n", b"\0\n",
                  b"INFO id=a\tb\n"):
         c.bad("EPROTO", line)
-    for i in ("../../etc/passwd", "/etc/passwd", "org.likeos.a/b", "a" * 5000,
-              "org.likeos.%s%n", "' OR 1=1 --", "\u00fc"):
+    for i in ("../../etc/passwd", "/etc/passwd", "net.likeos.a/b", "a" * 5000,
+              "net.likeos.%s%n", "' OR 1=1 --", "\u00fc"):
         a = c.ask("INFO id=" + enc(i))
         need(a.status in ("ENOTFOUND", "EINVAL"), a)
         a = c.ask("PLAN op=install id=" + enc(i))
         need(a.status in ("ENOTFOUND", "EINVAL"), a)
     c.bad("ESTALE", "COMMIT plan=1")
-    c.bad("EPERM", "PLAN op=remove force=1 id=org.likeos.a", says="root")
+    c.bad("EPERM", "PLAN op=remove force=1 id=net.likeos.a", says="root")
     c.send("CANCEL")                        # nothing runs: no answer
     c.good("STATUS")
 
@@ -212,7 +212,7 @@ def t_noise(s, svc):
     words = ["LIST", "SEARCH", "INFO", "FILES", "PLAN", "PLANFILE", "COMMIT",
              "STATUS", "SUBSCRIBE", "CANCEL", "HELLO", "1", "what=", "id=",
              "installed", "available", ",", "op=", "install", "remove",
-             "org.likeos.edit", "org.likeos.lib.gtk", "plan=", "1", "%", "%41",
+             "net.likeos.edit", "net.likeos.lib.gtk", "plan=", "1", "%", "%41",
              "=", "text=", "keep=1", "force=1", "reinstall=1", "\n", "\n",
              "\n", " ", " ", " ", " ", " ", " "]
     before = svc.fds()
@@ -411,11 +411,11 @@ def t_plan_is_what_was_shown(s, svc):
     need(s.installed() == {"paint": "explicit"}, s.installed())
     m = c.plan("install", "edit")
     # A plan that is replaced by a request that fails is gone, too.
-    c.bad("ENOTFOUND", "PLAN op=install id=org.likeos.none")
+    c.bad("ENOTFOUND", "PLAN op=install id=net.likeos.none")
     c.bad("ESTALE", "COMMIT plan=" + m)
     # The index changes after the plan was shown.
     m = c.plan("install", "edit")
-    s.publish("edit", "6.6", needs=["org.likeos.lib.gtk"])
+    s.publish("edit", "6.6", needs=["net.likeos.lib.gtk"])
     s.refresh()
     a = c.ask("COMMIT plan=" + m)
     need(a.status != "OK" or s.version("edit") == "1.0",
@@ -474,7 +474,7 @@ def t_package_file(s, svc):
     svc.idle()
     need(not cached(), "left in the cache: %s" % cached())
     # What needs something that is nowhere is described, too.
-    with open(s.make("odd", needs=["org.likeos.nowhere"]), "rb") as f:
+    with open(s.make("odd", needs=["net.likeos.nowhere"]), "rb") as f:
         a = c.bad("EDEPENDS", "PLANFILE", f.fileno(), says="nowhere")
         need(ids(a) == ["odd"], a.lines)
     with open(s.make("evil", sig=lambda b: b.replace(b"sig ", b"sig A")),
@@ -552,7 +552,7 @@ def t_commit_does_not_hold_up_others(s, svc):
         t = time.monotonic()
         need(x.good("STATUS").values["busy"] == "1", "not busy")
         need(ids(x.good("LIST what=available")) == ["edit", "paint"], "list")
-        x.good("INFO id=org.likeos.edit")
+        x.good("INFO id=net.likeos.edit")
         need(time.monotonic() - t < 5, "held up")
     e.bad("ENOTHING", "PLAN op=autoremove")
     a = d.ask("COMMIT plan=" + m)
@@ -778,7 +778,7 @@ def t_limits(s, svc):
     # Everybody at once.
     for _ in range(3):
         for x in mine + roots:
-            x.send("PLAN op=install id=org.likeos.edit")
+            x.send("PLAN op=install id=net.likeos.edit")
         for x in mine + roots:
             a = x.answer()
             need(a.status == "OK", a)
@@ -825,7 +825,7 @@ def client(svc, *args, uid=2000, pid=100, rc=0, **env):
 def t_library(s, svc):
     shop(s)
     tool = s.make("tool")
-    bad = s.make("tool", needs=["org.likeos.nowhere"])
+    bad = s.make("tool", needs=["net.likeos.nowhere"])
     out = client(svc, os.environ["LIKEPKG_CLIENT"], "all", tool, bad)
     need("client: passed" in out, out)
     svc.idle()
@@ -958,13 +958,13 @@ def t_command(s, svc):
     shop(s)
     b = os.environ["LIKEPKG_BIN"]
     out = client(svc, b, "list", "--available")
-    need("org.likeos.edit" in out and "gtk" not in out, out)
+    need("net.likeos.edit" in out and "gtk" not in out, out)
     out = client(svc, b, "search", "pai")
-    need("org.likeos.paint" in out, out)
-    need("Needs:         org.likeos.lib.gtk" in client(svc, b, "info", "edit"),
+    need("net.likeos.paint" in out, out)
+    need("Needs:         net.likeos.lib.gtk" in client(svc, b, "info", "edit"),
          "info")
     tool = s.make("tool")
-    need("org.likeos.tool" in client(svc, b, "info", tool), "file info")
+    need("net.likeos.tool" in client(svc, b, "info", tool), "file info")
     need("no terminal" in client(svc, b, "--yes", "install", "paint", rc=1),
          "asked nobody")
 
@@ -981,7 +981,7 @@ def t_command(s, svc):
          "the password was shown: " + t.out)
     need("edit" in s.installed(), s.installed())
     out = client(svc, b, "list")
-    need("org.likeos.edit" in out, out)
+    need("net.likeos.edit" in out, out)
     hello = s.sql("SELECT file_path FROM files WHERE file_path LIKE "
                   "'%edit%/share/hello'")[0][0]
     need("edit" in client(svc, b, "owner", hello), "owner")

@@ -52,8 +52,8 @@ def app(s, name, version="1.0", publish=True, **kw):
 
 def share_gtk(s):
     s.publish("lib.gtk", "3.24.1")
-    s.publish("firefox", needs=[("org.likeos.lib.gtk", ">=3.20")])
-    s.publish("gimp", needs=["org.likeos.lib.gtk"])
+    s.publish("firefox", needs=[("net.likeos.lib.gtk", ">=3.20")])
+    s.publish("gimp", needs=["net.likeos.lib.gtk"])
     s.refresh()
 
 
@@ -102,9 +102,9 @@ def t_removal_refused(s):
 
 
 def t_cycle(s):
-    s.publish("lib.a", needs=["org.likeos.lib.b"])
-    s.publish("lib.b", needs=["org.likeos.lib.a"])
-    s.publish("app", needs=["org.likeos.lib.a"])
+    s.publish("lib.a", needs=["net.likeos.lib.b"])
+    s.publish("lib.b", needs=["net.likeos.lib.a"])
+    s.publish("app", needs=["net.likeos.lib.a"])
     s.refresh()
     s.yes("install", "app")
     need(len(s.installed()) == 3, s.installed())
@@ -118,10 +118,10 @@ def t_cycle(s):
 
 def t_diamond(s):
     s.publish("lib.base")
-    s.publish("lib.left", needs=["org.likeos.lib.base"])
-    s.publish("lib.right", needs=["org.likeos.lib.base"])
-    s.publish("top", needs=["org.likeos.lib.left", "org.likeos.lib.right"])
-    s.publish("other", needs=["org.likeos.lib.right"])
+    s.publish("lib.left", needs=["net.likeos.lib.base"])
+    s.publish("lib.right", needs=["net.likeos.lib.base"])
+    s.publish("top", needs=["net.likeos.lib.left", "net.likeos.lib.right"])
+    s.publish("other", needs=["net.likeos.lib.right"])
     s.refresh()
     s.yes("install", "top", "other")
     s.yes("remove", "top")
@@ -132,15 +132,15 @@ def t_diamond(s):
 
 
 def t_provides(s):
-    s.publish("lib.one", gives=[("org.likeos.codec", "2")])
-    s.publish("lib.two", gives=[("org.likeos.codec", "3")])
-    s.publish("player", needs=[("org.likeos.codec", ">=2")])
-    s.publish("system-user", needs=[("org.likeos.gtk3", ">=3.24")])
-    s.publish("too-new", needs=[("org.likeos.gtk3", ">=4")])
+    s.publish("lib.one", gives=[("net.likeos.codec", "2")])
+    s.publish("lib.two", gives=[("net.likeos.codec", "3")])
+    s.publish("player", needs=[("net.likeos.codec", ">=2")])
+    s.publish("system-user", needs=[("org.gtk.gtk3", ">=3.24")])
+    s.publish("too-new", needs=[("org.gtk.gtk3", ">=4")])
     s.refresh()
     s.yes("install", "system-user")
     need(set(s.installed()) == {"system-user"}, s.installed())
-    s.refuse("install", "too-new", says="org.likeos.gtk3")
+    s.refuse("install", "too-new", says="org.gtk.gtk3")
     s.yes("install", "lib.two")
     s.yes("install", "player")
     need("lib.one" not in s.installed(), "a second provider came")
@@ -152,12 +152,12 @@ def t_provides(s):
 
 
 def t_missing_dependency(s):
-    s.publish("a", needs=["org.likeos.lib.nowhere"])
-    s.publish("b", needs=[("org.likeos.lib.old", ">=2")])
+    s.publish("a", needs=["net.likeos.lib.nowhere"])
+    s.publish("b", needs=[("net.likeos.lib.old", ">=2")])
     s.publish("lib.old", "1.9")
     s.refresh()
-    s.refuse("install", "a", says="org.likeos.lib.nowhere")
-    s.refuse("install", "b", says="org.likeos.lib.old")
+    s.refuse("install", "a", says="net.likeos.lib.nowhere")
+    s.refuse("install", "b", says="net.likeos.lib.old")
     s.refuse("install", "nothing-of-this-name", says="nothing-of-this-name")
 
 
@@ -186,7 +186,7 @@ def t_autoremove(s):
 
 
 def t_conflicts(s):
-    s.publish("a", conflicts=["org.likeos.b"])
+    s.publish("a", conflicts=["net.likeos.b"])
     s.publish("b")
     s.refresh()
     s.refuse("install", "a", "b", says=["A", "B"])
@@ -198,7 +198,7 @@ def t_conflicts(s):
 
 
 def t_system_is_protected(s):
-    s.refuse("remove", "org.likeos.system", says="LikeOS")
+    s.refuse("remove", "net.likeos.system", says="LikeOS")
     s.refuse("install", s.make("system"), says="LikeOS")
 
 
@@ -214,9 +214,9 @@ def t_update_and_rollback(s):
     s.refresh()
     s.run("list", "--updates", says="[update: 1.10]")
     s.yes("update", says="Ed 1.10 (now 1.0)")
-    link = os.readlink(s.path("/Applications/org.likeos.ed/current"))
+    link = os.readlink(s.path("/Applications/net.likeos.ed/current"))
     need(link == "versions/1.10", link)
-    need(s.there("/Applications/org.likeos.ed/versions/1.0/bin/ed"),
+    need(s.there("/Applications/net.likeos.ed/versions/1.0/bin/ed"),
          "the earlier version is not kept")
     need(s.there("/usr/bin/ed2") and not s.there("/usr/share/man/man1/ed.1"),
          "links of the old version")
@@ -232,20 +232,20 @@ def t_update_and_rollback(s):
     app(s, "ed", "2.0")
     s.refresh()
     s.yes("upgrade")
-    need(not s.there("/Applications/org.likeos.ed/versions/1.0"),
+    need(not s.there("/Applications/net.likeos.ed/versions/1.0"),
          "two versions back is still there")
     s.yes("remove", "ed")
-    need(not s.there("/Applications/org.likeos.ed"), "still there")
+    need(not s.there("/Applications/net.likeos.ed"), "still there")
     need(not s.there("/root/Desktop/ed.desktop"), "shortcut still there")
 
 
 def t_update_brings_and_drops_library(s):
     s.publish("lib.old")
     s.publish("lib.new", "2")
-    s.publish("a", needs=["org.likeos.lib.old"])
+    s.publish("a", needs=["net.likeos.lib.old"])
     s.refresh()
     s.yes("install", "a")
-    s.publish("a", "2", needs=[("org.likeos.lib.new", ">=2")])
+    s.publish("a", "2", needs=[("net.likeos.lib.new", ">=2")])
     s.refresh()
     s.yes("update")
     need("lib.new" in s.installed() and s.version("a") == "2", s.installed())
@@ -257,7 +257,7 @@ def t_update_brings_and_drops_library(s):
 
 def t_update_keeps_others_satisfied(s):
     s.publish("lib.x", "1.0")
-    s.publish("a", needs=[("org.likeos.lib.x", "<2")])
+    s.publish("a", needs=[("net.likeos.lib.x", "<2")])
     s.refresh()
     s.yes("install", "a")
     s.publish("lib.x", "2.0")
@@ -265,7 +265,7 @@ def t_update_keeps_others_satisfied(s):
     s.refuse("update", "lib.x", says="A")
     s.yes("update", rc=None)
     need(s.version("lib.x") == "1.0", "broke a")
-    s.publish("a", "2", needs=[("org.likeos.lib.x", ">=2")])
+    s.publish("a", "2", needs=[("net.likeos.lib.x", ">=2")])
     s.refresh()
     s.yes("update")
     need(s.version("lib.x") == "2.0" and s.version("a") == "2", "not both")
@@ -287,7 +287,7 @@ def t_reinstall(s):
     s.yes("install", "ed")
     one = s.digest()
     s.yes("install", "ed", says="Nothing to do")
-    s.write("/Applications/org.likeos.ed/versions/1.0/bin/ed", "broken")
+    s.write("/Applications/net.likeos.ed/versions/1.0/bin/ed", "broken")
     os.unlink(s.path("/usr/bin/ed"))
     s.run("verify", rc=1, says=["bin/ed", "/usr/bin/ed"], check=False)
     s.yes("install", "--reinstall", "ed")
@@ -525,10 +525,10 @@ def t_foreign_file(s):
     app(s, "vi", more=[("link", "/usr/bin/ed", "bin/vi")])
     s.refresh()
     s.yes("install", "ed")
-    s.refuse("install", "vi", says=["/usr/bin/ed", "org.likeos.ed"])
+    s.refuse("install", "vi", says=["/usr/bin/ed", "net.likeos.ed"])
     s.yes("remove", "ed")
     s.yes("install", "vi")
-    s.refuse("install", "ed", says=["/usr/bin/ed", "org.likeos.vi"])
+    s.refuse("install", "ed", says=["/usr/bin/ed", "net.likeos.vi"])
     s.yes("remove", "vi")
     s.refuse("install", "vi", "ed", says="/usr/bin/ed")
 
@@ -539,7 +539,7 @@ def t_link_moves_between_packages(s):
     s.publish("lib.tool", "1", {"t": ("tool", PROG)})
     s.refresh()
     s.yes("install", "ed", "lib.tool")
-    app(s, "ed", "2.0", puts=[], needs=[("org.likeos.lib.tool", ">=2")])
+    app(s, "ed", "2.0", puts=[], needs=[("net.likeos.lib.tool", ">=2")])
     s.publish("lib.tool", "2", {"t": ("tool", PROG)},
               puts=[("link", "/usr/bin/ed", "t")])
     s.refresh()
@@ -551,13 +551,13 @@ def t_unowned_inside_version(s):
     app(s, "ed")
     s.refresh()
     s.yes("install", "ed")
-    s.put("/Applications/org.likeos.ed/versions/1.0/lib/deep/notes", "me\n")
+    s.put("/Applications/net.likeos.ed/versions/1.0/lib/deep/notes", "me\n")
     s.yes("remove", "ed", says="notes")
-    need(s.read("/Applications/org.likeos.ed/versions/1.0/lib/deep/notes") ==
+    need(s.read("/Applications/net.likeos.ed/versions/1.0/lib/deep/notes") ==
          "me\n", "deleted")
-    need(not s.there("/Applications/org.likeos.ed/versions/1.0/bin"), "bin")
+    need(not s.there("/Applications/net.likeos.ed/versions/1.0/bin"), "bin")
     # It may be installed again only around it; that is refused, politely.
-    s.refuse("install", "ed", says="org.likeos.ed")
+    s.refuse("install", "ed", says="net.likeos.ed")
 
 
 def t_link_inside_version(s):
@@ -566,7 +566,7 @@ def t_link_inside_version(s):
                             "share/deep/b": "b"})
     s.refresh()
     s.yes("install", "ed")
-    share = "/Applications/org.likeos.ed/versions/1.0/share"
+    share = "/Applications/net.likeos.ed/versions/1.0/share"
     shutil.rmtree(s.path(share))
     s.put("/data/a", "mine\n")
     s.put("/data/deep/b", "mine\n")
@@ -579,7 +579,7 @@ def t_link_inside_version(s):
     for name in "a", "deep/b":
         need(s.read("/data/" + name) == "mine\n", name + " deleted")
     need(os.path.islink(s.path(share)), "the link went")
-    need(not s.there("/Applications/org.likeos.ed/versions/1.0/bin"), "bin")
+    need(not s.there("/Applications/net.likeos.ed/versions/1.0/bin"), "bin")
 
 
 def t_empty_version_directory(s):
@@ -587,16 +587,16 @@ def t_empty_version_directory(s):
     app(s, "ed")
     s.refresh()
     s.yes("install", "ed")
-    lib = "/Applications/org.likeos.ed/versions/1.0/lib"
+    lib = "/Applications/net.likeos.ed/versions/1.0/lib"
     s.put(lib + "/deep/notes")
     s.yes("remove", "ed", says="notes")
-    s.refuse("install", "ed", says="org.likeos.ed/versions/1.0")
+    s.refuse("install", "ed", says="net.likeos.ed/versions/1.0")
     os.unlink(s.path(lib + "/deep/notes"))
     s.foreign.clear()
     s.run("--yes", "install", "ed")
     need(s.version("ed") == "1.0", "not installed")
     s.yes("remove", "ed")
-    need(not s.there("/Applications/org.likeos.ed"), "directories stay")
+    need(not s.there("/Applications/net.likeos.ed"), "directories stay")
     # A link is not a directory, wherever it leads.
     s.put(lib + "/x")
     os.unlink(s.path(lib + "/x"))
@@ -623,7 +623,7 @@ def t_links_in_the_root(s):
     app(s, "ed")
     s.refresh()
     s.run("--yes", "install", "ed", check=False)
-    need(s.there("/data/apps/org.likeos.ed/versions/1.0/bin/ed"),
+    need(s.there("/data/apps/net.likeos.ed/versions/1.0/bin/ed"),
          "not resolved inside the root")
     s.run("--yes", "remove", "ed", check=False)
     need(not os.listdir(s.path("/data/apps")), "not removed")
@@ -644,7 +644,7 @@ def t_shared_directories(s):
     s.yes("install", "b")
     s.yes("remove", "a")
     need(s.there("/etc/shared/b.conf"), "b lost its file")
-    s.run("owner", "/etc/shared", says="org.likeos.b")
+    s.run("owner", "/etc/shared", says="net.likeos.b")
     s.yes("remove", "b")
     need(not s.there("/etc/shared") and not s.there("/usr/share/man"),
          "empty directories stay")
@@ -658,7 +658,7 @@ def t_running(s):
     s.publish("nap", "1", {"bin/nap": (sleep, PROG)})
     s.refresh()
     s.yes("install", "nap")
-    exe = "/Applications/org.likeos.nap/versions/1/bin/nap"
+    exe = "/Applications/net.likeos.nap/versions/1/bin/nap"
     p = subprocess.Popen([s.path(exe), "60"])
     try:
         s.refuse("remove", "nap", says=["in use", "nap"])
@@ -683,7 +683,7 @@ def t_running(s):
         p.kill()
         p.wait()
     s.run("recover")
-    need(not s.there("/Applications/org.likeos.nap"), "left there for ever")
+    need(not s.there("/Applications/net.likeos.nap"), "left there for ever")
 
 
 def t_running_foreign(s):
@@ -696,7 +696,7 @@ def t_running_foreign(s):
         s.refresh()
     nap("1")
     s.yes("install", "nap")
-    top = "/Applications/org.likeos.nap/versions/1"
+    top = "/Applications/net.likeos.nap/versions/1"
     exe, mine = top + "/bin/nap", top + "/share/mine"
     p = subprocess.Popen([s.path(exe), "60"])
     try:
@@ -722,13 +722,13 @@ def t_running_foreign(s):
     s.foreign.clear()
     s.run("--yes", "install", "nap")
     s.yes("remove", "nap")
-    need(not s.there("/Applications/org.likeos.nap"), "directories stay")
+    need(not s.there("/Applications/net.likeos.nap"), "directories stay")
 
 
 def t_running_forced(s):
     with open("/bin/sleep", "rb") as f:
         s.yes("install", s.make("nap", "1", {"bin/nap": (f.read(), PROG)}))
-    exe = "/Applications/org.likeos.nap/versions/1/bin/nap"
+    exe = "/Applications/net.likeos.nap/versions/1/bin/nap"
     p = subprocess.Popen([s.path(exe), "60"])
     try:
         s.yes("remove", "--force", "nap")
@@ -755,8 +755,8 @@ def t_disk_space(s):
 def t_repository(s):
     app(s, "ed", summary="Edit TEXT")
     s.publish("lib.x")
-    out = s.refresh(icons=["org.likeos.ed"])
-    s.run("search", "text", says="org.likeos.ed")
+    out = s.refresh(icons=["net.likeos.ed"])
+    s.run("search", "text", says="net.likeos.ed")
     need("lib.x" not in s.run("list", "--available"), "a library is shown")
     s.run("list", "--available", "--libraries", says="lib.x")
     j = json.loads(s.run("info", "--json", "ed"))
@@ -764,7 +764,7 @@ def t_repository(s):
         need(j[k] and os.path.exists(j[k]), k)
     need(j["available"] and not j["installed"], j)
     j = json.loads(s.run("list", "--json", "--available"))
-    need([p["id"] for p in j] == ["org.likeos.ed"], j)
+    need([p["id"] for p in j] == ["net.likeos.ed"], j)
 
 
 def t_index_rollback(s):
@@ -816,7 +816,7 @@ def t_download_differs(s):
     os.unlink(s.repo + "/a.lpkg")
     s.refuse("install", "a")
     # A signed package that is not the one the list describes
-    s.make("a", "1.0", needs=["org.likeos.lib.surprise"])
+    s.make("a", "1.0", needs=["net.likeos.lib.surprise"])
 
     def lie(index):
         index["packages"][0]["manifest"]["dependencies"] = []
@@ -842,7 +842,7 @@ def t_index_garbage(s):
         ix["packages"][0]["size"] = -1
 
     def system(ix):
-        ix["packages"][0]["manifest"]["id"] = "org.likeos.system"
+        ix["packages"][0]["manifest"]["id"] = "net.likeos.system"
     for f in (twice, path, extra, size, system):
         s.refresh(change=f, rc=None)
         need("likepkg: " in s.run("refresh", rc=None), f.__name__)
@@ -859,9 +859,9 @@ def t_no_repository(s):
 # --- package files ------------------------------------------------------------------------------
 
 def t_install_files_together(s):
-    a = s.make("a", needs=["org.likeos.lib.b"])
+    a = s.make("a", needs=["net.likeos.lib.b"])
     b = s.make("lib.b")
-    s.refuse("install", a, says="org.likeos.lib.b")
+    s.refuse("install", a, says="net.likeos.lib.b")
     s.yes("install", a, b)
     need(s.installed()["a"] == "explicit", s.installed())
     s.yes("remove", "a")
@@ -891,7 +891,7 @@ def t_file_swapped_after_asking(s):
         need(c.returncode == 0, out + rest)
         s.check()
         need(s.version("a") == "1" and s.read(
-            "/Applications/org.likeos.a/current/x").startswith("good"), how)
+            "/Applications/net.likeos.a/current/x").startswith("good"), how)
         s.yes("remove", "a")
 
 
@@ -908,8 +908,8 @@ def t_asks(s):
 def t_plan_out_of_date(s):
     """Something else was installed between the question and the answer."""
     s.publish("lib.g")
-    s.publish("a", needs=["org.likeos.lib.g"])
-    s.publish("b", needs=["org.likeos.lib.g"])
+    s.publish("a", needs=["net.likeos.lib.g"])
+    s.publish("b", needs=["net.likeos.lib.g"])
     s.refresh()
     s.yes("install", "a")
     c = subprocess.Popen(s.cmd(["remove", "a"]), stdin=subprocess.PIPE,
@@ -975,7 +975,7 @@ def t_library_links(s):
     s.refresh()
     s.yes("install", "lib.z")
     p = s.path("/usr/lib/likeos/lib/libz.so.1")
-    need(os.readlink(p) == "/usr/lib/likeos/z/current/lib/libz.so.1",
+    need(os.readlink(p) == "/usr/lib/likeos/net.likeos.lib.z/current/lib/libz.so.1",
          os.readlink(p))
     s.yes("remove", "lib.z")
     need(not s.there("/usr/lib/likeos"), "directories stay")
@@ -1023,9 +1023,9 @@ def t_readers_hold_up_nobody(s):
         return
     os.chmod(db, 0)
     try:
-        for args, says in (("list",), "org.likeos.ed"), \
+        for args, says in (("list",), "net.likeos.ed"), \
                 (("info", "ed"), "1.0"), \
-                (("owner", "/usr/bin/ed"), "org.likeos.ed"), \
+                (("owner", "/usr/bin/ed"), "net.likeos.ed"), \
                 (("files", "ed"), "/usr/bin/ed"), (("verify", "ed"), ""):
             s.run(*args, says=says, check=False)
         os.unlink(copy)
@@ -1033,7 +1033,7 @@ def t_readers_hold_up_nobody(s):
     finally:
         os.chmod(db, 0o700)
     need(s.run("recover") == "", "says something")
-    s.run("list", says="org.likeos.ed")
+    s.run("list", says="net.likeos.ed")
 
 
 def t_database_modes(s):
@@ -1082,7 +1082,7 @@ def t_odd_root(s):
     """The root's name is not part of a URI."""
     t = System("odd %41?immutable=0#x")
     t.yes("install", t.make("a"))
-    t.run("list", says="org.likeos.a")
+    t.run("list", says="net.likeos.a")
     shutil.rmtree(t.top)
 
 
@@ -1130,7 +1130,7 @@ def t_locked(s):
     with open(s.path(STATE + "/locks/lock"), "r+b") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         s.refuse("remove", "a", says="likepkg: ")
-        s.run("list", says="org.likeos.a")
+        s.run("list", says="net.likeos.a")
     s.yes("remove", "a")
 
 
@@ -1160,7 +1160,7 @@ def t_real_builder(s):
             f.write(t * 40)
     with open(r + "/recipe.json", "w") as f:
         json.dump({
-            "id": "org.likeos.lib.words", "name": "Words",
+            "id": "net.likeos.lib.words", "name": "Words",
             "version": "1.2-1", "type": "library", "summary": "Words",
             "description": "Text.", "license": "MIT",
             "license_files": ["COPYING"], "category": "Libraries",
@@ -1177,7 +1177,7 @@ def t_real_builder(s):
     s.run("refresh")
     s.run("info", "words", says=["1.2-1", "to download"])
     s.yes("install", "words")
-    need(s.read("/usr/lib/likeos/words/current/share/words/\u00fcber") ==
+    need(s.read("/usr/lib/likeos/net.likeos.lib.words/current/share/words/\u00fcber") ==
          "three\n" * 40, "contents")
     s.run("verify", says="as it was installed")
     s.yes("remove", "words")
@@ -1187,9 +1187,16 @@ def t_names(s):
     s.publish("lib.a")
     s.publish("x.tool")
     s.publish("y.tool")
+    s.publish("b")
+    s.publish("lib.b")
+    s.publish("lib.wide-3.2")
     s.refresh()
-    s.run("info", "a", says="org.likeos.lib.a")
-    s.run("info", "x.tool", says="org.likeos.x.tool")
+    s.run("info", "a", says="net.likeos.lib.a")
+    s.run("info", "wide-3.2", says="net.likeos.lib.wide-3.2")
+    # An application goes before a library of the same name.
+    need("lib.b" not in s.run("info", "b", says="net.likeos.b"), "library")
+    s.run("info", "lib.b", says="net.likeos.lib.b")
+    s.run("info", "x.tool", says="net.likeos.x.tool")
     s.run("info", "tool", rc=1, says="not clear")
 
 

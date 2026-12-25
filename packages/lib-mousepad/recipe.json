@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.lib.mousepad",
+  "id": "org.xfce.libmousepad",
   "name": "Mousepad library",
   "version": "0.7.0-1",
   "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "mousepad" },
@@ -12,11 +12,11 @@
   "license": "GPL-2.0-or-later",
   "license_files": [ "COPYING" ],
   "dependencies": [
-    { "name": "org.likeos.glib", "version": ">=2.88" },
-    { "name": "org.likeos.gtk3", "version": ">=3.24" },
-    { "name": "org.likeos.lib.gtksourceview4", "version": ">=4.8 <5" },
-    { "name": "org.likeos.libintl", "version": ">=0.19" },
-    { "name": "org.likeos.pango", "version": ">=1.44" }
+    { "name": "org.gnome.glib", "version": ">=2.88" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.gnome.gtksourceview4", "version": ">=4.8 <5" },
+    { "name": "org.gnu.libintl", "version": ">=0.19" },
+    { "name": "org.gnome.pango", "version": ">=1.44" }
   ],
   "files": [
     { "from": "sysroot:usr/lib/libmousepad.so.*", "to": "lib/", "links": "keep",

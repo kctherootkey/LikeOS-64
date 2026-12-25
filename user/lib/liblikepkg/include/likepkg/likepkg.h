@@ -139,7 +139,7 @@ enum lp_list_what {
 	LP_LIST_INSTALLED = 1,
 	LP_LIST_AVAILABLE = 2,	/* the repository's, installed or not */
 	LP_LIST_UPDATES = 4,
-	LP_LIST_SYSTEM = 8,	/* add org.likeos.system */
+	LP_LIST_SYSTEM = 8,	/* add net.likeos.system */
 	LP_LIST_LIBRARIES = 16	/* without it: applications only */
 };
 int lp_list(lp_ctx *lp, unsigned what, struct lp_package_list *out);

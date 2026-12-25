@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.lib.startup-notification",
+  "id": "org.freedesktop.startup-notification",
   "name": "startup-notification",
   "version": "0.12-1",
   "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "startup-notification" },
@@ -12,7 +12,7 @@
   "license": "LGPL-2.0-or-later AND MIT",
   "license_files": [ "COPYING" ],
   "dependencies": [
-    { "name": "org.likeos.libx11", "version": ">=1.6" }
+    { "name": "org.x.libx11", "version": ">=1.6" }
   ],
   "files": [
     { "from": "sysroot:usr/lib/libstartup-notification-1.so.*", "to": "lib/", "links": "keep" }

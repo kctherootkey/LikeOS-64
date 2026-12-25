@@ -210,7 +210,7 @@ static void on_help_clicked(GtkButton *b, gpointer data)
 	GBytes *bytes;
 
 	(void)b;
-	bytes = g_resources_lookup_data("/org/likeos/installer/help.txt", 0, NULL);
+	bytes = g_resources_lookup_data("/net/likeos/installer/help.txt", 0, NULL);
 	if (bytes) {
 		/* the file's own comment lines are not part of the text */
 		char **lines = g_strsplit(g_bytes_get_data(bytes, NULL), "\n", -1);
@@ -239,7 +239,7 @@ static void on_license_clicked(GtkButton *b, gpointer data)
 	char *text;
 
 	(void)b;
-	bytes = g_resources_lookup_data("/org/likeos/installer/COPYING", 0, NULL);
+	bytes = g_resources_lookup_data("/net/likeos/installer/COPYING", 0, NULL);
 	text = g_strdup_printf(
 		"LikeOS is free software. You can redistribute it and/or modify "
 		"it under the terms of the GNU General Public License, version 2, "

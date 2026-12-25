@@ -253,7 +253,7 @@ static const GOptionEntry options[] = {
 
 static int run(int argc, char **argv, GApplicationFlags flags)
 {
-	GtkApplication *app = gtk_application_new("org.likeos.Explorer", flags);
+	GtkApplication *app = gtk_application_new("net.likeos.Explorer", flags);
 	int status;
 
 	g_application_add_main_option_entries(G_APPLICATION(app), options);

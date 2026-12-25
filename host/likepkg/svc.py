@@ -161,7 +161,7 @@ class Conn:
 
     def plan(self, op, *ids, more=""):
         a = self.good("PLAN op=%s%s%s" % (
-            op, "".join(" id=org.likeos." + i for i in ids), more))
+            op, "".join(" id=net.likeos." + i for i in ids), more))
         return a.values["plan"]
 
     def commit(self, number):

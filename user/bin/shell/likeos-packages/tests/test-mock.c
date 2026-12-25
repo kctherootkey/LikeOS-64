@@ -133,15 +133,15 @@ static void lists(void)
 	for (size_t i = 0; i < s.packages.n; i++)
 		apps += pk_is_application(&s.packages.v[i]);
 	g_assert_cmpuint(apps, ==, 8);
-	g_assert_cmpint(pk_package_state(find(&s, "org.likeos.filezilla")), ==,
+	g_assert_cmpint(pk_package_state(find(&s, "org.filezilla-project.filezilla")), ==,
 			PK_CAN_INSTALL);
-	g_assert_cmpint(pk_package_state(find(&s, "org.likeos.hexchat")), ==,
+	g_assert_cmpint(pk_package_state(find(&s, "io.github.hexchat")), ==,
 			PK_CAN_UPDATE);
-	pk_info(s.b, "org.likeos.lib.gtk2", done, &s);
+	pk_info(s.b, "org.gtk.gtk2", done, &s);
 	g_assert_cmpint(wait_for(&s, 2), ==, LP_OK);
 	g_assert_cmpuint(s.needed_by.n, ==, 1);
 	g_assert_cmpstr(s.needed_by.v[0], ==, "HexChat");
-	pk_info(s.b, "org.likeos.nothing", done, &s);
+	pk_info(s.b, "net.likeos.nothing", done, &s);
 	g_assert_cmpint(wait_for(&s, 3), ==, LP_ENOTFOUND);
 	end(&s);
 }
@@ -151,11 +151,11 @@ static void install(void)
 	Seen s;
 
 	begin(&s, "fast");
-	g_assert_cmpint(plan(&s, LPC_INSTALL, "org.likeos.filezilla"), ==,
+	g_assert_cmpint(plan(&s, LPC_INSTALL, "org.filezilla-project.filezilla"), ==,
 			LP_OK);
 	/* wxWidgets, libfilezilla, fzssh, Argon2 and the program, last. */
 	g_assert_cmpuint(s.plan->nops, ==, 5);
-	g_assert_cmpstr(s.plan->ops[4].id, ==, "org.likeos.filezilla");
+	g_assert_cmpstr(s.plan->ops[4].id, ==, "org.filezilla-project.filezilla");
 	g_assert_cmpint(s.plan->ops[0].automatic, ==, 1);
 	g_assert_cmpint(commit(&s), ==, LPC_EAUTH);
 	g_assert_cmpint(auth(&s, "wrong"), ==, LPC_EDENIED);
@@ -165,17 +165,17 @@ static void install(void)
 	g_assert_cmpint(s.changed, ==, 1);
 	g_assert_cmpint(s.steps, >, 10);
 	list(&s);
-	g_assert_true(find(&s, "org.likeos.filezilla")->installed);
-	g_assert_true(find(&s, "org.likeos.lib.argon2")->installed);
+	g_assert_true(find(&s, "org.filezilla-project.filezilla")->installed);
+	g_assert_true(find(&s, "io.github.p-h-c.argon2")->installed);
 
 	/* And away again, with everything only it needs. */
-	g_assert_cmpint(plan(&s, LPC_REMOVE, "org.likeos.filezilla"), ==,
+	g_assert_cmpint(plan(&s, LPC_REMOVE, "org.filezilla-project.filezilla"), ==,
 			LP_OK);
 	g_assert_cmpuint(s.plan->nops, ==, 5);
 	/* No password within five minutes. */
 	g_assert_cmpint(commit(&s), ==, LP_OK);
 	list(&s);
-	g_assert_false(find(&s, "org.likeos.lib.wxwidgets-3.2")->installed);
+	g_assert_false(find(&s, "org.wxwidgets.wxwidgets-3.2")->installed);
 	end(&s);
 }
 
@@ -191,13 +191,13 @@ static void update(void)
 	g_assert_cmpint(commit(&s), ==, LP_EBUSY);
 	g_assert_cmpint(commit(&s), ==, LP_OK);
 	list(&s);
-	g_assert_cmpstr(find(&s, "org.likeos.hexchat")->previous_version, ==,
+	g_assert_cmpstr(find(&s, "io.github.hexchat")->previous_version, ==,
 			"2.16.2-1");
-	g_assert_cmpint(plan(&s, LPC_ROLLBACK, "org.likeos.hexchat"), ==,
+	g_assert_cmpint(plan(&s, LPC_ROLLBACK, "io.github.hexchat"), ==,
 			LP_OK);
 	g_assert_cmpint(commit(&s), ==, LP_OK);
 	list(&s);
-	g_assert_true(find(&s, "org.likeos.hexchat")->update);
+	g_assert_true(find(&s, "io.github.hexchat")->update);
 	end(&s);
 }
 
@@ -206,12 +206,12 @@ static void kept(void)
 	Seen s;
 
 	begin(&s, "fast");
-	g_assert_cmpint(plan(&s, LPC_REMOVE, "org.likeos.claws-mail"), ==,
+	g_assert_cmpint(plan(&s, LPC_REMOVE, "org.claws-mail.claws-mail"), ==,
 			LP_OK);
 	/* startup-notification stays because of the terminal's library. */
 	g_assert_cmpuint(s.plan->nkept, ==, 1);
 	g_assert_cmpstr(s.plan->kept[0].id, ==,
-			"org.likeos.lib.startup-notification");
+			"org.freedesktop.startup-notification");
 	g_assert_cmpuint(s.plan->kept[0].needed_by->n, ==, 1);
 	end(&s);
 }
@@ -222,14 +222,14 @@ static void troubles(void)
 
 	begin(&s, "fast,baddownload,offline");
 	auth(&s, "likeos");
-	plan(&s, LPC_INSTALL, "org.likeos.mousepad");
+	plan(&s, LPC_INSTALL, "org.xfce.mousepad");
 	g_assert_cmpint(commit(&s), ==, LP_ENETWORK);
 	pk_refresh(s.b, done, &s);
 	g_assert_cmpint(wait_for(&s, 4), ==, LP_ENETWORK);
 	end(&s);
 
 	begin(&s, "fast,nospace");
-	g_assert_cmpint(plan(&s, LPC_INSTALL, "org.likeos.mousepad"), ==,
+	g_assert_cmpint(plan(&s, LPC_INSTALL, "org.xfce.mousepad"), ==,
 			LP_ESPACE);
 	end(&s);
 
@@ -242,8 +242,8 @@ static void troubles(void)
 
 	begin(&s, "fast,nolist");
 	list(&s);
-	g_assert_null(find(&s, "org.likeos.filezilla"));
-	g_assert_nonnull(find(&s, "org.likeos.hexchat"));
+	g_assert_null(find(&s, "org.filezilla-project.filezilla"));
+	g_assert_nonnull(find(&s, "io.github.hexchat"));
 	end(&s);
 
 	begin(&s, "fast,uptodate");
@@ -258,7 +258,7 @@ static void cancelling(void)
 
 	begin(&s, "fast");
 	auth(&s, "likeos");
-	plan(&s, LPC_INSTALL, "org.likeos.mousepad");
+	plan(&s, LPC_INSTALL, "org.xfce.mousepad");
 	s.cancel_soon = TRUE;
 	g_assert_cmpint(commit(&s), ==, LP_ECANCELLED);
 	g_assert_cmpint(s.changed, ==, 0);
@@ -272,7 +272,7 @@ static void cancelling(void)
 static void queue(void)
 {
 	Seen s, other = { 0 };
-	const char *ids[] = { "org.likeos.mousepad", NULL };
+	const char *ids[] = { "org.xfce.mousepad", NULL };
 
 	begin(&s, "fast");
 	/* Several at once: one after the other, every one is answered. */
@@ -316,7 +316,7 @@ static void file(void)
 	close(fd);
 	g_assert_cmpint(wait_for(&s, 2), ==, LP_OK);
 	g_assert_cmpuint(s.packages.n, ==, 1);
-	g_assert_cmpstr(s.packages.v[0].id, ==, "org.likeos.filezilla");
+	g_assert_cmpstr(s.packages.v[0].id, ==, "org.filezilla-project.filezilla");
 	unlink(path);
 	g_free(path);
 	end(&s);

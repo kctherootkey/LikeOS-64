@@ -39,11 +39,11 @@ def need(cond, text):
 
 
 def long_name(short):
-    return short if short.startswith("org.") else "org.likeos." + short
+    return short if short.startswith(("org.", "net.")) else "net.likeos." + short
 
 
 class System:
-    def __init__(self, name, provides=(("org.likeos.gtk3", "3.24.52"),),
+    def __init__(self, name, provides=(("org.gtk.gtk3", "3.24.52"),),
                  base=()):
         self.top = os.path.join(WORK, name)
         shutil.rmtree(self.top, ignore_errors=True)
@@ -136,7 +136,7 @@ class System:
 
     def installed(self):
         """{short id: 'explicit' | 'automatic'}"""
-        return {i.replace("org.likeos.", "", 1): r for i, r in
+        return {i.replace("net.likeos.", "", 1): r for i, r in
                 self.sql("SELECT package_id, install_reason FROM packages")}
 
     def version(self, short):
@@ -260,7 +260,7 @@ class System:
         """Offer a package (replacing the one of that id)."""
         self.make(*args, **kw)
         m, data = self.last
-        self.offer[m["id"].replace("org.likeos.", "", 1) + ".lpkg"] = \
+        self.offer[m["id"].replace("net.likeos.", "", 1) + ".lpkg"] = \
             (m, data)
 
     def refresh(self, **kw):

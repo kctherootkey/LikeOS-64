@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.wordcraft",
+  "id": "ai.storyteller.wordcraft",
   "name": "WordCraft",
   "version": "0.22.0-3",
   "upstream": { "list": "ports/xorg/packages/packages.list", "package": "wordcraft" },
@@ -25,11 +25,11 @@
   "desktop_entry": "ai.storyteller.wordcraft.desktop",
   "icon": "wordcraft",
   "dependencies": [
-    { "name": "org.likeos.fontconfig", "version": ">=2.13",
+    { "name": "org.freedesktop.fontconfig", "version": ">=2.13",
       "reason": "Loaded by the program while it runs, to find fonts." },
-    { "name": "org.likeos.glib", "version": ">=2.66" },
-    { "name": "org.likeos.gtk3", "version": ">=3.24" },
-    { "name": "org.likeos.libx11", "version": ">=1.6",
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.x.libx11", "version": ">=1.6",
       "reason": "Loaded by the program while it runs, for its window." }
   ],
   "files": [

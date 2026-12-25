@@ -24,7 +24,7 @@ from mkpkg import PROG
 from testlib import Failure, System, need
 
 COUNT = {}
-SYSTEM = {"org.likeos.gtk3": "3.24.52"}
+SYSTEM = {"org.gtk.gtk3": "3.24.52"}
 
 
 def cmp_ok(constraint, version):
@@ -46,7 +46,7 @@ class Pkg:
 
     def satisfies(self, dep):
         n, c = dep
-        return (n == "org.likeos." + self.name and cmp_ok(c, self.version)) \
+        return (n == "net.likeos." + self.name and cmp_ok(c, self.version)) \
             or any(n == g and cmp_ok(c, v) for g, v in self.gives)
 
 
@@ -85,20 +85,20 @@ class World:
         for _ in range(r.choice((0, 1, 1, 2, 3))):
             k = r.random()
             if k < 0.12:
-                d = ("org.likeos.virtual", r.choice(("", ">=2")))
+                d = ("net.likeos.virtual", r.choice(("", ">=2")))
             elif k < 0.2:
-                d = ("org.likeos.gtk3", ">=3.24")
+                d = ("org.gtk.gtk3", ">=3.24")
             else:
                 n = r.choice(self.names[3:] if r.random() < 0.9
                              else self.names)
-                d = ("org.likeos." + n, r.choice(
+                d = ("net.likeos." + n, r.choice(
                     ("", "", "", ">=%d" % version, "<%d" % (version + 2))))
-            if d[0] != "org.likeos." + name and \
+            if d[0] != "net.likeos." + name and \
                     d[0] not in [x[0] for x in needs]:
                 needs.append(d)
         gives = []
         if name.startswith("lib") and r.random() < 0.3:
-            gives.append(("org.likeos.virtual", str(r.randint(1, 3))))
+            gives.append(("net.likeos.virtual", str(r.randint(1, 3))))
         short = name.split(".")[-1]
         puts = [("link", "/usr/bin/" + short, "bin/x")]
         if r.random() < 0.5:
@@ -121,7 +121,7 @@ class World:
                           "FROM packages")
         pkgs, asked = {}, set()
         for i, v, reason in rows:
-            n = i.replace("org.likeos.", "", 1)
+            n = i.replace("net.likeos.", "", 1)
             pkgs[n] = self.every[n, v]
             if reason == "explicit":
                 asked.add(n)

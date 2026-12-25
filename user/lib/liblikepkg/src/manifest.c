@@ -97,14 +97,9 @@ struct lp_pkg *lp_pkgs_find(const struct lp_pkgs *s, const char *id)
 
 char *lp_base_dir(const struct lp_package *p)
 {
-	static const char prefix[] = "org.likeos.lib.";
-	const char *name = p->id;
-
-	if (p->kind == LP_APPLICATION)
-		return lp_fmt(LP_APPLICATIONS "/%s", p->id);
-	if (!strncmp(name, prefix, sizeof(prefix) - 1))
-		name += sizeof(prefix) - 1;
-	return lp_fmt(LP_LIBRARIES "/%s", name);
+	return lp_fmt("%s/%s", p->kind == LP_APPLICATION ? LP_APPLICATIONS :
+							   LP_LIBRARIES,
+		      p->id);
 }
 
 char *lp_version_dir(const struct lp_package *p, const char *version)

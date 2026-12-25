@@ -40,9 +40,9 @@ static void asking(void)
 	open_window(pk_backend_mock_new("fast"));
 	UNTIL(app.store->loaded && !app.store->fetching);
 	fail(PK_DO_PLAN, 0, 1, LPC_ECLOSED);
-	ask(&app, "org.likeos.hexchat", LPC_REMOVE);
+	ask(&app, "io.github.hexchat", LPC_REMOVE);
 	g_assert_null(app.asked_id);
-	ask(&app, "org.likeos.hexchat", LPC_REMOVE);
+	ask(&app, "io.github.hexchat", LPC_REMOVE);
 	UNTIL(app.plan);
 	close_window();
 }

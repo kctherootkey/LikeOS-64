@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.galculator",
+  "id": "org.mnim.galculator",
   "name": "Galculator",
   "version": "2.1.4-1",
   "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "galculator" },
@@ -22,10 +22,10 @@
   "desktop_entry": "galculator.desktop",
   "icon": "galculator",
   "dependencies": [
-    { "name": "org.likeos.glib", "version": ">=2.88" },
-    { "name": "org.likeos.gtk3", "version": ">=3.24" },
-    { "name": "org.likeos.libintl", "version": ">=0.19" },
-    { "name": "org.likeos.pango", "version": ">=1.44" }
+    { "name": "org.gnome.glib", "version": ">=2.88" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.gnu.libintl", "version": ">=0.19" },
+    { "name": "org.gnome.pango", "version": ">=1.44" }
   ],
   "files": [
     { "from": "sysroot:usr/bin/galculator", "to": "bin/" },

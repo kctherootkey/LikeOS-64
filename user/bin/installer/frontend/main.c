@@ -163,7 +163,7 @@ static void load_css(void)
 	GtkCssProvider *css = gtk_css_provider_new();
 
 	gtk_css_provider_load_from_resource(css,
-					    "/org/likeos/installer/installer.css");
+					    "/net/likeos/installer/installer.css");
 	gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
 						  GTK_STYLE_PROVIDER(css),
 						  GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);

@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.lib.etpan",
+  "id": "org.etpan.libetpan",
   "name": "libEtPan!",
   "version": "1.10.1-1",
   "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "libetpan" },
@@ -12,8 +12,8 @@
   "license": "BSD-3-Clause",
   "license_files": [ "COPYRIGHT" ],
   "dependencies": [
-    { "name": "org.likeos.libiconv", "version": ">=1.15" },
-    { "name": "org.likeos.openssl", "version": ">=3.5 <4" }
+    { "name": "org.gnu.libiconv", "version": ">=1.15" },
+    { "name": "org.openssl.openssl", "version": ">=3.5 <4" }
   ],
   "files": [
     { "from": "sysroot:usr/lib/libetpan.so.*", "to": "lib/", "links": "keep" }

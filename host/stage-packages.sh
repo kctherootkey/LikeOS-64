@@ -62,10 +62,22 @@ install -d -m 0755 "$root/etc/likeos" "$etc" "$etc/keys" \
 install -m 0644 "$key" "$etc/keys/"
 install -m 0644 "$system" "$root/usr/share/likeos/packages/system.json"
 
+# The package's id, from the index beside it.
+id_of() {
+	python3 -c 'import json, sys
+for p in json.load(open(sys.argv[1]))["packages"]:
+    if p["file"] == sys.argv[2]:
+        print(p["manifest"]["id"])
+        break
+else:
+    sys.exit("stage-packages.sh: %s is not in the index" % sys.argv[2])
+' "$out/index.json" "$1.lpkg"
+}
+
 ids=
 for name in "$@"; do
 	if [ -f "$out/$name.lpkg" ]; then
-		ids="$ids org.likeos.$name"
+		ids="$ids $(id_of "$name")"
 	else
 		echo "stage-packages.sh: no $out/$name.lpkg:" \
 			"the image is made without it" >&2

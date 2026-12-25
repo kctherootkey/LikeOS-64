@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.lib.vte",
+  "id": "org.gnome.vte",
   "name": "VTE",
   "version": "0.84.1-1",
   "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "vte" },
@@ -16,15 +16,15 @@
   "license_files": [ "vte-COPYING.LGPL3", "vte-COPYING.GPL3", "vte-COPYING.XTERM",
                      "lz4-LICENSE", "simdutf-LICENSE-MIT", "fmt-LICENSE" ],
   "dependencies": [
-    { "name": "org.likeos.atk", "version": ">=2.10" },
-    { "name": "org.likeos.cairo", "version": ">=1.14" },
-    { "name": "org.likeos.glib", "version": ">=2.88" },
-    { "name": "org.likeos.gnutls", "version": ">=3.7" },
-    { "name": "org.likeos.gtk3", "version": ">=3.24" },
-    { "name": "org.likeos.libintl", "version": ">=0.19" },
-    { "name": "org.likeos.libstdcxx", "version": ">=13" },
-    { "name": "org.likeos.pango", "version": ">=1.44" },
-    { "name": "org.likeos.pcre2", "version": ">=10.30" }
+    { "name": "org.gnome.atk", "version": ">=2.10" },
+    { "name": "org.cairographics.cairo", "version": ">=1.14" },
+    { "name": "org.gnome.glib", "version": ">=2.88" },
+    { "name": "org.gnutls.gnutls", "version": ">=3.7" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.gnu.libintl", "version": ">=0.19" },
+    { "name": "org.gnu.libstdcxx", "version": ">=13" },
+    { "name": "org.gnome.pango", "version": ">=1.44" },
+    { "name": "org.pcre.pcre2", "version": ">=10.30" }
   ],
   "files": [
     { "from": "sysroot:usr/lib/libvte-2.91.so.*", "to": "lib/", "links": "keep",

@@ -25,7 +25,7 @@
 #include "tv-app.h"
 #include "tv-glyphs.h"
 
-#define APP_ID "org.likeos.TaskViewer"
+#define APP_ID "net.likeos.TaskViewer"
 #define GROUP "Task Viewer"
 
 static const TvPageDesc *const pages[] = {

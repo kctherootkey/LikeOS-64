@@ -105,25 +105,28 @@ LikeOS: host names, first start, translations, sound
  #else
 --- a/src/interface/FileZilla.cpp
 +++ b/src/interface/FileZilla.cpp
-@@ -284,6 +284,10 @@
- 		wxFileTranslationsLoader::AddCatalogLookupPathPrefix(m_localesDir.GetPath());
+@@ -393,6 +393,10 @@
+ 		wxLocale::AddCatalogLookupPathPrefix(m_localesDir.GetPath());
  	}
  
 +	// LikeOS: the libraries are packages with directories of their own.
-+	wxFileTranslationsLoader::AddCatalogLookupPathPrefix(L"/usr/lib/likeos/filezilla/current/share/locale");
-+	wxFileTranslationsLoader::AddCatalogLookupPathPrefix(L"/usr/lib/likeos/wxwidgets-3.2/current/share/locale");
++	wxLocale::AddCatalogLookupPathPrefix(L"/usr/lib/likeos/org.filezilla-project.libfilezilla/current/share/locale");
++	wxLocale::AddCatalogLookupPathPrefix(L"/usr/lib/likeos/org.wxwidgets.wxwidgets-3.2/current/share/locale");
 +
- 	SetLocale(GetTranslationName(wxUILocale::GetCurrent().GetLocaleId()), nullptr);
+ 	SetLocale(wxLANGUAGE_DEFAULT);
  }
  
-@@ -321,6 +325,7 @@
- 		ts->SetLanguage(language);
- 		ts->AddCatalog(L"filezilla");
- 		ts->AddCatalog(L"libfilezilla");
-+		ts->AddStdCatalog();
- 		wxTranslations::Set(ts);
- 		return true;
+@@ -430,6 +434,10 @@
+ 		pLocale->AddCatalog(_T("libfilezilla"));
  	}
+ 	m_pLocale = std::move(pLocale);
++	// LikeOS: and the texts of wxWidgets itself.
++	if (auto* translations = wxTranslations::Get()) {
++		translations->AddStdCatalog();
++	}
+ 
+ 	return true;
+ }
 --- a/src/interface/QueueView.cpp
 +++ b/src/interface/QueueView.cpp
 @@ -2746,8 +2746,10 @@

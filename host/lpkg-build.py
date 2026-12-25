@@ -199,11 +199,9 @@ def constraint_match(c, version):
     return True
 
 
-def package_file_name(pid):
-    name = pid[len('org.likeos.'):] if pid.startswith('org.likeos.') else pid
-    if name.startswith('lib.'):
-        name = 'lib-' + name[4:]
-    return name + '.lpkg'
+def package_file_name(recipe_dir):
+    """What the file is called: like the recipe's directory."""
+    return os.path.basename(os.path.abspath(recipe_dir)) + '.lpkg'
 
 
 # --- keys and signatures ---------------------------------------------------
@@ -1471,7 +1469,7 @@ def build_one(args, directory, sources, system_dirs, signer, capabilities,
     install_probe = recipe.manifest(0, built)
     os.makedirs(args.work, exist_ok=True)
     os.makedirs(args.out, exist_ok=True)
-    out = os.path.join(args.out, package_file_name(recipe.id))
+    out = os.path.join(args.out, package_file_name(recipe.dir))
     with tempfile.TemporaryDirectory(dir=args.work) as work:
         strip_files(recipe.files, work)
         entries = {}
@@ -1942,9 +1940,6 @@ def cmd_index(args):
             raise Fail('%s and %s are both %s' % (ids[m['id']], name,
                                                   m['id']))
         ids[m['id']] = name
-        if name != package_file_name(m['id']):
-            raise Fail('%s has to be called %s'
-                       % (path, package_file_name(m['id'])))
         h = hashlib.sha256()
         with open(path, 'rb') as f:
             while True:
@@ -2009,7 +2004,7 @@ def cmd_sources(args):
         r = load_json(path)
         if 'sources' not in r:
             continue
-        stem = package_file_name(r['id'])[:-len('.lpkg')]
+        stem = package_file_name(os.path.dirname(path))[:-len('.lpkg')]
         if not os.path.exists(os.path.join(args.directory, stem + '.lpkg')):
             continue
         name = '%s-%s' % (stem, r['version'])

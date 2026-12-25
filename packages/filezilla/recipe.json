@@ -1,8 +1,8 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.filezilla",
+  "id": "org.filezilla-project.filezilla",
   "name": "FileZilla",
-  "version": "3.72.1-2",
+  "version": "3.72.1-3",
   "upstream": { "list": "ports/xorg/packages/packages.list", "package": "filezilla" },
   "type": "application",
   "category": "Network",
@@ -20,16 +20,16 @@
   "desktop_entry": "filezilla.desktop",
   "icon": "filezilla",
   "dependencies": [
-    { "name": "org.likeos.cairo", "version": ">=1.14" },
-    { "name": "org.likeos.dbus", "version": ">=1.12" },
-    { "name": "org.likeos.gdk-pixbuf", "version": ">=2.36" },
-    { "name": "org.likeos.glib", "version": ">=2.66" },
-    { "name": "org.likeos.gtk3", "version": ">=3.24" },
-    { "name": "org.likeos.lib.filezilla", "version": ">=0.59 <0.60" },
-    { "name": "org.likeos.lib.fzssh", "version": "=1.5.2" },
-    { "name": "org.likeos.lib.wxwidgets-3.2", "version": ">=3.2.12-2 <3.3" },
-    { "name": "org.likeos.libstdcxx", "version": ">=13" },
-    { "name": "org.likeos.sqlite", "version": ">=3.35" }
+    { "name": "org.cairographics.cairo", "version": ">=1.14" },
+    { "name": "org.freedesktop.dbus", "version": ">=1.12" },
+    { "name": "org.gnome.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.filezilla-project.libfilezilla", "version": ">=0.59 <0.60" },
+    { "name": "org.filezilla-project.fzssh", "version": "=1.5.2" },
+    { "name": "org.wxwidgets.wxwidgets-3.2", "version": ">=3.2.12-2 <3.3" },
+    { "name": "org.gnu.libstdcxx", "version": ">=13" },
+    { "name": "org.sqlite.sqlite", "version": ">=3.35" }
   ],
   "files": [
     { "from": "overlay:usr/bin/filezilla", "to": "bin/" },

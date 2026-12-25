@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.openssh",
+  "id": "org.openbsd.openssh",
   "name": "OpenSSH",
   "version": "10.4p1-1",
   "type": "application",
@@ -15,7 +15,7 @@
   "license_files": [ "tree:ports/openssh-10.4p1/LICENCE" ],
   "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
   "dependencies": [
-    { "name": "org.likeos.openssl", "version": ">=3.5 <4" }
+    { "name": "org.openssl.openssl", "version": ">=3.5 <4" }
   ],
   "files": [
     { "from": "openssh:bin/ssh", "to": "bin/" },

@@ -202,7 +202,7 @@ GdkPixbuf *app_logo(App *app, int size)
 		GError *err = NULL;
 
 		app->logo = gdk_pixbuf_new_from_resource(
-			"/org/likeos/installer/likeos-logo.png", &err);
+			"/net/likeos/installer/likeos-logo.png", &err);
 		if (!app->logo) {
 			g_debug("logo: %s", err ? err->message : "?");
 			g_clear_error(&err);

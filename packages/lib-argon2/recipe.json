@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.lib.argon2",
+  "id": "io.github.p-h-c.argon2",
   "name": "Argon2",
   "version": "20190702-1",
   "upstream": { "list": "ports/xorg/packages/packages.list", "package": "argon2" },

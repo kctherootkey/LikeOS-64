@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.xfce4-terminal",
+  "id": "org.xfce.xfce4-terminal",
   "name": "Xfce Terminal",
   "version": "1.2.0-1",
   "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "xfce4-terminal" },
@@ -22,16 +22,16 @@
   "desktop_entry": "xfce4-terminal.desktop",
   "icon": "org.xfce.terminal",
   "dependencies": [
-    { "name": "org.likeos.atk", "version": ">=2.10" },
-    { "name": "org.likeos.cairo", "version": ">=1.14" },
-    { "name": "org.likeos.gdk-pixbuf", "version": ">=2.36" },
-    { "name": "org.likeos.glib", "version": ">=2.88" },
-    { "name": "org.likeos.gtk3", "version": ">=3.24" },
-    { "name": "org.likeos.lib.vte", "version": ">=0.84" },
-    { "name": "org.likeos.lib.xfce", "version": ">=4.20" },
-    { "name": "org.likeos.libx11", "version": ">=1.6" },
-    { "name": "org.likeos.pango", "version": ">=1.44" },
-    { "name": "org.likeos.pcre2", "version": ">=10.30" }
+    { "name": "org.gnome.atk", "version": ">=2.10" },
+    { "name": "org.cairographics.cairo", "version": ">=1.14" },
+    { "name": "org.gnome.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.gnome.glib", "version": ">=2.88" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.gnome.vte", "version": ">=0.84" },
+    { "name": "org.xfce.libxfce4", "version": ">=4.20" },
+    { "name": "org.x.libx11", "version": ">=1.6" },
+    { "name": "org.gnome.pango", "version": ">=1.44" },
+    { "name": "org.pcre.pcre2", "version": ">=10.30" }
   ],
   "files": [
     { "from": "sysroot:usr/bin/xfce4-terminal", "to": "bin/" },

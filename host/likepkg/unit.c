@@ -135,7 +135,7 @@ static void constraints(void)
 static void ids(void)
 {
 	static const char *const good[] = {
-		"org.likeos.hexchat", "org.likeos.lib.wxwidgets-3.2", "a.b",
+		"io.github.hexchat", "org.wxwidgets.wxwidgets-3.2", "a.b",
 		"0.9", "x-y.z",
 	}, *const bad[] = {
 		"", "org", "org.", ".org.a", "org..a", "Org.a", "org.a-",
@@ -354,12 +354,12 @@ static void small(void)
 	CHECK(!b.failed && b.len == strlen(b.p) && b.len == 3890);
 	lp_buf_free(&b);
 	/* The only directories removed with their contents */
-	CHECK(lp_is_version_dir("/Applications/org.likeos.a/versions/1.0"));
+	CHECK(lp_is_version_dir("/Applications/net.likeos.a/versions/1.0"));
 	CHECK(lp_is_version_dir("/usr/lib/likeos/x/versions/1.0-1"));
-	CHECK(!lp_is_version_dir("/Applications/org.likeos.a/versions"));
-	CHECK(!lp_is_version_dir("/Applications/org.likeos.a/versions/"));
-	CHECK(!lp_is_version_dir("/Applications/org.likeos.a/versions/.."));
-	CHECK(!lp_is_version_dir("/Applications/org.likeos.a/versions/1/x"));
+	CHECK(!lp_is_version_dir("/Applications/net.likeos.a/versions"));
+	CHECK(!lp_is_version_dir("/Applications/net.likeos.a/versions/"));
+	CHECK(!lp_is_version_dir("/Applications/net.likeos.a/versions/.."));
+	CHECK(!lp_is_version_dir("/Applications/net.likeos.a/versions/1/x"));
 	CHECK(!lp_is_version_dir("/Applications/../versions/1"));
 	CHECK(!lp_is_version_dir("/usr/lib/versions/1"));
 	CHECK(!lp_is_version_dir("/usr"));

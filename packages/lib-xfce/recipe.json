@@ -1,6 +1,6 @@
 {
   "comment": "Copyright (C) 2026 The LikeOS Project",
-  "id": "org.likeos.lib.xfce",
+  "id": "org.xfce.libxfce4",
   "name": "Xfce libraries",
   "version": "4.20.2-1",
   "upstream": { "list": "ports/xorg/gtk3/packages.list", "package": "libxfce4ui" },
@@ -12,13 +12,13 @@
   "license": "LGPL-2.0-or-later AND GPL-2.0-only",
   "license_files": [ "COPYING.LIB", "COPYING" ],
   "dependencies": [
-    { "name": "org.likeos.atk", "version": ">=2.10" },
-    { "name": "org.likeos.gdk-pixbuf", "version": ">=2.36" },
-    { "name": "org.likeos.glib", "version": ">=2.88" },
-    { "name": "org.likeos.gtk3", "version": ">=3.24" },
-    { "name": "org.likeos.lib.startup-notification", "version": ">=0.12" },
-    { "name": "org.likeos.libintl", "version": ">=0.19" },
-    { "name": "org.likeos.libx11", "version": ">=1.6" }
+    { "name": "org.gnome.atk", "version": ">=2.10" },
+    { "name": "org.gnome.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.gnome.glib", "version": ">=2.88" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.freedesktop.startup-notification", "version": ">=0.12" },
+    { "name": "org.gnu.libintl", "version": ">=0.19" },
+    { "name": "org.x.libx11", "version": ">=1.6" }
   ],
   "files": [
     { "from": "sysroot:usr/lib/libxfce4util.so.*", "to": "lib/", "links": "keep" },

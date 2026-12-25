@@ -25,7 +25,7 @@
 #include "pk-store.h"
 #include "pk-ui.h"
 
-#define APP_ID "org.likeos.PackageInstaller"
+#define APP_ID "net.likeos.PackageInstaller"
 #define TITLE "LikeOS Package Installer"
 #define ICON "likeos-package-installer"
 #define MANAGER "likeos-application-manager"
@@ -704,7 +704,7 @@ static void fill_needs(App *a, const struct lp_package *p)
 		if (planned_op(a, id))
 			continue;
 		name = pk_store_name(a->store, id);
-		if (!pk_is_library_id(id)) {
+		if (pk_store_is_part(a->store, id)) {
 			g_ptr_array_add(parts, name);
 			continue;
 		}

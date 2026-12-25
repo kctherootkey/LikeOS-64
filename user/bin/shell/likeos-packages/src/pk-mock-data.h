@@ -5,7 +5,7 @@
 // Copyright (C) 2026 The LikeOS Project
 
 static const MockSeed seeds[] = {
-	{ .id = "org.likeos.chromium",
+	{ .id = "com.google.chromium",
 	  .name = "Chromium",
 	  .version = "160.0.8201.44-1",
 	  .installed = "159.0.8154.112-1", .previous = "",
@@ -22,8 +22,10 @@ static const MockSeed seeds[] = {
 		  "program LikeOS opens links with.",
 	  .homepage = "https://www.chromium.org/",
 	  .desktop = "chromium.desktop", .icon = "chromium", .picture = "likeos-chromium",
-	  .deps = "atk cairo dbus expat glib lib.nss libx11 pango" },
-	{ .id = "org.likeos.claws-mail",
+	  .deps = "org.gnome.atk org.cairographics.cairo org.freedesktop.dbus "
+		  "io.github.libexpat org.gnome.glib org.mozilla.nss "
+		  "org.x.libx11 org.gnome.pango" },
+	{ .id = "org.claws-mail.claws-mail",
 	  .name = "Claws Mail",
 	  .version = "4.4.0-1",
 	  .installed = "4.4.0-1", .previous = "",
@@ -43,9 +45,12 @@ static const MockSeed seeds[] = {
 		  "lists and for sieve filters on the server are included.",
 	  .homepage = "https://www.claws-mail.org/",
 	  .desktop = "claws-mail.desktop", .icon = "claws-mail", .picture = "claws-mail",
-	  .deps = "cairo curl expat gdk-pixbuf glib gnutls gtk3 lib.etpan "
-		  "lib.startup-notification libiconv libintl nettle pango" },
-	{ .id = "org.likeos.hexchat",
+	  .deps = "org.cairographics.cairo se.curl.curl io.github.libexpat "
+		  "org.gnome.gdk-pixbuf org.gnome.glib org.gnutls.gnutls "
+		  "org.gtk.gtk3 org.etpan.libetpan "
+		  "org.freedesktop.startup-notification org.gnu.libiconv "
+		  "org.gnu.libintl org.gnu.nettle org.gnome.pango" },
+	{ .id = "io.github.hexchat",
 	  .name = "HexChat",
 	  .version = "2.17.0-1",
 	  .installed = "2.16.2-1", .previous = "",
@@ -63,8 +68,10 @@ static const MockSeed seeds[] = {
 		  "mentioned.  Connections can be encrypted.",
 	  .homepage = "https://hexchat.github.io/",
 	  .desktop = "io.github.Hexchat.desktop", .icon = "io.github.Hexchat", .picture = "hexchat",
-	  .deps = "gdk-pixbuf glib lib.gtk2 libintl libx11 openssl pango" },
-	{ .id = "org.likeos.mousepad",
+	  .deps = "org.gnome.gdk-pixbuf org.gnome.glib org.gtk.gtk2 "
+		  "org.gnu.libintl org.x.libx11 org.openssl.openssl "
+		  "org.gnome.pango" },
+	{ .id = "org.xfce.mousepad",
 	  .name = "Mousepad",
 	  .version = "0.7.0-1",
 	  .installed = "", .previous = "",
@@ -81,8 +88,8 @@ static const MockSeed seeds[] = {
 		  "open the last time if you want it to.",
 	  .homepage = "https://docs.xfce.org/apps/mousepad/start",
 	  .desktop = "org.xfce.mousepad.desktop", .icon = "org.xfce.mousepad", .picture = "mousepad",
-	  .deps = "glib lib.mousepad libintl" },
-	{ .id = "org.likeos.galculator",
+	  .deps = "org.gnome.glib org.xfce.libmousepad org.gnu.libintl" },
+	{ .id = "org.mnim.galculator",
 	  .name = "Galculator",
 	  .version = "2.1.4-1",
 	  .installed = "2.1.4-1", .previous = "",
@@ -100,8 +107,9 @@ static const MockSeed seeds[] = {
 		  "calculation in view.",
 	  .homepage = "http://galculator.mnim.org/",
 	  .desktop = "galculator.desktop", .icon = "galculator", .picture = "galculator",
-	  .deps = "glib gtk3 libintl pango" },
-	{ .id = "org.likeos.xfce4-terminal",
+	  .deps = "org.gnome.glib org.gtk.gtk3 org.gnu.libintl "
+		  "org.gnome.pango" },
+	{ .id = "org.xfce.xfce4-terminal",
 	  .name = "Xfce Terminal",
 	  .version = "1.2.0-1",
 	  .installed = "1.2.0-1", .previous = "1.1.5-1",
@@ -118,9 +126,11 @@ static const MockSeed seeds[] = {
 		  "the theme of the desktop until you choose your own.",
 	  .homepage = "https://docs.xfce.org/apps/terminal/start",
 	  .desktop = "xfce4-terminal.desktop", .icon = "org.xfce.terminal", .picture = "org.xfce.terminal",
-	  .deps = "atk cairo gdk-pixbuf glib gtk3 lib.vte lib.xfce libx11 "
-		  "pango pcre2" },
-	{ .id = "org.likeos.openssh",
+	  .deps = "org.gnome.atk org.cairographics.cairo org.gnome.gdk-pixbuf "
+		  "org.gnome.glib org.gtk.gtk3 org.gnome.vte "
+		  "org.xfce.libxfce4 org.x.libx11 org.gnome.pango "
+		  "org.pcre.pcre2" },
+	{ .id = "org.openbsd.openssh",
 	  .name = "OpenSSH",
 	  .version = "10.2p1-1",
 	  .installed = "10.2p1-1", .previous = "",
@@ -138,8 +148,8 @@ static const MockSeed seeds[] = {
 		  "off until you enable it in /etc/inittab.",
 	  .homepage = "https://www.openssh.com/",
 	  .desktop = "", .icon = "", .picture = "openssh",
-	  .deps = "openssl" },
-	{ .id = "org.likeos.filezilla",
+	  .deps = "org.openssl.openssl" },
+	{ .id = "org.filezilla-project.filezilla",
 	  .name = "FileZilla",
 	  .version = "3.72.1-1",
 	  .installed = "", .previous = "",
@@ -160,9 +170,12 @@ static const MockSeed seeds[] = {
 		  "Business Follows Srl",
 	  .homepage = "https://filezilla-project.org/",
 	  .desktop = "filezilla.desktop", .icon = "filezilla", .picture = "filezilla",
-	  .deps = "cairo dbus gdk-pixbuf glib gtk3 lib.filezilla lib.fzssh "
-		  "lib.wxwidgets-3.2 libstdcxx sqlite" },
-	{ .id = "org.likeos.lib.gtk2",
+	  .deps = "org.cairographics.cairo org.freedesktop.dbus "
+		  "org.gnome.gdk-pixbuf org.gnome.glib org.gtk.gtk3 "
+		  "org.filezilla-project.libfilezilla "
+		  "org.filezilla-project.fzssh org.wxwidgets.wxwidgets-3.2 "
+		  "org.gnu.libstdcxx org.sqlite.sqlite" },
+	{ .id = "org.gtk.gtk2",
 	  .name = "GTK 2",
 	  .version = "2.24.33-1",
 	  .installed = "2.24.33-1", .previous = "",
@@ -176,9 +189,11 @@ static const MockSeed seeds[] = {
 		  "does not need it.",
 	  .homepage = "https://www.gtk.org/",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "atk cairo fontconfig gdk-pixbuf glib libintl libx11 "
-		  "pango" },
-	{ .id = "org.likeos.lib.gtksourceview4",
+	  .deps = "org.gnome.atk org.cairographics.cairo "
+		  "org.freedesktop.fontconfig org.gnome.gdk-pixbuf "
+		  "org.gnome.glib org.gnu.libintl org.x.libx11 "
+		  "org.gnome.pango" },
+	{ .id = "org.gnome.gtksourceview4",
 	  .name = "GtkSourceView 4",
 	  .version = "4.8.4-1",
 	  .installed = "", .previous = "",
@@ -192,8 +207,10 @@ static const MockSeed seeds[] = {
 		  "colour schemes, line numbers and searching.",
 	  .homepage = "https://gitlab.gnome.org/GNOME/gtksourceview",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "atk cairo gdk-pixbuf glib gtk3 libintl libxml2 pango" },
-	{ .id = "org.likeos.lib.mousepad",
+	  .deps = "org.gnome.atk org.cairographics.cairo org.gnome.gdk-pixbuf "
+		  "org.gnome.glib org.gtk.gtk3 org.gnu.libintl "
+		  "org.gnome.libxml2 org.gnome.pango" },
+	{ .id = "org.xfce.libmousepad",
 	  .name = "Mousepad library",
 	  .version = "0.7.0-1",
 	  .installed = "", .previous = "",
@@ -206,8 +223,9 @@ static const MockSeed seeds[] = {
 		  "program only starts it.  Nothing else uses this package.",
 	  .homepage = "https://docs.xfce.org/apps/mousepad/start",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "glib gtk3 lib.gtksourceview4 libintl pango" },
-	{ .id = "org.likeos.lib.vte",
+	  .deps = "org.gnome.glib org.gtk.gtk3 org.gnome.gtksourceview4 "
+		  "org.gnu.libintl org.gnome.pango" },
+	{ .id = "org.gnome.vte",
 	  .name = "VTE",
 	  .version = "0.84.1-1",
 	  .installed = "0.84.1-1", .previous = "",
@@ -224,8 +242,10 @@ static const MockSeed seeds[] = {
 		  "checks it.",
 	  .homepage = "https://gitlab.gnome.org/GNOME/vte",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "atk cairo glib gnutls gtk3 libintl libstdcxx pango pcre2" },
-	{ .id = "org.likeos.lib.xfce",
+	  .deps = "org.gnome.atk org.cairographics.cairo org.gnome.glib "
+		  "org.gnutls.gnutls org.gtk.gtk3 org.gnu.libintl "
+		  "org.gnu.libstdcxx org.gnome.pango org.pcre.pcre2" },
+	{ .id = "org.xfce.libxfce4",
 	  .name = "Xfce libraries",
 	  .version = "4.20.2-1",
 	  .installed = "4.20.2-1", .previous = "",
@@ -240,9 +260,10 @@ static const MockSeed seeds[] = {
 		  "Xfconf 4.20.0.",
 	  .homepage = "https://www.xfce.org/",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "atk gdk-pixbuf glib gtk3 lib.startup-notification "
-		  "libintl libx11" },
-	{ .id = "org.likeos.lib.startup-notification",
+	  .deps = "org.gnome.atk org.gnome.gdk-pixbuf org.gnome.glib "
+		  "org.gtk.gtk3 org.freedesktop.startup-notification "
+		  "org.gnu.libintl org.x.libx11" },
+	{ .id = "org.freedesktop.startup-notification",
 	  .name = "startup-notification",
 	  .version = "0.12-1",
 	  .installed = "0.12-1", .previous = "",
@@ -257,8 +278,8 @@ static const MockSeed seeds[] = {
 	  .homepage = ""
 		  "https://www.freedesktop.org/wiki/Software/startup-notification/",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "libx11" },
-	{ .id = "org.likeos.lib.etpan",
+	  .deps = "org.x.libx11" },
+	{ .id = "org.etpan.libetpan",
 	  .name = "libEtPan!",
 	  .version = "1.10.1-1",
 	  .installed = "1.10.1-1", .previous = "",
@@ -271,8 +292,8 @@ static const MockSeed seeds[] = {
 		  "and NNTP) and reads mail kept in files.",
 	  .homepage = "https://www.etpan.org/libetpan.html",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "libiconv openssl" },
-	{ .id = "org.likeos.lib.nss",
+	  .deps = "org.gnu.libiconv org.openssl.openssl" },
+	{ .id = "org.mozilla.nss",
 	  .name = "Network Security Services",
 	  .version = "3.135-1",
 	  .installed = "3.135-1", .previous = "",
@@ -287,8 +308,8 @@ static const MockSeed seeds[] = {
 		  "the library it is built on.",
 	  .homepage = "https://firefox-source-docs.mozilla.org/security/nss/",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "sqlite" },
-	{ .id = "org.likeos.lib.wxwidgets-3.2",
+	  .deps = "org.sqlite.sqlite" },
+	{ .id = "org.wxwidgets.wxwidgets-3.2",
 	  .name = "wxWidgets 3.2",
 	  .version = "3.2.12-1",
 	  .installed = "", .previous = "",
@@ -302,9 +323,13 @@ static const MockSeed seeds[] = {
 		  "the rest of the desktop.",
 	  .homepage = "https://www.wxwidgets.org/",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "cairo expat fontconfig gdk-pixbuf glib gtk3 libiconv "
-		  "libjpeg libpng libstdcxx libtiff libx11 pango" },
-	{ .id = "org.likeos.lib.filezilla",
+	  .deps = "org.cairographics.cairo io.github.libexpat "
+		  "org.freedesktop.fontconfig org.gnome.gdk-pixbuf "
+		  "org.gnome.glib org.gtk.gtk3 org.gnu.libiconv "
+		  "org.libjpeg-turbo.libjpeg org.libpng.libpng "
+		  "org.gnu.libstdcxx io.gitlab.libtiff org.x.libx11 "
+		  "org.gnome.pango" },
+	{ .id = "org.filezilla-project.libfilezilla",
 	  .name = "libfilezilla",
 	  .version = "0.59.0-1",
 	  .installed = "", .previous = "",
@@ -318,8 +343,9 @@ static const MockSeed seeds[] = {
 		  "and text conversion.",
 	  .homepage = "https://lib.filezilla-project.org/",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "gmp gnutls libiconv libstdcxx nettle" },
-	{ .id = "org.likeos.lib.fzssh",
+	  .deps = "org.gmplib.gmp org.gnutls.gnutls org.gnu.libiconv "
+		  "org.gnu.libstdcxx org.gnu.nettle" },
+	{ .id = "org.filezilla-project.fzssh",
 	  .name = "fzssh",
 	  .version = "1.5.2-1",
 	  .installed = "", .previous = "",
@@ -334,8 +360,10 @@ static const MockSeed seeds[] = {
 		  "Kosse and Business Follows Srl",
 	  .homepage = "https://fzssh.filezilla-project.org/",
 	  .desktop = "", .icon = "", .picture = "",
-	  .deps = "gmp lib.argon2 lib.filezilla libstdcxx nettle" },
-	{ .id = "org.likeos.lib.argon2",
+	  .deps = "org.gmplib.gmp io.github.p-h-c.argon2 "
+		  "org.filezilla-project.libfilezilla org.gnu.libstdcxx "
+		  "org.gnu.nettle" },
+	{ .id = "io.github.p-h-c.argon2",
 	  .name = "Argon2",
 	  .version = "20190702-1",
 	  .installed = "", .previous = "",

@@ -163,14 +163,6 @@ int pk_compare(const struct lp_package *a, const struct lp_package *b)
 	return r ? r : strcmp(a->id, b->id);
 }
 
-#define ORG "org.likeos."
-#define LIB ORG "lib."
-
-gboolean pk_is_library_id(const char *id)
-{
-	return g_str_has_prefix(id, LIB);
-}
-
 char *pk_dependency_name(const char *id)
 {
 	static const struct {
@@ -180,7 +172,6 @@ char *pk_dependency_name(const char *id)
 		{ "atk", "ATK" },
 		{ "curl", "cURL" },
 		{ "dbus", "D-Bus" },
-		{ "expat", "Expat" },
 		{ "freetype", "FreeType" },
 		{ "gdk-pixbuf", "GdkPixbuf" },
 		{ "glib", "GLib" },
@@ -191,6 +182,7 @@ char *pk_dependency_name(const char *id)
 		{ "harfbuzz", "HarfBuzz" },
 		{ "icu", "ICU" },
 		{ "libc", "the C library" },
+		{ "libexpat", "Expat" },
 		{ "libiconv", "iconv" },
 		{ "libintl", "gettext" },
 		{ "libjpeg", "JPEG" },
@@ -207,10 +199,14 @@ char *pk_dependency_name(const char *id)
 		{ "webkitgtk", "WebKitGTK" },
 		{ "zlib", "zlib" },
 	};
-	const char *s = g_str_has_prefix(id, LIB) ? id + strlen(LIB) :
-			g_str_has_prefix(id, ORG) ? id + strlen(ORG) :
-						    id;
+	const char *s = id;
 	char *name;
+
+	/* What follows the last dot that no digit follows: a version may be
+	 * the end of the name, "org.wxwidgets.wxwidgets-3.2". */
+	for (const char *c = id; *c; c++)
+		if (*c == '.' && c[1] && !g_ascii_isdigit(c[1]))
+			s = c + 1;
 
 	for (guint i = 0; i < G_N_ELEMENTS(known); i++)
 		if (!strcmp(s, known[i].id))

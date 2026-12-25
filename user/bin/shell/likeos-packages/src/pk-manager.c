@@ -18,7 +18,7 @@
 #include "pk-store.h"
 #include "pk-ui.h"
 
-#define APP_ID "org.likeos.ApplicationManager"
+#define APP_ID "net.likeos.ApplicationManager"
 #define TITLE "LikeOS Application Manager"
 #define ICON "likeos-application-manager"
 #define INSTALLER "likeos-package-installer"
@@ -176,7 +176,7 @@ static GtkWidget *details_new(App *a, const struct lp_package *p)
 	g_free(para);
 
 	for (size_t i = 0; i < p->ndeps; i++)
-		if (pk_is_library_id(p->deps[i].name))
+		if (!pk_store_is_part(a->store, p->deps[i].name))
 			g_ptr_array_add(libs, pk_store_name(a->store,
 							    p->deps[i].name));
 	needs = libs->len ? pk_join((const char *const *)libs->pdata,
