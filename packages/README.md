@@ -165,27 +165,30 @@ FileZilla into a directory of its own (`fetch.sh`, then `build.sh`), so that
 nothing of them gets into the image.  The icons of FileZilla are drawn by
 `filezilla/draw-icons.py`.
 
-WordCraft is there too, a Rust program.  It is compiled with the Rust compiler
-of the Chromium port, which is only read: the crates and LikeOS's changes to
-them are WordCraft's own (`rust/adapt_crates.py`, `wordcraft/adapt.py`).  Its
-icons are drawn by `wordcraft/draw-icons.py`.
+WordCraft and GridCraft are there too, Rust programs by the same makers.  They
+are compiled with the Rust compiler of the Chromium port, which is only read:
+the crates and LikeOS's changes to them are these ports' own
+(`rust/adapt_crates.py`, and `adapt.py` in `wordcraft/` and `gridcraft/`).
+Their icons are drawn by the `draw-icons.py` of each package.
 
-**A new WordCraft release** takes one command,
+**A new release** of one of them takes one command,
 
     ports/xorg/packages/wordcraft/update.sh --build
+    ports/xorg/packages/gridcraft/update.sh --build
 
 which finds the newest stable release, puts it into the port, compiles it and
 makes and signs the package.  Without `--build` it stops before compiling, with
 `--check` it only says what there is, and a version as argument takes that one.
-What LikeOS changes in WordCraft is found by pattern, not by line number; when
-a release changes one of those places, the script names it and leaves the port
-as it was.  For a change of the package alone raise the revision in
-`wordcraft/recipe.json`.
+What LikeOS changes in the programs is found by pattern, not by line number;
+when a release changes one of those places, the script names it and leaves the
+port as it was.  For a change of the package alone raise the revision in its
+`recipe.json`.
 
-WordCraft is linked with thin link-time optimisation, which takes a machine
-with 12 GB of memory; `WORDCRAFT_LTO=false` before the command does without.
-After a build that was interrupted, `LIKEOS_KEEP_TREE=1 ./build.sh wordcraft`
-in `ports/xorg/packages` goes on with what is compiled already.
+Both are linked with thin link-time optimisation, which takes a machine with
+12 GB of memory; `WORDCRAFT_LTO=false` or `GRIDCRAFT_LTO=false` before the
+command does without.  After a build that was interrupted,
+`LIKEOS_KEEP_TREE=1 ./build.sh gridcraft` in `ports/xorg/packages` goes on with
+what is compiled already.
 
 fzssh is under the GNU Affero General Public License with additional terms
 (`lib-fzssh/NOTICE`): whoever passes on the package has to offer the source

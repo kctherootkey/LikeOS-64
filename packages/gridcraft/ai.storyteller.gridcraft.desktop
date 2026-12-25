@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=GridCraft
+GenericName=Spreadsheet
+GenericName[de]=Tabellenkalkulation
+Comment=Calculate, analyse and chart data; open and save Excel workbooks
+Comment[de]=Daten berechnen, auswerten und in Diagrammen zeigen; Excel-Arbeitsmappen öffnen und speichern
+Exec=gridcraft %F
+TryExec=gridcraft
+Icon=gridcraft
+Terminal=false
+StartupNotify=true
+StartupWMClass=ai.storyteller.gridcraft
+Categories=Office;Spreadsheet;
+Keywords=spreadsheet;workbook;sheet;table;formula;chart;pivot;xlsx;xls;ods;csv;excel;
+MimeType=application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.ms-excel.sheet.macroEnabled.12;application/vnd.openxmlformats-officedocument.spreadsheetml.template;application/vnd.ms-excel.template.macroEnabled.12;application/vnd.ms-excel.sheet.binary.macroEnabled.12;application/vnd.ms-excel;application/vnd.oasis.opendocument.spreadsheet;text/csv;text/tab-separated-values;application/x-sylk;

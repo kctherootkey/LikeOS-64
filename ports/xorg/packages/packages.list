@@ -50,3 +50,11 @@
 -         craft-fonts        b076417b5880bd4154bd22f00695b1d28c6bea83  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
 -         craft-i18n         02f5956811881daad9ea25c87501671b1e140a97  https://github.com/storytold/craft-i18n/archive/%VERSION%.tar.gz
 -         wordcraft          0.22.0     https://github.com/storytold/wordcraft/archive/refs/tags/v%VERSION%.tar.gz
+
+# ---- GridCraft ----------------------------------------------------------
+# WordCraft's sister for spreadsheets.  gridcraft/update.sh takes a new
+# release: it changes the two lines below and the package's version.  The
+# fonts are the ones upstream's release is built with, by commit; they have a
+# name of their own so that each of the two programs is updated by itself.
+-         fonts-gridcraft    b076417b5880bd4154bd22f00695b1d28c6bea83  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
+-         gridcraft          0.20.0     https://github.com/storytold/gridcraft/archive/refs/tags/v%VERSION%.tar.gz

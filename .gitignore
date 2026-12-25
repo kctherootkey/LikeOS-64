@@ -183,11 +183,15 @@
 !/ports/xorg/packages/patches/
 !/ports/xorg/packages/rust/
 !/ports/xorg/packages/wordcraft/
-#     WordCraft's archives, unlike the others, are not tracked: 70 MB for
-#     every new release, and there are many.  fetch.sh gets them; the crates
-#     it is made of come over the network in any case (.cargo/).
+!/ports/xorg/packages/gridcraft/
+#     WordCraft's and GridCraft's archives, unlike the others, are not
+#     tracked: 70 MB for every new release, and there are many.  fetch.sh
+#     gets them; the crates they are made of come over the network in any
+#     case (.cargo/).
 /ports/xorg/packages/wordcraft-*.tar.gz
 /ports/xorg/packages/craft-*.tar.gz
+/ports/xorg/packages/gridcraft-*.tar.gz
+/ports/xorg/packages/fonts-gridcraft-*.tar.gz
 /ports/xorg/packages/.cargo/
 #     Not listed, therefore tracked, and all required to build from a clone:
 #     packages.list (the manifest), fetch/unpack/build/stage/clean.sh, and

@@ -1,0 +1,57 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "ai.storyteller.gridcraft",
+  "name": "GridCraft",
+  "version": "0.20.0-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "gridcraft" },
+  "type": "application",
+  "category": "Office",
+  "summary": "Calculate and chart data, and open Excel workbooks",
+  "description": [
+    "GridCraft is a spreadsheet program.  It opens and saves Excel workbooks (.xlsx) and CSV files, and takes data from the older .xls, from .xlsb and from OpenDocument (.ods); sheets can be exported as PDF and HTML.",
+    "Over 500 functions, charts, tables, pivot tables, conditional formatting, filters and comments are where people who know other spreadsheets look for them.  Every command is also there without a window, in gridcraft-cli.",
+    "GridCraft is young and changes quickly: keep a copy of important workbooks.",
+    "With \"System\" as its display theme it has the colours of LikeOS Classic."
+  ],
+  "homepage": "https://getartcraft.com/apps/gridcraft",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "overlay:usr/share/doc/gridcraft/LICENSE-MIT",
+    "overlay:usr/share/doc/gridcraft/LICENSE-APACHE",
+    "overlay:usr/share/doc/gridcraft/NOTICE"
+  ],
+  "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
+  "entrypoint": "bin/gridcraft",
+  "desktop_entry": "ai.storyteller.gridcraft.desktop",
+  "icon": "gridcraft",
+  "dependencies": [
+    { "name": "org.freedesktop.fontconfig", "version": ">=2.13",
+      "reason": "Loaded by the program while it runs, to find fonts." },
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.x.libx11", "version": ">=1.6",
+      "reason": "Loaded by the program while it runs, for its window." }
+  ],
+  "files": [
+    { "from": "overlay:usr/bin/gridcraft", "to": "bin/" },
+    { "from": "overlay:usr/bin/gridcraft-cli", "to": "bin/" },
+    { "from": "overlay:usr/bin/gridcraft-desktop", "to": "bin/",
+      "comment": "The desktop's file dialogs; the program looks for it beside itself." },
+    { "from": "overlay:usr/share/doc/gridcraft", "to": "share/doc/gridcraft/",
+      "comment": "The licences of the fonts and of the libraries inside the program." },
+    { "from": "ai.storyteller.gridcraft.desktop", "to": "share/applications/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/gridcraft.desktop" },
+    { "from": "icons/hicolor", "to": "share/icons/hicolor/" },
+    { "from": "icons/hicolor", "to": "share/icons/LikeOS/" },
+    { "from": "icons/LikeOS-CDE", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/gridcraft", "source": "bin/gridcraft" },
+    { "kind": "link", "path": "/usr/bin/gridcraft-cli", "source": "bin/gridcraft-cli" },
+    { "kind": "copy", "path": "/usr/share/applications/ai.storyteller.gridcraft.desktop",
+      "source": "share/applications/ai.storyteller.gridcraft.desktop" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*.png" },
+    { "kind": "shortcut", "path": "gridcraft.desktop",
+      "source": "share/desktop/gridcraft.desktop" }
+  ]
+}

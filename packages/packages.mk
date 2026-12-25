@@ -27,8 +27,8 @@ PACKAGES_OUT = $(PACKAGES_DIR)/out
 PACKAGES_WORK = $(PACKAGES_DIR)/.work
 PACKAGES_PUBKEY = res/etc/likeos/packages/keys/likeos.pub
 PACKAGES_TOOL = python3 host/lpkg-build.py
-# FileZilla, WordCraft and what else only packages need: ports whose files
-# never go into the image's own sysroot.
+# FileZilla, WordCraft, GridCraft and what else only packages need: ports
+# whose files never go into the image's own sysroot.
 PACKAGES_PORTS_DIR = ports/xorg/packages
 
 # On the image from the start.
@@ -39,7 +39,7 @@ PACKAGES_PREINSTALLED_LIBS = lib-gtk2 lib-gtksourceview4 lib-mousepad lib-vte \
 	lib-xfce lib-startup-notification lib-etpan lib-nss
 # Only in the repository, built from PACKAGES_PORTS_DIR.
 PACKAGES_FROM_PORTS = filezilla lib-filezilla lib-fzssh lib-wxwidgets-3.2 \
-	lib-argon2 wordcraft
+	lib-argon2 wordcraft gridcraft
 
 PACKAGES = $(PACKAGES_PREINSTALLED) $(PACKAGES_PREINSTALLED_LIBS) \
 	$(PACKAGES_FROM_PORTS)
@@ -81,9 +81,10 @@ $(call packages_files,$(filter openssh,$(PACKAGES_DUE))): \
 $(if $(filter $(PACKAGES_FROM_PORTS),$(PACKAGES_DUE)),$(call \
 	packages_files,$(PACKAGES_DUE)): | packages-ports)
 
-# WordCraft is compiled with the Rust compiler that comes with Chromium's tree.
+# WordCraft and GridCraft are compiled with the Rust compiler that comes with
+# Chromium's tree.
 # Only a tree without one needs that port first: a Chromium that is merely
-# older than its sources has it, and is not compiled for WordCraft's sake.
+# older than its sources has it, and is not compiled for their sake.
 packages-ports: | $(GTK3_SENTINEL) $(if $(wildcard \
 	ports/xorg/chromium/chromium-*/third_party/rust-toolchain/bin/cargo),,$(CHROMIUM_STAMP))
 	$(if $(BUILD_PACKAGES),$(PACKAGES_PORTS_DIR)/clean.sh)
@@ -126,6 +127,7 @@ packages_source_galculator = $(XORG_SYSROOT)/usr/bin/galculator
 packages_source_xfce4-terminal = $(XORG_SYSROOT)/usr/bin/xfce4-terminal
 packages_source_filezilla = $(PACKAGES_PORTS_DIR)/.stamps/filezilla
 packages_source_wordcraft = $(PACKAGES_PORTS_DIR)/.stamps/wordcraft
+packages_source_gridcraft = $(PACKAGES_PORTS_DIR)/.stamps/gridcraft
 packages-stale: | $(PACKAGES_OUT)/index.json.sig
 	@$(foreach p,$(PACKAGES),f=$(PACKAGES_OUT)/$(p).lpkg; \
 	if [ -f $$f ] && [ -n "$$(find $(PACKAGES_DIR)/$(p) \

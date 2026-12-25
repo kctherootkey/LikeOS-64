@@ -111,6 +111,11 @@ inputs_of() {
 				"$root/packages/wordcraft/icons"/*/*/apps/*.png
 			grep ' craft-' "$list"
 		fi
+		if [ "$1" = gridcraft ]; then
+			cat "$here/gridcraft"/* "$here/rust"/*.py \
+				"$root/packages/gridcraft/icons"/*/*/apps/*.png
+			grep ' fonts-gridcraft ' "$list"
+		fi
 		cat "$here/wide-string.h" "$here/wide-string.cpp"
 	} | sha256sum | cut -d' ' -f1
 }
@@ -295,6 +300,15 @@ build_craft_i18n() {
 
 build_wordcraft() {
 	sh "$here/wordcraft/build.sh"
+}
+
+# Only unpacked, as WordCraft's.
+build_fonts_gridcraft() {
+	[ -d fonts ]
+}
+
+build_gridcraft() {
+	sh "$here/gridcraft/build.sh"
 }
 
 if [ "$dry" = 0 ] && ! build_wide_string; then
