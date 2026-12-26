@@ -2092,7 +2092,8 @@ def main():
 
     p = sub.add_parser('build', help='make packages from recipes')
     p.add_argument('recipe', nargs='+', metavar='RECIPE_DIR')
-    p.add_argument('--out', default=os.path.join(PACKAGES, 'out'))
+    p.add_argument('--out', required=True, metavar='DIR',
+                   help='where they go: packages/out/CODENAME')
     p.add_argument('--work', default=os.path.join(PACKAGES, '.work'))
     p.add_argument('--system-libs', action='append', nargs='+',
                    metavar='DIR', help="directories with LikeOS's libraries")

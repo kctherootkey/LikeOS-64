@@ -6,9 +6,10 @@
 # ROOTFS_EPOCH, ...).
 #
 #   packages/NAME/recipe.json   what goes into a package (packages/README.md)
-#   packages/out                the packages with their index, pictures and
-#                               source code:
-#                               exactly what is uploaded to the repository
+#   packages/out/CODENAME       the packages of this release with their index,
+#                               pictures and source code: exactly what is
+#                               uploaded, as the repository's directory of
+#                               the same name
 #
 # A package is built once.  `make' builds the ones that are missing and leaves
 # the others alone, whatever changed in their sources: users get a new package
@@ -23,7 +24,7 @@
 # Copyright (C) 2026 The LikeOS Project
 
 PACKAGES_DIR = packages
-PACKAGES_OUT = $(PACKAGES_DIR)/out
+PACKAGES_OUT = $(PACKAGES_DIR)/out/$(CODENAME)
 PACKAGES_WORK = $(PACKAGES_DIR)/.work
 PACKAGES_PUBKEY = res/etc/likeos/packages/keys/likeos.pub
 PACKAGES_TOOL = python3 host/lpkg-build.py
@@ -255,8 +256,9 @@ $(MAKE) -C $(LIKEPKG_DIR) clean
 $(MAKE) -C $(LIKEPKGD_DIR) clean
 endef
 
-# The packages, and the trees of the ports only they need.  The tarballs, the
-# public key and, outside this tree, the signing key stay.
+# The packages of this release, and the trees of the ports only they need.  The
+# tarballs, the packages of other releases, the public key and, outside this
+# tree, the signing key stay.
 define PACKAGES_DISTCLEAN
 rm -rf $(PACKAGES_OUT) $(PACKAGES_WORK)
 $(PACKAGES_PORTS_DIR)/clean.sh

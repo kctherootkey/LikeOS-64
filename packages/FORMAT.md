@@ -195,7 +195,8 @@ A failing cache refresh is reported and does not undo the transaction.
 | `.../current` | relative link `versions/<version>` |
 | `.../versions/<version>/.lpkg/` | the package's own `manifest.json`, `checksums`, `signature`, `metadata/` |
 | `/usr/lib/likeos/lib/` | links to the shared libraries of library packages, by soname; the program loader searches it after `/lib` |
-| `/etc/likeos/packages/repositories.conf` | `url = https://packages.systemtrap.com/`, one or more, `#` comments |
+| `/etc/likeos/packages/repositories.conf` | `url = https://packages.systemtrap.com/potato`, one or more, `#` comments; the directory is the codename of the release |
+| `/etc/likeos-release` | the version and codename of LikeOS |
 | `/etc/likeos/packages/keys/` | trusted keys |
 | `/usr/share/likeos/packages/system.json` | what LikeOS itself provides (below) |
 | `/var/lib/likepkg/database/packages.db` | SQLite; the directory is 0700 and the file 0600: only root opens it |

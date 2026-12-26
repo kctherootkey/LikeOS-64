@@ -19,8 +19,14 @@ names the places
 gets packages from, one on a line:
 .PP
 .nf
-    url = https://packages.systemtrap.com/
+    url = https://packages.systemtrap.com/potato
 .fi
+.PP
+Every release of LikeOS has a directory of its own there, named by its
+codename,
+.B VERSION_CODENAME
+in
+.IR /etc/likeos-release .
 .PP
 Empty lines and lines beginning with # are ignored.  The address has to begin
 with https:.  A directory of this computer can be named with file:, for

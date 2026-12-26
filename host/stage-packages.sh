@@ -12,13 +12,16 @@
 #   stage-packages.sh -l LIKEPKG -c GLIB-COMPILE-SCHEMAS -r DIR -k KEY.pub \
 #           -s SYSTEM.json STAGING-ROOT NAME...
 #
-#   -r  the directory with the packages and their index (packages/out)
+#   -r  the directory with the packages and their index (packages/out/CODENAME)
 #   -s  written by "lpkg-build.py system"
 #
 # NAME is the file name of a package without .lpkg.  The named packages are
 # recorded as chosen by the user, the libraries they need as needed by them.
 # One that is not there is left out with a message: an image without a browser
 # is a working image.
+#
+# The tree has its etc/likeos-release already: the codename in there is the
+# directory of the repository this release takes its packages from.
 #
 # SOURCE_DATE_EPOCH, when set, is the time the database records.  Can be
 # repeated on the same tree.
@@ -62,6 +65,20 @@ install -d -m 0755 "$root/etc/likeos" "$etc" "$etc/keys" \
 install -m 0644 "$key" "$etc/keys/"
 install -m 0644 "$system" "$root/usr/share/likeos/packages/system.json"
 
+codename=$(sed -n 's/^VERSION_CODENAME=//p' "$root/etc/likeos-release")
+case $codename in
+'' | *[!a-z0-9-]*)
+	echo "stage-packages.sh: $root/etc/likeos-release: the codename" \
+		"\"$codename\" cannot be a directory of the repository" >&2
+	exit 1
+	;;
+esac
+# The repository list of this release.
+repositories() {
+	sed "s/@VERSION_CODENAME@/$codename/" "$conf" >"$etc/repositories.conf"
+	chmod 0644 "$etc/repositories.conf"
+}
+
 # The package's id, from the index beside it.
 id_of() {
 	python3 -c 'import json, sys
@@ -91,7 +108,7 @@ run() {
 if [ -n "$ids" ]; then
 	# The directory serves as the repository, so that the libraries are
 	# found, and recorded, as what the programs need.
-	trap 'install -m 0644 "$conf" "$etc/repositories.conf"' EXIT
+	trap repositories EXIT
 	echo "url = file://$out/" >"$etc/repositories.conf"
 	run refresh
 	run install -y $ids
@@ -100,5 +117,5 @@ if [ -n "$ids" ]; then
 	# of a running system.
 	find "$root/var/lib/likepkg/cache" -type f -exec rm -f {} +
 else
-	install -m 0644 "$conf" "$etc/repositories.conf"
+	repositories
 fi

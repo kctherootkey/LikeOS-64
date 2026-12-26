@@ -9,10 +9,10 @@ This file is about what goes in.
 ## The builder
 
     host/lpkg-build.py keygen
-    host/lpkg-build.py build packages/<name>... --system-libs DIR...
-    host/lpkg-build.py index packages/out
-    host/lpkg-build.py sources packages/out
-    host/lpkg-build.py verify packages/out/*.lpkg
+    host/lpkg-build.py build packages/<name>... --out packages/out/potato --system-libs DIR...
+    host/lpkg-build.py index packages/out/potato
+    host/lpkg-build.py sources packages/out/potato
+    host/lpkg-build.py verify packages/out/potato/*.lpkg
     host/lpkg-build.py system OUT
 
 It needs Python 3.12 and, for Ed25519, either the Python package
@@ -30,15 +30,16 @@ key no installed system accepts another update.**
 
 **build** collects the files, checks them, strips them (`NO_STRIP=1` or
 `NO_STRIP_USER=1` keeps the symbols), signs the package and writes it to
-`packages/out` (`--out`).  The same recipe, files and `SOURCE_DATE_EPOCH` give
+the directory `--out`, `packages/out/<codename>` for a release.  The same recipe, files and `SOURCE_DATE_EPOCH` give
 the same bytes.  `--system-libs` names the directories with the libraries
 LikeOS itself has, normally `build/ext4_staging/lib`.  `--source NAME=DIR`
 moves one of the sources below.
 
 **index** checks every package in a directory and writes `index.json`, its
 signature, `icons/` and `screenshots/`.  That directory is what is uploaded to
-the repository.  The serial of the index rises when the packages change and
-stays when they do not.
+the repository, into the directory of the release: LikeOS 0.2.10 has the
+codename `potato` and looks in `https://packages.systemtrap.com/potato`.  The
+serial of the index rises when the packages change and stays when they do not.
 
 **sources** writes `sources/<package>-<version>.tar` beside the packages: the
 unchanged upstream archives, the patches and the build scripts of every
@@ -61,9 +62,10 @@ the port manifests, so they cannot be forgotten.  LikeOS's own version is
 `packages/packages.mk`, a part of the top-level Makefile, runs all of this:
 
 - `make` (or only `make packages`) builds the packages that are missing in
-  `packages/out` and leaves the others alone, whatever changed in their
+  `packages/out/<codename>` (`packages/out/potato` for LikeOS 0.2.10) and leaves the others alone, whatever changed in their
   sources; it says which ones are older than what they are made from.
-  `make clean` keeps them, `make distclean` deletes them.
+  `make clean` keeps them, `make distclean` deletes them; those of other
+  releases stay.
 - To build one again, delete its file and run `make`.
 - `make BUILD_PACKAGES=1` builds all of them again, FileZilla and its
   libraries from source.
@@ -78,7 +80,12 @@ on a copy of the staged image.
 
 **A new version**: raise `version` in the recipe (the part after `-` when only
 the package changes), delete the old file, run `make packages`, upload
-`packages/out`.
+`packages/out/<codename>` as the repository's directory of the same name.
+
+**A new release of LikeOS**: `LIKEOS_VERSION` and `CODENAME` in the top-level
+Makefile.  `/etc/likeos-release` and the address in
+`/etc/likeos/packages/repositories.conf` follow from them.  The directory with
+the new codename has to be in the repository before the first system asks.
 
 ## The recipe
 

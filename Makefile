@@ -46,11 +46,13 @@ else
 endif
 KERNEL_DEBUG_CFLAGS += -DI915_DEBUG=$(I915_DEBUG)
 
-# Codename for this release
-CODENAME = blessed kitty
+# Codename for this release: in /etc/likeos-release, and the name of the
+# directory this release takes its packages from (host/stage-packages.sh).
+# One word in small letters.
+CODENAME = potato
 
 # Version string: override on command line with LIKEOS_VERSION=x.y.z
-LIKEOS_VERSION ?= 0.2.9-HEAD
+LIKEOS_VERSION ?= 0.2.10-HEAD
 
 # Tools
 GCC = gcc
@@ -1706,6 +1708,22 @@ SCREEN_STAMP = $(BUILD_DIR)/.screen_flags
 $(SCREEN_STAMP): FORCE | $(BUILD_DIR)
 	@echo '$(SCREEN_PREF_CFLAGS) $(SCREEN_MAX_CFLAGS)' | cmp -s - $@ || \
 		echo '$(SCREEN_PREF_CFLAGS) $(SCREEN_MAX_CFLAGS)' > $@
+
+# /etc/likeos-release: which LikeOS this is, for people and for programs, in
+# the form of shell assignments.  Without the -HEAD of a version that is still
+# being worked on.  Like the stamp above written only when it differs, and the
+# staging tree is made again then.
+LIKEOS_RELEASE = $(patsubst %-HEAD,%,$(LIKEOS_VERSION))
+LIKEOS_RELEASE_LINES = 'PRETTY_NAME="LikeOS $(LIKEOS_RELEASE) ($(CODENAME))"' \
+	'NAME="LikeOS"' \
+	'VERSION_ID="$(LIKEOS_RELEASE)"' \
+	'VERSION="$(LIKEOS_RELEASE) ($(CODENAME))"' \
+	'VERSION_CODENAME=$(CODENAME)' \
+	'ID=likeos'
+
+$(BUILD_DIR)/likeos-release: FORCE | $(BUILD_DIR)
+	@printf '%s\n' $(LIKEOS_RELEASE_LINES) | cmp -s - $@ || \
+		printf '%s\n' $(LIKEOS_RELEASE_LINES) > $@
 
 FORCE:
 .PHONY: FORCE
@@ -4363,6 +4381,7 @@ $(BOOTLOADER_EFI): $(BOOTLOADER_SRCS) $(BOOTLOADER_HDRS) $(KERNEL_DIR)/dev/video
 # medium has and makes the image.
 # ---------------------------------------------------------------------------
 $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER_STAMP) \
+	$(BUILD_DIR)/likeos-release \
 	| $(BUILD_DIR)
 	@echo "Assembling ext4 root staging tree from build artifacts..."
 	rm -f $@
@@ -4773,6 +4792,7 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# /bin/sh when the file is missing, whatever the password database says.
 	cp res/etc/shells        $(EXT4_STAGING)/etc/shells
 	cp res/etc/hosts         $(EXT4_STAGING)/etc/hosts
+	install -m 0644 $(BUILD_DIR)/likeos-release $(EXT4_STAGING)/etc/likeos-release
 	# adduser's defaults: new accounts join `audio' (microphone) and `users'.
 	install -m 0644 res/etc/adduser.conf $(EXT4_STAGING)/etc/adduser.conf
 	# /etc/mtab is the kernel's mount table, as on the distributions: what
@@ -5651,7 +5671,7 @@ help:
 	@echo "  clean      - Clean build files (ports and packages are preserved for fast incremental rebuild)"
 	@echo "  distclean  - Clean everything including ports and packages (full rebuild next time)"
 	@echo "  ports-chromium - Build Chromium if anything it is built from changed (clean keeps the build, distclean removes it)"
-	@echo "  packages   - Build the missing packages (packages/NAME) and the repository index into packages/out, which is what gets uploaded; the image build does this too"
+	@echo "  packages   - Build the missing packages (packages/NAME) and the repository index into $(PACKAGES_OUT), which is what gets uploaded; the image build does this too"
 	@echo "  deps       - Install build dependencies"
 	@echo ""
 	@echo "Environment/Options:"
@@ -5662,7 +5682,7 @@ help:
 	@echo "  MAX_SCREEN_SIZE=WxH - Ceiling on the size the machine starts in on its own, e.g. MAX_SCREEN_SIZE=1920x1080 picks 1920x1080 instead of 1920x1200; a saved Display setting is not held to it (default: no ceiling)"
 	@echo "  ADD_USER=<name>     - The live medium ships an ordinary account <name> (password likeos), made as adduser makes one; not in likeos-rootfs.tar.zst (the installer makes the accounts)"
 	@echo "  NO_DISKINSTALLER=1  - Faster live medium: do not pack likeos-rootfs.tar.zst and leave /install empty (the installer then has nothing to install), e.g. make usb-write NO_DISKINSTALLER=1 USB_DEVICE=/dev/sdX"
-	@echo "  BUILD_PACKAGES=1    - Build all packages again, FileZilla and its libraries from source; without it only missing ones are built (delete packages/out/NAME.lpkg to build one again)"
+	@echo "  BUILD_PACKAGES=1    - Build all packages again, FileZilla and its libraries from source; without it only missing ones are built (delete $(PACKAGES_OUT)/NAME.lpkg to build one again)"
 	@echo "  ROOTFS_ZSTD_LEVEL=N - zstd level of likeos-rootfs.tar.zst (default: 19; lower packs faster, e.g. 3 for a quick test build)"
 	@echo "  ROOTFS_ZSTD_THREADS=N - zstd threads for likeos-rootfs.tar.zst (default: 0 = one per CPU; the archive is the same for any count)"
 	@echo "  SOURCE_DATE_EPOCH=N - Latest time stamp in likeos-rootfs.tar.zst and its build date (default: the time of the last commit)"

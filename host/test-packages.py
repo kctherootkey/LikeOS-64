@@ -291,7 +291,7 @@ def compare_old(root, old, new):
     lost, differ, moved = [], [], 0
     for p, st in old.items():
         if stat.S_ISDIR(st.st_mode) or p in GENERATED or p in GONE or \
-                in_manager(p):
+                in_manager(p) or p == 'etc/likeos-release':
             continue
         a = resolve(TREE, p)
         b = resolve(root, p)
@@ -369,6 +369,12 @@ def staged(name, packages):
     there before them."""
     root = fresh(name)
     take_out(root, packages)
+    # A release of the test's own.  Moved into place: the file that is there
+    # is the original tree's as well.
+    release = root + '/etc/likeos-release'
+    with open(release + '.new', 'w') as f:
+        f.write('NAME="LikeOS"\nVERSION_CODENAME=test-name\n')
+    os.replace(release + '.new', release)
     empty = names_of(root)
     run(WORK + '/stage', root)
     return root, empty
@@ -400,6 +406,12 @@ def image(packages, ids):
                 os.path.lexists('%s/lib/%s' % (root, f)):
             twice.append(f)
     report('no library of a package is in /lib as well', twice)
+
+    with open(root + '/etc/likeos/packages/repositories.conf') as f:
+        urls = [i for i in f.read().splitlines() if i and i[0] != '#']
+    report('packages come from the directory of the release',
+           [] if urls == ['url = https://packages.systemtrap.com/test-name']
+           else urls or ['no address'])
 
     for g in sorted(GENERATED):
         with open(os.path.join(TREE, g), 'rb') as a, \
