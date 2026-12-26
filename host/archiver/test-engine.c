@@ -48,6 +48,50 @@ static int case_no;
 		}                                                            \
 	} while (0)
 
+/* ---- a drive that fails ------------------------------------------------------- */
+
+/* From the drive_after-th write to a file on, every write and rename fails
+ * with drive_error; folders under drive_unreadable cannot be opened. */
+static int drive_error, drive_after, drive_writes;
+static const char *drive_unreadable;
+
+ssize_t __real_write(int fd, const void *buf, size_t n);
+ssize_t __wrap_write(int fd, const void *buf, size_t n);
+int __real_rename(const char *a, const char *b);
+int __wrap_rename(const char *a, const char *b);
+DIR *__real_opendir(const char *path);
+DIR *__wrap_opendir(const char *path);
+
+ssize_t __wrap_write(int fd, const void *buf, size_t n)
+{
+	struct stat st;
+
+	if (drive_error && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+	    ++drive_writes > drive_after) {
+		errno = drive_error;
+		return -1;
+	}
+	return __real_write(fd, buf, n);
+}
+
+int __wrap_rename(const char *a, const char *b)
+{
+	if (drive_error && drive_writes >= drive_after) {
+		errno = drive_error;
+		return -1;
+	}
+	return __real_rename(a, b);
+}
+
+DIR *__wrap_opendir(const char *path)
+{
+	if (drive_unreadable && g_str_has_prefix(path, drive_unreadable)) {
+		errno = EIO;
+		return NULL;
+	}
+	return __real_opendir(path);
+}
+
 /* ---- files ------------------------------------------------------------------ */
 
 static char *path_join(const char *a, const char *b)
@@ -1745,6 +1789,105 @@ static void test_cancel(void)
 	g_free(d);
 }
 
+/* ---- a drive that stops taking data ---------------------------------------------------- */
+
+/* The job ends there, says why, and does not go through every entry left as
+ * if the unpacking were still getting somewhere. */
+static void test_drive_errors(void)
+{
+	static const struct {
+		int err, after;
+		const char *says;
+	} cases[] = {
+		{ ENOSPC, 7, "The drive is full" },
+		{ EROFS, 7, "read-only" },
+		{ EIO, 7, "reports an error" },
+		{ EUCLEAN, 7, "reports an error" },
+		/* before the first byte, and between a file's data and its
+		 * move into place */
+		{ EROFS, 0, "read-only" },
+	};
+	char *d = new_case("drive");
+	char *src = path_join(d, "src"), *in = path_join(src, "photos");
+	char *arch = path_join(d, "photos.zip");
+	char *inputs[] = { in, NULL };
+	char *data = g_malloc(300 * 1024);
+	ArResult r;
+
+	fill_random(data, 300 * 1024, 5);
+	for (int i = 0; i < 40; i++) {
+		char *n = g_strdup_printf("IMG_%04d.JPG", i);
+
+		put(in, n, data, 300 * 1024 - i);
+		g_free(n);
+	}
+	r = pack(inputs, arch, "zip", AR_LEVEL_FASTEST, NULL, 0, FALSE,
+		 AR_UPDATE_OVERWRITE, AR_BACKEND_AUTO, NULL, NULL);
+	CHECK(r == AR_RESULT_OK, "pack photos: %d", r);
+	for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
+		char *n = g_strdup_printf("dest%u", i), *dest = path_join(d, n);
+		ArJob *j = NULL;
+		const char *e;
+
+		g_mkdir(dest, 0755);
+		drive_writes = 0;
+		drive_after = cases[i].after;
+		drive_error = cases[i].err;
+		r = unpack(arch, dest, TRUE, AR_PATHS_FULL, AR_OVERWRITE_ASK,
+			   NULL, AR_BACKEND_LIBARCHIVE, NULL, &j);
+		drive_error = 0;
+		e = ar_job_error(j);
+		CHECK(r == AR_RESULT_FAILED, "drive %s: %d",
+		      g_strerror(cases[i].err), r);
+		CHECK(e && strstr(e, cases[i].says), "drive %s: says %s",
+		      g_strerror(cases[i].err), e ? e : "nothing");
+		CHECK(ar_job_failures(j)->len <= 1, "drive %s: went on for %u",
+		      g_strerror(cases[i].err), ar_job_failures(j)->len);
+		CHECK(no_temps(dest), "drive %s: half a file left",
+		      g_strerror(cases[i].err));
+		ar_job_unref(j);
+		g_free(dest);
+		g_free(n);
+	}
+	/* Everything written, and then the folder cannot be read. */
+	{
+		char *dest = path_join(d, "unreadable");
+		ArJob *j = NULL;
+
+		g_mkdir(dest, 0755);
+		drive_unreadable = dest;
+		r = unpack(arch, dest, TRUE, AR_PATHS_FULL, AR_OVERWRITE_ASK,
+			   NULL, AR_BACKEND_LIBARCHIVE, NULL, &j);
+		drive_unreadable = NULL;
+		CHECK(r == AR_RESULT_FAILED && ar_job_error(j) &&
+			      strstr(ar_job_error(j), "cannot be read"),
+		      "unreadable folder: %d, %s", r,
+		      ar_job_error(j) ? ar_job_error(j) : "nothing");
+		ar_job_unref(j);
+		g_free(dest);
+	}
+	/* And without any trouble: whole, not nested. */
+	{
+		char *dest = path_join(d, "good");
+
+		g_mkdir(dest, 0755);
+		r = unpack(arch, dest, TRUE, AR_PATHS_FULL, AR_OVERWRITE_ASK,
+			   NULL, AR_BACKEND_LIBARCHIVE, NULL, NULL);
+		CHECK(r == AR_RESULT_OK && exists(dest, "photos/IMG_0039.JPG"),
+		      "good drive: %d", r);
+		g_free(dest);
+	}
+	CHECK(!strcmp(ar_drive_trouble_in("ERROR: x : No space left on device"),
+		      "The drive is full") &&
+		      !ar_drive_trouble_in("ERROR: CRC Failed : x"),
+	      "7-Zip messages");
+	g_free(data);
+	g_free(arch);
+	g_free(in);
+	g_free(src);
+	g_free(d);
+}
+
 /* ---- deleting after ---------------------------------------------------------------------------------- */
 
 static void test_delete_after(void)
@@ -1996,6 +2139,7 @@ int main(int argc, char **argv)
 		test_into("7z", "secret");
 	}
 	test_cancel();
+	test_drive_errors();
 	test_delete_after();
 	test_viewer_jobs();
 

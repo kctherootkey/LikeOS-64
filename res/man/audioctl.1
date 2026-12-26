@@ -8,7 +8,11 @@ SYNOPSIS
        audioctl [-q] [--json] volume [N|+N|-N|N%|L,R|up|down|max|min]
        audioctl [-q] [--json] mute | unmute | toggle
        audioctl [-q] [--json] output [auto|all|TYPE|ID|NAME]
-       audioctl [--json] outputs | streams | cards | info
+       audioctl [-q] [--json] mic [N|+N|-N|N%|up|down|max|min]
+       audioctl [-q] [--json] mic mute | unmute | toggle
+       audioctl [-q] [--json] mic-boost [N|+N|-N|N%|up|down|max|min]
+       audioctl [-q] [--json] input [auto|TYPE|ID|NAME]
+       audioctl [--json] outputs | inputs | streams | cards | info
        audioctl [-q] [--json] stream-volume ID N[,R]
        audioctl [-q] kill ID...
        audioctl [-q] card N
@@ -26,8 +30,10 @@ DESCRIPTION
        service's socket, which every local user may use, so audioctl needs  no
        privilege; the service decides what a request may change. Any user  may
        set the master volume, the mute and the output. A stream may be changed
-       or ended by the user who opened it and by root. Only  root  may  switch
-       the service to another sound card.
+       or ended by the user who opened it and by root. The microphone belongs
+       to those who may record: the user logged in at the machine itself  (not
+       over the network), root and the members of the group audio.  Only  root
+       may switch the service to another sound card.
 
        When the volume, the mute or the output  changes,  audioctl  plays  the
        short system sound "volume" so the new level can be heard at  once.  -q
@@ -83,6 +89,31 @@ COMMANDS
               in" for a speaker) and, for HDMI and DisplayPort, the  monitor's
               own name when the monitor reported one.
 
+       mic [VALUE]
+              Without VALUE, print the volume the  microphone  records  at  and
+              whether it is muted. Otherwise set the volume, with a number or a
+              word as for volume.
+
+       mic mute, mic unmute, mic toggle
+              Mute or unmute the microphone, or flip the current  state.  While
+              it is muted, every program that records gets silence.
+
+       mic-boost [VALUE]
+              Without VALUE, print the microphone boost, also in  decibels.  It
+              amplifies what the microphone picks up before the volume does:  0
+              is none, 100 the most there is (30 dB, or what the card can  do).
+              For a voice that stays too quiet with the volume  at  100;  noise
+              gets louder with it.
+
+       input [CHOICE]
+              Without  CHOICE,  print  which  microphone  records.  auto,   the
+              default, takes the microphone of a headset while one  is  plugged
+              in and the built-in one otherwise.  internal,  headset  and  line
+              name a kind; an ID or NAME is one that audioctl inputs lists.
+
+       inputs List the microphones of the card that records, in the  form  that
+              outputs has.
+
        streams
               List the streams playing now:  their  id,  role  (music,  video,
               game,  event,  phone,  web,  other),  state  (playing,   paused,
@@ -114,12 +145,12 @@ COMMANDS
               they make, and the card in use.
 
        watch [COUNT]
-              Subscribe to the service's change notifications and  print  each
-              as it arrives, with the time: volume and  mute  changes,  output
-              changes (also those the jack causes),  streams  that  start  and
-              end,  and  cards  that  come   and   go.   Stops   after   COUNT
-              notifications, on Ctrl-C, or when the service  goes  away  (exit
-              status 1).
+              Subscribe to the service's change notifications and print each as
+              it arrives, with  the  time:  volume  and  mute  changes,  output
+              changes (also those the jack causes), changes of the  microphone,
+              streams that start and end, and cards that  come  and  go.  Stops
+              after COUNT notifications, on Ctrl-C, or when  the  service  goes
+              away (exit status 1).
 
 OPTIONS
        Options go before the command; everything after the command belongs  to
@@ -130,12 +161,12 @@ OPTIONS
               still reported.
 
        -j, --json
-              Print the result as one line of JSON instead of text: an  object
-              for status, volume, output and info, an array  for  streams  and
-              cards, and one object per line for watch. Strings  are  escaped;
-              names come from other programs  and  are  never  trusted  to  be
-              printable. Text output replaces control characters in names with
-              ?.
+              Print the result as one line of JSON instead of text:  an  object
+              for status, volume, mic, output, input and  info,  an  array  for
+              streams and cards, and one object per line for watch. Strings are
+              escaped; names come from other programs and are never trusted  to
+              be printable. Text output replaces control  characters  in  names
+              with ?.
 
        -h, --help
               Print a summary of the commands.
@@ -150,6 +181,9 @@ EXAMPLES
        audioctl toggle             mute or unmute
        audioctl output hdmi        sound to the monitor
        audioctl output auto        back to following the headphone jack
+       audioctl mic 100            record as loud as the volume goes
+       audioctl mic-boost 50       amplify a microphone that is too quiet
+       audioctl mic mute           nobody hears you
        audioctl streams            what is playing
        audioctl stream-volume 12 30
 

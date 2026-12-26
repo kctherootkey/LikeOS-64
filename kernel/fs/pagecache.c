@@ -583,7 +583,7 @@ void pagecache_init(void)
 	if (pc_initialized)
 		return;
 
-	/* The hash table, sized to the machine: a bucket per 16 pages of RAM
+	/* The hash table, sized to the machine: a bucket per 4 pages of RAM
 	 * (rounded down to a power of two), so a cache filling most of memory
 	 * still has chains of a few pages.  The boot table when the memory for
 	 * a larger one cannot be had. */
@@ -593,14 +593,17 @@ void pagecache_init(void)
 
 		mm_get_memory_stats(&ms);
 		while (want < PC_HASH_BUCKETS_MAX &&
-		       want * 2 <= ms.total_pages / 16)
+		       want * 2 <= ms.total_pages / 4)
 			want *= 2;
 		while (want > PC_HASH_BUCKETS) {
-			pc_bucket_t *t = (pc_bucket_t *)kalloc(
-				want * sizeof(pc_bucket_t));
+			/* Never given back, and too big a part of the memory
+			 * below 4 GB on a large machine. */
+			uint64_t phys = mm_allocate_contiguous_pages_high(
+				(want * sizeof(pc_bucket_t) + PAGE_SIZE - 1) /
+				PAGE_SIZE);
 
-			if (t) {
-				pc_hash = t;
+			if (phys) {
+				pc_hash = (pc_bucket_t *)phys_to_virt(phys);
 				break;
 			}
 			want /= 2;
@@ -646,11 +649,23 @@ void pagecache_init(void)
 // Lookup (cache-only, no disk I/O)
 // ============================================================================
 
+/* The page was used: the first use marks it referenced, any later one
+ * active. */
+static inline void pc_mark_used(pc_page_t *pg)
+{
+	uint32_t fl = pc_flags(pg);
+
+	if (!(fl & PC_PAGE_REFERENCED))
+		pc_set_flags(pg, PC_PAGE_REFERENCED);
+	else if (!(fl & PC_PAGE_ACTIVE))
+		pc_set_flags(pg, PC_PAGE_ACTIVE);
+}
+
 /* The cached page, marked referenced; with `hold', a reference is taken for
  * the caller under the bucket lock -- the lock reclaim needs to take it. */
-static pc_page_t *pc_lookup(const vfs_superblock_t *sb,
-			    unsigned long cluster_id, unsigned long page_index,
-			    int hold)
+static pc_page_t *pc_find(const vfs_superblock_t *sb,
+			  unsigned long cluster_id, unsigned long page_index,
+			  int hold, int use)
 {
 	if (!pc_initialized)
 		return 0;
@@ -663,7 +678,8 @@ static pc_page_t *pc_lookup(const vfs_superblock_t *sb,
 	while (pg) {
 		if (pg->cluster_id == cluster_id &&
 		    pg->page_index == page_index && pg->sb == sb) {
-			pc_set_flags(pg, PC_PAGE_REFERENCED);
+			if (use)
+				pc_mark_used(pg);
 			if (hold)
 				pc_page_get(pg);
 			spin_unlock_irqrestore(&pc_hash[bucket].lock, flags);
@@ -674,6 +690,20 @@ static pc_page_t *pc_lookup(const vfs_superblock_t *sb,
 
 	spin_unlock_irqrestore(&pc_hash[bucket].lock, flags);
 	return 0;
+}
+
+static pc_page_t *pc_lookup(const vfs_superblock_t *sb,
+			    unsigned long cluster_id, unsigned long page_index,
+			    int hold)
+{
+	return pc_find(sb, cluster_id, page_index, hold, 1);
+}
+
+/* Is the page there?  Asking is not using it. */
+static int pc_cached(const vfs_superblock_t *sb, unsigned long cluster_id,
+		     unsigned long page_index)
+{
+	return pc_find(sb, cluster_id, page_index, 0, 0) != 0;
 }
 
 pc_page_t *pagecache_lookup(struct vfs_superblock *sb, unsigned long cluster_id,
@@ -732,7 +762,7 @@ again:
 		    existing->page_index == page->page_index &&
 		    existing->sb == page->sb) {
 			// Already cached — return existing, caller should free `page`
-			pc_set_flags(existing, PC_PAGE_REFERENCED);
+			pc_mark_used(existing);
 			if (hold)
 				pc_page_get(existing);
 			spin_unlock_irqrestore(&pc_hash[bucket].lock, flags);
@@ -838,32 +868,16 @@ static int hash_remove_locked(pc_page_t *page, unsigned long bucket,
 // CLOCK eviction — pagecache_shrink()
 // ============================================================================
 
-unsigned long pagecache_shrink(unsigned long nr_pages, int flush_dirty)
+/* Go once over `max_scan' pages from the clock hand on, oldest first, and
+ * free up to `nr_pages' of them.  All of it runs with the LRU lock held and
+ * interrupts off (but for the moments a page is being freed or stored), so
+ * the callers below keep max_scan small and come back for more: the hand
+ * keeps its place.  *looked_at counts the pages looked at. */
+static unsigned long pc_shrink(unsigned long nr_pages, unsigned long max_scan,
+			       int flush_dirty, unsigned long *looked_at)
 {
-	if (!pc_initialized || nr_pages == 0)
-		return 0;
-
 	unsigned long reclaimed = 0;
 	unsigned long scanned = 0;
-	/* Bound the scan by what was ASKED FOR, not by how big the cache is.
-	 *
-	 * The loop below runs with pc_lru_lock held and interrupts disabled
-	 * from end to end -- a clean page is evicted without ever dropping it.
-	 * So a limit proportional to the cache is a period with interrupts off
-	 * proportional to the cache, and the moment that matters most is the
-	 * worst one for it: when memory is short the cache is at its largest
-	 * and its least reclaimable, so the scan runs to its limit every time
-	 * and finds almost nothing.  Hundreds of thousands of entries walked
-	 * per call, on every call, reads as the machine having stopped.
-	 *
-	 * The reference reclaims in small batches for this reason and leaves
-	 * the caller to come back for more, which is cheap because the clock
-	 * hand keeps its place between calls. */
-	unsigned long max_scan = nr_pages * 8;
-	if (max_scan < 64)
-		max_scan = 64;
-	if (max_scan > pc_stat_total_pages * 2)
-		max_scan = pc_stat_total_pages * 2;
 
 	uint64_t lru_flags;
 	spin_lock_irqsave(&pc_lru_lock, &lru_flags);
@@ -871,12 +885,12 @@ unsigned long pagecache_shrink(unsigned long nr_pages, int flush_dirty)
 	while (reclaimed < nr_pages && scanned < max_scan) {
 		// Advance clock hand
 		if (pc_clock_hand == &pc_lru_sentinel)
-			pc_clock_hand = pc_lru_sentinel.lru_next;
+			pc_clock_hand = pc_lru_sentinel.lru_prev;
 		if (pc_clock_hand == &pc_lru_sentinel)
 			break; // empty list
 
 		pc_page_t *pg = pc_clock_hand;
-		pc_clock_hand = pg->lru_next;
+		pc_clock_hand = pg->lru_prev;
 		scanned++;
 		uint32_t fl = pc_flags(pg);
 
@@ -895,9 +909,11 @@ unsigned long pagecache_shrink(unsigned long nr_pages, int flush_dirty)
 		if (mm_get_page_refcount(pg->phys_addr) > 1)
 			continue;
 
-		// CLOCK: if referenced, clear and give second chance
-		if (fl & PC_PAGE_REFERENCED) {
-			pc_clear_flags(pg, PC_PAGE_REFERENCED);
+		/* In repeated use: it stays for another round, in which it
+		 * has to be used again.  A page used only once goes now. */
+		if (fl & PC_PAGE_ACTIVE) {
+			pc_clear_flags(pg,
+				       PC_PAGE_ACTIVE | PC_PAGE_REFERENCED);
 			continue;
 		}
 
@@ -1114,7 +1130,48 @@ unsigned long pagecache_shrink(unsigned long nr_pages, int flush_dirty)
 	}
 
 	spin_unlock_irqrestore(&pc_lru_lock, lru_flags);
+	*looked_at += scanned;
 	return reclaimed;
+}
+
+unsigned long pagecache_shrink(unsigned long nr_pages, int flush_dirty)
+{
+	unsigned long max_scan, looked_at = 0;
+
+	if (!pc_initialized || nr_pages == 0)
+		return 0;
+	/* Bounded by what was asked for, not by how big the cache is: see
+	 * pc_shrink(). */
+	max_scan = nr_pages * 8;
+	if (max_scan < 64)
+		max_scan = 64;
+	if (max_scan > pc_stat_total_pages * 2)
+		max_scan = pc_stat_total_pages * 2;
+	return pc_shrink(nr_pages, max_scan, flush_dirty, &looked_at);
+}
+
+/* Pages looked at with interrupts off in one step. */
+#define PC_SCAN_STEP 256
+
+unsigned long pagecache_reclaim(unsigned long nr_pages, unsigned long nr_scan)
+{
+	unsigned long freed = 0, scanned = 0;
+
+	if (!pc_initialized)
+		return 0;
+	if (!nr_scan)
+		nr_scan = pc_stat_total_pages * 2 + PC_SCAN_STEP;
+	while (freed < nr_pages && scanned < nr_scan) {
+		unsigned long before = scanned;
+		unsigned long step = nr_scan - scanned;
+
+		if (step > PC_SCAN_STEP)
+			step = PC_SCAN_STEP;
+		freed += pc_shrink(nr_pages - freed, step, 0, &scanned);
+		if (scanned == before)
+			break; /* nothing cached at all */
+	}
+	return freed;
 }
 
 // ============================================================================
@@ -1134,7 +1191,7 @@ void pagecache_reclaim_if_needed(void)
 {
 	if (!pc_initialized)
 		return;
-	uint64_t free = mm_get_free_pages();
+	uint64_t free = mm_get_avail_pages();
 
 	/* Reclaim never writes dirty pages back from here, however short of
 	 * memory we are.
@@ -1160,10 +1217,7 @@ void pagecache_reclaim_if_needed(void)
 
 		if (target > 128)
 			target = 128;
-		if (target > pc_stat_total_pages)
-			target = pc_stat_total_pages;
-		if (target > 0)
-			pagecache_shrink(target, 0);
+		pagecache_reclaim(target, target * 32);
 		/* Ask for writeback so the dirty pages stop being unreclaimable. */
 		pc_writeback_pending = 1;
 	}
@@ -1212,7 +1266,7 @@ static pc_page_t *pc_coalesced_read(vfs_superblock_t *sb,
 
 	for (unsigned long pi = page_index;
 	     pi < file_pages && run_count < PC_COALESCE_MAX; pi++) {
-		if (pi != page_index && pagecache_lookup(sb, cluster_id, pi))
+		if (pi != page_index && pc_cached(sb, cluster_id, pi))
 			break;
 
 		unsigned long page_lba;
@@ -1417,9 +1471,9 @@ static pc_page_t *pc_coalesced_read(vfs_superblock_t *sb,
 			mm_memset(pg->data + v, 0, PAGE_SIZE - v);
 		}
 
-		pg->flags = PC_PAGE_VALID | PC_PAGE_REFERENCED;
-		if (i > 0)
-			pg->flags |= PC_PAGE_READAHEAD;
+		/* read along with the one asked for: not used yet */
+		pg->flags = PC_PAGE_VALID |
+			    (i ? PC_PAGE_READAHEAD : PC_PAGE_REFERENCED);
 
 		/* the requested page is the caller's: held when asked */
 		pc_page_t *ins = pc_insert(pg, hold && i == 0);
@@ -2741,7 +2795,7 @@ static void pc_detach(pc_page_t *pg)
 	spin_lock_irqsave(&pc_lru_lock, &lru_flags);
 	// Fix clock hand if it points to this page
 	if (pc_clock_hand == pg)
-		pc_clock_hand = pg->lru_next;
+		pc_clock_hand = pg->lru_prev;
 	lru_remove(pg);
 	spin_unlock_irqrestore(&pc_lru_lock, lru_flags);
 
@@ -2991,7 +3045,7 @@ static void pc_readahead_window(unsigned long cluster_id, unsigned long first,
 	unsigned long file_pages = (file_size + PAGE_SIZE - 1) / PAGE_SIZE;
 
 	for (unsigned long p = first; p < first + n && p < file_pages; p++) {
-		if (pagecache_lookup(sb, cluster_id, p))
+		if (pc_cached(sb, cluster_id, p))
 			continue;
 		pc_page_t *pg = pc_get(cluster_id, p, file_size, sb,
 				       start_cluster, 1);
@@ -2999,6 +3053,7 @@ static void pc_readahead_window(unsigned long cluster_id, unsigned long first,
 			break; /* out of memory or an I/O error: the read
 				* itself will meet it, not the read-ahead */
 		pc_set_flags(pg, PC_PAGE_READAHEAD);
+		pc_clear_flags(pg, PC_PAGE_REFERENCED); /* not used yet */
 		__sync_fetch_and_add(&pc_stat_readahead, 1);
 		pagecache_put(pg);
 	}

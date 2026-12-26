@@ -43,7 +43,11 @@ APP = "apps/deckcraft/"
 # (file, name of the rule, pattern, replacement, at least)
 TREE = [
     (UI + "lib.rs", "the module with the colours of LikeOS",
-     r'\npub mod theme;\n', '\npub mod likeos_theme;\npub mod theme;\n', 1),
+     r'\npub mod theme;\n', '\npub mod likeos_theme;\npub mod likeos_window;\npub mod theme;\n', 1),
+    # The window manager keeps the release of the mouse button.
+    (UI + "ribbon/title_bar.rs", "moving the window",
+     r'ui\.ctx\(\)\.send_viewport_cmd\(egui::ViewportCommand::StartDrag\);',
+     r'crate::likeos_window::start_move(ui.ctx());', 1),
     (UI + "theme.rs", "the colours of LikeOS",
      r'(\n    pub fn )light(\(\) -> Self \{\n)(\s*Tokens \{\s*dark: false,)',
      r'\1light\2        crate::likeos_theme::light(Self::own_light())\n    }'
@@ -172,7 +176,8 @@ def main():
         return
     stand_ins(tree, vendor)
 
-    shutil.copy(HERE / "likeos_theme.rs", tree / UI)
+    for module in ("likeos_theme.rs", "likeos_window.rs"):
+        shutil.copy(HERE / module, tree / UI)
     shutil.copy(HERE / "likeos_audio.rs", tree / APP / "src/audio.rs")
     shutil.copytree(HERE / "likeos-audio", tree / "crates/likeos-audio")
     # The pictures inside the program are LikeOS's: window icon, dialogs.

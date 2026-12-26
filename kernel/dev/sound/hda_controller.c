@@ -97,6 +97,13 @@ struct hda_priv {
 	int analog_addr; /* -1 when none */
 	int dsp_owned;
 
+	/* the DSP driver beside us, for the microphones behind the DSP */
+	const struct hda_dsp_ops *dsp_ops;
+	void *dsp_priv;
+	struct snd_pcm *dsp_mic;
+	int dsp_mic_sel; /* the user chose them */
+	int dsp_mic_active; /* recording goes to them (as last reported) */
+
 	/* device state */
 	volatile int gone_handled;
 	int released;
@@ -970,6 +977,7 @@ static int hda_irq(void *arg)
 {
 	struct hda_priv *p = arg;
 	struct hda_controller *c = &p->c;
+	const struct hda_dsp_ops *dsp;
 	uint32_t sts;
 	int unsol = 0;
 
@@ -980,8 +988,23 @@ static int hda_irq(void *arg)
 		hda_check_gone(p);
 		return 0;
 	}
+	/* the DSP: its messages, which have no bit of their own here, and the
+	 * engines it borrowed */
+	dsp = __atomic_load_n(&p->dsp_ops, __ATOMIC_ACQUIRE);
+	if (dsp) {
+		uint32_t theirs = c->dsp_streams;
+
+		if (dsp->irq(p->dsp_priv, sts & theirs) &&
+		    !(sts & ~theirs & (HDA_INT_SIS_MASK | HDA_INT_CIS))) {
+			hda_dsp_irq_rearm(c);
+			return 1;
+		}
+		sts &= ~theirs;
+	}
 	if (!(sts & (HDA_INT_SIS_MASK | HDA_INT_CIS)))
-		return 0; /* not ours (shared line) */
+		/* not ours on a shared line; a message of our own may find
+		 * the DSP's answer already taken by whoever waited for it */
+		return dsp && c->msi;
 	p->irq_total++;
 
 	/* stream descriptors */
@@ -1021,6 +1044,8 @@ static int hda_irq(void *arg)
 	}
 	if (unsol)
 		unsol_kick(p);
+	if (dsp)
+		hda_dsp_irq_rearm(c);
 	return 1;
 }
 
@@ -1570,6 +1595,16 @@ static struct hda_codec *analog_codec(struct hda_controller *c)
 	return NULL;
 }
 
+/* The analog codec, or the one that stands for several (hda_group.c), once
+ * all are probed. */
+static void hda_join_codecs(struct hda_priv *p)
+{
+	struct hda_codec *cd = hda_group_form(&p->c);
+
+	if (cd)
+		p->analog_addr = cd->addr;
+}
+
 static int hda_probe_codecs(struct hda_priv *p, uint16_t mask)
 {
 	struct hda_controller *c = &p->c;
@@ -1704,7 +1739,7 @@ static int hda_pcm_hw_params(struct snd_pcm_substream *ss)
 	rc = hda_stream_setup(st, ss->dma_phys, ss->buffer_bytes, ss->period_bytes, fmt);
 	if (rc)
 		return rc;
-	return hda_codec_setup_stream(cd, ss->direction, st->tag, (int)ch, fmt);
+	return hda_group_setup_stream(cd, ss->direction, st->tag, (int)ch, fmt);
 }
 
 static int hda_pcm_hw_free(struct snd_pcm_substream *ss)
@@ -1719,7 +1754,7 @@ static int hda_pcm_hw_free(struct snd_pcm_substream *ss)
 		hda_timer_disarm(p, st);
 	hda_stream_stop(st);
 	if (st->codec && !hda_ctrl_dead(st->ctrl))
-		hda_codec_cleanup_stream(st->codec, ss->direction);
+		hda_group_cleanup_stream(st->codec, ss->direction);
 	hda_stream_reset(st);
 	st->format = 0;
 	st->nbdl = 0;
@@ -1874,6 +1909,17 @@ static int ctl_codecs(struct hda_controller *c, struct hda_codec **out, int max)
 	return n;
 }
 
+/* The same for controls, where a group answers as one. */
+static int ctl_units(struct hda_controller *c, struct hda_codec **out, int max)
+{
+	int n = ctl_codecs(c, out, max), k = 0;
+
+	for (int i = 0; i < n; i++)
+		if (i == 0 || !hda_group_member(out[i]))
+			out[k++] = out[i];
+	return k;
+}
+
 static struct hda_controller *card_ctrl(struct snd_card *card)
 {
 	struct hda_controller *c = card ? card->private_data : NULL;
@@ -1894,9 +1940,9 @@ static int hda_ctl_get_volume(struct snd_card *card, uint32_t ctl,
 		return -ENODEV;
 	if (ctl > AUDIO_CTL_MAX)
 		return -EINVAL;
-	n = ctl_codecs(c, cs, HDA_MAX_CODECS);
+	n = ctl_units(c, cs, HDA_MAX_CODECS);
 	for (int i = 0; i < n; i++) {
-		rc = hda_codec_get_volume(cs[i], ctl, v);
+		rc = hda_group_get_volume(cs[i], ctl, v);
 		if (rc != -ENOENT)
 			break;
 	}
@@ -1916,9 +1962,9 @@ static int hda_ctl_set_volume(struct snd_card *card, uint32_t ctl, uint32_t l,
 		return -EINVAL;
 	if (hda_ctrl_dead(c))
 		return -ENODEV;
-	n = ctl_codecs(c, cs, HDA_MAX_CODECS);
+	n = ctl_units(c, cs, HDA_MAX_CODECS);
 	for (int i = 0; i < n; i++) {
-		rc = hda_codec_set_volume(cs[i], ctl, l, r);
+		rc = hda_group_set_volume(cs[i], ctl, l, r);
 		if (rc != -ENOENT)
 			break;
 	}
@@ -1935,9 +1981,9 @@ static int hda_ctl_get_mute(struct snd_card *card, uint32_t ctl, uint32_t *mute)
 		return -ENODEV;
 	if (ctl > AUDIO_CTL_MAX)
 		return -EINVAL;
-	n = ctl_codecs(c, cs, HDA_MAX_CODECS);
+	n = ctl_units(c, cs, HDA_MAX_CODECS);
 	for (int i = 0; i < n; i++) {
-		rc = hda_codec_get_mute(cs[i], ctl, mute);
+		rc = hda_group_get_mute(cs[i], ctl, mute);
 		if (rc != -ENOENT)
 			break;
 	}
@@ -1956,9 +2002,9 @@ static int hda_ctl_set_mute(struct snd_card *card, uint32_t ctl, uint32_t mute)
 		return -EINVAL;
 	if (hda_ctrl_dead(c))
 		return -ENODEV;
-	n = ctl_codecs(c, cs, HDA_MAX_CODECS);
+	n = ctl_units(c, cs, HDA_MAX_CODECS);
 	for (int i = 0; i < n; i++) {
-		rc = hda_codec_set_mute(cs[i], ctl, mute);
+		rc = hda_group_set_mute(cs[i], ctl, mute);
 		if (rc != -ENOENT)
 			break;
 	}
@@ -2025,7 +2071,7 @@ static int hda_ctl_get_inputs(struct snd_card *card, struct audio_outputs *o)
 
 	if (!c || !o)
 		return -ENODEV;
-	return merge_list(c, o, hda_codec_get_inputs);
+	return merge_list(c, o, hda_group_get_inputs);
 }
 
 /* Which codec owns output (or input) `id'? */
@@ -2068,7 +2114,7 @@ static int hda_ctl_set_output(struct snd_card *card, const struct audio_setoutpu
 		cd = owner_of(c, s->id, hda_codec_get_outputs);
 		if (!cd)
 			return -ENOENT;
-		return hda_codec_set_output(cd, s);
+		return hda_group_set_output(cd, s);
 	}
 	cd = analog_codec(c);
 	if (!cd) {
@@ -2077,7 +2123,7 @@ static int hda_ctl_set_output(struct snd_card *card, const struct audio_setoutpu
 			return -ENOENT;
 		cd = cs[0];
 	}
-	return hda_codec_set_output(cd, s);
+	return hda_group_set_output(cd, s);
 }
 
 static int hda_ctl_set_input(struct snd_card *card, const struct audio_setoutput *s)
@@ -2092,15 +2138,156 @@ static int hda_ctl_set_input(struct snd_card *card, const struct audio_setoutput
 	if (hda_ctrl_dead(c))
 		return -ENODEV;
 	if (s->mode == AUDIO_OUTSEL_ID) {
-		cd = owner_of(c, s->id, hda_codec_get_inputs);
+		cd = owner_of(c, s->id, hda_group_get_inputs);
 		if (!cd)
 			return -ENOENT;
-		return hda_codec_set_input(cd, s);
+		return hda_group_set_input(cd, s);
 	}
 	cd = analog_codec(c);
 	if (!cd)
 		return -ENOENT;
-	return hda_codec_set_input(cd, s);
+	return hda_group_set_input(cd, s);
+}
+
+/* ---- microphones behind the DSP --------------------------------------------------------- */
+
+/* Their input id on the card: outside the codecs' analog and HDMI ids. */
+#define HDA_DSP_MIC_ID 0x1000u
+
+/* Does recording go to the DSP's microphones?  When the user chose them;
+ * otherwise whenever no codec has a microphone to offer: a headset that is
+ * plugged in, or an input the user chose there, comes first.  Any context. */
+static int dsp_mic_routed(struct hda_priv *p)
+{
+	struct hda_controller *c = &p->c;
+
+	if (!__atomic_load_n(&p->dsp_mic, __ATOMIC_ACQUIRE) || !p->dsp_ops ||
+	    !p->dsp_ops->usable(p->dsp_priv))
+		return 0;
+	if (p->dsp_mic_sel)
+		return 1;
+	for (int a = 0; a < HDA_MAX_CODECS; a++)
+		if (c->codec[a] && hda_codec_has_live_mic(c->codec[a]))
+			return 0;
+	return 1;
+}
+
+void hda_dsp_mic_changed(struct hda_controller *ctrl)
+{
+	struct hda_priv *p = ctrl ? priv_of(ctrl) : NULL;
+	int now;
+
+	if (!p || !p->dsp_mic || !ctrl->card)
+		return;
+	now = dsp_mic_routed(p);
+	if (__atomic_exchange_n(&p->dsp_mic_active, now, __ATOMIC_ACQ_REL) != now)
+		snd_card_event(ctrl->card, AUDIO_EV_INPUT,
+			       now ? HDA_DSP_MIC_ID : 0, 1);
+}
+
+static int hda_mic_capture_pcm(struct snd_card *card)
+{
+	struct hda_controller *c = card_ctrl(card);
+	struct hda_priv *p = c ? priv_of(c) : NULL;
+
+	return p && dsp_mic_routed(p) ? p->dsp_mic->device : -1;
+}
+
+/* The digital microphones have no amplifier: the volume and boost of the
+ * codec's input are not theirs, and whoever records scales the samples. */
+static int mic_ctl(struct snd_card *card, uint32_t ctl)
+{
+	struct hda_controller *c = card_ctrl(card);
+	struct hda_priv *p = c ? priv_of(c) : NULL;
+
+	return (ctl == AUDIO_CTL_CAPTURE || ctl == AUDIO_CTL_MIC_BOOST) && p &&
+	       dsp_mic_routed(p);
+}
+
+static int hda_mic_get_volume(struct snd_card *card, uint32_t ctl,
+			      struct audio_volume *v)
+{
+	return mic_ctl(card, ctl) ? -ENOENT : hda_ctl_get_volume(card, ctl, v);
+}
+
+static int hda_mic_set_volume(struct snd_card *card, uint32_t ctl, uint32_t l,
+			      uint32_t r)
+{
+	return mic_ctl(card, ctl) ? -ENOENT : hda_ctl_set_volume(card, ctl, l, r);
+}
+
+static int hda_mic_get_mute(struct snd_card *card, uint32_t ctl, uint32_t *mute)
+{
+	return mic_ctl(card, ctl) ? -ENOENT : hda_ctl_get_mute(card, ctl, mute);
+}
+
+static int hda_mic_set_mute(struct snd_card *card, uint32_t ctl, uint32_t mute)
+{
+	return mic_ctl(card, ctl) ? -ENOENT : hda_ctl_set_mute(card, ctl, mute);
+}
+
+static int hda_mic_get_inputs(struct snd_card *card, struct audio_outputs *o)
+{
+	struct hda_controller *c = card_ctrl(card);
+	struct hda_priv *p = c ? priv_of(c) : NULL;
+	struct audio_output_desc *d;
+	int rc, routed;
+
+	if (!p || !o)
+		return -ENODEV;
+	rc = merge_list(c, o, hda_group_get_inputs);
+	if (rc && rc != -ENOENT)
+		return rc;
+	if (!p->dsp_ops->usable(p->dsp_priv))
+		return rc;
+	routed = dsp_mic_routed(p);
+	if (p->dsp_mic_sel) {
+		o->mode = AUDIO_OUTSEL_ID;
+		o->selected = HDA_DSP_MIC_ID;
+	}
+	if (routed)
+		for (uint32_t i = 0; i < o->count; i++)
+			o->out[i].active = 0;
+	if (o->count < AUDIO_MAX_OUTPUTS) {
+		d = &o->out[o->count++];
+		kmemset(d, 0, sizeof(*d));
+		d->id = HDA_DSP_MIC_ID;
+		d->type = AUDIO_OUT_HEADSET;
+		d->flags = AUDIO_OUTF_FIXED;
+		d->present = 1;
+		d->active = (uint32_t)routed;
+		kstrncpy(d->name, "Internal Microphone", sizeof(d->name) - 1);
+	}
+	return 0;
+}
+
+static int hda_mic_set_input(struct snd_card *card, const struct audio_setoutput *s)
+{
+	struct hda_controller *c = card_ctrl(card);
+	struct hda_priv *p = c ? priv_of(c) : NULL;
+	struct audio_setoutput k;
+	int rc;
+
+	if (!p || !s)
+		return -ENODEV;
+	k = *s;
+	if (s->mode == AUDIO_OUTSEL_ID && s->id == HDA_DSP_MIC_ID) {
+		if (!p->dsp_ops->usable(p->dsp_priv))
+			return -ENOENT;
+		p->dsp_mic_sel = 1;
+		k.mode = AUDIO_OUTSEL_AUTO;
+		k.id = 0;
+		(void)hda_ctl_set_input(card, &k);
+	} else {
+		rc = hda_ctl_set_input(card, &k);
+		/* automatic needs no input on the codec */
+		if (rc && !(rc == -ENOENT && s->mode == AUDIO_OUTSEL_AUTO))
+			return rc;
+		p->dsp_mic_sel = 0;
+	}
+	/* the core reports the change that comes from this call */
+	p->dsp_mic_active = dsp_mic_routed(p);
+	return 0;
 }
 
 /* ---- diagnostics -------------------------------------------------------------------- */
@@ -2183,7 +2370,8 @@ static void diag_summary(struct hda_priv *p, char *buf, size_t len, size_t *pos)
 		bp(buf, len, pos, "  Codec %d: %s %s, id %08x subsys %08x rev %08x%s%s\n", a,
 		   cd->vendor_name, cd->chip_name, cd->vendor_id, cd->subsystem_id,
 		   cd->revision_id, cd->is_hdmi ? ", HDMI/DP" : "",
-		   (p->analog_addr == a) ? ", analog PCM" : "");
+		   (p->analog_addr == a || hda_group_member(cd)) ?
+			   ", analog PCM" : "");
 	}
 }
 
@@ -2211,8 +2399,26 @@ static void diag_streams(struct hda_priv *p, char *buf, size_t len, size_t *pos)
 			   st->buffer_bytes, st->period_bytes, st->nbdl);
 		bp(buf, len, pos, " ctl %06x sts %02x lpib %u posbuf %u irqs %u%s%s\n",
 		   ctl & 0xffffffu, (ctl >> 24) & 0xff, lpib, pb, st->irq_count,
-		   st->running ? " RUN" : "", st->hdmi ? " HDMI" : "");
+		   st->running ? " RUN" : "",
+		   st->hdmi ? " HDMI" : (st->dsp ? " DSP" : ""));
 	}
+}
+
+static void diag_dsp(struct hda_priv *p, char *buf, size_t len, size_t *pos)
+{
+	long n;
+
+	if (!p->dsp_ops || !p->dsp_ops->diag || *pos + 2 >= len)
+		return;
+	bp(buf, len, pos, "Built-in microphones: behind the audio DSP, %s\n",
+	   !p->dsp_mic ? "not on the card" :
+	   dsp_mic_routed(p) ? "recording source" : "not selected");
+	n = p->dsp_ops->diag(p->dsp_priv, buf + *pos, len - *pos);
+	if (n > 0)
+		*pos += (size_t)n;
+	if (*pos >= len)
+		*pos = len - 1;
+	buf[*pos] = '\0';
 }
 
 static long hda_ctl_diag(struct snd_card *card, uint32_t what, char *buf, size_t len)
@@ -2228,9 +2434,11 @@ static long hda_ctl_diag(struct snd_card *card, uint32_t what, char *buf, size_t
 	diag_summary(p, buf, len, &pos);
 	switch (what) {
 	case AUDIO_DIAG_SUMMARY:
+		diag_dsp(p, buf, len, &pos);
 		break;
 	case AUDIO_DIAG_STREAMS:
 		diag_streams(p, buf, len, &pos);
+		diag_dsp(p, buf, len, &pos);
 		break;
 	case AUDIO_DIAG_CODECS:
 		for (int a = 0; a < HDA_MAX_CODECS && pos + 2 < len; a++) {
@@ -2266,6 +2474,20 @@ static const struct snd_ctl_ops hda_ctl_ops = {
 	.diag = hda_ctl_diag,
 };
 
+/* The same card once the DSP's microphones are on it. */
+static const struct snd_ctl_ops hda_mic_ctl_ops = {
+	.get_volume = hda_mic_get_volume,
+	.set_volume = hda_mic_set_volume,
+	.get_mute = hda_mic_get_mute,
+	.set_mute = hda_mic_set_mute,
+	.get_outputs = hda_ctl_get_outputs,
+	.set_output = hda_ctl_set_output,
+	.get_inputs = hda_mic_get_inputs,
+	.set_input = hda_mic_set_input,
+	.capture_pcm = hda_mic_capture_pcm,
+	.diag = hda_ctl_diag,
+};
+
 /* ---- the card ------------------------------------------------------------------------- */
 
 static int hda_add_analog_pcm(struct hda_priv *p, struct hda_codec *an)
@@ -2276,8 +2498,8 @@ static int hda_add_analog_pcm(struct hda_priv *p, struct hda_codec *an)
 
 	kmemset(&play, 0, sizeof(play));
 	kmemset(&cap, 0, sizeof(cap));
-	hda_codec_pcm_hw(an, AUDIO_DIR_PLAYBACK, &play);
-	hda_codec_pcm_hw(an, AUDIO_DIR_CAPTURE, &cap);
+	hda_group_pcm_hw(an, AUDIO_DIR_PLAYBACK, &play);
+	hda_group_pcm_hw(an, AUDIO_DIR_CAPTURE, &cap);
 	if (c->num_oss + c->num_bss == 0)
 		play.formats = 0;
 	if (c->num_iss + c->num_bss == 0)
@@ -2356,7 +2578,7 @@ static void hda_card_counts(struct hda_priv *p)
 			if (o->out[i].flags & AUDIO_OUTF_JACK_DETECT)
 				card->info_flags |= AUDIO_INFO_JACK_DETECT;
 	}
-	if (merge_list(c, o, hda_codec_get_inputs) == 0)
+	if (merge_list(c, o, hda_group_get_inputs) == 0)
 		card->num_inputs = o->count;
 	kfree(o);
 }
@@ -2383,6 +2605,7 @@ static int hda_create_card(struct hda_priv *p)
 	card->ctl = &hda_ctl_ops;
 	card->info_flags |= AUDIO_INFO_MMAP;
 
+	hda_join_codecs(p);
 	an = analog_codec(c);
 	if (an && !p->dsp_owned) {
 		if (hda_add_analog_pcm(p, an) == 0)
@@ -2390,7 +2613,7 @@ static int hda_create_card(struct hda_priv *p)
 	}
 	for (int a = 0; a < HDA_MAX_CODECS; a++) {
 		struct hda_codec *cd = c->codec[a];
-		if (cd && cd->is_hdmi && card->npcm < SND_MAX_PCMS)
+		if (cd && cd->is_hdmi && card->npcm < SND_MAX_PCMS - 1)
 			hda_add_hdmi_pcms(p, cd);
 	}
 	if (card->npcm == 0) {
@@ -2768,5 +2991,64 @@ int hda_controller_release(const pci_device_t *pci)
 	hda_free_irq(p);
 	/* the register mapping, rings and codecs stay allocated: the card
 	 * may still be referenced by open files until they close */
+	return 0;
+}
+
+uint16_t hda_dsp_codec_mask(const pci_device_t *pci)
+{
+	struct hda_priv *p = priv_of_pci(pci);
+
+	return p && !p->released ? p->c.codec_mask : 0;
+}
+
+struct hda_controller *hda_dsp_attach(const pci_device_t *pci,
+				      const struct hda_dsp_ops *ops, void *priv)
+{
+	struct hda_priv *p = priv_of_pci(pci);
+
+	if (!p || p->released || !p->card_registered || p->dsp_ops || !ops ||
+	    !p->c.card || p->c.card->disconnected || hda_ctrl_dead(&p->c))
+		return NULL;
+	p->dsp_priv = priv;
+	__atomic_store_n(&p->dsp_ops, ops, __ATOMIC_RELEASE);
+	return &p->c;
+}
+
+/* Only before the microphones are on the card: from then on the card's
+ * controls refer to the DSP. */
+void hda_dsp_detach(struct hda_controller *ctrl)
+{
+	struct hda_priv *p = ctrl ? priv_of(ctrl) : NULL;
+
+	if (p && !p->dsp_mic)
+		__atomic_store_n(&p->dsp_ops, NULL, __ATOMIC_RELEASE);
+}
+
+int hda_dsp_has_irq(struct hda_controller *ctrl)
+{
+	struct hda_priv *p = ctrl ? priv_of(ctrl) : NULL;
+
+	return p && p->irq_registered && !ctrl->polling;
+}
+
+int hda_dsp_add_mic(struct hda_controller *ctrl, const char *name,
+		    const struct snd_pcm_ops *ops, const struct snd_pcm_hw *cap,
+		    void *priv, struct snd_pcm **out)
+{
+	struct hda_priv *p = ctrl ? priv_of(ctrl) : NULL;
+	struct snd_pcm *pcm = NULL;
+	int rc;
+
+	if (!p || !p->dsp_ops || p->dsp_mic || !ctrl->card)
+		return -ENODEV;
+	rc = snd_pcm_add(ctrl->card, name, ops, NULL, cap, priv, &pcm);
+	if (rc)
+		return rc;
+	if (out)
+		*out = pcm;
+	__atomic_store_n(&p->dsp_mic, pcm, __ATOMIC_RELEASE);
+	ctrl->card->num_inputs++;
+	__atomic_store_n(&ctrl->card->ctl, &hda_mic_ctl_ops, __ATOMIC_RELEASE);
+	hda_dsp_mic_changed(ctrl);
 	return 0;
 }

@@ -740,6 +740,18 @@ def dv_headphones(d):
     d.box(23, 16, 7, 12, GRAPHITE)
 
 
+def dv_microphone(d):
+    """A microphone on its table stand."""
+    d.arc(16, 13.5, 8.5, 0, math.pi, INK, 3.4)
+    d.arc(16, 13.5, 8.5, 0, math.pi, STEEL, 1.6)
+    d.box(14.5, 21, 3, 6, GRAPHITE, bevel=False)
+    d.box(8, 26, 16, 4, GRAPHITE)
+    d.box(11, 2, 10, 16, STEEL)
+    for y in (5, 8, 11):
+        d.rect(13, y, 6, 1, INK)
+    d.box(11, 13, 10, 5, NAVY)
+
+
 DEVICES = {
     "computer": dv_computer,
     "computer-laptop": dv_laptop,
@@ -754,6 +766,7 @@ DEVICES = {
     "media-optical": dv_media_optical,
     "camera-photo": dv_camera,
     "audio-headphones": dv_headphones,
+    "audio-input-microphone": dv_microphone,
 }
 
 
@@ -2532,6 +2545,17 @@ same("volume-medium", lambda g: (x_speaker(g), g.A(8, 8, 3.2, -50, 50),
 same("volume-low", lambda g: (x_speaker(g), g.A(8, 8, 3.2, -50, 50)), STEEL)
 same("volume-mute", lambda g: (x_speaker(g), x_cross(g, 12.5, 8, 4.5, "a", 1.6)),
      STEEL, RED)
+
+
+def x_mic(g):
+    g.L([(3, 7), (3, 9), (5, 11.5), (11, 11.5), (13, 9), (13, 7)])
+    g.L([(8, 11.5), (8, 14.5)])
+    g.L([(5, 14.5), (11, 14.5)])
+    g.R(5.5, 1.5, 5, 7.5, "f")
+
+
+same("mic", lambda g: x_mic(g), STEEL)
+same("mic-mute", lambda g: (x_mic(g), x_cross(g, 12, 4.5, 5, "a", 1.6)), STEEL, RED)
 
 
 @glyph("wallpaper", STEEL, GREEN)

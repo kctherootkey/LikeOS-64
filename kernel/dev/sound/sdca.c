@@ -57,6 +57,7 @@
 
 #define CTL_FU_MUTE 0x01
 #define CTL_FU_VOLUME 0x02
+#define CAP_VOL_0DB 0xffffffffu /* neither amplified nor attenuated */
 #define CTL_CS_SAMPLERATEINDEX 0x10
 #define CTL_PDE_REQUESTED_PS 0x01
 #define CTL_PDE_ACTUAL_PS 0x10
@@ -194,7 +195,8 @@ struct sdca_dev {
 	uint32_t rate;
 
 	int spk_on, hp_on;
-	uint32_t spk_vol[2], hp_vol[2], cap_vol, master_vol;
+	uint32_t spk_vol[2], hp_vol[2], master_vol;
+	uint32_t cap_vol; /* 0..100 or CAP_VOL_0DB */
 	int spk_mute, hp_mute, cap_mute, master_mute;
 
 	/* jack */
@@ -912,6 +914,44 @@ static void fn_set_rate(struct sdca_dev *d, int fn, uint32_t rate,
 	}
 }
 
+/* The range of a capture unit in Q7.8 dB: its own, else what the known
+ * parts have.  Unlike the outputs it may amplify, microphones need that. */
+static void cap_range(struct sdca_dev *d, struct sdca_entity *e, int *min,
+		      int *max)
+{
+	if (e && e->has_range) {
+		*min = e->vol_min;
+		*max = e->vol_max;
+	} else if (d->prof) {
+		*min = Q78(-1725);
+		*max = Q78(3000);
+	} else {
+		*min = Q78(-6525);
+		*max = 0;
+	}
+}
+
+/* Capture volume: 0..100 onto that range. */
+static void cap_fu_set(struct sdca_dev *d, int fn, int fu, uint32_t v, int mute)
+{
+	struct sdca_entity *e = ent_by_id(fn_by_addr(d, fn), fu);
+	int min, max, q;
+
+	if (!fn || !fu)
+		return;
+	cap_range(d, e, &min, &max);
+	if (v == CAP_VOL_0DB)
+		q = max < 0 ? max : min > 0 ? min : 0;
+	else
+		q = min + (max - min) * (int)(v > 100 ? 100 : v) / 100;
+	if (e && e->has_range && e->vol_step > 0)
+		q = min + ((q - min) / e->vol_step) * e->vol_step;
+	for (int ch = 1; ch <= 2; ch++) {
+		ctl_wr16(d, fn, fu, CTL_FU_VOLUME, ch, (uint16_t)(int16_t)q);
+		ctl_wr(d, fn, fu, CTL_FU_MUTE, ch, (mute || !v) ? 1 : 0);
+	}
+}
+
 /* FU volume: 0..100 onto the unit's range, Q7.8 dB */
 static void fu_set(struct sdca_dev *d, int fn, int fu, uint32_t vl,
 		   uint32_t vr, int mute)
@@ -991,11 +1031,11 @@ static void apply_capture(struct sdca_dev *d)
 		    port_kind(d, AUDIO_DIR_CAPTURE, p) == 2)
 			jack_cap = 1;
 	if (d->f_jack && cap_fu(d, 0))
-		fu_set(d, d->f_jack, cap_fu(d, 0), d->cap_vol, d->cap_vol,
-		       d->cap_mute || !jack_cap);
+		cap_fu_set(d, d->f_jack, cap_fu(d, 0), d->cap_vol,
+			   d->cap_mute || !jack_cap);
 	if (d->f_mic && cap_fu(d, 1))
-		fu_set(d, d->f_mic, cap_fu(d, 1), d->cap_vol, d->cap_vol,
-		       d->cap_mute || !(d->cap_ports));
+		cap_fu_set(d, d->f_mic, cap_fu(d, 1), d->cap_vol,
+			   d->cap_mute || !(d->cap_ports));
 }
 
 /* ==========================================================================
@@ -1128,7 +1168,7 @@ static int sd_probe(struct sdw_slave *s)
 	d->prof = find_profile(s->p);
 	d->spk_vol[0] = d->spk_vol[1] = 100;
 	d->hp_vol[0] = d->hp_vol[1] = 80;
-	d->cap_vol = 80;
+	d->cap_vol = CAP_VOL_0DB; /* until somebody sets it */
 	d->master_vol = 100;
 	d->spk_on = 1;
 	s->codec = d;
@@ -1408,10 +1448,12 @@ static int sd_set_volume(struct sdw_slave *s, uint32_t ctl, uint32_t l,
 		d->hp_vol[1] = r;
 		break;
 	case AUDIO_CTL_CAPTURE:
+		if (!(d->f_jack && cap_fu(d, 0)) && !(d->f_mic && cap_fu(d, 1)))
+			rc = -ENOENT;
 		d->cap_vol = (l + r) / 2;
 		apply_capture(d);
 		snd_mutex_unlock(&d->lock);
-		return 0;
+		return rc;
 	default:
 		rc = -ENOENT;
 		break;
@@ -1447,9 +1489,26 @@ static int sd_get_volume(struct sdw_slave *s, uint32_t ctl,
 		v->left = d->hp_vol[0];
 		v->right = d->hp_vol[1];
 		break;
-	case AUDIO_CTL_CAPTURE:
-		v->left = v->right = d->cap_vol;
+	case AUDIO_CTL_CAPTURE: {
+		int dmic = d->f_mic && cap_fu(d, 1);
+		int fn = dmic ? d->f_mic : d->f_jack;
+
+		if (!fn || !cap_fu(d, dmic))
+			return -ENOENT;
+		cap_range(d, ent_by_id(fn_by_addr(d, fn), cap_fu(d, dmic)),
+			  &min, &max);
+		if (d->cap_vol != CAP_VOL_0DB)
+			v->left = d->cap_vol;
+		else if (max <= 0)
+			v->left = 100;
+		else if (min >= 0)
+			v->left = 0;
+		else
+			v->left = (uint32_t)((-min * 100 + (max - min) / 2) /
+					     (max - min));
+		v->right = v->left;
 		break;
+	}
 	default:
 		return -ENOENT;
 	}

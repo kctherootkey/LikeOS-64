@@ -1,6 +1,6 @@
 // LikeOS SLAB Allocator Implementation
 // Dynamic kernel heap using size-class caches for efficient allocation
-// Maps physical pages to kernel virtual address space
+// All of its memory is addressed through the direct map
 //
 // Copyright (C) 2026 The LikeOS Project
 
@@ -8,12 +8,7 @@
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/sched.h> // For spinlock_t, sched_is_smp
-#include <kernel/ke/smp.h> // For smp_tlb_shootdown_sync
 #include <kernel/uapi/bug.h>
-#include <kernel/fs/pagecache.h> // pagecache_shrink: reclaim when the free list is empty
-
-// External debug flag from memory.c
-extern int mm_debug_pt;
 
 // ============================================================================
 // MEMORY POISONING
@@ -32,7 +27,7 @@ static inline void slab_poison_fill(void *dest, uint32_t pattern, size_t bytes)
 	uint8_t *ptr = (uint8_t *)dest;
 
 	/* Fast path: 8-byte-aligned destination (typical: page / slab callers) */
-	if (bytes >= 8 && ((uintptr_t)ptr & 7) == 0) {
+	if (bytes >= 8 && ((uint64_t)ptr & 7) == 0) {
 		uint64_t pat64 = ((uint64_t)pattern << 32) | pattern;
 		uint64_t *p64 = (uint64_t *)ptr;
 		size_t words = bytes / 8;
@@ -84,7 +79,7 @@ static inline void slab_poison_fill(void *dest, uint32_t pattern, size_t bytes)
 // ============================================================================
 // SMP LOCKING
 // ============================================================================
-// Global SLAB allocator lock (protects virtual address allocator and large alloc tracking)
+// Global SLAB allocator lock (protects the global page and large-allocation counts)
 static spinlock_t slab_global_lock = SPINLOCK_INIT("slab_global");
 
 // Size classes: 32, 64, 128, 256, 512, 1024, 2048 bytes
@@ -101,126 +96,24 @@ static slab_stats_t slab_global_stats = { 0 };
 // SLAB allocator initialized flag
 static bool slab_initialized = false;
 
-// Virtual address allocator for SLAB pages
-// We use a range starting after the kernel heap area
-// SLAB virtual space: 0xFFFFFFFF88000000 - 0xFFFFFFFF90000000 (128MB)
-#define SLAB_VIRT_BASE 0xFFFFFFFF88000000ULL
-#define SLAB_VIRT_END 0xFFFFFFFF90000000ULL
-static uint64_t slab_next_virt_addr = SLAB_VIRT_BASE;
-
-/* Which pages of the window below the high-water mark are free: one bit per
- * page (set = in use), 4 KB for the whole 128 MB.
+/* Where the memory comes from.
  *
- * Freed space used to be kept as a list of ranges with room for 1024 of
- * them, merged only with a neighbour found on one side.  Slab pages come and
- * go one at a time all over the window, so a large process exiting -- a
- * browser freeing thousands of pieces at once -- left far more than 1024
- * separate holes, and every range freed past that point was dropped for good
- * ("free range list full, leaking virtual address space").  A bitmap holds
- * every hole there can be, and two neighbouring free ranges need no merging
- * to be found as one.  Caller holds slab_global_lock for all of these. */
-#define SLAB_VA_PAGES ((SLAB_VIRT_END - SLAB_VIRT_BASE) / PAGE_SIZE)
-static uint64_t slab_va_used[SLAB_VA_PAGES / 64];
-static uint64_t slab_va_free_pages; /* free pages below the high-water mark */
-static uint64_t slab_va_hint; /* no free page below this index */
+ * Every slab page and every large allocation is a run of page frames used
+ * through the direct map, which covers all the memory the page allocator
+ * hands out.  So the kernel's objects may take whatever share of the machine
+ * they need, a page costs no page-table work to get, and giving one back
+ * needs no unmapping and no TLB shootdown.
+ *
+ * Slab pages used to be mapped into a window of 128 MB of their own.  Every
+ * cached file page has a descriptor here, so about 4 GB of cached files
+ * filled that window however much memory was free, and from then on every
+ * small allocation in the kernel failed. */
 
-static inline int slab_va_test(uint64_t i)
+/* What a page used by the slab adds to (or takes from) the totals. */
+static void slab_account_pages(long pages)
 {
-	return (slab_va_used[i / 64] >> (i % 64)) & 1;
-}
-
-static void slab_va_mark(uint64_t first, uint64_t n, int used)
-{
-	for (uint64_t i = first; i < first + n; i++) {
-		if (used)
-			slab_va_used[i / 64] |= 1ULL << (i % 64);
-		else
-			slab_va_used[i / 64] &= ~(1ULL << (i % 64));
-	}
-}
-
-/* Space taken at the high-water mark by the callers' own bump: the bitmap
- * records it as in use. */
-static void slab_va_bumped(uint64_t start, size_t size)
-{
-	slab_va_mark((start - SLAB_VIRT_BASE) / PAGE_SIZE, size / PAGE_SIZE, 1);
-}
-
-// Try to allocate from freed virtual space first: the lowest free run of
-// the size asked for below the high-water mark, or 0.
-static uint64_t slab_alloc_virt_range(size_t size)
-{
-	uint64_t n = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-	uint64_t top = (slab_next_virt_addr - SLAB_VIRT_BASE) / PAGE_SIZE;
-	uint64_t i = slab_va_hint;
-
-	if (!n || slab_va_free_pages < n)
-		return 0;
-	while (i + n <= top) {
-		/* whole words in use are skipped at once */
-		if (!(i % 64) && slab_va_used[i / 64] == ~0ULL) {
-			i += 64;
-			continue;
-		}
-		if (slab_va_test(i)) {
-			i++;
-			continue;
-		}
-		uint64_t run = 1;
-		while (run < n && !slab_va_test(i + run))
-			run++;
-		if (run == n) {
-			if (i == slab_va_hint)
-				slab_va_hint = i + n;
-			slab_va_mark(i, n, 1);
-			slab_va_free_pages -= n;
-			return SLAB_VIRT_BASE + i * PAGE_SIZE;
-		}
-		i += run;
-	}
-	return 0;
-}
-
-// Give freed virtual space back.
-static void slab_free_virt_range(uint64_t start, size_t size)
-{
-	uint64_t first = (start - SLAB_VIRT_BASE) / PAGE_SIZE;
-	uint64_t n = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-
-	if (start < SLAB_VIRT_BASE || start + n * PAGE_SIZE > slab_next_virt_addr) {
-		WARN_ON_ONCE(1); /* freeing outside the slab window */
-		return;
-	}
-	slab_va_mark(first, n, 0);
-	slab_va_free_pages += n;
-	if (first < slab_va_hint)
-		slab_va_hint = first;
-}
-
-// Allocate a virtual address for a slab page (single page)
-static uint64_t slab_alloc_virt_addr(void)
-{
-	uint64_t flags;
-	spin_lock_irqsave(&slab_global_lock, &flags);
-
-	// First try free list
-	uint64_t addr = slab_alloc_virt_range(PAGE_SIZE);
-	if (addr) {
-		spin_unlock_irqrestore(&slab_global_lock, flags);
-		return addr;
-	}
-
-	if (slab_next_virt_addr >= SLAB_VIRT_END) {
-		spin_unlock_irqrestore(&slab_global_lock, flags);
-		kprintf("SLAB: Virtual address space exhausted!\n");
-		return 0;
-	}
-	addr = slab_next_virt_addr;
-	slab_next_virt_addr += PAGE_SIZE;
-	slab_va_bumped(addr, PAGE_SIZE);
-
-	spin_unlock_irqrestore(&slab_global_lock, flags);
-	return addr;
+	__atomic_add_fetch(&slab_global_stats.total_pages_used,
+			   (uint64_t)pages, __ATOMIC_RELAXED);
 }
 
 // ============================================================================
@@ -341,18 +234,9 @@ static int slab_get_object_index(slab_page_t *slab, void *ptr)
 static slab_page_t *slab_alloc_page(slab_cache_t *cache)
 {
 	BUG_ON(cache == NULL);
-	// Allocate a physical page
+	/* Reclaims by itself when memory is short and the caller can wait. */
 	uint64_t phys_page = mm_allocate_physical_page();
-	if (phys_page == 0 && irqs_enabled()) {
-		/* The free list is empty.  With interrupts on the caller holds
-		 * no spinlock, so the page cache's own locks can be taken:
-		 * drop a batch of clean cache pages and ask again -- the
-		 * reference reclaims for kernel allocations too.  A caller
-		 * under a spinlock cannot be helped here and fails as before. */
-		pagecache_shrink(32, 0);
-		pagecache_request_writeback();
-		phys_page = mm_allocate_physical_page();
-	}
+
 	if (phys_page == 0) {
 		kprintf("SLAB: Failed to allocate physical page for cache size %u\n",
 			cache->object_size);
@@ -361,33 +245,9 @@ static slab_page_t *slab_alloc_page(slab_cache_t *cache)
 
 	WARN_ON(phys_page &
 		(PAGE_SIZE - 1)); /* slab physical page is not page-aligned */
+	BUG_ON(!is_phys_in_direct_map(phys_page));
 
-	// Allocate a virtual address for this page
-	uint64_t virt_addr = slab_alloc_virt_addr();
-	if (virt_addr == 0) {
-		mm_free_physical_page(phys_page);
-		return NULL;
-	}
-
-	// Map physical page to virtual address
-	if (!mm_map_page(virt_addr, phys_page,
-			 PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE)) {
-		kprintf("SLAB: Failed to map page phys=%p to virt=%p\n",
-			(void *)phys_page, (void *)virt_addr);
-		mm_free_physical_page(phys_page);
-		return NULL;
-	}
-
-	// Verify mapping before memset
-	uint64_t check_phys = mm_get_physical_address(virt_addr);
-	if (check_phys != phys_page) {
-		kprintf("SLAB: MAPPING FAILED! virt=%p expected phys=%p got=%p\n",
-			(void *)virt_addr, (void *)phys_page,
-			(void *)check_phys);
-	}
-
-	// Initialize slab page header (now using virtual address)
-	slab_page_t *slab = (slab_page_t *)virt_addr;
+	slab_page_t *slab = (slab_page_t *)phys_to_virt(phys_page);
 	mm_memset(slab, 0, PAGE_SIZE);
 
 	slab->magic = SLAB_MAGIC;
@@ -399,13 +259,13 @@ static slab_page_t *slab_alloc_page(slab_cache_t *cache)
 	slab->cache = cache;
 	slab->next = NULL;
 	slab->prev = NULL;
-	slab->phys_addr =
-		phys_page; // Store physical address for later unmapping
+	slab->phys_addr = phys_page;
 
 	// All objects start as free (bitmap = 0)
 
-	cache->slab_count++;
-	slab_global_stats.total_pages_used++;
+	/* Counted with no lock held: atomically. */
+	__atomic_add_fetch(&cache->slab_count, 1, __ATOMIC_RELAXED);
+	slab_account_pages(1);
 
 	return slab;
 }
@@ -420,37 +280,20 @@ static void slab_free_page(slab_page_t *slab)
 	}
 
 	slab_cache_t *cache = slab->cache;
-	if (cache) {
-		cache->slab_count--;
-	}
-
-	slab_global_stats.total_pages_used--;
-
-	// Get physical address before we unmap
 	uint64_t phys_addr = slab->phys_addr;
-	uint64_t virt_addr = (uint64_t)slab;
 
-	/* Poison the entire page through the virtual mapping while it is still
-     * mapped, in debug builds only.  Any stale kernel pointer into this
-     * virtual range then reads back 0xFEEDFACE, making use-after-free
-     * immediately visible.  Gated to match the allocation path: on the way
-     * out of a large process this runs often enough to matter, and nothing
-     * in a production build ever reads the pattern back. */
+	if (cache)
+		__atomic_sub_fetch(&cache->slab_count, 1, __ATOMIC_RELAXED);
+	slab_account_pages(-1);
+
+	/* A stale pointer into the page must not find a slab here.  In debug
+	 * builds the whole page is poisoned, which shows a use after free at
+	 * once; a production build does not pay for that. */
+	slab->magic = 0;
 #if DEBUG
-	slab_poison_fill((void *)virt_addr, POISON_FREED_PAGE, PAGE_SIZE);
+	slab_poison_fill(slab, POISON_FREED_PAGE, PAGE_SIZE);
 #endif
-
-	// Unmap the virtual address (includes TLB shootdown on SMP)
-	mm_unmap_page(virt_addr);
-
-	// Free the physical page
 	mm_free_physical_page(phys_addr);
-
-	// Reclaim the virtual address for reuse (protected by global lock)
-	uint64_t vflags;
-	spin_lock_irqsave(&slab_global_lock, &vflags);
-	slab_free_virt_range(virt_addr, PAGE_SIZE);
-	spin_unlock_irqrestore(&slab_global_lock, vflags);
 }
 
 // Move slab between lists (partial <-> full <-> empty)
@@ -558,115 +401,21 @@ void *slab_alloc(size_t size)
 			return NULL;
 		}
 
-		/* Direct-map fast path: physical memory below 16 GB is already
-		 * mapped at PHYS_MAP_BASE, so the allocation needs NO page-table
-		 * work — and, critically, its free needs no unmap and no
-		 * cross-CPU TLB shootdown.  The mapped path below cost one
-		 * shootdown IPI storm per kfree; with every kalloc(>2KB) in the
-		 * kernel taking it (ELF/exec staging, fd tables, kernel stacks,
-		 * pipe rings...), fork+exec alone paid dozens of shootdowns.
-		 * slab_free distinguishes the two by the pointer's address
-		 * range. */
-		if (is_phys_in_direct_map(phys_pages + alloc_bytes)) {
-			uint64_t flags;
-			spin_lock_irqsave(&slab_global_lock, &flags);
-			slab_global_stats.large_allocations++;
-			slab_global_stats.total_allocations++;
-			slab_global_stats.total_pages_used += page_count;
-			spin_unlock_irqrestore(&slab_global_lock, flags);
+		BUG_ON(!is_phys_in_direct_map(phys_pages + alloc_bytes - 1));
 
-			large_alloc_header_t *header =
-				(large_alloc_header_t *)phys_to_virt(
-					phys_pages);
-			header->magic = SLAB_LARGE_MAGIC;
-			header->page_count = page_count;
-			header->size = size;
-			header->phys_addr = phys_pages;
-			void *user_ptr =
-				(uint8_t *)header + sizeof(large_alloc_header_t);
-#if DEBUG
-			slab_poison_fill(user_ptr, POISON_UNINIT, size);
-#else
-			mm_memset(user_ptr, 0, size);
-#endif
-			return user_ptr;
-		}
-
-		// Acquire global lock to protect virtual address allocation.
-		// On SMP, two CPUs calling slab_alloc concurrently could read the
-		// same slab_next_virt_addr and get overlapping virtual ranges,
-		// causing mm_map_page to overwrite each other's page table entries
-		// and aliasing two allocations to the same physical pages.
 		uint64_t flags;
 		spin_lock_irqsave(&slab_global_lock, &flags);
-
-		// Try to get virtual address from free list first
-		uint64_t virt_base = slab_alloc_virt_range(alloc_bytes);
-		if (!virt_base) {
-			// Fall back to allocating new virtual address space
-			if (slab_next_virt_addr + alloc_bytes > SLAB_VIRT_END) {
-				spin_unlock_irqrestore(&slab_global_lock,
-						       flags);
-				kprintf("SLAB: Virtual address space exhausted for large alloc\n");
-				kprintf("SLAB: requested=%lu pages, next_virt=0x%lx, end=0x%lx\n",
-					(unsigned long)page_count,
-					slab_next_virt_addr, SLAB_VIRT_END);
-				kprintf("SLAB: large_allocs=%lu, large_frees=%lu, active=%lu\n",
-					slab_global_stats.large_allocations,
-					slab_global_stats.large_frees,
-					slab_global_stats.large_allocations -
-						slab_global_stats.large_frees);
-				kprintf("SLAB: %llu free pages below the high-water mark\n",
-					(unsigned long long)slab_va_free_pages);
-				mm_free_contiguous_pages(phys_pages,
-							 page_count);
-				return NULL;
-			}
-			virt_base = slab_next_virt_addr;
-			slab_next_virt_addr += alloc_bytes;
-			slab_va_bumped(virt_base, alloc_bytes);
-		}
-
-		// Update stats while holding lock
 		slab_global_stats.large_allocations++;
 		slab_global_stats.total_allocations++;
-		slab_global_stats.total_pages_used += page_count;
-
 		spin_unlock_irqrestore(&slab_global_lock, flags);
+		slab_account_pages((long)page_count);
 
-		// Map all pages (done outside lock — mm_map_page may be slow)
-		for (size_t i = 0; i < page_count; i++) {
-			uint64_t vaddr = virt_base + (i * PAGE_SIZE);
-			uint64_t paddr = phys_pages + (i * PAGE_SIZE);
-			bool ok = mm_map_page(vaddr, paddr,
-					      PAGE_PRESENT | PAGE_WRITABLE |
-						      PAGE_NO_EXECUTE);
-
-			if (!ok) {
-				kprintf("SLAB: Failed to map large alloc page %lu\n",
-					(unsigned long)i);
-				// Unmap what we mapped so far (batched shootdown for performance)
-				for (size_t j = 0; j < i; j++) {
-					mm_unmap_page_no_shootdown(
-						virt_base + (j * PAGE_SIZE));
-				}
-				if (i > 0 && sched_is_smp()) {
-					smp_tlb_shootdown_sync();
-				}
-				mm_free_contiguous_pages(phys_pages,
-							 page_count);
-				return NULL;
-			}
-		}
-
-		// Set up header (now using virtual address)
 		large_alloc_header_t *header =
-			(large_alloc_header_t *)virt_base;
+			(large_alloc_header_t *)phys_to_virt(phys_pages);
 		header->magic = SLAB_LARGE_MAGIC;
 		header->page_count = page_count;
 		header->size = size;
 		header->phys_addr = phys_pages;
-
 		void *user_ptr =
 			(uint8_t *)header + sizeof(large_alloc_header_t);
 #if DEBUG
@@ -768,87 +517,42 @@ void slab_free(void *ptr)
 	if (!ptr) {
 		return;
 	}
-	/* Detect double-free of a stack address or a never-allocated pointer:
-     * any kernel slab pointer must live in the canonical kernel range. */
-	WARN_ON_ONCE((uintptr_t)ptr < 0xFFFF800000000000ULL);
-
 	if (!slab_initialized) {
 		kprintf("SLAB: Free before init: %p\n", ptr);
 		return;
 	}
 
-	// Check if this is a large allocation
-	large_alloc_header_t *large_header =
-		(large_alloc_header_t *)((uint8_t *)ptr -
-					 sizeof(large_alloc_header_t));
-
-	if (large_header->magic == SLAB_LARGE_MAGIC) {
-		// Free large allocation
-		size_t page_count = large_header->page_count;
-		uint64_t phys_addr = large_header->phys_addr;
-		uint64_t virt_addr = (uint64_t)large_header;
-		size_t alloc_bytes = page_count * PAGE_SIZE;
-
-		/* Poison the user payload before unmapping (debug builds only). */
-#if DEBUG
-		{
-			size_t header_sz = sizeof(large_alloc_header_t);
-			slab_poison_fill((uint8_t *)virt_addr + header_sz,
-					 POISON_FREED_SLAB,
-					 alloc_bytes > header_sz ?
-						 alloc_bytes - header_sz :
-						 0);
-		}
-#else
-		(void)alloc_bytes;
-#endif
-
-		/* Direct-map allocation (see slab_alloc): nothing was mapped, so
-		 * there is nothing to unmap and no TLB shootdown to pay — just
-		 * return the physical pages. */
-		if (is_direct_map_addr(virt_addr)) {
-			large_header->magic = 0; /* poison the header */
-			mm_free_contiguous_pages(phys_addr, page_count);
-			uint64_t flags;
-			spin_lock_irqsave(&slab_global_lock, &flags);
-			slab_global_stats.large_frees++;
-			slab_global_stats.total_frees++;
-			slab_global_stats.total_pages_used -= page_count;
-			spin_unlock_irqrestore(&slab_global_lock, flags);
-			return;
-		}
-
-		// Unmap all pages WITHOUT individual TLB shootdowns (batched for performance)
-		for (size_t i = 0; i < page_count; i++) {
-			mm_unmap_page_no_shootdown(virt_addr + (i * PAGE_SIZE));
-		}
-
-		// Single batched TLB shootdown after all unmaps
-		if (sched_is_smp()) {
-			smp_tlb_shootdown_sync();
-		}
-
-		// Free the physical pages
-		mm_free_contiguous_pages(phys_addr, page_count);
-
-		// Reclaim the virtual address space (protected by global lock)
-		uint64_t flags;
-		spin_lock_irqsave(&slab_global_lock, &flags);
-		slab_free_virt_range(virt_addr, alloc_bytes);
-		slab_global_stats.large_frees++;
-		slab_global_stats.total_frees++;
-		slab_global_stats.total_pages_used -= page_count;
-		spin_unlock_irqrestore(&slab_global_lock, flags);
+	/* A stack address, a static object, or a pointer that never was one. */
+	if (!is_direct_map_addr((uint64_t)ptr)) {
+		void *ra = __builtin_return_address(0);
+		kprintf("SLAB: Invalid free - ptr %p not a heap address (caller=%p)\n",
+			ptr, ra);
 		return;
 	}
 
-	// Validate pointer is in SLAB virtual address range
-	uint64_t addr = (uint64_t)ptr;
-	if (addr < SLAB_VIRT_BASE || addr >= slab_next_virt_addr) {
-		void *ra = __builtin_return_address(0);
-		kprintf("SLAB: Invalid free - ptr %p not in SLAB range [%p-%p] (caller=%p)\n",
-			ptr, (void *)SLAB_VIRT_BASE,
-			(void *)slab_next_virt_addr, ra);
+	// Check if this is a large allocation
+	if (slab_is_large_ptr(ptr)) {
+		large_alloc_header_t *large_header =
+			(large_alloc_header_t *)((uint8_t *)ptr -
+						 sizeof(large_alloc_header_t));
+		size_t page_count = large_header->page_count;
+		uint64_t phys_addr = large_header->phys_addr;
+
+		/* Poison the user payload (debug builds only). */
+#if DEBUG
+		slab_poison_fill(ptr, POISON_FREED_SLAB,
+				 page_count * PAGE_SIZE -
+					 sizeof(large_alloc_header_t));
+#endif
+		large_header->magic = 0; /* a second free finds nothing */
+		mm_free_contiguous_pages(phys_addr, page_count);
+
+		uint64_t flags;
+		spin_lock_irqsave(&slab_global_lock, &flags);
+		slab_global_stats.large_frees++;
+		slab_global_stats.total_frees++;
+		spin_unlock_irqrestore(&slab_global_lock, flags);
+		slab_account_pages(-(long)page_count);
 		return;
 	}
 
@@ -865,9 +569,10 @@ void slab_free(void *ptr)
 		return;
 	}
 
-	// Validate cache pointer is in kernel space
+	// Validate the cache pointer: there are only these caches
 	slab_cache_t *cache = slab->cache;
-	if (!cache || (uint64_t)cache < 0xFFFFFFFF80000000ULL) {
+	if (cache < &slab_caches[0] ||
+	    cache >= &slab_caches[SLAB_NUM_CLASSES]) {
 		kprintf("SLAB: Invalid free - bad cache %p for slab %p\n",
 			cache, slab);
 		return;
@@ -931,7 +636,9 @@ void slab_free(void *ptr)
 		// Move from full to partial
 		slab_move_to_list(slab, &cache->full_slabs,
 				  &cache->partial_slabs);
-	} else if (slab->free_count == slab->total_objects) {
+	}
+	/* A slab that holds a single object goes from full to empty at once. */
+	if (slab->free_count == slab->total_objects) {
 		// Slab is now completely empty
 		slab_move_to_list(slab, &cache->partial_slabs,
 				  &cache->empty_slabs);
@@ -977,12 +684,10 @@ void *slab_realloc(void *ptr, size_t new_size)
 	size_t old_size = 0;
 
 	// Check if large allocation
-	large_alloc_header_t *large_header =
-		(large_alloc_header_t *)((uint8_t *)ptr -
-					 sizeof(large_alloc_header_t));
-
-	if (large_header->magic == SLAB_LARGE_MAGIC) {
-		old_size = large_header->size;
+	if (slab_is_large_ptr(ptr)) {
+		old_size = ((large_alloc_header_t *)((uint8_t *)ptr -
+						     sizeof(large_alloc_header_t)))
+				   ->size;
 	} else {
 		// Slab allocation - size is the size class
 		uint64_t page_addr = (uint64_t)ptr & ~(PAGE_SIZE - 1);
@@ -1070,14 +775,6 @@ void slab_print_stats(void)
 		slab_global_stats.total_pages_used * 4);
 	kprintf("Cache hits: %lu, misses: %lu\n", slab_global_stats.cache_hits,
 		slab_global_stats.cache_misses);
-
-	// Virtual address space usage
-	uint64_t virt_used = slab_next_virt_addr - SLAB_VIRT_BASE;
-	uint64_t virt_total = SLAB_VIRT_END - SLAB_VIRT_BASE;
-	kprintf("Virtual space: used=%lu KB / %lu KB (%lu%%), %llu KB free below the mark\n",
-		virt_used / 1024, virt_total / 1024,
-		(virt_used * 100) / virt_total,
-		(unsigned long long)(slab_va_free_pages * 4));
 
 	kprintf("\nPer-cache statistics:\n");
 	for (int i = 0; i < SLAB_NUM_CLASSES; i++) {
@@ -1181,7 +878,10 @@ bool slab_is_slab_ptr(void *ptr)
 // Check if a pointer is a large allocation
 bool slab_is_large_ptr(void *ptr)
 {
-	if (!ptr)
+	/* One always starts right after its header at the start of a page;
+	 * anywhere else the bytes before `ptr' belong to another object. */
+	if (!ptr || ((uint64_t)ptr & (PAGE_SIZE - 1)) !=
+			    sizeof(large_alloc_header_t))
 		return false;
 
 	large_alloc_header_t *header =

@@ -25,10 +25,10 @@ struct vfs_superblock; /* forward — see vfs_sb.h                    */
 // ============================================================================
 
 /* Hash table size -- a power of 2.  This many at boot; pagecache_init sizes
- * the table to the machine's memory (a bucket per 16 pages of RAM, up to
+ * the table to the machine's memory (a bucket per 4 pages of RAM, up to
  * PC_HASH_BUCKETS_MAX), so the chains stay short however much is cached. */
 #define PC_HASH_BUCKETS 4096
-#define PC_HASH_BUCKETS_MAX (1UL << 20)
+#define PC_HASH_BUCKETS_MAX (1UL << 25) /* reached at 512 GB */
 
 /* Buckets of the per-file index (see struct pc_file). */
 #define PC_FILE_BUCKETS 16384
@@ -80,6 +80,10 @@ struct vfs_superblock; /* forward — see vfs_sb.h                    */
  * away as corrupted data in an unrelated program.  Such a page is taken off
  * every list, marked with this, and freed by whoever releases it. */
 #define PC_PAGE_DEAD 0x20
+/* Used again after its first use.  A page used once -- every page of a file
+ * read or written from end to end -- is the first to go when memory is
+ * wanted, however recent; one in repeated use gets another round. */
+#define PC_PAGE_ACTIVE 0x40
 
 // ============================================================================
 // Structures
@@ -284,6 +288,13 @@ int pagecache_sync(void);
 // Try to reclaim `nr_pages` pages. Returns number actually reclaimed.
 // Skips dirty pages (flushes them first if `flush_dirty` is true).
 unsigned long pagecache_shrink(unsigned long nr_pages, int flush_dirty);
+
+/* Free up to `nr_pages' clean pages, looking at up to `nr_scan' of them (0:
+ * the whole cache, twice, so that a page in repeated use at the first look
+ * can go at the second).  Works in short steps, so interrupts are never off
+ * for long; never sleeps, never writes.  Returns how many it freed: less
+ * than asked for with nr_scan 0 means there are no more to free now. */
+unsigned long pagecache_reclaim(unsigned long nr_pages, unsigned long nr_scan);
 
 // Check memory pressure and evict if necessary.
 // Called from the page allocator when free pages are low.

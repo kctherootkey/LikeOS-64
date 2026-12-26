@@ -2,7 +2,7 @@
   "comment": "Copyright (C) 2026 The LikeOS Project",
   "id": "ai.storyteller.deckcraft",
   "name": "DeckCraft",
-  "version": "0.20.0-1",
+  "version": "0.20.0-2",
   "upstream": { "list": "ports/xorg/packages/packages.list", "package": "deckcraft" },
   "type": "application",
   "category": "Office",

@@ -525,6 +525,9 @@ void ext4_block_bitmap_csum_set(ext4_fs_t *fs, unsigned g,
 void ext4_inode_bitmap_csum_set(ext4_fs_t *fs, unsigned g,
 				       const uint8_t *bm);
 
+/* Offset of the count/limit pair of an htree index block, 0 for a leaf. */
+unsigned ext4_dx_block_count_off(const ext4_fs_t *fs, const uint8_t *blk);
+
 int ext4_dir_csum_ok(const ext4_fs_t *fs, unsigned long dir_ino,
 			    uint32_t gen, const uint8_t *blk);
 

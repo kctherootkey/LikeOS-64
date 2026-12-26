@@ -1,0 +1,18 @@
+[Desktop Entry]
+# Desktop entry for the Sound settings window (likeos-sound-settings,
+# user/bin/shell/sound-settings.c).  Opened from the Settings window's Sound
+# card, so it is kept out of the menus, where Settings stands for it; the
+# taskbar uses it to give the window its icon.
+#
+# Copyright (C) 2026 The LikeOS Project
+Type=Application
+Version=1.0
+Name=Sound settings
+Comment=Volume, output, microphone and tests
+Exec=likeos-sound-settings
+Icon=audio-speakers
+Terminal=false
+StartupNotify=false
+NoDisplay=true
+Categories=Settings;HardwareSettings;
+Keywords=sound;audio;volume;speaker;headphones;microphone;mic;boost;recording;

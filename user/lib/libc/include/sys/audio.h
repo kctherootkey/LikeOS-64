@@ -226,6 +226,8 @@ struct audio_setoutput {
 #define AUDIO_EV_OUTPUT 4 /* the active output set changed */
 #define AUDIO_EV_HOTPLUG 5 /* HDMI/DP monitor with audio came or went */
 #define AUDIO_EV_DISCONNECT 6 /* the card is gone */
+#define AUDIO_EV_INPUT 7 /* recording moved to input `id'; value 1: another
+			  * PCM device has it, open the card again to follow */
 
 struct audio_event {
 	uint32_t type;

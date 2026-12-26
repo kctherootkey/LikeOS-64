@@ -998,8 +998,9 @@ void ar_7z_extract(ArJob *j)
 			if (whole || (r.status != 1 && !g_hash_table_size(bad))) {
 				char *m = message(&r);
 
-				if (strstr(m, "No space") || strstr(m, "no space"))
-					ar_job_fail(j, "The drive is full: %s", m);
+				if (ar_drive_trouble_in(m))
+					ar_job_fail(j, "%s: %s",
+						    ar_drive_trouble_in(m), m);
 				else
 					ar_job_fail(j, "%s cannot be unpacked: %s", base, m);
 				g_free(m);
@@ -1600,8 +1601,8 @@ void ar_7z_create(ArJob *j)
 	if (r.status != 0 && r.status != 1) {
 		char *m = message(&r);
 
-		if (strstr(m, "No space") || strstr(m, "no space"))
-			ar_job_fail(j, "The drive is full: %s", m);
+		if (ar_drive_trouble_in(m))
+			ar_job_fail(j, "%s: %s", ar_drive_trouble_in(m), m);
 		else if (update && wants_password(&r))
 			ar_job_fail(j, "%s is encrypted: enter its password to "
 				    "update it.", outname);

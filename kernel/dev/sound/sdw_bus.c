@@ -1876,8 +1876,9 @@ static int ctl_supported(struct sdw_ctx *c, uint32_t ctl)
 	case AUDIO_CTL_HEADPHONE:
 		return (caps & SDW_CAP_HEADPHONE) != 0;
 	case AUDIO_CTL_CAPTURE:
-	case AUDIO_CTL_MIC_BOOST:
 		return (caps & (SDW_CAP_HEADSET_MIC | SDW_CAP_DMIC)) != 0;
+	/* AUDIO_CTL_MIC_BOOST: none of the codecs has an amplifier in front
+	 * of its digital microphones */
 	default:
 		return 0;
 	}
@@ -1925,7 +1926,10 @@ static void apply_saved_controls(struct sdw_slave *s)
 
 	for (unsigned i = 0; i < sizeof(ctls) / sizeof(ctls[0]); i++) {
 		uint32_t ctl = ctls[i];
-		if (s->ops->set_volume)
+		/* the microphones start at the codec's own 0 dB, which is a
+		 * different percentage on each part */
+		if (s->ops->set_volume &&
+		    (ctl != AUDIO_CTL_CAPTURE || c->capture_set))
 			s->ops->set_volume(s, ctl, c->vol[ctl][0],
 					   c->vol[ctl][1]);
 		if (s->ops->set_mute)
@@ -1956,6 +1960,10 @@ int sdw_codec_get_volume(struct sof_dev *sdev, uint32_t ctl,
 		return -ERESTARTSYS;
 	if (ctl != AUDIO_CTL_MASTER && ctl != AUDIO_CTL_PCM)
 		for_each_slave(c, slave_get_vol, &a);
+	if (!a.got && ctl == AUDIO_CTL_CAPTURE) {
+		snd_mutex_unlock(&c->ctl_lock);
+		return -ENOENT; /* microphones, but no control for them */
+	}
 	if (!a.got) {
 		/* software state */
 		v->control = ctl;
@@ -1988,12 +1996,16 @@ int sdw_codec_set_volume(struct sof_dev *sdev, uint32_t ctl, uint32_t l,
 		return -ERESTARTSYS;
 	c->vol[ctl][0] = l;
 	c->vol[ctl][1] = r;
+	if (ctl == AUDIO_CTL_CAPTURE)
+		c->capture_set = 1;
 	snd_mutex_unlock(&c->ctl_lock);
 	kmemset(&a, 0, sizeof(a));
 	a.ctl = ctl;
 	a.l = l;
 	a.r = r;
 	n = for_each_slave(c, slave_set_vol, &a);
+	if (!n && ctl == AUDIO_CTL_CAPTURE)
+		return -ENOENT;
 	if (!n && ctl != AUDIO_CTL_MASTER && ctl != AUDIO_CTL_PCM)
 		return -EIO;
 	return 0;
@@ -2033,6 +2045,21 @@ int sdw_codec_set_mute(struct sof_dev *sdev, uint32_t ctl, uint32_t mute)
 	a.mute = mute ? 1 : 0;
 	for_each_slave(c, slave_set_mute, &a);
 	return 0;
+}
+
+/* Is a headset microphone plugged in?  -ENOENT when no codec can have one
+ * or none can tell. */
+int sdw_codec_headset_mic(struct sof_dev *sdev)
+{
+	struct sdw_ctx *c = sdw_ctx_of(sdev);
+	uint32_t caps;
+
+	if (!c)
+		return -ENODEV;
+	caps = caps_all(c);
+	if (!(caps & SDW_CAP_HEADSET_MIC) || !(caps & SDW_CAP_JACK_DETECT))
+		return -ENOENT;
+	return (c->jack & SDW_JACK_MIC) != 0;
 }
 
 static int hp_present(struct sdw_ctx *c)
@@ -2124,6 +2151,8 @@ void sdw_report_jack(struct sdw_slave *s, uint32_t jack, uint32_t mask)
 		snd_jack_report(c->sdev->card, SDW_OUT_ID_HEADPHONE,
 				(after & (SDW_JACK_HEADPHONE | SDW_JACK_LINEOUT)) ?
 					1 : 0);
+	if (((before ^ after) & SDW_JACK_MIC) && c->sdev->card)
+		sof_card_input_changed(c->sdev);
 	if (before != after) {
 		sdw_info("%s: jack %s%s%s\n", s->name,
 			 (after & SDW_JACK_HEADPHONE) ? "headphone " : "",

@@ -11038,6 +11038,21 @@ min-height: 28px;
 padding-top: 0;
 padding-bottom: 0;
 }
+.st-window .st-tall-row {
+min-height: 44px;
+}
+.st-window .st-tall-row scale {
+padding-top: 8px;
+padding-bottom: 8px;
+}
+.st-window label.st-value {
+color: #ffffff;
+font-size: 10pt;
+}
+.st-window scale.st-muted highlight {
+background-image: none;
+background-color: #c0c1a2;
+}
 .st-window .st-footer {
 padding: 12px 24px;
 border-top: 1px solid #494a2c;
@@ -13928,6 +13943,9 @@ background-color: transparent;
 }
 .st-window button.st-add-row:active {
 background-color: #787a49;
+}
+.st-window label.st-value {
+color: #ffffff;
 }
 .st-window.st-add-dialog .st-add-head {
 background-color: #8d8f56;

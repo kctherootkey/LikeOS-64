@@ -77,6 +77,10 @@ struct sof_dev {
 	uint64_t hda_phys, dsp_phys;
 	uint64_t hda_size, dsp_size;
 	struct sof_machine machine;
+	/* The HDA driver runs the link: its codecs are the ones below, and the
+	 * link must not be touched. */
+	int hda_driven;
+	uint16_t hda_driven_codecs;
 	struct snd_card *card;
 	int irq_vector;
 	int fw_booted;
@@ -147,6 +151,10 @@ int sdw_codec_set_mute(struct sof_dev *sdev, uint32_t ctl, uint32_t mute);
 int sdw_codec_get_outputs(struct sof_dev *sdev, struct audio_outputs *o);
 int sdw_codec_set_output(struct sof_dev *sdev,
 			 const struct audio_setoutput *s);
+/* 1/0: a headset microphone is (not) plugged in, -errno: cannot tell. */
+int sdw_codec_headset_mic(struct sof_dev *sdev);
+/* From the SoundWire side: the headset microphone came or went. */
+void sof_card_input_changed(struct sof_dev *sdev);
 long sdw_dump(struct sof_dev *sdev, char *buf, size_t len);
 
 #endif /* KERNEL_DEV_SOUND_SOF_H */

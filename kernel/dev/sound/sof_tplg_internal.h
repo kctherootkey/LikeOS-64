@@ -504,8 +504,9 @@ _Static_assert(sizeof(struct tplg_dai) == 280, "dai");
 #define TKN_COPIER_NODE_TYPE 1980
 #define TKN_COPIER_DEEP_BUFFER_DMA_MS 1981
 
-/* sof_abi_hdr in bytes-control private data */
-#define SOF_ABI_MAGIC 0x00464F53u /* "SOF\0" */
+/* sof_abi_hdr in bytes-control private data; the topologies written for the
+ * older firmware interface say "SOF\0" here */
+#define SOF_ABI_MAGIC 0x34464F53u /* "SOF4" */
 #define SOF_ABI_HDR_SIZE 32
 
 /* the IPC4 topology manifest in the manifest's private data */
@@ -656,6 +657,19 @@ _Static_assert(sizeof(struct tplg_dai) == 280, "dai");
 #define IPC4_SWITCH_CONTROL_PARAM_ID 200
 #define IPC4_ENUM_CONTROL_PARAM_ID 201
 #define IPC4_BYTES_CONTROL_PARAM_ID 202
+
+/* what a switch or a list control sends to its module */
+struct ipc4_ctl_value {
+	uint32_t channel;
+	uint32_t value;
+} __attribute__((packed));
+
+struct ipc4_ctl_payload {
+	uint16_t id;
+	uint16_t num_elems;
+	uint32_t reserved[4];
+	struct ipc4_ctl_value chan[TPLG_MAX_CHAN];
+} __attribute__((packed));
 
 /* copier module parameters */
 #define IPC4_COPIER_PARAM_SET_SINK_FORMAT 2
@@ -863,6 +877,7 @@ struct tplg_kctl {
 	char name[SOF_TPLG_NAME_MAX];
 	uint32_t info, get, put; /* io ops */
 	uint32_t access;
+	uint32_t index; /* among the widget's controls of the same kind */
 	/* mixer */
 	uint32_t min, max, invert, num_channels;
 	int has_db;
@@ -1021,6 +1036,7 @@ struct tplg_stream_rt {
 	int sdw_fn[TPLG_MAX_PATH_DAIS]; /* their SOF_SDW_FN_* (0 unknown) */
 	int sdw_enabled[TPLG_MAX_PATH_DAIS];
 	int gain; /* gain widget used for volume, -1 */
+	int start_errors; /* failed starts in a row */
 };
 
 struct tplg_pcm_int {

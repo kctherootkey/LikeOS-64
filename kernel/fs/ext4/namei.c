@@ -1456,26 +1456,29 @@ static int ext4_dir_is_empty(ext4_fs_t *fs, unsigned long dir_ino)
 	return empty;
 }
 
-/* Point a directory's ".." entry at a new parent (used by cross-dir rename). */
-static void ext4_dir_set_dotdot(ext4_fs_t *fs, unsigned long dir_ino,
-				unsigned long new_parent)
+/* Point a directory's ".." entry at a new parent (used by cross-dir rename).
+ * ST_OK, or why the entry still names the old one. */
+static int ext4_dir_set_dotdot(ext4_fs_t *fs, unsigned long dir_ino,
+			       unsigned long new_parent)
 {
 	ext4_inode di;
-	uint32_t gen = ext4_get_inode_cached(fs, dir_ino, &di) ?
-			       di.i_generation :
-			       0;
+	int st = ST_IO;
+
+	if (!ext4_get_inode_cached(fs, dir_ino, &di))
+		return ST_IO;
+	uint32_t gen = di.i_generation;
 	unsigned long pbn = ext4_block_map(fs, dir_ino, 0);
 	if (pbn == 0)
-		return;
+		return ST_IO;
 	uint8_t *blk = (uint8_t *)kalloc(fs->block_size);
 	if (!blk)
-		return;
+		return ST_NOMEM;
 	if (ext4_read_block(fs, pbn, blk) == ST_OK) {
 		if (!ext4_dir_csum_ok(fs, dir_ino, gen, blk)) {
 			ext4_fs_error(fs, "directory leaf checksum mismatch",
 				      dir_ino);
 			kfree(blk);
-			return;
+			return ST_IO;
 		}
 		unsigned off = 0;
 		while (off + 8 <= fs->block_size) {
@@ -1486,15 +1489,24 @@ static void ext4_dir_set_dotdot(ext4_fs_t *fs, unsigned long dir_ino,
 			if (de->name_len == 2 && de->name[0] == '.' &&
 			    de->name[1] == '.') {
 				de->inode = (uint32_t)new_parent;
-				ext4_dir_csum_set(fs, dir_ino, gen,
-						  blk); /* re-stamp the tail */
-				ext4_write_block(fs, pbn, blk);
+				/* Block 0 of an indexed directory is the root
+				 * of its index, not a leaf: the checksum is
+				 * the index's, and a leaf tail written here
+				 * would lie on top of it. */
+				if (ext4_dx_block_count_off(fs, blk))
+					ext4_dx_csum_set(fs, dir_ino, gen, blk,
+							 1);
+				else
+					ext4_dir_csum_set(fs, dir_ino, gen,
+							  blk);
+				st = ext4_write_block(fs, pbn, blk);
 				break;
 			}
 			off += rec;
 		}
 	}
 	kfree(blk);
+	return st;
 }
 
 /* Link counts are 16 bits.  A file takes at most EXT4_LINK_MAX links; so
@@ -1578,7 +1590,7 @@ int ext4_mkdir_impl(ext4_fs_t *fs, const char *path, unsigned mode)
 		return ST_NOSPC; /* the parent's link count is full */
 	unsigned long nino = ext4_alloc_inode(fs, parent, 1);
 	if (nino == 0)
-		return ST_NOMEM;
+		return ST_NOSPC;
 
 	ext4_inode in;
 	mm_memset(&in, 0, sizeof(in));
@@ -1596,7 +1608,7 @@ int ext4_mkdir_impl(ext4_fs_t *fs, const char *path, unsigned mode)
 	if (ext4_alloc_blocks_for_file(fs, nino, &in, 0, 1) != 1) {
 		ext4_abandon_new_inode(fs, nino, 1);
 		ext4_flush_meta(fs);
-		return ST_NOMEM;
+		return ST_NOSPC;
 	}
 	in.i_size_lo = fs->block_size;
 	unsigned long pbn = ext4_map_in(fs, nino, &in, 0);
@@ -1697,7 +1709,7 @@ int ext4_mknod_impl(ext4_fs_t *fs, const char *path, unsigned mode,
 
 	unsigned long nino = ext4_alloc_inode(fs, parent, 0);
 	if (nino == 0)
-		return ST_NOMEM;
+		return ST_NOSPC;
 
 	ext4_inode in;
 	mm_memset(&in, 0, sizeof(in));
@@ -1787,6 +1799,7 @@ int ext4_rename_impl(ext4_fs_t *fs, const char *oldp, const char *newp)
 	if (!oldp || !newp || !fs)
 		return ST_INVALID;
 	unsigned long op = 0, np = 0;
+	int rc = ST_OK;
 	char oname[256], nname[256];
 	if (ext4_resolve_parent(fs, oldp, &op, oname, sizeof(oname)) != ST_OK)
 		return ST_NOT_FOUND;
@@ -1901,7 +1914,7 @@ replaced:
 	ext4_dir_del(fs, op, oname, onl, 0, 0);
 
 	if (src_is_dir && op != np) {
-		ext4_dir_set_dotdot(fs, src, np);
+		rc = ext4_dir_set_dotdot(fs, src, np);
 		ext4_adjust_links(fs, op,
 				  -1); /* src's old ".." left op          */
 		ext4_adjust_links(fs, np,
@@ -1909,7 +1922,7 @@ replaced:
 	}
 	ext4_inode_cache_flush(fs);
 	ext4_flush_meta(fs);
-	return ST_OK;
+	return rc;
 }
 
 /* A hard link `newpath' to what `oldpath' names -- with `follow', to the

@@ -296,7 +296,7 @@ void ext4_inode_bitmap_csum_set(ext4_fs_t *fs, unsigned g,
  * and a ".." spanning the rest, and a leaf can do neither because its last
  * 12 bytes belong to the checksum tail.  Returns the offset of the index's
  * count/limit pair, or 0 for a leaf. */
-static unsigned ext4_dx_block_count_off(const ext4_fs_t *fs, const uint8_t *blk)
+unsigned ext4_dx_block_count_off(const ext4_fs_t *fs, const uint8_t *blk)
 {
 	uint32_t ino;
 	uint16_t rec;

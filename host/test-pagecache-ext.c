@@ -756,11 +756,11 @@ static void test_delalloc_page_blocks(void)
 	dirty_page(&fs, 6, 0, PAGE_SIZE, 600);
 	{
 		pc_page_t *pg = pagecache_lookup_held(&fs.sb, CID(6), 0);
-		__atomic_fetch_and(&pg->flags, ~PC_PAGE_REFERENCED,
+		__atomic_fetch_and(&pg->flags, ~(PC_PAGE_REFERENCED | PC_PAGE_ACTIVE),
 				   __ATOMIC_ACQ_REL);
 		pagecache_put(pg);
 	}
-	pagecache_shrink(1, 1);
+	pagecache_shrink(64, 1); /* clean pages of the tests before go first */
 	CHECK(fs.hook_calls == 1);
 	CHECK(on_disk(&fs, 6, 0, 600, 0));
 
@@ -873,11 +873,11 @@ static void test_delalloc_small_blocks(void)
 	dirty_page(&fs, 4, 0, 4 * 1024, 40);
 	{
 		pc_page_t *pg = pagecache_lookup_held(&fs.sb, CID(4), 0);
-		__atomic_fetch_and(&pg->flags, ~PC_PAGE_REFERENCED,
+		__atomic_fetch_and(&pg->flags, ~(PC_PAGE_REFERENCED | PC_PAGE_ACTIVE),
 				   __ATOMIC_ACQ_REL);
 		pagecache_put(pg);
 	}
-	pagecache_shrink(1, 1);
+	pagecache_shrink(64, 1); /* clean pages of the tests before go first */
 	CHECK(fs.hook_calls == 1);
 	for (unsigned long b = 0; b < 4; b++)
 		CHECK(on_disk(&fs, 4, b, 40, b * 1024));
@@ -916,7 +916,7 @@ static void test_wb_errors_bs(unsigned long bs)
 	CHECK(page_flags(&fs, 1, 0) & PC_PAGE_DIRTY);
 	{
 		pc_page_t *pg = pagecache_lookup_held(&fs.sb, CID(1), 0);
-		__atomic_fetch_and(&pg->flags, ~PC_PAGE_REFERENCED,
+		__atomic_fetch_and(&pg->flags, ~(PC_PAGE_REFERENCED | PC_PAGE_ACTIVE),
 				   __ATOMIC_ACQ_REL);
 		pagecache_put(pg);
 	}
@@ -958,7 +958,7 @@ static void test_wb_errors_bs(unsigned long bs)
 	dirty_page(&fs, 1, 0, nblk * bs, 53);
 	{
 		pc_page_t *pg = pagecache_lookup_held(&fs.sb, CID(1), 0);
-		__atomic_fetch_and(&pg->flags, ~PC_PAGE_REFERENCED,
+		__atomic_fetch_and(&pg->flags, ~(PC_PAGE_REFERENCED | PC_PAGE_ACTIVE),
 				   __ATOMIC_ACQ_REL);
 		pagecache_put(pg);
 	}

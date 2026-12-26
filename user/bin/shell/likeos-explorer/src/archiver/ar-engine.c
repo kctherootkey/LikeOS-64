@@ -957,6 +957,48 @@ gboolean ar_commit(ArJob *j, const char *tmp, const char *final)
 	return TRUE;
 }
 
+const char *ar_drive_trouble(int err)
+{
+	switch (err) {
+	case ENOSPC:
+	case EDQUOT:
+		return "The drive is full";
+	case EROFS:
+		return "The drive cannot be written to any more (it is read-only)";
+	case EIO:
+	case EUCLEAN:
+	case ENXIO:
+	case ENODEV:
+		return "The drive reports an error";
+	default:
+		return NULL;
+	}
+}
+
+const char *ar_drive_trouble_in(const char *message)
+{
+	static const struct {
+		const char *text;
+		int err;
+	} known[] = {
+		{ "no space left", ENOSPC },
+		{ "disk quota exceeded", EDQUOT },
+		{ "read-only file system", EROFS },
+		{ "input/output error", EIO },
+		{ "i/o error", EIO },
+		{ "structure needs cleaning", EUCLEAN },
+		{ "no such device", ENODEV },
+	};
+	char *m = g_ascii_strdown(message, -1);
+	const char *t = NULL;
+
+	for (guint i = 0; !t && i < G_N_ELEMENTS(known); i++)
+		if (strstr(m, known[i].text))
+			t = ar_drive_trouble(known[i].err);
+	g_free(m);
+	return t;
+}
+
 void ar_unnest(ArJob *j, const char *stem)
 {
 	DIR *d = opendir(j->root);
@@ -965,16 +1007,24 @@ void ar_unnest(ArJob *j, const char *stem)
 	int n = 0;
 	struct stat st;
 
-	if (!d)
+	if (!d) {
+		ar_job_fail(j, "The unpacked folder %s cannot be read: %s",
+			    j->root, g_strerror(errno));
 		return;
+	}
+	errno = 0;
 	while ((e = readdir(d))) {
 		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
 			continue;
 		if (++n == 1)
 			only = g_strdup(e->d_name);
+		errno = 0;
 	}
+	if (errno)
+		ar_job_fail(j, "The unpacked folder %s cannot be read: %s",
+			    j->root, g_strerror(errno));
 	closedir(d);
-	if (n == 1 && !strcmp(only, stem)) {
+	if (!j->error && n == 1 && !strcmp(only, stem)) {
 		char *inner = g_build_filename(j->root, only, NULL);
 		char *parent = g_path_get_dirname(j->root);
 		char *tmp = ar_temp_path(parent);
@@ -986,7 +1036,11 @@ void ar_unnest(ArJob *j, const char *stem)
 			} else {
 				/* Put it back as it was. */
 				mkdir(j->root, 0777);
-				rename(tmp, inner);
+				if (rename(tmp, inner) != 0)
+					ar_job_fail(j, "The unpacked files could "
+						    "not be put into place, they "
+						    "are in %s: %s", tmp,
+						    g_strerror(errno));
 			}
 		}
 		g_free(inner);

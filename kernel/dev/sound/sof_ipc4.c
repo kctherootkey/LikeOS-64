@@ -24,6 +24,7 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include "sof_regs.h"
+#include "hda_regs.h"
 
 #include <kernel/hal/lapic.h>
 #include <kernel/ke/timer.h>
@@ -322,6 +323,8 @@ static void sof_panic_work(void *arg)
 	sof_dsp_panic_dump(h);
 	if (h->s.card)
 		snd_card_event(h->s.card, AUDIO_EV_XRUN, 0, AUDIO_DIR_PLAYBACK);
+	else if (h->companion)
+		hda_dsp_mic_changed(h->peer); /* record elsewhere */
 }
 
 /* A notification with a payload: read the bits worth logging.  Called

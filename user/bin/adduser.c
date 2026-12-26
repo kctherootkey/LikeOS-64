@@ -57,7 +57,7 @@
  * EXTRA_GROUPS lists, as --add-extra-groups does for one account. */
 #define DEF_CONF         "/etc/adduser.conf"
 static int conf_add_extra;
-static char conf_extra_groups[256] = "users audio";
+static char conf_extra_groups[256] = "users";
 
 static int opt_verbose = 1;   /* info messages on by default */
 static int opt_quiet;
@@ -691,10 +691,10 @@ int main(int argc, char **argv)
 
 	/* extra groups */
 	if (add_extra) {
-		/* EXTRA_GROUPS, "users audio" unless the configuration says
-		 * otherwise.  `audio' is what lets the account record from the
-		 * microphone through the audio service, and use the sound
-		 * devices directly. */
+		/* EXTRA_GROUPS, "users" unless the configuration says
+		 * otherwise.  Not `audio': the login at the machine gives the
+		 * microphone, and the group would give it to one over the
+		 * network. */
 		char list[sizeof(conf_extra_groups)], *save = NULL, *g;
 
 		snprintf(list, sizeof(list), "%s", conf_extra_groups);

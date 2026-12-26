@@ -2415,13 +2415,17 @@ int sof_acpi_scan(struct sof_dev *sdev)
 	pick_platform(sdev, ai);
 
 	/* 1. HDA codecs (HDMI, sometimes an analog codec too) */
-	detect_hda_codecs(sdev);
+	if (sdev->hda_driven)
+		m->hda_codec_mask = sdev->hda_driven_codecs;
+	else
+		detect_hda_codecs(sdev);
 
 	/* 2. NHLT: DMIC count and SSP links */
 	parse_nhlt(sdev, ai);
 
-	/* 3. the SoundWire controller and its peripherals */
-	if (sdev->pci) {
+	/* 3. the SoundWire controller and its peripherals (with an analog
+	 * HDA codec there is no SoundWire audio) */
+	if (sdev->pci && !sdev->hda_driven) {
 		find_hda_companion(ai, sdev->pci);
 		if (ai->sndw && (sdev->platform == SOF_PLAT_UNKNOWN ||
 				 sdev->platform >= SOF_PLAT_CNL)) {

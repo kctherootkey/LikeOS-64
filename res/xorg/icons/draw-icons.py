@@ -1811,6 +1811,54 @@ def d_headphones(cv):
 				stroke='#ffffff', sw=1, op=0.25)
 
 
+def d_microphone(cv):
+	"""A studio microphone: a mesh capsule in its yoke, on a table foot."""
+	if cv.px == 16:
+		cap, r, yoke, sw = (cv.u(5), cv.u(1), cv.u(11), cv.u(9)), cv.u(3), \
+			(cv.u(3) + 2, cv.u(13) - 2, cv.u(6), cv.u(12) - 2), 4
+	else:
+		cap = (cv.q(22), cv.q(4), cv.q(42), cv.q(38))
+		r = (cap[2] - cap[0]) / 2
+		sw = cv.pick(None, cv.u(1.5), cv.u(2), 4)
+		yoke = (cap[0] - cv.pick(None, 6, 6, 7), cap[2] + cv.pick(None, 6, 6, 7),
+			26, 47)
+	cx = (cap[0] + cap[2]) / 2
+	x0, x1, y0, y1 = yoke
+	rad = (x1 - x0) / 2
+	foot = (cv.q(18), cv.q(55), cv.q(46), cv.q(60))
+	metal = cv.vgrad(24, 60, '#7d889c', '#4f5b72')
+	cv.path('M%s %sV%sA%s %s 0 0 0 %s %sV%s' %
+		(n(x0), n(y0), n(y1 - rad), n(rad), n(rad), n(x1),
+		 n(y1 - rad), n(y0)), stroke=metal, sw=sw, cap='round')
+	cv.path('M%s %sV%s' % (n(cx), n(y1), n(foot[1] + 1)), stroke=metal,
+		sw=sw, cap='butt')
+	d = rr(*foot, min(cv.pick(cv.u(0.5), 2, 2, 2.5),
+			  (foot[3] - foot[1]) / 2))
+	drop_shadow(cv, d)
+	cv.path(d, fill=cv.vgrad(foot[1], foot[3], *SLATE_DARK))
+	d = rr(*cap, r)
+	drop_shadow(cv, d)
+	mid = cap[1] + (cap[3] - cap[1]) * 0.6
+	cv.path(d, fill=cv.lin(cap[0], cap[1], cap[2], cap[3], '#5b8ff9',
+			       '#2049b8'))
+	# The mesh: the upper part in silver, with its slots.
+	cv.path('M%s %sV%sA%s %s 0 0 1 %s %sV%sZ' %
+		(n(cap[0]), n(mid), n(cap[1] + r), n(r), n(r), n(cap[2]),
+		 n(cap[1] + r), n(mid)),
+		fill=cv.lin(cap[0], cap[1], cap[2], mid, '#eef1f6', '#a9b3c4'))
+	if cv.px not in (16, 24):
+		step = (mid - cap[1]) / 4
+		for i in range(1, 4):
+			y = cap[1] + step * i + 1
+			inset = 6 if i == 1 else 4
+			cv.path('M%s %sH%s' % (n(cap[0] + inset), n(y),
+					       n(cap[2] - inset)),
+				stroke='#6b7486', sw=cv.pick(None, None, 2, 1.6),
+				cap='round')
+	if cv.master:
+		rim(cv, d)
+
+
 def d_camera(cv):
 	if cv.px == 16:
 		body = (cv.u(1), cv.u(4), cv.u(15), cv.u(14))
@@ -2729,6 +2777,7 @@ ICONS = {
 		'input-mouse': d_mouse,
 		'audio-speakers': d_speakers,
 		'audio-headphones': d_headphones,
+		'audio-input-microphone': d_microphone,
 		'camera-photo': d_camera,
 		'phone': d_phone,
 	},

@@ -8,6 +8,8 @@
 //   hda_codec.c, hda_parse.c, hda_generic.c         one codec on the link:
 //       enumeration, widget graph, the generic parser that finds output and
 //       input paths, volume/mute/jack handling (owner: codec side)
+//   hda_group.c                                     several analog codecs on
+//       one link, working as one
 //   hda_realtek.c, hda_conexant.c, hda_idt.c, hda_analog.c, hda_cirrus.c,
 //   hda_via.c, hda_ca0132.c, hda_vm.c               vendor fixups
 //   hda_hdmi.c                                       HDMI/DP codecs
@@ -106,6 +108,7 @@ struct hda_stream {
 	struct snd_pcm_substream *substream;
 	struct hda_codec *codec; /* the codec playing this stream */
 	int hdmi; /* the stream feeds an HDMI converter */
+	int dsp; /* lent to the DSP driver: it programs and services it */
 };
 
 /* Find a free engine for the direction (output streams for playback). */
@@ -167,10 +170,16 @@ struct hda_controller {
 	uint16_t codec_mask;
 	struct hda_codec *codec[HDA_MAX_CODECS];
 	int ncodecs;
+	/* the analog codecs that work as one (hda_group.c), at least two or
+	 * none; set before the card is registered */
+	struct hda_codec *group[HDA_MAX_CODECS];
+	int ngroup;
+	uint32_t group_in; /* the input that records */
 
 	/* streams */
 	struct hda_stream streams[HDA_MAX_STREAMS];
 	int nstreams;
+	volatile uint32_t dsp_streams; /* engines the DSP driver has, by index */
 	uint32_t *posbuf; /* DMA position buffer (8 bytes per stream) */
 	uint64_t posbuf_phys;
 
@@ -261,6 +270,8 @@ struct hda_in {
 	uint8_t jack_detect, present;
 	uint8_t internal;
 	struct hda_path path;
+	/* the preamplifier in front of the capture volume, nid 0 = none */
+	uint8_t boost_nid, boost_dir, boost_idx;
 	char name[32];
 };
 
@@ -304,6 +315,12 @@ struct hda_codec {
 	char chip_name[32]; /* "ALC298" */
 	int is_hdmi; /* a display codec (hda_hdmi.c owns it) */
 	int unsol_capable;
+	/* The ADCs have one input amplifier for all their connections; it
+	 * answers to index 0 alone. */
+	uint8_t single_adc_amp;
+	/* The internal microphone delivers the same signal twice, the right
+	 * channel inverted. */
+	uint8_t inv_dmic;
 	const struct hda_vendor_driver *vendor;
 	void *vendor_data;
 	struct hda_spec spec;
@@ -375,8 +392,39 @@ int hda_codec_set_output(struct hda_codec *c,
 			 const struct audio_setoutput *s);
 int hda_codec_get_inputs(struct hda_codec *c, struct audio_outputs *o);
 int hda_codec_set_input(struct hda_codec *c, const struct audio_setoutput *s);
+/* 1 when this codec has the microphone to record from: an input the user
+ * chose, a plugged one, or a built-in one.  0 when all it has is an empty
+ * jack or nothing at all.  Any context. */
+int hda_codec_has_live_mic(struct hda_codec *c);
 /* Re-evaluate which outputs play (jack change, mode change). */
 void hda_codec_update_routing(struct hda_codec *c);
+
+/* Several analog codecs on one link (hda_group.c).
+ * hda_group_form joins them once all are probed and returns the one that
+ * stands for the analog function, NULL without any.  The calls below take
+ * that codec and act on the whole group; for a codec outside a group each
+ * is the hda_codec_ function of the same name. */
+struct hda_codec *hda_group_form(struct hda_controller *ctrl);
+int hda_group_member(const struct hda_codec *c);
+/* A jack changed: choose the outputs and the input again.  Not with the
+ * sequence lock of a codec held. */
+void hda_group_update(struct hda_controller *ctrl);
+void hda_group_pcm_hw(struct hda_codec *c, int direction,
+		      struct snd_pcm_hw *hw);
+int hda_group_setup_stream(struct hda_codec *c, int direction, int tag,
+			   int channels, uint16_t format);
+void hda_group_cleanup_stream(struct hda_codec *c, int direction);
+int hda_group_get_volume(struct hda_codec *c, uint32_t ctl,
+			 struct audio_volume *v);
+int hda_group_set_volume(struct hda_codec *c, uint32_t ctl, uint32_t l,
+			 uint32_t r);
+int hda_group_get_mute(struct hda_codec *c, uint32_t ctl, uint32_t *mute);
+int hda_group_set_mute(struct hda_codec *c, uint32_t ctl, uint32_t mute);
+int hda_group_set_output(struct hda_codec *c, const struct audio_setoutput *s);
+int hda_group_set_input(struct hda_codec *c, const struct audio_setoutput *s);
+/* This codec's inputs, with the mode and selection of the group. */
+int hda_group_get_inputs(struct hda_codec *c, struct audio_outputs *o);
+
 /* Text dump of the codec for AUDIO_DIAG (hda_parse.c). */
 long hda_codec_dump(struct hda_codec *c, char *buf, size_t len);
 

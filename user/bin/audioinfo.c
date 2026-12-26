@@ -252,15 +252,14 @@ static void explain_denied(const char *path)
 
 	fprintf(stderr,
 		"%s: %s: permission denied.\n"
-		"  The sound devices are crw-rw---- root:audio: only root and members of\n"
-		"  the 'audio' group (gid %u) may open them.  Programs play sound through\n"
-		"  the audio service and never need this access.\n",
+		"  Only the user logged in at the machine, root and members of the\n"
+		"  'audio' group (gid %u) may open the sound devices.  Programs play\n"
+		"  sound through the audio service and never need this access.\n",
 		prog, path, g ? (unsigned)g->gr_gid : 29u);
 	if (!in_audio_group())
 		fprintf(stderr,
-			"  To see the hardware details, run this as root, or have an\n"
-			"  administrator add you to the group (adduser USER audio) and log\n"
-			"  in again.\n");
+			"  To see the hardware details, log in at the machine itself or run\n"
+			"  this as root.\n");
 	else
 		fprintf(stderr,
 			"  You are in the 'audio' group, but this session started before\n"
@@ -666,6 +665,7 @@ static int watch_events(int fd)
 			case AUDIO_EV_OUTPUT: what = "output"; break;
 			case AUDIO_EV_HOTPLUG: what = "hotplug"; break;
 			case AUDIO_EV_DISCONNECT: what = "disconnect"; break;
+			case AUDIO_EV_INPUT: what = "input"; break;
 			default: what = "event"; break;
 			}
 			printf("%llu.%06llu  %-10s id %u value %u",

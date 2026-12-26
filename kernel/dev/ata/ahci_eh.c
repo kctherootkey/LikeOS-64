@@ -2050,9 +2050,11 @@ static void ahci_eh_chain(struct ata_queued_cmd **head,
 	*tail = qc;
 }
 
-/* Collect every command in flight; the engine is stopped. */
+/* Collect every command in flight; the engine is stopped, or was asked to
+ * and did not (the reset that ends it comes later). */
 static void ahci_eh_collect(struct ahci_port *port, struct ahci_eh_ctx *c)
 {
+	int engine_on = !!(ahci_port_readl(port, AHCI_PxCMD) & AHCI_PxCMD_CR);
 	uint32_t act;
 	uint64_t fl;
 
@@ -2087,6 +2089,8 @@ static void ahci_eh_collect(struct ahci_port *port, struct ahci_eh_ctx *c)
 		port->active &= ~bit;
 		port->ncq_active &= ~bit;
 		cmd->state = AHCI_CMD_EH;
+		if (engine_on)
+			ahci_dma_abandon(port, cmd);
 		(void)ahci_cmd_retire_locked(port, cmd);
 		if (!qc)
 			continue; /* raw FIS: its poller saw the failure */

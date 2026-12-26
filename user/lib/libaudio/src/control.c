@@ -86,6 +86,14 @@ static int notify_sanitize(struct aud_notify *n)
 		n->b = n->b ? 1 : 0;
 		n->c = 0;
 		return 1;
+	case AUD_NOTIFY_CAPTURE:
+		n->a = lai_clamp100(n->a);
+		n->b = lai_clamp100(n->b);
+		n->c = n->c ? 1 : 0;
+		return 1;
+	case AUD_NOTIFY_INPUT:
+		n->b = n->c = 0;
+		return 1;
 	default:
 		/* A kind this library does not know (newer service):
 		 * dropped rather than handed out undefined. */
@@ -376,7 +384,7 @@ LA_EXPORT int la_set_mute_master(la_ctl *c, int mute)
 		       c->conn.reply_timeout_ms);
 }
 
-LA_EXPORT int la_get_outputs(la_ctl *c, struct aud_outputs *out)
+static int get_ends(la_ctl *c, uint32_t type, struct aud_outputs *out)
 {
 	struct aud_outputs o;
 	uint32_t i;
@@ -384,7 +392,7 @@ LA_EXPORT int la_get_outputs(la_ctl *c, struct aud_outputs *out)
 
 	if (!out)
 		return -EINVAL;
-	r = ctl_get(c, AUD_MSG_GET_OUTPUTS, &o, sizeof(o));
+	r = ctl_get(c, type, &o, sizeof(o));
 	if (r < 0)
 		return r;
 	if (o.count > AUD_MAX_OUTPUTS)
@@ -406,7 +414,12 @@ LA_EXPORT int la_get_outputs(la_ctl *c, struct aud_outputs *out)
 	return 0;
 }
 
-LA_EXPORT int la_set_output(la_ctl *c, uint32_t mode, uint32_t id)
+LA_EXPORT int la_get_outputs(la_ctl *c, struct aud_outputs *out)
+{
+	return get_ends(c, AUD_MSG_GET_OUTPUTS, out);
+}
+
+static int set_end(la_ctl *c, uint32_t type, uint32_t mode, uint32_t id)
 {
 	struct aud_set_output so;
 
@@ -419,8 +432,86 @@ LA_EXPORT int la_set_output(la_ctl *c, uint32_t mode, uint32_t id)
 	memset(&so, 0, sizeof(so));
 	so.mode = mode;
 	so.id = id;
-	return ctl_set(c, AUD_MSG_SET_OUTPUT, &so, sizeof(so),
-		       c->conn.reply_timeout_ms);
+	return ctl_set(c, type, &so, sizeof(so), c->conn.reply_timeout_ms);
+}
+
+LA_EXPORT int la_set_output(la_ctl *c, uint32_t mode, uint32_t id)
+{
+	return set_end(c, AUD_MSG_SET_OUTPUT, mode, id);
+}
+
+/* ============================================================================
+ * The microphone
+ * ========================================================================== */
+
+/* A service that does not know a request closes the connection on it. */
+static int newer(int r)
+{
+	return r == -EPIPE || r == -ECONNRESET ? -ENOTSUP : r;
+}
+
+LA_EXPORT int la_get_capture_controls(la_ctl *c,
+				      struct aud_capture_controls *cc)
+{
+	struct aud_capture_controls k;
+	int r;
+
+	if (!cc)
+		return -EINVAL;
+	r = newer(ctl_get(c, AUD_MSG_GET_CAPTURE_CONTROLS, &k, sizeof(k)));
+	if (r < 0)
+		return r;
+	k.volume = lai_clamp100(k.volume);
+	k.boost = lai_clamp100(k.boost);
+	k.mute = k.mute ? 1 : 0;
+	memset(k.reserved, 0, sizeof(k.reserved));
+	*cc = k;
+	return 0;
+}
+
+static int set_level(la_ctl *c, uint32_t type, uint32_t level)
+{
+	struct aud_level l;
+
+	if (!c)
+		return -EBADF;
+	if (level > 100)
+		return -EINVAL;
+	memset(&l, 0, sizeof(l));
+	l.level = level;
+	return newer(ctl_set(c, type, &l, sizeof(l), c->conn.reply_timeout_ms));
+}
+
+LA_EXPORT int la_set_capture_volume(la_ctl *c, uint32_t volume)
+{
+	return set_level(c, AUD_MSG_SET_CAPTURE_VOLUME, volume);
+}
+
+LA_EXPORT int la_set_mic_boost(la_ctl *c, uint32_t boost)
+{
+	return set_level(c, AUD_MSG_SET_MIC_BOOST, boost);
+}
+
+LA_EXPORT int la_set_capture_mute(la_ctl *c, int mute)
+{
+	struct aud_mute m;
+
+	if (!c)
+		return -EBADF;
+	memset(&m, 0, sizeof(m));
+	m.mute = mute ? 1 : 0;
+	return newer(ctl_set(c, AUD_MSG_SET_CAPTURE_MUTE, &m, sizeof(m),
+			     c->conn.reply_timeout_ms));
+}
+
+LA_EXPORT int la_get_inputs(la_ctl *c, struct aud_outputs *in)
+{
+	return newer(get_ends(c, AUD_MSG_GET_INPUTS, in));
+}
+
+LA_EXPORT int la_set_input(la_ctl *c, uint32_t mode, uint32_t id)
+{
+	return newer(set_end(c, AUD_MSG_SET_INPUT, mode, id));
 }
 
 /* ============================================================================
@@ -517,7 +608,8 @@ LA_EXPORT int la_kill_stream(la_ctl *c, uint32_t stream_id)
  * ========================================================================== */
 
 #define LAI_SUB_ALL                                                          \
-	(AUD_SUB_VOLUME | AUD_SUB_OUTPUTS | AUD_SUB_STREAMS | AUD_SUB_CARDS)
+	(AUD_SUB_VOLUME | AUD_SUB_OUTPUTS | AUD_SUB_STREAMS |                \
+	 AUD_SUB_CARDS | AUD_SUB_CAPTURE)
 
 LA_EXPORT int la_subscribe(la_ctl *c, uint32_t mask)
 {

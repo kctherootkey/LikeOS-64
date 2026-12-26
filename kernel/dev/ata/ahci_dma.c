@@ -603,6 +603,19 @@ int ahci_dma_map(struct ahci_port *port, struct ahci_cmd *cmd,
 	return ahci_dma_bounce(port, cmd, sg, nsg, write, total);
 }
 
+/* Give up a command's bounce pages without returning them: the port's DMA
+ * engine did not stop and may still write into them, and a page handed back
+ * now would be written over under its next owner. */
+void ahci_dma_abandon(struct ahci_port *port, struct ahci_cmd *cmd)
+{
+	if (!cmd->bounce.area.size)
+		return;
+	kprintf("ahci: %s: slot %u: %u bytes of bounce memory stay with the controller\n",
+		port->name, (unsigned)cmd->slot, (unsigned)cmd->bounce.nbytes);
+	kmemset(&cmd->bounce, 0, sizeof(cmd->bounce));
+	__atomic_sub_fetch(&g_ahci_bounce_live, 1, __ATOMIC_RELAXED);
+}
+
 void ahci_dma_unmap(struct ahci_port *port, struct ahci_cmd *cmd, int write)
 {
 	BUG_ON(port == NULL || cmd == NULL);

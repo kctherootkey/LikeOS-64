@@ -118,7 +118,7 @@ static uint32_t cx_chip_flags(const struct hda_codec *c)
 #define CXQ_CAP_MIX_AMP (1u << 0) /* 5045: clamp mixer 0x17 to 0 dB */
 #define CXQ_CAP_MIX_AMP_5047 (1u << 1) /* 5047: clamp mixer 0x10 to 0 dB */
 #define CXQ_INC_MIC_BOOST (1u << 2) /* 5066: wider mic boost on 0x17 */
-#define CXQ_STEREO_DMIC (1u << 3) /* digital mic is a stereo pair */
+#define CXQ_STEREO_DMIC (1u << 3) /* digital mic: right is left inverted */
 #define CXQ_MUTE_LED_EAPD (1u << 4) /* EAPD of 0x1b drives the mute LED */
 #define CXQ_HP_GATE_MIC (1u << 5) /* mic jack 0x19 sensed with HP 0x16 */
 #define CXQ_HEADPHONE_MIC (1u << 6) /* HP jack doubles as mic input */
@@ -534,7 +534,6 @@ static void cx_init_leds(struct hda_codec *c, const struct cx_model *m)
 /* ---- CX8070 / SN6140 headset recognition --------------------------------- */
 
 #define CX_HS_NID_VENDOR 0x1c
-#define CX_HS_NID_HP 0x16
 #define CX_HS_NID_MIC 0x19
 
 static void cx_headset_trim(struct hda_codec *c)
@@ -580,18 +579,19 @@ static void cx_headset_plugged(struct hda_codec *c)
 				AC_PINCTL_IN_EN | AC_PINCTL_VREF_80);
 }
 
-static void cx_headset_update(struct hda_codec *c, int hp_present)
+/* The mic pin alone tells whether there is a microphone: one can be plugged
+ * without headphones. */
+static void cx_headset_update(struct hda_codec *c)
 {
-	uint32_t mic;
+	uint32_t mic = hda_codec_read(c, CX_HS_NID_MIC, AC_VERB_GET_PIN_SENSE,
+				      0);
 
-	if (!hp_present) {
-		/* unplugged: drop the bias */
-		hda_pin_set_ctl(c, CX_HS_NID_MIC, AC_PINCTL_IN_EN);
+	if (mic == 0xffffffffu)
 		return;
-	}
-	mic = hda_codec_read(c, CX_HS_NID_MIC, AC_VERB_GET_PIN_SENSE, 0);
-	if (mic != 0xffffffffu && (mic & AC_PINSENSE_PRESENCE))
+	if (mic & AC_PINSENSE_PRESENCE)
 		cx_headset_plugged(c);
+	else /* unplugged: drop the bias */
+		hda_pin_set_ctl(c, CX_HS_NID_MIC, AC_PINCTL_IN_EN);
 }
 
 /* ---- EAPD ---------------------------------------------------------------------- */
@@ -678,6 +678,9 @@ static int cx_pre_parse(struct hda_codec *c)
 		ksnprintf(c->chip_name, sizeof(c->chip_name), "CX%04x",
 			  (unsigned int)(c->vendor_id & 0xffff));
 	}
+
+	c->single_adc_amp = c->vendor_id == 0x14f15045;
+	c->inv_dmic = m && (m->quirks & CXQ_STEREO_DMIC);
 
 	/* chip-wide amplifier fixes */
 	switch (fam) {
@@ -806,20 +809,15 @@ static void cx_automute(struct hda_codec *c, int hp_present)
 	cx_update_spk_amp(c, m, hp_present);
 	cx_update_mute_led(c, m);
 	if (cx_chip_flags(c) & CXC_HEADSET_RECOG)
-		cx_headset_update(c, hp_present);
+		cx_headset_update(c);
 }
 
 static void cx_unsol(struct hda_codec *c, uint32_t res)
 {
 	/* an event the generic code did not claim: on the headset chips
 	 * it is the mic jack; re-check the headset state */
-	if (cx_chip_flags(c) & CXC_HEADSET_RECOG) {
-		uint32_t hp = hda_codec_read(c, CX_HS_NID_HP,
-					     AC_VERB_GET_PIN_SENSE, 0);
-
-		cx_headset_update(c, hp != 0xffffffffu &&
-					     (hp & AC_PINSENSE_PRESENCE));
-	}
+	if (cx_chip_flags(c) & CXC_HEADSET_RECOG)
+		cx_headset_update(c);
 	(void)res;
 }
 

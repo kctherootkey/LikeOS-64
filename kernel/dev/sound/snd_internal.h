@@ -244,6 +244,8 @@ void snd_card_unref(struct snd_card *card);
 const char *snd_pcm_state_name(uint32_t state);
 
 /* Refinement of single parameters against a direction's capabilities. */
+/* The PCM device recording goes through on a card, NULL if there is none. */
+struct snd_pcm *snd_card_capture_pcm(struct snd_card *card);
 uint32_t snd_pcm_pick_format(const struct snd_pcm_hw *hw, uint32_t want);
 uint32_t snd_pcm_pick_rate(const struct snd_pcm_hw *hw, uint32_t want);
 uint32_t snd_pcm_pick_channels(const struct snd_pcm_hw *hw, uint32_t want);
@@ -290,6 +292,8 @@ long snd_pcm_ioctl(struct snd_file *f, unsigned long req, void *argp);
 
 /* Stop everything on a card that is going away (no driver calls). */
 void snd_pcm_disconnect_all(struct snd_card *card);
+/* Log what a PCM device of a published card can do. */
+void snd_pcm_announce(const struct snd_pcm *p);
 
 /* Core-side part of the stream dump. */
 void snd_pcm_diag(struct snd_card *card, struct snd_text *t);

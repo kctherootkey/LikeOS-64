@@ -358,10 +358,11 @@ int snd_pcm_refine(const struct snd_pcm_hw *hw, struct audio_params *p,
  * Creating PCM devices
  * ====================================================================== */
 
-int snd_pcm_new(struct snd_card *card, const char *name,
-		const struct snd_pcm_ops *ops, const struct snd_pcm_hw *play,
-		const struct snd_pcm_hw *capture, void *private_data,
-		struct snd_pcm **out)
+static int snd_pcm_create(struct snd_card *card, const char *name,
+			  const struct snd_pcm_ops *ops,
+			  const struct snd_pcm_hw *play,
+			  const struct snd_pcm_hw *capture, void *private_data,
+			  struct snd_pcm **out)
 {
 	struct snd_pcm_priv *pp;
 	struct snd_pcm *pcm;
@@ -373,8 +374,6 @@ int snd_pcm_new(struct snd_card *card, const char *name,
 		return -EINVAL;
 	if (snd_card_priv(card)->magic != SND_CARD_MAGIC)
 		return -EINVAL;
-	if (card->registered)
-		return -EBUSY;
 	if (card->npcm >= SND_MAX_PCMS)
 		return -ENOSPC;
 	if ((!play || !play->formats) && (!capture || !capture->formats))
@@ -419,7 +418,49 @@ int snd_pcm_new(struct snd_card *card, const char *name,
 	hrtimer_init(&pp->rt[0].timer, snd_pcm_timer_fn, &pp->rt[0]);
 	hrtimer_init(&pp->rt[1].timer, snd_pcm_timer_fn, &pp->rt[1]);
 
-	card->pcm[card->npcm++] = pcm;
+	/* a published card is read without a lock: the entry before the count */
+	__atomic_store_n(&card->pcm[card->npcm], pcm, __ATOMIC_RELEASE);
+	__atomic_store_n(&card->npcm, card->npcm + 1, __ATOMIC_RELEASE);
+	if (out)
+		*out = pcm;
+	return 0;
+}
+
+int snd_pcm_new(struct snd_card *card, const char *name,
+		const struct snd_pcm_ops *ops, const struct snd_pcm_hw *play,
+		const struct snd_pcm_hw *capture, void *private_data,
+		struct snd_pcm **out)
+{
+	if (out)
+		*out = NULL;
+	if (card && card->registered)
+		return -EBUSY;
+	return snd_pcm_create(card, name, ops, play, capture, private_data,
+			      out);
+}
+
+int snd_pcm_add(struct snd_card *card, const char *name,
+		const struct snd_pcm_ops *ops, const struct snd_pcm_hw *play,
+		const struct snd_pcm_hw *capture, void *private_data,
+		struct snd_pcm **out)
+{
+	struct snd_pcm *pcm = NULL;
+	int rc;
+
+	if (out)
+		*out = NULL;
+	if (!card || !card->registered)
+		return -EINVAL;
+	if (__atomic_load_n(&card->disconnected, __ATOMIC_ACQUIRE))
+		return -ENODEV;
+	rc = snd_pcm_create(card, name, ops, play, capture, private_data, &pcm);
+	if (rc)
+		return rc;
+	if (pcm->hw[AUDIO_DIR_PLAYBACK].formats)
+		card->info_flags |= AUDIO_INFO_PLAYBACK;
+	if (pcm->hw[AUDIO_DIR_CAPTURE].formats)
+		card->info_flags |= AUDIO_INFO_CAPTURE;
+	snd_pcm_announce(pcm);
 	if (out)
 		*out = pcm;
 	return 0;
@@ -1568,8 +1609,16 @@ long snd_pcm_transfer(struct snd_pcm_substream *ss, void *buf, long bytes,
 			continue;
 		}
 		if (!playback && avail == 0 && st == AUDIO_STATE_PREPARED &&
-		    autostart && !(ss->flags & AUDIO_PARAM_NO_AUTOSTART))
-			(void)snd_start_locked(ss, rt);
+		    autostart && !(ss->flags & AUDIO_PARAM_NO_AUTOSTART)) {
+			rc = snd_start_locked(ss, rt);
+			if (rc) {
+				/* nothing will ever arrive: say so */
+				spin_unlock_irqrestore(&ss->lock, fl);
+				snd_post_update(ss, bits, 0);
+				err = rc;
+				break;
+			}
+		}
 		if (st == AUDIO_STATE_DRAINING)
 			avail = 0;
 

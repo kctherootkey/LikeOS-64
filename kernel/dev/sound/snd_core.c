@@ -248,6 +248,13 @@ static void snd_clflush_range(const void *p, size_t bytes)
 	__asm__ volatile("mfence" ::: "memory");
 }
 
+/* Write cached DMA memory out and drop it from the caches. */
+void snd_dma_sync(const void *virt, size_t bytes)
+{
+	if (virt && bytes)
+		snd_clflush_range(virt, bytes);
+}
+
 static size_t snd_pow2_ceil(size_t v)
 {
 	size_t p = 1;
@@ -926,7 +933,8 @@ void snd_card_event(struct snd_card *card, uint32_t type, uint32_t id,
 	/* ev_tail: the oldest sequence number still held. */
 	if (card->ev_head - card->ev_tail > SND_EVENT_QUEUE)
 		card->ev_tail = card->ev_head - SND_EVENT_QUEUE;
-	if (type == AUDIO_EV_VOLUME || type == AUDIO_EV_OUTPUT)
+	if (type == AUDIO_EV_VOLUME || type == AUDIO_EV_OUTPUT ||
+	    type == AUDIO_EV_INPUT)
 		card->modify_counter++;
 	spin_unlock_irqrestore(&card->ev_lock, fl);
 	poll_notify_wq(&card->ev_wq);
@@ -968,6 +976,18 @@ static struct snd_pcm *snd_pick_pcm(struct snd_card *card, uint32_t want)
 			return p;
 	}
 	return NULL;
+}
+
+struct snd_pcm *snd_card_capture_pcm(struct snd_card *card)
+{
+	int i = card->ctl && card->ctl->capture_pcm ?
+			card->ctl->capture_pcm(card) :
+			-1;
+
+	if (i >= 0 && i < card->npcm && i < SND_MAX_PCMS && card->pcm[i] &&
+	    card->pcm[i]->hw[AUDIO_DIR_CAPTURE].formats)
+		return card->pcm[i];
+	return snd_pick_pcm(card, 1u << AUDIO_DIR_CAPTURE);
 }
 
 /* Directions a PCM device has. */
@@ -1170,14 +1190,15 @@ static int snd_node_open(struct devfs_node *node, vfs_file_t *file, int flags,
 		else
 			want = (1u << AUDIO_DIR_PLAYBACK) | (1u << AUDIO_DIR_CAPTURE);
 
-		pcm = snd_pick_pcm(card, want);
+		pcm = acc == O_RDONLY ? snd_card_capture_pcm(card) :
+					snd_pick_pcm(card, want);
 		if (!pcm && acc == O_RDWR) {
 			/* Read-write on a one-way device: take what exists,
 			 * playback preferred. */
 			pcm = snd_pick_pcm(card, 1u << AUDIO_DIR_PLAYBACK);
 			want = 1u << AUDIO_DIR_PLAYBACK;
 			if (!pcm) {
-				pcm = snd_pick_pcm(card, 1u << AUDIO_DIR_CAPTURE);
+				pcm = snd_card_capture_pcm(card);
 				want = 1u << AUDIO_DIR_CAPTURE;
 			}
 		}
@@ -1492,6 +1513,9 @@ static int snd_register_node(struct snd_card *card, int which,
 	n->mode = 0660;
 	n->uid = 0;
 	n->gid = DEVFS_GID_AUDIO;
+	/* and whoever sits at the machine, without a group: a login over the
+	 * network must not listen in */
+	n->uaccess = DEVFS_UACCESS_LOGIN;
 	n->major = AUDIO_MAJOR;
 	n->minor = ((uint32_t)idx << 4) | fn;
 	n->ops = &snd_node_ops;
@@ -1508,6 +1532,20 @@ static int snd_register_node(struct snd_card *card, int which,
 	cp->node_ok[which] = 1;
 	sysfs_add_char_device(sysname, AUDIO_MAJOR, n->minor, "sound", card->pci);
 	return 0;
+}
+
+/* The boot log's line about one PCM device of a published card. */
+void snd_pcm_announce(const struct snd_pcm *p)
+{
+	const struct snd_pcm_hw *ph = &p->hw[AUDIO_DIR_PLAYBACK];
+	const struct snd_pcm_hw *ch = &p->hw[AUDIO_DIR_CAPTURE];
+
+	kprintf("[snd] card%d: pcm%d \"%s\":%s%s formats 0x%x/0x%x rates 0x%x/0x%x channels %u-%u\n",
+		p->card->index, p->device, p->name,
+		ph->formats ? " playback" : "", ch->formats ? " capture" : "",
+		ph->formats, ch->formats, ph->rates, ch->rates,
+		ph->formats ? ph->channels_min : ch->channels_min,
+		ph->formats ? ph->channels_max : ch->channels_max);
 }
 
 int snd_card_register(struct snd_card *card)
@@ -1588,19 +1626,9 @@ int snd_card_register(struct snd_card *card)
 		kprintf("[snd] card%d: %s at %s -> %s\n", slot, card->name,
 			card->bus,
 			card->path_audio[0] ? card->path_audio : card->path_mixer);
-	for (int i = 0; i < card->npcm; i++) {
-		struct snd_pcm *p = card->pcm[i];
-		if (!p)
-			continue;
-		const struct snd_pcm_hw *ph = &p->hw[AUDIO_DIR_PLAYBACK];
-		const struct snd_pcm_hw *ch = &p->hw[AUDIO_DIR_CAPTURE];
-		kprintf("[snd] card%d: pcm%d \"%s\":%s%s formats 0x%x/0x%x rates 0x%x/0x%x channels %u-%u\n",
-			slot, i, p->name, ph->formats ? " playback" : "",
-			ch->formats ? " capture" : "", ph->formats, ch->formats,
-			ph->rates, ch->rates,
-			ph->formats ? ph->channels_min : ch->channels_min,
-			ph->formats ? ph->channels_max : ch->channels_max);
-	}
+	for (int i = 0; i < card->npcm; i++)
+		if (card->pcm[i])
+			snd_pcm_announce(card->pcm[i]);
 	return 0;
 }
 

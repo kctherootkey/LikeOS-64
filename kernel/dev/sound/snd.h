@@ -33,7 +33,8 @@
 #endif
 
 #define SND_MAX_CARDS AUDIO_MAX_CARDS
-#define SND_MAX_PCMS 8 /* PCM devices per card (analog + HDMI/DP ports) */
+#define SND_MAX_PCMS 9 /* PCM devices per card (analog, HDMI/DP ports, and
+			* the microphones behind an audio DSP) */
 #define SND_EVENT_QUEUE 32 /* queued audio_event per card */
 
 /* Trigger commands */
@@ -153,6 +154,10 @@ struct snd_ctl_ops {
 	int (*get_inputs)(struct snd_card *card, struct audio_outputs *o);
 	int (*set_input)(struct snd_card *card,
 			 const struct audio_setoutput *s);
+	/* Optional: the PCM device (index within the card) the selected
+	 * input records through, for cards whose inputs have one each.
+	 * Negative: the first one that can record.  Must not sleep. */
+	int (*capture_pcm)(struct snd_card *card);
 	/* Write a text dump into `buf' (kernel memory), return its length. */
 	long (*diag)(struct snd_card *card, uint32_t what, char *buf,
 		     size_t len);
@@ -194,6 +199,12 @@ void snd_card_free(struct snd_card *card);
 /* Add a PCM device.  `play'/`capture' describe each direction (NULL or a
  * zero `formats' for "not present"). */
 int snd_pcm_new(struct snd_card *card, const char *name,
+		const struct snd_pcm_ops *ops, const struct snd_pcm_hw *play,
+		const struct snd_pcm_hw *capture, void *private_data,
+		struct snd_pcm **out);
+/* The same for a card that is already published: the device shows up in
+ * AUDIO_GETPCMINFO at once. */
+int snd_pcm_add(struct snd_card *card, const char *name,
 		const struct snd_pcm_ops *ops, const struct snd_pcm_hw *play,
 		const struct snd_pcm_hw *capture, void *private_data,
 		struct snd_pcm **out);
@@ -239,6 +250,9 @@ void snd_mdelay(uint32_t ms);
  * firmware images).  `dma32' keeps it below 4 GiB. */
 void *snd_dma_alloc(size_t bytes, int dma32, int coherent, uint64_t *phys);
 void snd_dma_free(void *virt, size_t bytes);
+/* Write `coherent' memory out and drop it from the caches, for a device that
+ * may not look into them. */
+void snd_dma_sync(const void *virt, size_t bytes);
 
 /* Logging: "[snd] <driver>: ..." */
 #define snd_info(drv, fmt, ...) kprintf("[snd] %s: " fmt, drv, ##__VA_ARGS__)

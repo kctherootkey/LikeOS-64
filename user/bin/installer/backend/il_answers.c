@@ -19,7 +19,7 @@
  *   root_password= / root_password_hash=
  *   user_fullname= / user_name=
  *   user_password= / user_password_hash=
- *   user_extra_groups=yes|no          audio, render, users (default yes)
+ *   user_extra_groups=yes|no          also audio and render (default no)
  *
  * Saved files have mode 0600: they may hold passwords.
  *

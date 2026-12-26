@@ -125,7 +125,12 @@ struct audiod_state {
 	uint32_t out_mode, out_id;
 	uint32_t pcm_output; /* output id of the PCM device in use, 0 analog */
 	int32_t card; /* -1: none recorded */
+	uint32_t mic_vol, mic_boost; /* 0..100 or MIC_UNSET */
+	uint32_t mic_mute;
+	uint32_t in_mode, in_id;
 };
+
+#define MIC_UNSET 0xffffffffu /* never set: as the card comes up */
 
 int state_load(const char *path, struct audiod_state *st);
 int state_save(const char *path, const struct audiod_state *st);
@@ -332,6 +337,8 @@ struct server {
 	uint32_t vol_l, vol_r, mute;
 	uint32_t out_mode, out_id;
 	int32_t card_pref;
+	uint32_t mic_vol, mic_boost, mic_mute; /* as in audiod_state */
+	uint32_t in_mode, in_id;
 	int state_dirty;
 	uint64_t state_due_ms;
 
@@ -407,13 +414,40 @@ void capture_client_gone(struct client *c);
  * one of `groups'. */
 int capture_access_ok(uint32_t uid, uint32_t gid, uint32_t audio_gid,
 		      const gid_t *groups, int ngroups);
+/* ... or a user who sits at the machine: a process of the login at the
+ * console.  Not the same user's login over the network. */
+int capture_console_decide(uint32_t uid, const char *console_user,
+			   const char *console_session,
+			   const char *peer_session);
+int capture_console_ok(uint32_t uid, int pid);
 void capture_fill_info(struct aud_capture_info *ci);
+/* May this client record, and so change the microphone's settings? */
+int capture_allowed(const struct client *c);
+/* The card that records or would record, -1 for none. */
+int capture_card(void);
+/* Recording goes on through another PCM device: follow it. */
+void capture_reopen(void);
 /* Milliseconds until capture_service() has work, -1 for none. */
 int capture_timeout_ms(uint64_t now);
 /* Read the device and hand the frames to every running stream. */
 void capture_service(uint64_t now);
 void capture_shutdown(void);
 void capture_log_status(void);
+
+/* mic.c: the microphone's volume, boost, mute and input */
+void mic_fill(struct aud_capture_controls *cc);
+int mic_set_volume(uint32_t v);
+int mic_set_boost(uint32_t v);
+int mic_set_mute(uint32_t mute);
+void mic_get_inputs(struct aud_outputs *in);
+int mic_set_input(uint32_t mode, uint32_t id);
+/* Give the card that records its settings: it appeared, or was opened. */
+void mic_apply(void);
+/* What recorded samples are multiplied with: the settings the card has no
+ * control for; 0 when muted. */
+float mic_gain(void);
+/* A card's event concerning recording. */
+void mic_event(uint32_t type, uint32_t id, uint32_t value);
 
 /* events.c */
 int events_play(struct client *c, const char name[AUD_EVENT_NAME_MAX],

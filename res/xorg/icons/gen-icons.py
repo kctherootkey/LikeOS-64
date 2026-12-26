@@ -193,6 +193,7 @@ DEVICES = {
 	'input-mouse': (A('devices/input-mouse'), []),
 	'audio-speakers': (A('devices/audio-speakers'), ['audio-card']),
 	'audio-headphones': (A('devices/audio-headphones'), ['audio-headset']),
+	'audio-input-microphone': (A('devices/audio-input-microphone'), []),
 	'camera-photo': (A('devices/camera-photo'), []),
 	'phone': (A('devices/phone'), []),
 }
@@ -476,6 +477,8 @@ ACTIONS = [
 	('volume-medium', 'speaker_1', None, ['audio-volume-medium']),
 	('volume-low', 'speaker_0', None, ['audio-volume-low']),
 	('volume-mute', 'speaker_mute', None, ['audio-volume-muted']),
+	('mic', 'mic', None, []),
+	('mic-mute', 'mic_off', None, []),
 	('fullscreen', 'full_screen_maximize', None, ['view-fullscreen']),
 	('leave-fullscreen', 'full_screen_minimize', None, []),
 	('closed-captions', 'closed_caption', None, []),

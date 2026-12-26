@@ -308,6 +308,15 @@ size_t cap_pipe_run(struct cap_pipe *p, const void *in, size_t in_frames,
 /* Device frames taken in but not yet out (the resampler's delay). */
 double cap_pipe_held_in(const struct cap_pipe *p);
 
+/* Scale `frames' recorded frames where they are, the gain moving from `from'
+ * to `to' along the way; what would leave the range is held at its end.  A
+ * gain of 0 to 0 is silence whatever was recorded. */
+void cap_gain(int fmt, int channels, void *buf, size_t frames, float from,
+	      float to);
+/* The amplification of a microphone boost of 0..100, and the most of it. */
+#define CAP_BOOST_MAX_DB 30
+float cap_boost_gain(uint32_t boost);
+
 /* ---- the bus (mixer.c) -------------------------------------------------- */
 
 struct mixer {

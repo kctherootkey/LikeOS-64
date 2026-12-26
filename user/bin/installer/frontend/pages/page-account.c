@@ -1,9 +1,7 @@
 /* LikeOS installer -- page 10: your own account.
  *
  * Two steps: who (full name and user name -- the user name follows the
- * full name until it is edited by hand), then the account's password.  The
- * account joins the groups for sound and graphics acceleration unless the
- * box is cleared.
+ * full name until it is edited by hand), then the account's password.
  *
  * Copyright (C) 2026 The LikeOS Project
  */
@@ -20,7 +18,6 @@ typedef struct {
 	GtkWidget *steps[2];
 	GtkWidget *fullname, *fullname_field;
 	GtkWidget *username, *username_field;
-	GtkWidget *groups;
 	GtkWidget *same_as_root;
 	PwPair *pair;
 	gboolean user_edited;   /* the user name was typed by hand */
@@ -159,14 +156,10 @@ static gboolean account_next(Page *p)
 		  sizeof(app->cfg.user.username));
 	g_strlcpy(app->cfg.user.password, pw_pair_text(a->pair),
 		  sizeof(app->cfg.user.password));
-	app->cfg.user_extra_groups =
-		gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->groups));
 	app->cfg.user_password_hash[0] = '\0';
-	app_log(app, IL_LOG_INFO, "ui: account %s%s%s%s, %s the groups audio, "
-		"render and users", app->cfg.user.username,
+	app_log(app, IL_LOG_INFO, "ui: account %s%s%s%s", app->cfg.user.username,
 		app->cfg.user.fullname[0] ? " (" : "", app->cfg.user.fullname,
-		app->cfg.user.fullname[0] ? ")" : "",
-		app->cfg.user_extra_groups ? "in" : "not in");
+		app->cfg.user.fullname[0] ? ")" : "");
 	return TRUE;
 }
 
@@ -178,8 +171,7 @@ static int account_autofill(Page *p, const struct il_answers *a)
 	if (ac->step == STEP_WHO) {
 		gtk_entry_set_text(GTK_ENTRY(ac->fullname), a->cfg.user.fullname);
 		gtk_entry_set_text(GTK_ENTRY(ac->username), a->cfg.user.username);
-		gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ac->groups),
-					     a->cfg.user_extra_groups);
+		app->cfg.user_extra_groups = a->cfg.user_extra_groups;
 		return AUTOFILL_NEXT;
 	}
 	if (!a->cfg.user.password[0] && a->cfg.user_password_hash[0]) {
@@ -192,8 +184,6 @@ static int account_autofill(Page *p, const struct il_answers *a)
 		app->cfg.user.password[0] = '\0';
 		g_strlcpy(app->cfg.user_password_hash, a->cfg.user_password_hash,
 			  sizeof(app->cfg.user_password_hash));
-		app->cfg.user_extra_groups = gtk_toggle_button_get_active(
-			GTK_TOGGLE_BUTTON(ac->groups));
 		app_log(app, IL_LOG_INFO, "ui: autopilot: password of %s from a "
 			"hash", app->cfg.user.username);
 		wizard_go(pages_wizard(), PAGE_SUMMARY, +1);
@@ -217,7 +207,7 @@ static gboolean account_back(Page *p)
 static GtkWidget *account_build(Page *p)
 {
 	Account *a = p->priv;
-	GtkWidget *body, *note;
+	GtkWidget *body;
 
 	a->stack = gtk_stack_new();
 	gtk_stack_set_transition_type(GTK_STACK(a->stack),
@@ -246,16 +236,6 @@ static GtkWidget *account_build(Page *p)
 	a->username_field = field_new("_User name", a->username);
 	gtk_box_pack_start(GTK_BOX(body), a->username_field, FALSE, FALSE, 0);
 
-	a->groups = gtk_check_button_new_with_mnemonic(
-		"Allow _sound and graphics acceleration for this account");
-	gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->groups),
-				     p->app->cfg.user_extra_groups);
-	ui_add_class(a->groups, "il-check");
-	gtk_box_pack_start(GTK_BOX(body), a->groups, FALSE, FALSE, 0);
-	note = ui_label("The account joins the groups audio, render and users.",
-			"il-caption");
-	gtk_widget_set_margin_start(note, 28);
-	gtk_box_pack_start(GTK_BOX(body), note, FALSE, FALSE, 0);
 	gtk_stack_add_named(GTK_STACK(a->stack), a->steps[STEP_WHO], "who");
 
 	a->steps[STEP_PASSWORD] = card_page_new(

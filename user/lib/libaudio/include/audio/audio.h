@@ -30,7 +30,8 @@ extern "C" {
 #endif
 
 #define LA_VERSION_MAJOR 1
-#define LA_VERSION_MINOR 1 /* 1.1: capture, la_latency_ts */
+#define LA_VERSION_MINOR 2 /* 1.1: capture, la_latency_ts;
+			    * 1.2: the microphone's levels and inputs */
 
 /* Formats and roles are the protocol's (AUD_FMT_*, AUD_ROLE_*). */
 typedef struct la_stream la_stream;
@@ -155,6 +156,20 @@ int la_get_server_info(la_ctl *c, struct aud_server_info *info);
  * without capture support ends the control connection on this request, and
  * -ENOTSUP is returned; the handle is unusable after that.  (Since 1.1.) */
 int la_get_capture_info(la_ctl *c, struct aud_capture_info *info);
+/* The microphone's volume, boost (amplification before the volume) and
+ * mute, each 0..100 but mute.  Setting them takes the right to record: a
+ * login at the machine, root or group audio, else -EACCES.  A service without them ends the control
+ * connection on these requests and -ENOTSUP is returned; the handle is
+ * unusable after that.  (Since 1.2.) */
+int la_get_capture_controls(la_ctl *c, struct aud_capture_controls *cc);
+int la_set_capture_volume(la_ctl *c, uint32_t volume);
+int la_set_mic_boost(la_ctl *c, uint32_t boost);
+int la_set_capture_mute(la_ctl *c, int mute);
+/* The inputs of the card that records; `active' marks the one in use.
+ * mode: AUDIO_OUTSEL_AUTO (a plugged headset, else the built-in
+ * microphone) or AUDIO_OUTSEL_ID.  (Since 1.2.) */
+int la_get_inputs(la_ctl *c, struct aud_outputs *in);
+int la_set_input(la_ctl *c, uint32_t mode, uint32_t id);
 int la_get_volume(la_ctl *c, uint32_t *left, uint32_t *right);
 int la_set_volume_master(la_ctl *c, uint32_t left, uint32_t right);
 int la_get_mute(la_ctl *c, int *mute);

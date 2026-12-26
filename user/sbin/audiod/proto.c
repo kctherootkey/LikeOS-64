@@ -83,6 +83,17 @@ static const struct type_desc types[] = {
 	FIXED(AUD_MSG_CAPTURE_STOP, "CAPTURE_STOP", 0, K_CAPTURE),
 	FIXED(AUD_MSG_GET_CAPTURE_INFO, "GET_CAPTURE_INFO", 0,
 	      K_CONTROL | K_CAPTURE),
+	FIXED(AUD_MSG_GET_CAPTURE_CONTROLS, "GET_CAPTURE_CONTROLS", 0,
+	      K_CONTROL),
+	FIXED(AUD_MSG_SET_CAPTURE_VOLUME, "SET_CAPTURE_VOLUME",
+	      sizeof(struct aud_level), K_CONTROL),
+	FIXED(AUD_MSG_SET_MIC_BOOST, "SET_MIC_BOOST", sizeof(struct aud_level),
+	      K_CONTROL),
+	FIXED(AUD_MSG_SET_CAPTURE_MUTE, "SET_CAPTURE_MUTE",
+	      sizeof(struct aud_mute), K_CONTROL),
+	FIXED(AUD_MSG_GET_INPUTS, "GET_INPUTS", 0, K_CONTROL),
+	FIXED(AUD_MSG_SET_INPUT, "SET_INPUT", sizeof(struct aud_set_output),
+	      K_CONTROL),
 };
 
 /* server -> client types, for log messages only */
@@ -346,7 +357,8 @@ int proto_check_set_output(const struct aud_set_output *s)
 int proto_check_subscribe(const struct aud_subscribe *s)
 {
 	const uint32_t all =
-		AUD_SUB_VOLUME | AUD_SUB_OUTPUTS | AUD_SUB_STREAMS | AUD_SUB_CARDS;
+		AUD_SUB_VOLUME | AUD_SUB_OUTPUTS | AUD_SUB_STREAMS |
+		AUD_SUB_CARDS | AUD_SUB_CAPTURE;
 	if (s->mask & ~all)
 		return -EINVAL;
 	return 0;

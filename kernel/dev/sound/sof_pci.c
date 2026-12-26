@@ -5,8 +5,11 @@
 //
 // Ownership: an Intel audio function with a DSP (class 0x0403 prog-if
 // 0x80, or class 0x0401) can be driven either way.  The HDA driver probes
-// first.  When it drives an analog codec, the device stays with it.  When
-// the machine's speakers and microphones hang off SoundWire or PCH DMICs
+// first.  When it drives an analog codec, the device stays with it, and
+// this driver only looks after the built-in microphones when those hang off
+// the DSP: the firmware runs beside the HDA driver, the microphones join its
+// card, and speakers, headphones and HDMI know nothing of it.  When the
+// machine's speakers and microphones hang off SoundWire or PCH DMICs
 // (the ACPI scan finds them), only the DSP can play them: this driver
 // takes the controller over at late init - after making sure a firmware
 // image is there - and boots the DSP.
@@ -212,6 +215,45 @@ static int sof_irq(void *arg)
 	return 1;
 }
 
+/* Beside the HDA driver: called from its interrupt handler. */
+static int sof_companion_irq(void *priv, uint32_t streams)
+{
+	struct sof_host *h = priv;
+	int served = 0;
+
+	if (h->s.dsp && h->dsp_powered && sof_dsp_ipc_irq_pending(h) &&
+	    sof_ipc4_service(h)) {
+		h->irq_ipc++;
+		served = 1;
+	}
+	if (streams) {
+		h->irq_stream++;
+		sof_streams_irq(h, streams);
+		served = 1;
+	}
+	if (served)
+		h->irq_count++;
+	return served;
+}
+
+static int sof_companion_usable(void *priv)
+{
+	struct sof_host *h = priv;
+
+	return h->boot_state == SOF_BOOT_RUNNING && h->fw_ready && !h->crashed;
+}
+
+static long sof_companion_diag(void *priv, char *buf, size_t len)
+{
+	return sof_card_diag(priv, AUDIO_DIAG_SUMMARY, buf, len);
+}
+
+static const struct hda_dsp_ops sof_companion_ops = {
+	.irq = sof_companion_irq,
+	.usable = sof_companion_usable,
+	.diag = sof_companion_diag,
+};
+
 static int sof_gsi_lookup(struct sof_host *h, uint32_t *gsi)
 {
 	static const char *const roots[] = { "\\_SB_.PC00", "\\_SB_.PCI0",
@@ -383,25 +425,13 @@ static void sof_host_free(struct sof_host *h)
 	kfree(h);
 }
 
-static int sof_probe_one(const pci_device_t *d, const struct sof_pci_id *id)
+static struct sof_host *sof_host_new(const pci_device_t *d,
+				     const struct sof_pci_id *id)
 {
-	struct sof_host *h;
-	int owned, rc;
-	char fw_lib_save[96];
+	struct sof_host *h = kcalloc(1, sizeof(*h));
 
-	owned = hda_controller_dsp_owned(d);
-	if (owned == 0) {
-		kprintf("[snd] sof: %02x:%02x.%x %s: the HDA driver drives its codecs; DSP left unused\n",
-			d->bus, d->device, d->function, id->name);
-		return 0;
-	}
-
-	h = kcalloc(1, sizeof(*h));
-	if (!h) {
-		(void)sysfs_pci_set_driver_error(d, "sof", -ENOMEM,
-			"not enough memory to start the audio DSP");
-		return -ENOMEM;
-	}
+	if (!h)
+		return NULL;
 	h->s.pci = d;
 	h->s.platform = id->chip->platform;
 	h->s.irq_vector = -1;
@@ -418,6 +448,69 @@ static int sof_probe_one(const pci_device_t *d, const struct sof_pci_id *id)
 		  d->device, d->function);
 	ksnprintf(h->name, sizeof(h->name), "%s %02x:%02x.%x", id->name, d->bus,
 		  d->device, d->function);
+	return h;
+}
+
+/* The HDA driver plays through its codecs.  Does the machine also have
+ * microphones on the DSP?  Only looks: registers are read, not written. */
+static int sof_probe_companion(const pci_device_t *d,
+			       const struct sof_pci_id *id)
+{
+	uint16_t codecs = hda_dsp_codec_mask(d);
+	struct sof_host *h;
+
+	h = codecs ? sof_host_new(d, id) : NULL;
+	if (!h)
+		goto unused;
+	h->companion = 1;
+	h->s.hda_driven = 1;
+	h->s.hda_driven_codecs = codecs;
+	if (sof_map_bar(h, 0, &h->s.hda, &h->s.hda_phys, &h->s.hda_size,
+			&h->bar0_map_size) ||
+	    sof_map_bar(h, 4, &h->s.dsp, &h->s.dsp_phys, &h->s.dsp_size,
+			&h->bar4_map_size) ||
+	    sof_hda_enum_caps(h) || sof_acpi_scan(&h->s) < 0 ||
+	    !h->s.machine.dmic_count) {
+		sof_host_free(h);
+		goto unused;
+	}
+	if (!h->s.machine.fw_lib_path[0])
+		sof_strlcpy(h->s.machine.fw_lib_path, id->lib_dir,
+			    sizeof(h->s.machine.fw_lib_path));
+	sof_log(h, "%s (%s) at %s: the HDA driver drives its codecs; the DSP records from %u built-in microphone%s\n",
+		id->name, h->chip->generation, h->bus, h->s.machine.dmic_count,
+		h->s.machine.dmic_count == 1 ? "" : "s");
+	/* nothing plays or records yet: have the first engines for the start */
+	h->peer = hda_dsp_attach(d, &sof_companion_ops, h);
+	if (h->peer)
+		sof_boot_engines_hold(h);
+	h->boot_state = SOF_BOOT_PROBED;
+	h->next = g_sof_hosts;
+	g_sof_hosts = h;
+	return 0; /* the function's driver stays the HDA one */
+
+unused:
+	kprintf("[snd] sof: %02x:%02x.%x %s: the HDA driver drives its codecs and no microphone needs the DSP; left unused\n",
+		d->bus, d->device, d->function, id->name);
+	return 0;
+}
+
+static int sof_probe_one(const pci_device_t *d, const struct sof_pci_id *id)
+{
+	struct sof_host *h;
+	int owned, rc;
+	char fw_lib_save[96];
+
+	owned = hda_controller_dsp_owned(d);
+	if (owned == 0)
+		return sof_probe_companion(d, id);
+
+	h = sof_host_new(d, id);
+	if (!h) {
+		(void)sysfs_pci_set_driver_error(d, "sof", -ENOMEM,
+			"not enough memory to start the audio DSP");
+		return -ENOMEM;
+	}
 
 	rc = sof_map_bar(h, 0, &h->s.hda, &h->s.hda_phys, &h->s.hda_size,
 			 &h->bar0_map_size);
@@ -755,10 +848,100 @@ static int sof_load_topologies(struct sof_host *h)
 	return rc;
 }
 
+/* Turn the DSP off again and leave the controller as the HDA driver had it. */
+static void sof_companion_undo(struct sof_host *h)
+{
+	h->ipc_live = 0;
+	if (h->dsp_powered) {
+		sof_dsp_irq_enable(h, 0);
+		sof_dsp_ipc_int_enable(h, 0);
+		sof_dsp_power_down(h);
+	}
+	h->fw_ready = 0;
+	h->s.fw_booted = 0;
+	if (sof_is_ace2(h))
+		sof_ml_set_offload(h, 0);
+	sof_pp_int_enable(h, 0);
+	sof_pp_enable(h, 0);
+}
+
+/* The microphones behind the DSP, for a card the HDA driver runs.  Whatever
+ * fails here costs the microphones only. */
+static void sof_boot_companion(struct sof_host *h)
+{
+	const char *what = "firmware file";
+	int rc;
+
+	rc = sof_fw_probe_file(h);
+	if (rc)
+		goto fail;
+	what = "DMA engine setup";
+	h->addr64 = (sof_hda_r16(h, SOF_HDA_GCAP) & SOF_HDA_GCAP_64OK) ? 1 : 0;
+	h->l1sen_saved = sof_hda_r32(h, SOF_HDA_VS_EM2) & SOF_HDA_VS_EM2_L1SEN;
+	rc = sof_streams_init(h);
+	if (rc)
+		goto fail;
+	sof_ipc4_init_host(h);
+	sof_ml_enum(h);
+
+	what = "joining the HDA driver";
+	if (!h->peer)
+		h->peer = hda_dsp_attach(h->s.pci, &sof_companion_ops, h);
+	if (!h->peer) {
+		rc = -ENODEV;
+		goto fail;
+	}
+	sof_boot_engines_hold(h);
+	h->irq_registered = hda_dsp_has_irq(h->peer);
+	sof_pp_enable(h, 1);
+	sof_pp_int_enable(h, 1);
+	if (sof_is_ace2(h))
+		sof_ml_set_offload(h, 1);
+
+	what = "DSP start";
+	rc = sof_fw_boot(h);
+	if (rc)
+		goto fail_undo;
+	what = "topology";
+	rc = sof_load_topologies(h);
+	if (rc)
+		goto fail_undo;
+	sof_boot_engines_release(h);
+	/* usable from here on: adding them may already select them */
+	h->boot_state = SOF_BOOT_RUNNING;
+	what = "adding them to the card";
+	rc = sof_card_add_mic(h);
+	if (rc) {
+		sof_tplg_free(&h->s);
+		goto fail_undo;
+	}
+	sof_log(h, "the built-in microphones are on the HDA card\n");
+	return;
+
+fail_undo:
+	sof_companion_undo(h);
+fail:
+	if (h->peer) {
+		sof_boot_engines_release(h);
+		hda_dsp_detach(h->peer);
+		h->peer = NULL;
+	}
+	sof_streams_free(h);
+	h->boot_state = SOF_BOOT_FAILED;
+	h->boot_error = rc;
+	sof_log(h, "no built-in microphones: %s failed (%d); all other sound is unaffected\n",
+		what, rc);
+}
+
 static void sof_boot_run(void *arg)
 {
 	struct sof_host *h = arg;
 	int rc;
+
+	if (h->companion) {
+		sof_boot_companion(h);
+		return;
+	}
 
 	if (h->hda_release_pending) {
 		/* do not take the device from the HDA driver for nothing */

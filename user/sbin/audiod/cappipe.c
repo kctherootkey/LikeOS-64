@@ -6,6 +6,7 @@
 //
 // Copyright (C) 2026 The LikeOS Project
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -138,4 +139,44 @@ size_t cap_pipe_run(struct cap_pipe *p, const void *in, size_t in_frames,
 		}
 	}
 	return produced;
+}
+
+/* ---- the microphone's gain -------------------------------------------------- */
+
+float cap_boost_gain(uint32_t boost)
+{
+	if (boost > 100)
+		boost = 100;
+	return boost ? powf(10.0f, (float)boost * CAP_BOOST_MAX_DB / 2000.0f)
+		     : 1.0f;
+}
+
+void cap_gain(int fmt, int channels, void *buf, size_t frames, float from,
+	      float to)
+{
+	float tmp[DSP_MAX_CH * 64];
+	size_t fb = sf_bytes(fmt) * (size_t)(channels > 0 ? channels : 0);
+	float step = frames ? (to - from) / (float)frames : 0.0f;
+	float g = from;
+	uint8_t *p = buf;
+
+	if (!fb || channels > DSP_MAX_CH || (from == 1.0f && to == 1.0f))
+		return;
+	while (frames) {
+		size_t n = frames < 64 ? frames : 64;
+
+		cv_to_float(fmt, p, tmp, n * (size_t)channels);
+		for (size_t i = 0; i < n; i++) {
+			g += step;
+			for (int c = 0; c < channels; c++) {
+				float *s = &tmp[i * (size_t)channels +
+						(size_t)c];
+				float v = *s * g;
+				*s = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
+			}
+		}
+		cv_from_float(fmt, tmp, p, n * (size_t)channels, NULL);
+		p += n * fb;
+		frames -= n;
+	}
 }

@@ -15,8 +15,9 @@
 // AUD_MSG_HELLO.
 //
 // Capture is newer than the rest of the protocol; a service without it
-// closes a connection whose HELLO asks for the CAPTURE kind.  Nothing about
-// the other two kinds changed.
+// closes a connection whose HELLO asks for the CAPTURE kind.  Newer still
+// are the microphone's levels and inputs (types 65 to 70), which a service
+// without them answers by closing the connection.  Nothing else changed.
 //
 // Copyright (C) 2026 The LikeOS Project
 
@@ -82,6 +83,15 @@ enum aud_msg_type {
 	AUD_MSG_CAPTURE_DATA = 63, /* s->c: aud_capture_data + frames */
 	/* control or capture connection */
 	AUD_MSG_GET_CAPTURE_INFO = 64, /* -> aud_capture_info */
+
+	/* control connection: the microphone.  Setting needs the right to
+	 * record (a login at the machine, root or group audio). */
+	AUD_MSG_GET_CAPTURE_CONTROLS = 65, /* -> aud_capture_controls */
+	AUD_MSG_SET_CAPTURE_VOLUME = 66, /* aud_level -> OK */
+	AUD_MSG_SET_MIC_BOOST = 67, /* aud_level -> OK */
+	AUD_MSG_SET_CAPTURE_MUTE = 68, /* aud_mute -> OK */
+	AUD_MSG_GET_INPUTS = 69, /* -> aud_outputs, describing inputs */
+	AUD_MSG_SET_INPUT = 70, /* aud_set_output (auto or one id) -> OK */
 };
 
 struct aud_header {
@@ -250,6 +260,7 @@ struct aud_play_event {
 #define AUD_SUB_OUTPUTS (1u << 1)
 #define AUD_SUB_STREAMS (1u << 2)
 #define AUD_SUB_CARDS (1u << 3)
+#define AUD_SUB_CAPTURE (1u << 4) /* microphone levels and inputs */
 
 struct aud_subscribe {
 	uint32_t mask;
@@ -261,6 +272,8 @@ struct aud_subscribe {
 #define AUD_NOTIFY_STREAM_NEW 3 /* a = stream id */
 #define AUD_NOTIFY_STREAM_GONE 4 /* a = stream id */
 #define AUD_NOTIFY_CARD 5 /* a = card index, b = present */
+#define AUD_NOTIFY_CAPTURE 6 /* a = volume, b = boost, c = mute */
+#define AUD_NOTIFY_INPUT 7 /* the input changed or one came or went: a = id */
 
 struct aud_notify {
 	uint32_t what;
@@ -340,6 +353,28 @@ struct aud_capture_info {
 	uint32_t reserved;
 	char card_name[64];
 	char codec[64];
+};
+
+struct aud_level {
+	uint32_t level; /* 0..100 */
+	uint32_t reserved;
+};
+
+#define AUD_CAPTURE_HW_VOLUME (1u << 0) /* the card sets the volume */
+#define AUD_CAPTURE_HW_BOOST (1u << 1) /* the card has a preamplifier */
+
+/* The microphone's levels.  Where the card has no control of its own the
+ * service scales what it recorded, so that all of them always work.  The
+ * *_db values are hundredths of a decibel; both limits of a range are 0
+ * when the card does not tell. */
+struct aud_capture_controls {
+	uint32_t volume; /* 0..100 */
+	uint32_t boost; /* 0..100: none to the most there is */
+	uint32_t mute;
+	uint32_t flags; /* AUD_CAPTURE_HW_* */
+	int32_t volume_db, volume_db_min, volume_db_max;
+	int32_t boost_db, boost_db_max;
+	uint32_t reserved[7];
 };
 
 #ifdef __cplusplus

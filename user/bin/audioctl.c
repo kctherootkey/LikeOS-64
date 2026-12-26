@@ -2,11 +2,12 @@
  *
  * Everything here goes through libaudio's control connection to audiod:
  * the master volume and mute, which output the sound goes to (speaker,
- * headphone, HDMI, ...), the streams that are playing now and their own
- * volumes, which sound card the service drives, and change notifications.
- * Nothing opens /dev/audioN; ordinary users have no access to it and do not
- * need any -- audiod decides what a client may change (its own streams; the
- * card choice is root's).
+ * headphone, HDMI, ...), the microphone's volume, boost, mute and input, the
+ * streams that are playing now and their own volumes, which sound card the
+ * service drives, and change notifications.  Nothing opens /dev/audioN;
+ * ordinary users have no access to it and do not need any -- audiod decides
+ * what a client may change (its own streams; the microphone takes the right
+ * to record; the card choice is root's).
  *
  * Usage: audioctl [-q] [--json] [COMMAND [ARGS]]
  *
@@ -15,6 +16,11 @@
  *   mute | unmute | toggle
  *   output [auto|all|speaker|headphone|line|hdmi|dp|spdif|headset|ID|NAME]
  *   outputs                    list outputs with their jack state
+ *   mic [N|+N|-N|N%|up|down]   the microphone's volume
+ *   mic mute | unmute | toggle
+ *   mic-boost [N|+N|-N|N%|up|down]
+ *   input [auto|TYPE|ID|NAME]  which microphone records
+ *   inputs                     list the microphones
  *   streams                    list playing streams
  *   stream-volume ID N[,R]     set one stream's volume (+N/-N relative)
  *   kill ID                    end a stream
@@ -70,6 +76,13 @@ static void usage(FILE *f)
 		"                              auto, all, speaker, headphone, line, hdmi,\n"
 		"                              dp, spdif, headset, an output id or name\n"
 		"  outputs                     list outputs and their jack state\n"
+		"  mic [N|+N|-N|N%%|up|down]    show or set the microphone volume (0..100)\n"
+		"  mic mute | unmute | toggle  microphone mute\n"
+		"  mic-boost [N|+N|-N|N%%|up|down]\n"
+		"                              show or set the microphone boost (0..100)\n"
+		"  input [auto|TYPE|ID|NAME]   show or choose the microphone: auto,\n"
+		"                              internal, headset, line, an id or name\n"
+		"  inputs                      list the microphones and their jack state\n"
 		"  streams                     list the streams playing now\n"
 		"  stream-volume ID N[,R]      set one stream's volume (+N/-N relative)\n"
 		"  kill ID                     end a stream (owner or root)\n"
@@ -281,7 +294,10 @@ static void feedback_sound(void)
 /* ---- queries shared by several commands ----------------------------------- */
 
 struct snapshot {
-	int have_info, have_vol, have_mute, have_out, have_cards;
+	int have_info, have_vol, have_mute, have_out, have_cards, have_mic;
+	struct aud_capture_info cap;
+	struct aud_capture_controls mic;
+	struct aud_outputs ins;
 	struct aud_server_info info;
 	uint32_t left, right;
 	int mute;
@@ -308,6 +324,12 @@ static void take_snapshot(struct snapshot *s)
 		s->nstreams = -1;
 	else if (s->nstreams > AUD_MAX_STREAMS)
 		s->nstreams = AUD_MAX_STREAMS;
+	/* last: a service too old for these ends the connection */
+	s->have_mic = la_get_capture_info(ctl, &s->cap) >= 0 &&
+		      la_get_capture_controls(ctl, &s->mic) >= 0 &&
+		      la_get_inputs(ctl, &s->ins) >= 0;
+	if (s->have_mic && s->ins.count > AUD_MAX_OUTPUTS)
+		s->ins.count = AUD_MAX_OUTPUTS;
 }
 
 static const struct aud_output *active_output(const struct aud_outputs *o)
@@ -325,7 +347,98 @@ static uint32_t avg_vol(uint32_t l, uint32_t r)
 	return (l + r + 1) / 2;
 }
 
+/* What an input is, by the same types as the outputs. */
+static const char *in_type_name(uint32_t type)
+{
+	switch (type) {
+	case AUDIO_OUT_SPEAKER: return "internal";
+	case AUDIO_OUT_HEADPHONE:
+	case AUDIO_OUT_HEADSET: return "headset";
+	default: return out_type_name(type);
+	}
+}
+
 /* ---- printing ------------------------------------------------------------- */
+
+static void print_inputs_text(const struct aud_outputs *in, int indent)
+{
+	uint32_t i;
+	char nb[40];
+
+	if (in->count == 0) {
+		printf("%*s(no microphones)\n", indent, "");
+		return;
+	}
+	for (i = 0; i < in->count && i < AUD_MAX_OUTPUTS; i++) {
+		const struct aud_output *x = &in->out[i];
+
+		printf("%*s%c %2u  %-24s %-10s %-11s", indent, "",
+		       x->active ? '*' : ' ', x->id, SAFE(x->name, nb),
+		       in_type_name(x->type),
+		       !x->present ? "unplugged" :
+		       x->type == AUDIO_OUT_SPEAKER ? "built in" : "plugged in");
+		if (in->mode == AUDIO_OUTSEL_ID && in->selected == x->id)
+			printf(" [selected]");
+		putchar('\n');
+	}
+}
+
+static void print_inputs_json(const struct aud_outputs *in)
+{
+	uint32_t i;
+
+	printf("{\"mode\":\"%s\",\"selected\":%u,\"inputs\":[",
+	       outsel_name(in->mode), in->selected);
+	for (i = 0; i < in->count && i < AUD_MAX_OUTPUTS; i++) {
+		const struct aud_output *x = &in->out[i];
+
+		printf("%s{\"id\":%u,\"type\":\"%s\",\"name\":", i ? "," : "",
+		       x->id, in_type_name(x->type));
+		json_str(x->name, sizeof(x->name));
+		printf(",\"present\":%s,\"active\":%s}",
+		       x->present ? "true" : "false",
+		       x->active ? "true" : "false");
+	}
+	printf("]}");
+}
+
+/* Hundredths of a decibel as "+4.5 dB". */
+static const char *fmt_db(int32_t db, char *buf, size_t sz)
+{
+	uint32_t a = db < 0 ? 0u - (uint32_t)db : (uint32_t)db;
+
+	snprintf(buf, sz, "%c%u.%u dB", db < 0 ? '-' : '+', a / 100,
+		 a % 100 / 10);
+	return buf;
+}
+
+static void print_mic_json(const struct aud_capture_controls *m)
+{
+	printf("{\"volume\":%u,\"boost\":%u,\"mute\":%s,"
+	       "\"volume_db\":%.2f,\"boost_db\":%.2f}", m->volume, m->boost,
+	       m->mute ? "true" : "false", m->volume_db / 100.0,
+	       m->boost_db / 100.0);
+}
+
+static void print_mic_volume(const char *label,
+			     const struct aud_capture_controls *m)
+{
+	char bar[32];
+
+	vol_bar(m->volume, bar, sizeof(bar));
+	printf("%s%3u%% %s%s\n", label, m->volume, bar,
+	       m->mute ? "  [muted]" : "");
+}
+
+static void print_mic_boost(const char *label,
+			    const struct aud_capture_controls *m)
+{
+	char bar[32], db[24];
+
+	vol_bar(m->boost, bar, sizeof(bar));
+	printf("%s%3u%% %s  %s\n", label, m->boost, bar,
+	       fmt_db(m->boost_db, db, sizeof(db)));
+}
 
 static void print_outputs_text(const struct aud_outputs *o, int indent)
 {
@@ -562,6 +675,14 @@ static int cmd_status(void)
 			print_cards_json(&s->cards);
 		else
 			printf("null");
+		if (s->have_mic && s->cap.present) {
+			printf(",\"mic\":");
+			print_mic_json(&s->mic);
+			printf(",\"inputs\":");
+			print_inputs_json(&s->ins);
+		} else if (s->have_mic) {
+			printf(",\"mic\":null");
+		}
 		printf("}\n");
 		free(s);
 		return 0;
@@ -599,6 +720,16 @@ static int cmd_status(void)
 		putchar('\n');
 		printf("Outputs:\n");
 		print_outputs_text(&s->outs, 2);
+	}
+	if (s->have_mic && !s->cap.present) {
+		printf("Mic:     none\n");
+	} else if (s->have_mic) {
+		print_mic_volume("Mic:    ", &s->mic);
+		print_mic_boost("Boost:  ", &s->mic);
+		if (s->ins.count) {
+			printf("Mics:\n");
+			print_inputs_text(&s->ins, 2);
+		}
 	}
 	if (s->nstreams >= 0) {
 		printf("Streams: %d\n", s->nstreams);
@@ -758,6 +889,182 @@ static int cmd_mute(int which) /* 1 mute, 0 unmute, -1 toggle */
 	else
 		printf("%s (volume %u%%)\n", mute ? "Muted" : "Unmuted",
 		       avg_vol(l, r));
+	return 0;
+}
+
+/* ---- the microphone --------------------------------------------------------- */
+
+static int mic_read(struct aud_capture_controls *m)
+{
+	struct aud_capture_info ci;
+	int err = la_get_capture_info(ctl, &ci);
+
+	if (err >= 0 && !ci.present) {
+		fprintf(stderr, "%s: this computer has no microphone the audio "
+			"service can record from\n", prog);
+		return 1;
+	}
+	if (err >= 0)
+		err = la_get_capture_controls(ctl, m);
+	return err < 0 ? fail(err, "reading the microphone's settings") : 0;
+}
+
+static int mic_failed(int err)
+{
+	if (err == -EPERM || err == -EACCES) {
+		fprintf(stderr, "%s: only a user logged in at the machine, root "
+			"and members of the group audio may change the "
+			"microphone's settings\n", prog);
+		return 1;
+	}
+	return fail(err, "changing the microphone's settings");
+}
+
+static void print_mic(const struct aud_capture_controls *m, int boost)
+{
+	if (opt_quiet)
+		return;
+	if (opt_json) {
+		print_mic_json(m);
+		putchar('\n');
+	} else if (boost) {
+		print_mic_boost("Microphone boost:  ", m);
+	} else {
+		print_mic_volume("Microphone volume: ", m);
+	}
+}
+
+/* mic [VALUE | mute | unmute | toggle] and mic-boost [VALUE] */
+static int cmd_mic(int argc, char **argv, int boost)
+{
+	struct aud_capture_controls m;
+	const char *name = boost ? "mic-boost" : "mic";
+	uint32_t v, unused, cur;
+	int rc = mic_read(&m), err;
+
+	if (rc)
+		return rc;
+	if (argc < 1) {
+		print_mic(&m, boost);
+		return 0;
+	}
+	if (argc > 1) {
+		fprintf(stderr, "%s: %s takes one argument\n", prog, name);
+		return 2;
+	}
+	cur = boost ? m.boost : m.volume;
+	if (!boost && (!strcasecmp(argv[0], "mute") ||
+		       !strcasecmp(argv[0], "unmute") ||
+		       !strcasecmp(argv[0], "toggle"))) {
+		int mute = !strcasecmp(argv[0], "toggle") ? !m.mute
+							   : tolower((unsigned char)argv[0][0]) == 'm';
+
+		err = la_set_capture_mute(ctl, mute);
+	} else if (strpbrk(argv[0], ",:") ||
+		   parse_volume_arg(argv[0], cur, cur, &v, &unused)) {
+		fprintf(stderr, "%s: bad value '%s' for %s (use 0..100, +N, -N, "
+			"N%%, up, down%s)\n", prog, argv[0], name,
+			boost ? "" : ", mute, unmute or toggle");
+		return 2;
+	} else {
+		err = boost ? la_set_mic_boost(ctl, v)
+			    : la_set_capture_volume(ctl, v);
+	}
+	if (err < 0)
+		return mic_failed(err);
+	rc = mic_read(&m);
+	if (!rc)
+		print_mic(&m, boost);
+	return rc;
+}
+
+static int cmd_inputs(void)
+{
+	struct aud_outputs in;
+	int err = la_get_inputs(ctl, &in);
+
+	if (err < 0)
+		return fail(err, "reading the microphones");
+	if (in.count > AUD_MAX_OUTPUTS)
+		in.count = AUD_MAX_OUTPUTS;
+	if (opt_quiet)
+		return 0;
+	if (opt_json) {
+		print_inputs_json(&in);
+		putchar('\n');
+		return 0;
+	}
+	printf("Mode: %s\n", outsel_name(in.mode));
+	printf("    %2s  %-24s %-10s %s\n", "ID", "NAME", "TYPE", "JACK");
+	print_inputs_text(&in, 2);
+	return 0;
+}
+
+static int input_matches(const struct aud_output *x, const char *s)
+{
+	char n[sizeof(x->name) + 1];
+	uint32_t id;
+
+	if (!parse_uint(s, UINT32_MAX, &id))
+		return x->id == id;
+	memcpy(n, x->name, sizeof(x->name));
+	n[sizeof(x->name)] = 0;
+	return !strcasecmp(n, s) || !strcasecmp(in_type_name(x->type), s);
+}
+
+static int cmd_input(int argc, char **argv)
+{
+	struct aud_outputs in;
+	uint32_t i, id = 0, mode = AUDIO_OUTSEL_AUTO;
+	const struct aud_output *x = NULL;
+	char nb[40];
+	int err;
+
+	if (argc > 1) {
+		fprintf(stderr, "%s: input takes one argument\n", prog);
+		return 2;
+	}
+	err = la_get_inputs(ctl, &in);
+	if (err < 0)
+		return fail(err, "reading the microphones");
+	if (in.count > AUD_MAX_OUTPUTS)
+		in.count = AUD_MAX_OUTPUTS;
+	if (argc == 1) {
+		if (strcasecmp(argv[0], "auto")) {
+			/* the first that is there, else the first */
+			for (i = 0; i < in.count; i++)
+				if (input_matches(&in.out[i], argv[0]) &&
+				    (!x || (!x->present && in.out[i].present)))
+					x = &in.out[i];
+			if (!x) {
+				fprintf(stderr, "%s: no microphone '%s' (see "
+					"'%s inputs')\n", prog, argv[0], prog);
+				return 1;
+			}
+			mode = AUDIO_OUTSEL_ID;
+			id = x->id;
+			if (!x->present && !opt_quiet)
+				fprintf(stderr, "%s: warning: nothing is plugged "
+					"into %s\n", prog, SAFE(x->name, nb));
+		}
+		err = la_set_input(ctl, mode, id);
+		if (err < 0)
+			return mic_failed(err);
+		if (la_get_inputs(ctl, &in) < 0)
+			return 0;
+		if (in.count > AUD_MAX_OUTPUTS)
+			in.count = AUD_MAX_OUTPUTS;
+	}
+	if (opt_quiet)
+		return 0;
+	if (opt_json) {
+		print_inputs_json(&in);
+		putchar('\n');
+	} else {
+		x = active_output(&in);
+		printf("Microphone: %s -> %s\n", outsel_name(in.mode),
+		       x ? SAFE(x->name, nb) : "(none active)");
+	}
 	return 0;
 }
 
@@ -1270,6 +1577,8 @@ static void print_notify(const struct aud_notify *n)
 		case AUD_NOTIFY_STREAM_NEW: what = "stream-new"; break;
 		case AUD_NOTIFY_STREAM_GONE: what = "stream-gone"; break;
 		case AUD_NOTIFY_CARD: what = "card"; break;
+		case AUD_NOTIFY_CAPTURE: what = "mic"; break;
+		case AUD_NOTIFY_INPUT: what = "input"; break;
 		}
 		printf("{\"time\":\"%s\",\"event\":\"%s\",\"a\":%u,\"b\":%u,\"c\":%u}\n",
 		       ts, what, n->a, n->b, n->c);
@@ -1309,6 +1618,20 @@ static void print_notify(const struct aud_notify *n)
 	case AUD_NOTIFY_CARD:
 		printf("%s card %u %s\n", ts, n->a, n->b ? "appeared" : "went away");
 		break;
+	case AUD_NOTIFY_CAPTURE:
+		printf("%s microphone volume %u%% boost %u%%%s\n", ts, n->a, n->b,
+		       n->c ? " (muted)" : "");
+		break;
+	case AUD_NOTIFY_INPUT: {
+		struct aud_outputs in;
+		const struct aud_output *x = NULL;
+
+		if (la_get_inputs(ctl, &in) >= 0)
+			x = active_output(&in);
+		printf("%s microphone now %s\n", ts,
+		       x ? SAFE(x->name, d) : "none");
+		break;
+	}
 	default:
 		printf("%s notification %u (%u, %u, %u)\n", ts, n->what, n->a, n->b,
 		       n->c);
@@ -1329,7 +1652,8 @@ static int cmd_watch(int argc, char **argv)
 		return 2;
 	}
 	err = la_subscribe(ctl, AUD_SUB_VOLUME | AUD_SUB_OUTPUTS |
-				       AUD_SUB_STREAMS | AUD_SUB_CARDS);
+				       AUD_SUB_STREAMS | AUD_SUB_CARDS |
+				       AUD_SUB_CAPTURE);
 	if (err < 0)
 		return fail(err, "subscribing");
 	fd = la_ctl_fd(ctl);
@@ -1469,6 +1793,14 @@ int main(int argc, char **argv)
 		rc = cmd_output(nrest, rest);
 	else if (!strcmp(cmd, "outputs"))
 		rc = cmd_outputs();
+	else if (!strcmp(cmd, "mic"))
+		rc = cmd_mic(nrest, rest, 0);
+	else if (!strcmp(cmd, "mic-boost"))
+		rc = cmd_mic(nrest, rest, 1);
+	else if (!strcmp(cmd, "input"))
+		rc = cmd_input(nrest, rest);
+	else if (!strcmp(cmd, "inputs"))
+		rc = cmd_inputs();
 	else if (!strcmp(cmd, "streams"))
 		rc = cmd_streams();
 	else if (!strcmp(cmd, "stream-volume"))

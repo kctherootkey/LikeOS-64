@@ -13174,6 +13174,25 @@ window.iv-window .iv-bg-card-text {
   padding-bottom: 0;
 }
 
+.st-window .st-tall-row {
+  min-height: 44px;
+}
+
+.st-window .st-tall-row scale {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.st-window label.st-value {
+  color: #141a24;
+  font-size: 9pt;
+}
+
+.st-window scale.st-muted highlight {
+  background-image: none;
+  background-color: #a3abb9;
+}
+
 .st-window .st-footer {
   padding: 12px 24px;
   border-top: 1px solid #e1e6ef;

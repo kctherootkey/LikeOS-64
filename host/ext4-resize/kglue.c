@@ -272,6 +272,18 @@ uint64_t mm_get_free_pages(void)
 	return 1ull << 20;
 }
 
+uint64_t mm_get_avail_pages(void)
+{
+	return mm_get_free_pages();
+}
+
+/* No table bigger than the boot one here. */
+uint64_t mm_allocate_contiguous_pages_high(size_t page_count)
+{
+	(void)page_count;
+	return 0;
+}
+
 uint64_t mm_get_usable_pages(void)
 {
 	return 1ull << 21;

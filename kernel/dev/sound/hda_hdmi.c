@@ -2883,7 +2883,8 @@ int hda_hdmi_add_pcms(struct hda_codec *c)
 	if (hc->nslots)
 		return 0;
 
-	avail = SND_MAX_PCMS - card->npcm;
+	/* the last place is kept for the microphones behind an audio DSP */
+	avail = SND_MAX_PCMS - 1 - card->npcm;
 	if (HDA_MAX_HDMI_PINS - ctrl->npcm_hdmi < avail)
 		avail = HDA_MAX_HDMI_PINS - ctrl->npcm_hdmi;
 	want = hc->npins;

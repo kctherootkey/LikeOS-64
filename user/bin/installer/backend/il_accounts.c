@@ -11,8 +11,8 @@
  *    is refused), with the same number as user id when that is free;
  *    otherwise the first id from 1000 on that is free in both files serves
  *    as both, failing that the first free of each.  Then the supplementary
- *    groups audio, render and users (users, gid 100, is created when the
- *    image has none), /bin/bash, and a home directory copied from
+ *    group users (gid 100, created when the image has none; audio and
+ *    render as well when the answer file asks for them), /bin/bash, and a home directory copied from
  *    /etc/skel, owned by it, mode 0700.
  *
  * Running it again (a retried installation) updates the account in place.
@@ -587,12 +587,17 @@ static int il_add_user(il_ctx *ctx, const char *root, struct il_acct *a,
 	memset(hash, 0, sizeof(hash));
 	if (rc)
 		return rc;
-	if (cfg->user_extra_groups) {
-		/* Sound, the GPU render node, and the common group.  Never
-		 * video or input: those devices belong to the console user
-		 * through their permissions, not through a group. */
-		static const char *const extra[] = { "audio", "render", "users",
-						     NULL };
+	{
+		/* The common group.  Sound, the microphone and the graphics
+		 * hardware go to whoever is logged in at the machine, without
+		 * a group; audio and render would give them to the account's
+		 * logins over the network too, so only on request.  Never
+		 * video or input. */
+		static const char *const all[] = { "users", "audio", "render",
+						   NULL };
+		static const char *const common[] = { "users", NULL };
+		const char *const *extra = cfg->user_extra_groups ? all :
+								    common;
 
 		rc = il_ensure_group(ctx, a, "users", IL_USERS_GID, NULL);
 		if (rc)
@@ -621,7 +626,7 @@ static int il_add_user(il_ctx *ctx, const char *root, struct il_acct *a,
 	}
 	il_log(ctx, IL_LOG_INFO, "account %s (uid %ld, gid %ld)%s", u->username,
 	       uid, gid, cfg->user_extra_groups ?
-	       ", groups audio, render, users" : "");
+	       ", groups users, audio, render" : ", group users");
 	return il_make_home(ctx, root, u->username, uid, gid);
 }
 

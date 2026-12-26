@@ -437,6 +437,6 @@ void il_config_defaults(struct il_config *cfg)
 	cfg->nlayouts = 1;
 	il_strlcpy(cfg->layouts[0], "us", sizeof(cfg->layouts[0]));
 	il_suggest_hostname(cfg->hostname, sizeof(cfg->hostname));
-	cfg->user_extra_groups = 1;
+	cfg->user_extra_groups = 0;
 	il_strlcpy(cfg->theme, "classic", sizeof(cfg->theme));
 }

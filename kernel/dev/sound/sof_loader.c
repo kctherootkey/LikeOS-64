@@ -57,12 +57,6 @@ static int sof_uuid_null(const uint8_t *a)
 	return 1;
 }
 
-static uint32_t sof_le32(const uint8_t *p)
-{
-	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-	       ((uint32_t)p[3] << 24);
-}
-
 /* ===================================================================== */
 /* manifest                                                               */
 /* ===================================================================== */
@@ -212,15 +206,26 @@ static void sof_cl_free(struct sof_host *h)
 	h->cl_nchunks = 0;
 }
 
-/* Copy into uncached DMA memory a dword at a time. */
-static void sof_copy_to_dma(uint8_t *dst, const uint8_t *src, uint32_t n)
+static uint32_t sof_sum(uint32_t sum, const uint8_t *p, uint32_t n)
 {
-	uint32_t i = 0;
+	uint32_t i;
 
-	for (; i + 4 <= n; i += 4)
-		*(volatile uint32_t *)(dst + i) = sof_le32(src + i);
-	for (; i < n; i++)
-		*(volatile uint8_t *)(dst + i) = src[i];
+	for (i = 0; i < n; i++)
+		sum = ((sum << 1) | (sum >> 31)) + p[i];
+	return sum;
+}
+
+/* Is the image in memory still what was put there? */
+static int sof_cl_intact(struct sof_host *h)
+{
+	uint32_t sum = 0;
+	int i;
+
+	for (i = 0; i < h->cl_nchunks; i++) {
+		snd_dma_sync(h->cl_chunk[i].virt, h->cl_chunk[i].bytes);
+		sum = sof_sum(sum, h->cl_chunk[i].virt, h->cl_chunk[i].bytes);
+	}
+	return sum == h->cl_sum;
 }
 
 /* Put `bytes' of `data' into page-aligned DMA pieces.  Large pieces are
@@ -230,12 +235,12 @@ static int sof_cl_stage(struct sof_host *h, const uint8_t *data, uint32_t bytes)
 {
 	static const uint32_t sizes[] = { 256u << 10, 64u << 10, 16u << 10,
 					  4u << 10 };
-	int dma32 = !h->addr64;
 	size_t s;
 
 	sof_cl_free(h);
 	if (!bytes)
 		return -EINVAL;
+	h->cl_sum = sof_sum(0, data, bytes);
 	for (s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
 		uint32_t piece = sizes[s];
 		uint32_t n = (bytes + piece - 1) / piece;
@@ -248,7 +253,7 @@ static int sof_cl_stage(struct sof_host *h, const uint8_t *data, uint32_t bytes)
 			uint32_t len = bytes - done < piece ? bytes - done : piece;
 			uint32_t alloc = (len + 4095u) & ~4095u;
 			uint64_t phys = 0;
-			uint8_t *v = snd_dma_alloc(alloc, dma32, 0, &phys);
+			uint8_t *v = sof_dma_alloc(h, alloc, 1, &phys);
 
 			if (!v) {
 				ok = 0;
@@ -259,7 +264,10 @@ static int sof_cl_stage(struct sof_host *h, const uint8_t *data, uint32_t bytes)
 			h->cl_chunk[i].alloc = alloc;
 			h->cl_chunk[i].bytes = len;
 			h->cl_nchunks = (int)i + 1;
-			sof_copy_to_dma(v, data + done, len);
+			/* right in memory whether the engine looks into the
+			 * caches or not */
+			kmemcpy(v, data + done, len);
+			snd_dma_sync(v, alloc);
 			done += len;
 		}
 		if (ok)
@@ -288,11 +296,29 @@ static int sof_wait_rom_state(struct sof_host *h, uint32_t state,
 			      uint32_t timeout_us)
 {
 	uint32_t last = 0;
-	int rc = sof_poll_dsp32(h, h->chip->rom_status, SOF_FSR_STATE_MASK,
-				state, timeout_us, &last);
+	int rc = sof_poll_rom(h, SOF_FSR_STATE_MASK, state, timeout_us, &last);
 
 	h->boot_rom_status = last;
 	return rc;
+}
+
+/* INIT_DONE can show up before the ROM has its end of the image transfer
+ * ready, so start only once it says that it waits for the data.  A ROM that
+ * never says so gets the image after SOF_ROM_READY_US. */
+static int sof_wait_rom_init_done(struct sof_host *h)
+{
+	uint32_t last = 0;
+	int rc = sof_wait_rom_state(h, SOF_FSR_STATE_INIT_DONE,
+				    h->chip->rom_init_timeout_us);
+
+	if (rc) {
+		sof_log(h, "ROM did not reach INIT_DONE (status %#x)\n",
+			h->boot_rom_status);
+		return rc;
+	}
+	(void)sof_poll_rom(h, SOF_FSR_WAIT_MASK, SOF_FSR_WAIT_DMA_FULL,
+			   SOF_ROM_READY_US, &last);
+	return 0;
 }
 
 static void sof_purge_request(struct sof_host *h, int tag)
@@ -342,13 +368,9 @@ static int sof_cl_init_cavs(struct sof_host *h, int tag)
 		goto err;
 	h->ipc_live = 1;
 	sof_dsp_ipc_int_enable(h, 1);
-	rc = sof_wait_rom_state(h, SOF_FSR_STATE_INIT_DONE,
-				c->rom_init_timeout_us);
-	if (rc) {
-		sof_log(h, "ROM did not reach INIT_DONE (status %#x)\n",
-			h->boot_rom_status);
+	rc = sof_wait_rom_init_done(h);
+	if (rc)
 		goto err;
-	}
 	h->core0_running = 1;
 	return 0;
 err:
@@ -377,13 +399,9 @@ static int sof_cl_init_ace(struct sof_host *h, int tag)
 		goto err;
 	h->ipc_live = 1;
 	sof_dsp_ipc_int_enable(h, 1);
-	rc = sof_wait_rom_state(h, SOF_FSR_STATE_INIT_DONE,
-				h->chip->rom_init_timeout_us);
-	if (rc) {
-		sof_log(h, "ROM did not reach INIT_DONE (status %#x)\n",
-			h->boot_rom_status);
+	rc = sof_wait_rom_init_done(h);
+	if (rc)
 		goto err;
-	}
 	return 0;
 err:
 	h->ipc_live = 0;
@@ -402,7 +420,7 @@ err:
 /* Claim the loader engine and program it with the staged image. */
 static struct sof_hstream *sof_cl_prepare(struct sof_host *h, uint32_t bytes)
 {
-	struct sof_hstream *st = sof_stream_get(h, AUDIO_DIR_PLAYBACK);
+	struct sof_hstream *st = sof_stream_get_loader(h, AUDIO_DIR_PLAYBACK);
 	int rc;
 
 	if (!st) {
@@ -437,38 +455,39 @@ struct sof_iccmax {
 	uint8_t saved_gb;
 };
 
-static void sof_iccmax_start(struct sof_host *h, struct sof_iccmax *ic)
+static void sof_iccmax_stop(struct sof_host *h, struct sof_iccmax *ic);
+
+static int sof_iccmax_start(struct sof_host *h, struct sof_iccmax *ic)
 {
 	int rc;
 
 	kmemset(ic, 0, sizeof(*ic));
 	if (!(h->chip->flags & SOF_CHIP_ICCMAX))
-		return;
-	ic->buf.virt = snd_dma_alloc(4096, !h->addr64, 0, &ic->buf.phys);
+		return 0;
+	ic->saved_gb = sof_hda_r8(h, SOF_HDA_VS_LTRP) & SOF_HDA_VS_LTRP_GB_MASK;
+	ic->st = sof_stream_get_loader(h, AUDIO_DIR_CAPTURE);
+	if (!ic->st) {
+		sof_log(h, "no free input DMA engine to start the DSP with\n");
+		return -EBUSY;
+	}
+	rc = -ENOMEM;
+	ic->buf.virt = sof_dma_alloc(h, 4096, 0, &ic->buf.phys);
 	if (!ic->buf.virt)
-		return;
+		goto fail;
 	ic->buf.alloc = 4096;
 	ic->buf.bytes = 4096;
-	ic->st = sof_stream_get(h, AUDIO_DIR_CAPTURE);
-	if (!ic->st)
-		goto fail;
-	rc = sof_stream_program(ic->st, &ic->buf, 1, 4096, 0, SOF_CL_FORMAT, 1);
+	rc = sof_stream_program_iccmax(ic->st, &ic->buf);
 	if (rc)
 		goto fail;
-	ic->saved_gb = sof_hda_r8(h, SOF_HDA_VS_LTRP) & SOF_HDA_VS_LTRP_GB_MASK;
 	sof_hda_upd8(h, SOF_HDA_VS_LTRP, SOF_HDA_VS_LTRP_GB_MASK,
 		     SOF_HDA_LTRP_GB_BOOT_US);
 	sof_hda_upd32(h, ic->st->sd_off + SOF_SD_CTL, SOF_SD_CTL_RUN,
 		      SOF_SD_CTL_RUN);
 	ic->st->running = 1;
-	return;
+	return 0;
 fail:
-	if (ic->st) {
-		sof_stream_put(ic->st);
-		ic->st = NULL;
-	}
-	snd_dma_free(ic->buf.virt, 4096);
-	ic->buf.virt = NULL;
+	sof_iccmax_stop(h, ic);
+	return rc;
 }
 
 static void sof_iccmax_stop(struct sof_host *h, struct sof_iccmax *ic)
@@ -477,13 +496,15 @@ static void sof_iccmax_stop(struct sof_host *h, struct sof_iccmax *ic)
 		return;
 	sof_cl_cleanup(ic->st);
 	sof_hda_upd8(h, SOF_HDA_VS_LTRP, SOF_HDA_VS_LTRP_GB_MASK, ic->saved_gb);
-	snd_dma_free(ic->buf.virt, 4096);
+	if (ic->buf.virt)
+		snd_dma_free(ic->buf.virt, 4096);
 	ic->buf.virt = NULL;
 	ic->st = NULL;
 }
 
 /* Run the loader DMA until the ROM jumped into the firmware. */
-static int sof_cl_copy(struct sof_host *h, struct sof_hstream *st)
+static int sof_cl_copy(struct sof_host *h, struct sof_hstream *st,
+		       struct sof_iccmax *ic)
 {
 	int rc, rc2;
 
@@ -492,10 +513,18 @@ static int sof_cl_copy(struct sof_host *h, struct sof_hstream *st)
 		return rc;
 	rc = sof_wait_rom_state(h, SOF_FSR_STATE_FW_ENTERED,
 				SOF_BASEFW_TIMEOUT_US);
-	if (rc)
+	if (rc) {
 		sof_log(h, "firmware was not entered (status %#x: %s)\n",
 			h->boot_rom_status,
 			sof_fsr_state_name(h, h->boot_rom_status));
+		/* while the engines still stand where they got stuck */
+		sof_stream_dump(st, "image");
+		if (ic->st)
+			sof_stream_dump(ic->st, "alongside");
+		sof_dsp_dump(h, "firmware download failed");
+		if (!sof_cl_intact(h))
+			sof_log(h, "the image in memory was overwritten\n");
+	}
 	rc2 = sof_stream_stop(st);
 	return rc ? rc : rc2;
 }
@@ -623,28 +652,61 @@ int sof_fw_probe_file(struct sof_host *h)
 /* boot                                                                   */
 /* ===================================================================== */
 
-static int sof_boot_once(struct sof_host *h, struct sof_hstream *st)
+/* One start from a powered-down DSP to FW_READY.  When it fails everything
+ * is off again, so the next one finds the DSP as the first one did. */
+static int sof_boot_once(struct sof_host *h)
 {
+	struct sof_hstream *st = NULL;
+	struct sof_iccmax ic;
 	int rc;
 
+	kmemset(&ic, 0, sizeof(ic));
+	h->rom_ntrace = 0;
+	h->rom_start_us = sof_now_us();
+	sof_ipc4_reset(h);
+	rc = sof_dsp_power_up(h);
+	if (rc)
+		goto fail;
+	/* running before the engine that carries the image is touched */
+	rc = sof_iccmax_start(h, &ic);
+	if (rc)
+		goto fail;
+	st = sof_cl_prepare(h, h->lib[0].payload_bytes);
+	if (!st) {
+		rc = -EBUSY;
+		goto fail;
+	}
 	rc = sof_is_ace(h) ? sof_cl_init_ace(h, st->tag) :
 			     sof_cl_init_cavs(h, st->tag);
+	if (rc == 0)
+		rc = sof_cl_copy(h, st, &ic);
+	sof_cl_cleanup(st);
+	sof_iccmax_stop(h, &ic);
 	if (rc)
-		return rc;
-	return 0;
+		goto fail;
+
+	rc = sof_wait_fw_ready(h);
+	if (rc == 0)
+		return 0;
+	sof_dsp_dump(h, rc == -EIO ? "firmware crashed while starting" :
+				     "no FW_READY from the firmware");
+fail:
+	sof_iccmax_stop(h, &ic);
+	h->ipc_live = 0;
+	sof_dsp_irq_enable(h, 0);
+	sof_dsp_ipc_int_enable(h, 0);
+	sof_dsp_power_down(h);
+	return rc;
 }
 
 int sof_fw_boot(struct sof_host *h)
 {
 	void *img = NULL;
 	size_t size = 0;
-	struct sof_hstream *st = NULL;
-	struct sof_iccmax ic;
 	uint64_t t0 = sof_now_us();
 	int rc, i;
 
 	h->boot_state = SOF_BOOT_LOADING;
-	sof_ipc4_reset(h);
 
 	rc = sof_request_basefw(h, &img, &size);
 	if (rc)
@@ -669,43 +731,19 @@ int sof_fw_boot(struct sof_host *h)
 	if (rc)
 		goto fail;
 
-	rc = sof_dsp_power_up(h);
-	if (rc)
-		goto fail;
-
-	st = sof_cl_prepare(h, h->lib[0].payload_bytes);
-	if (!st) {
-		rc = -EBUSY;
-		goto fail_power;
-	}
-
-	sof_iccmax_start(h, &ic);
 	for (i = 0; i < SOF_BOOT_ATTEMPTS; i++) {
+		if (i)
+			sof_wait_us(SOF_BOOT_RETRY_US);
 		h->boot_attempt = i + 1;
-		rc = sof_boot_once(h, st);
+		rc = sof_boot_once(h);
 		if (rc == 0)
 			break;
-		sof_log(h, "ROM start attempt %d/%d failed: %d\n", i + 1,
+		sof_log(h, "start attempt %d/%d failed: %d\n", i + 1,
 			SOF_BOOT_ATTEMPTS, rc);
 	}
-	if (rc == 0) {
-		rc = sof_cl_copy(h, st);
-		if (rc)
-			sof_dsp_dump(h, "firmware download failed");
-	}
-	sof_iccmax_stop(h, &ic);
-	sof_cl_cleanup(st);
-	st = NULL;
 	sof_cl_free(h);
 	if (rc)
-		goto fail_power;
-
-	rc = sof_wait_fw_ready(h);
-	if (rc) {
-		sof_dsp_dump(h, rc == -EIO ? "firmware crashed while starting" :
-					     "no FW_READY from the firmware");
-		goto fail_power;
-	}
+		goto fail;
 	h->s.fw_booted = 1;
 	h->boot_state = SOF_BOOT_FW_READY;
 	h->boot_ms = (uint32_t)((sof_now_us() - t0) / 1000);
@@ -741,16 +779,9 @@ int sof_fw_boot(struct sof_host *h)
 	}
 	return 0;
 
-fail_power:
-	h->ipc_live = 0;
-	sof_dsp_irq_enable(h, 0);
-	sof_dsp_ipc_int_enable(h, 0);
-	sof_dsp_power_down(h);
 fail:
 	if (img)
 		firmware_release(img);
-	if (st)
-		sof_cl_cleanup(st);
 	sof_cl_free(h);
 	h->boot_state = SOF_BOOT_FAILED;
 	h->boot_error = rc;

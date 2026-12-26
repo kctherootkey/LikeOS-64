@@ -1626,7 +1626,7 @@ int ac97_codec_get_volume(struct ac97_codec *c, uint32_t ctl,
 		v->db_left = v->db_right = c->mic_boost ? 2000 : 0;
 		v->db_min = 0;
 		v->db_max = 2000;
-		v->steps = 1;
+		v->steps = 2;
 		spin_unlock_irqrestore(&c->lock, fl);
 		return 0;
 	}

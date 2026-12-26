@@ -265,6 +265,64 @@ void hda_stream_release(struct hda_stream *st)
 	spin_unlock_irqrestore(&g_hda_stream_lock, fl);
 }
 
+/* ---- engines for the DSP ---------------------------------------------------- */
+
+/* The lowest free one, in the order hda_stream_assign() uses: the DSP's boot
+ * ROM gets its image from the first output engine, and with one order for
+ * both users an engine has the same stream tag whoever holds it. */
+int hda_dsp_stream_get(struct hda_controller *ctrl, int direction)
+{
+	uint64_t fl;
+	int first, last, index = -EBUSY;
+
+	if (!ctrl || hda_ctrl_dead(ctrl))
+		return -ENODEV;
+	first = direction == AUDIO_DIR_PLAYBACK ? ctrl->num_iss : 0;
+	last = direction == AUDIO_DIR_PLAYBACK ? ctrl->num_iss + ctrl->num_oss :
+						 ctrl->num_iss;
+	if (last > ctrl->nstreams)
+		last = ctrl->nstreams;
+
+	spin_lock_irqsave(&g_hda_stream_lock, &fl);
+	for (int i = first; i < last; i++) {
+		struct hda_stream *st = &ctrl->streams[i];
+
+		if (st->in_use)
+			continue;
+		st->in_use = 1;
+		/* the tag the DSP side runs this engine with */
+		if (ctrl->nstreams > 15)
+			st->tag = i - first + 1;
+		st->dsp = 1;
+		st->running = 0;
+		st->substream = NULL;
+		st->codec = NULL;
+		st->hdmi = 0;
+		ctrl->dsp_streams |= 1u << i;
+		index = i;
+		break;
+	}
+	spin_unlock_irqrestore(&g_hda_stream_lock, fl);
+	return index;
+}
+
+void hda_dsp_stream_put(struct hda_controller *ctrl, int index)
+{
+	uint64_t fl;
+
+	if (!ctrl || index < 0 || index >= ctrl->nstreams)
+		return;
+	spin_lock_irqsave(&g_hda_stream_lock, &fl);
+	if (ctrl->streams[index].dsp) {
+		ctrl->dsp_streams &= ~(1u << index);
+		ctrl->streams[index].dsp = 0;
+		if (ctrl->nstreams > 15)
+			ctrl->streams[index].tag = 0;
+		ctrl->streams[index].in_use = 0;
+	}
+	spin_unlock_irqrestore(&g_hda_stream_lock, fl);
+}
+
 /* ---- reset ------------------------------------------------------------------ */
 
 void hda_stream_reset(struct hda_stream *st)
@@ -444,6 +502,35 @@ static void intctl_update(struct hda_controller *c, uint32_t set, uint32_t clr)
 		return;
 	v = (v & ~clr) | set;
 	hda_write32(c, HDA_REG_INTCTL, v);
+}
+
+void hda_dsp_stream_int(struct hda_controller *ctrl, int index, int on)
+{
+	uint64_t fl;
+
+	if (!ctrl || index < 0 || index >= ctrl->nstreams)
+		return;
+	spin_lock_irqsave(&g_hda_stream_lock, &fl);
+	intctl_update(ctrl, on ? 1u << index : 0, on ? 0 : 1u << index);
+	spin_unlock_irqrestore(&g_hda_stream_lock, fl);
+}
+
+/* The message goes out when the global status turns from clear to pending.
+ * With several sources behind it, one that fires while another is being
+ * served leaves the status pending all along: masking and unmasking
+ * everything once gives it its edge. */
+void hda_dsp_irq_rearm(struct hda_controller *ctrl)
+{
+	uint64_t fl;
+	uint32_t v;
+
+	spin_lock_irqsave(&g_hda_stream_lock, &fl);
+	v = hda_read32(ctrl, HDA_REG_INTCTL);
+	if (v != 0xffffffffu && (v & HDA_INT_GIE)) {
+		hda_write32(ctrl, HDA_REG_INTCTL, v & ~HDA_INT_GIE);
+		hda_write32(ctrl, HDA_REG_INTCTL, v);
+	}
+	spin_unlock_irqrestore(&g_hda_stream_lock, fl);
 }
 
 /* Arm one engine: clear old status, enable its interrupts, set RUN. */

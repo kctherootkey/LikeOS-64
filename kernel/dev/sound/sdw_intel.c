@@ -1606,9 +1606,6 @@ int sdw_intel_init(struct sof_dev *sdev)
 		c->vol[i][0] = c->vol[i][1] = 100;
 		c->mute[i] = 0;
 	}
-	/* capture: about 0 dB on the decimators, as the codec probes it */
-	c->vol[AUDIO_CTL_CAPTURE][0] = c->vol[AUDIO_CTL_CAPTURE][1] = 67;
-	c->vol[AUDIO_CTL_MIC_BOOST][0] = c->vol[AUDIO_CTL_MIC_BOOST][1] = 75;
 
 	if (c->ace2) {
 		if (ml_discover(c)) {

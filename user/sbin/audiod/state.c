@@ -1,5 +1,5 @@
-// audiod persistent state: master volume, mute, output selection and the
-// preferred card, kept in /var/lib/audiod/state across restarts.
+// audiod persistent state: master volume, mute, output selection, the
+// preferred card and the microphone's levels and input, kept in /var/lib/audiod/state across restarts.
 //
 // The file is written to a temporary name in the same directory, flushed
 // and renamed over the old one, so a crash or power loss leaves either the
@@ -86,6 +86,26 @@ int state_parse(const char *text, size_t len, struct audiod_state *st)
 		} else if (!strcmp(k, "pcm_output") && num(v, 0xffff, &u) == 0) {
 			st->pcm_output = u;
 			any = 1;
+		} else if (!strcmp(k, "mic_volume") && num(v, 100, &u) == 0) {
+			st->mic_vol = u;
+			any = 1;
+		} else if (!strcmp(k, "mic_boost") && num(v, 100, &u) == 0) {
+			st->mic_boost = u;
+			any = 1;
+		} else if (!strcmp(k, "mic_mute") && num(v, 1, &u) == 0) {
+			st->mic_mute = u;
+			any = 1;
+		} else if (!strcmp(k, "input_mode")) {
+			if (!strcmp(v, "auto"))
+				st->in_mode = OUTSEL_AUTO;
+			else if (!strcmp(v, "id"))
+				st->in_mode = OUTSEL_ID;
+			else
+				continue;
+			any = 1;
+		} else if (!strcmp(k, "input_id") && num(v, 0xffff, &u) == 0) {
+			st->in_id = u;
+			any = 1;
 		} else if (!strcmp(k, "card")) {
 			if (!strcmp(v, "none")) {
 				st->card = -1;
@@ -154,6 +174,16 @@ int state_save(const char *path, const struct audiod_state *st)
 	char tmp[300];
 	char buf[512];
 	char card[16];
+	char mic[64] = "";
+	size_t m = 0;
+
+	/* levels nobody ever set stay the card's own */
+	if (st->mic_vol <= 100)
+		m += (size_t)snprintf(mic, sizeof(mic), "mic_volume=%u\n",
+				      st->mic_vol);
+	if (st->mic_boost <= 100)
+		snprintf(mic + m, sizeof(mic) - m, "mic_boost=%u\n",
+			 st->mic_boost);
 
 	if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
 		return -ENAMETOOLONG;
@@ -166,9 +196,11 @@ int state_save(const char *path, const struct audiod_state *st)
 			 "# audiod state - written by the daemon, do not edit "
 			 "while it runs\n"
 			 "volume_left=%u\nvolume_right=%u\nmute=%u\n"
-			 "output_mode=%s\noutput_id=%u\npcm_output=%u\ncard=%s\n",
+			 "output_mode=%s\noutput_id=%u\npcm_output=%u\ncard=%s\n"
+			 "%smic_mute=%u\ninput_mode=%s\ninput_id=%u\n",
 			 st->vol_l, st->vol_r, st->mute, mode_name(st->out_mode),
-			 st->out_id, st->pcm_output, card);
+			 st->out_id, st->pcm_output, card, mic, st->mic_mute,
+			 mode_name(st->in_mode), st->in_id);
 	if (n < 0 || (size_t)n >= sizeof(buf))
 		return -EINVAL;
 

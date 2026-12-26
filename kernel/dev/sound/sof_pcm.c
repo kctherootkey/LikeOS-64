@@ -14,6 +14,7 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include "sof_regs.h"
+#include "hda_regs.h"
 
 #include <kernel/mm/memory.h>
 
@@ -33,6 +34,7 @@ struct sof_pcm_dev {
 	struct sof_pcm_rt rt[2];
 	uint32_t output_type;
 	int dai_type;
+	int input; /* SOF_INPUT_*, SOF_INPUT_NONE without capture */
 };
 
 struct sof_card_state {
@@ -42,6 +44,9 @@ struct sof_card_state {
 	uint32_t dsp_left, dsp_right;
 	uint32_t dsp_mute;
 	int dsp_valid;
+	/* the input to record from */
+	uint32_t in_mode; /* AUDIO_OUTSEL_AUTO or AUDIO_OUTSEL_ID */
+	uint32_t in_sel; /* index into pd[] with AUDIO_OUTSEL_ID */
 };
 
 static struct sof_card_state *sof_card_state_of(struct sof_host *h)
@@ -129,6 +134,7 @@ int sof_dsp_sdw_dai_config(struct sof_dev *sdev, int link, int alh_stream,
 		return -ENOSPC;
 
 	c->used = 1;
+	c->dmic = 0;
 	c->link = link;
 	c->alh_stream = alh_stream;
 	c->rate = rate;
@@ -162,6 +168,62 @@ int sof_dsp_sdw_dai_config(struct sof_dev *sdev, int link, int alh_stream,
 			sof_sdw_pcmsycm(h, link, pdi, (int)channels,
 					c->link_dma->tag, dir);
 	}
+	return 0;
+}
+
+int sof_dsp_dmic_dai_config(struct sof_dev *sdev, uint32_t rate,
+			    uint32_t channels, uint32_t bits, uint32_t *tag)
+{
+	struct sof_host *h = sof_host_of(sdev);
+	struct sof_sdw_cfg *c = NULL;
+	int i, rc;
+
+	*tag = 0;
+	if (!sof_is_ace2(h))
+		return 0; /* the DSP's own DMA fetches the samples */
+
+	for (i = 0; i < SOF_MAX_SDW_CFG && !c; i++)
+		if (h->sdwcfg[i].used && h->sdwcfg[i].dmic &&
+		    h->sdwcfg[i].pcm_idx == h->prep_pcm)
+			c = &h->sdwcfg[i];
+	for (i = 0; i < SOF_MAX_SDW_CFG && !c; i++)
+		if (!h->sdwcfg[i].used)
+			c = &h->sdwcfg[i];
+	if (!c)
+		return -ENOSPC;
+
+	/* the link carries 32-bit containers: two 16-bit samples in each */
+	if (bits == 16) {
+		channels = channels > 1 ? channels / 2 : 1;
+		bits = 32;
+	}
+	c->format = sof_hda_format(rate, channels, bits);
+	if (!c->format)
+		return -EINVAL;
+	if (!c->link_dma)
+		c->link_dma = sof_link_stream_get(h, AUDIO_DIR_CAPTURE);
+	if (!c->link_dma) {
+		c->used = 0;
+		return -EBUSY;
+	}
+	c->used = 1;
+	c->dmic = 1;
+	c->link = -1;
+	c->alh_stream = -1;
+	c->rate = rate;
+	c->channels = channels;
+	c->bits = bits;
+	c->pcm_idx = h->prep_pcm;
+	c->pcm_dir = AUDIO_DIR_CAPTURE;
+	rc = sof_link_dma_setup(c->link_dma, c->format);
+	if (rc) {
+		sof_link_stream_put(c->link_dma);
+		c->link_dma = NULL;
+		c->used = 0;
+		c->dmic = 0;
+		return rc;
+	}
+	*tag = (uint32_t)c->link_dma->tag;
 	return 0;
 }
 
@@ -199,7 +261,9 @@ void sof_pcm_link_dmas_release(struct sof_host *h, int idx, int dir)
 		if (!c->used || c->pcm_idx != idx || c->pcm_dir != dir)
 			continue;
 		if (c->link_dma) {
-			int pdi = sdw_intel_alh_to_pdi(c->link, c->alh_stream);
+			int pdi = c->dmic ? -1 :
+					    sdw_intel_alh_to_pdi(c->link,
+								 c->alh_stream);
 
 			if (pdi >= 0)
 				sof_sdw_pcmsycm(h, c->link, pdi, 0, 0, dir);
@@ -207,6 +271,7 @@ void sof_pcm_link_dmas_release(struct sof_host *h, int idx, int dir)
 			c->link_dma = NULL;
 		}
 		c->used = 0;
+		c->dmic = 0;
 	}
 }
 
@@ -230,6 +295,9 @@ static int sof_pcm_open(struct snd_pcm_substream *ss)
 	if (ss->direction != AUDIO_DIR_PLAYBACK &&
 	    ss->direction != AUDIO_DIR_CAPTURE)
 		return -EINVAL;
+	/* the HDA driver may find out late that no interrupt arrives */
+	if (pd->h->companion)
+		snd_pcm_set_timer_driven(ss, !hda_dsp_has_irq(pd->h->peer));
 	ss->private_data = &pd->rt[ss->direction];
 	return 0;
 }
@@ -678,27 +746,77 @@ static int sof_ctl_set_output(struct snd_card *card,
 	return rc;
 }
 
+/* The PCM device to record through: the chosen one, else a plugged headset
+ * microphone, the built-in microphones, anything else that records. */
+static int sof_ctl_capture_pcm(struct snd_card *card)
+{
+	static const int order[] = { SOF_INPUT_HEADSET, SOF_INPUT_MIC,
+				     SOF_INPUT_LINE, SOF_INPUT_HEADSET };
+	struct sof_host *h = sof_card_host(card);
+	struct sof_card_state *cs = h ? sof_card_state_of(h) : NULL;
+	size_t k;
+	int i;
+
+	if (!cs)
+		return -1;
+	if (cs->in_mode == AUDIO_OUTSEL_ID && cs->in_sel < (uint32_t)cs->npd)
+		return (int)cs->in_sel;
+	for (k = 0; k < sizeof(order) / sizeof(order[0]); k++) {
+		/* first round: the headset only while one is plugged in */
+		if (k == 0 && sdw_codec_headset_mic(&h->s) != 1)
+			continue;
+		for (i = 0; i < cs->npd; i++)
+			if (cs->pd[i] && cs->pd[i]->pcm &&
+			    cs->pd[i]->input == order[k])
+				return i;
+	}
+	return -1;
+}
+
 static int sof_ctl_get_inputs(struct snd_card *card, struct audio_outputs *o)
 {
 	struct sof_host *h = sof_card_host(card);
-	int i, n;
+	struct sof_card_state *cs = h ? sof_card_state_of(h) : NULL;
+	int headset, active, i;
 
-	if (!h || !o)
+	if (!cs || !o)
 		return -EINVAL;
 	kmemset(o, 0, sizeof(*o));
-	o->mode = AUDIO_OUTSEL_AUTO;
-	n = sof_tplg_pcm_count(&h->s);
-	for (i = 0; i < n && o->count < AUDIO_MAX_OUTPUTS; i++) {
-		const struct sof_tplg_pcm *p = sof_tplg_pcm_get(&h->s, i);
+	o->mode = cs->in_mode;
+	o->selected = cs->in_mode == AUDIO_OUTSEL_ID ? cs->in_sel + 1 : 0;
+	active = sof_ctl_capture_pcm(card);
+	headset = sdw_codec_headset_mic(&h->s);
+	for (i = 0; i < cs->npd && o->count < AUDIO_MAX_OUTPUTS; i++) {
+		struct sof_pcm_dev *pd = cs->pd[i];
 		struct audio_output_desc *d;
 
-		if (!p || !p->has_capture)
+		if (!pd || !pd->pcm || pd->input == SOF_INPUT_NONE)
 			continue;
 		d = &o->out[o->count++];
-		d->id = (uint32_t)p->id;
+		d->id = (uint32_t)i + 1;
 		d->present = 1;
-		d->active = 1;
-		sof_strlcpy(d->name, p->name, sizeof(d->name));
+		d->active = i == active;
+		switch (pd->input) {
+		case SOF_INPUT_HEADSET:
+			d->type = AUDIO_OUT_HEADSET;
+			if (headset >= 0) {
+				d->flags = AUDIO_OUTF_JACK_DETECT;
+				d->present = (uint32_t)headset;
+			}
+			sof_strlcpy(d->name, "Headset Microphone",
+				    sizeof(d->name));
+			break;
+		case SOF_INPUT_MIC:
+			d->type = AUDIO_OUT_HEADSET;
+			d->flags = AUDIO_OUTF_FIXED;
+			sof_strlcpy(d->name, "Internal Microphone",
+				    sizeof(d->name));
+			break;
+		default:
+			d->type = AUDIO_OUT_LINE;
+			sof_strlcpy(d->name, pd->pcm->name, sizeof(d->name));
+			break;
+		}
 	}
 	return o->count ? 0 : -ENOENT;
 }
@@ -706,9 +824,36 @@ static int sof_ctl_get_inputs(struct snd_card *card, struct audio_outputs *o)
 static int sof_ctl_set_input(struct snd_card *card,
 			     const struct audio_setoutput *s)
 {
-	(void)card;
-	(void)s;
-	return -EOPNOTSUPP;
+	struct sof_host *h = sof_card_host(card);
+	struct sof_card_state *cs = h ? sof_card_state_of(h) : NULL;
+
+	if (!cs || !s)
+		return -EINVAL;
+	if (s->mode == AUDIO_OUTSEL_ID) {
+		uint32_t i = s->id - 1;
+
+		if (i >= (uint32_t)cs->npd || !cs->pd[i] ||
+		    cs->pd[i]->input == SOF_INPUT_NONE)
+			return -ENOENT;
+		cs->in_sel = i;
+	} else if (s->mode != AUDIO_OUTSEL_AUTO) {
+		return -EINVAL; /* one input at a time */
+	}
+	cs->in_mode = s->mode;
+	return 0;
+}
+
+void sof_card_input_changed(struct sof_dev *sdev)
+{
+	struct snd_card *card = sdev ? sdev->card : NULL;
+	struct sof_card_state *cs;
+
+	if (!card)
+		return;
+	cs = sof_card_state_of(sof_host_of(sdev));
+	if (cs && cs->in_mode == AUDIO_OUTSEL_AUTO)
+		snd_card_event(card, AUDIO_EV_INPUT,
+			       (uint32_t)(sof_ctl_capture_pcm(card) + 1), 1);
 }
 
 long sof_pcm_diag(struct sof_host *h, char *buf, size_t len)
@@ -755,6 +900,16 @@ long sof_pcm_diag(struct sof_host *h, char *buf, size_t len)
 
 		if (!c->used)
 			continue;
+		if (c->dmic) {
+			if (c->link_dma)
+				pos = sof_append(buf, len, pos,
+						 "  microphones: link DMA %d (tag %d, fmt %#x)%s\n",
+						 c->link_dma->index,
+						 c->link_dma->tag, c->format,
+						 c->link_dma->link_running ?
+							 " running" : "");
+			continue;
+		}
 		pos = sof_append(buf, len, pos,
 				 "  SoundWire link %d stream %d: %u Hz %u ch %u bit, PCM %d %s%s",
 				 c->link, c->alh_stream, c->rate, c->channels,
@@ -773,10 +928,8 @@ long sof_pcm_diag(struct sof_host *h, char *buf, size_t len)
 
 /* AUDIO_DIAG: the DSP, firmware and IPC state, then the topology and the
  * SoundWire side, as far as the buffer goes. */
-static long sof_ctl_diag(struct snd_card *card, uint32_t what, char *buf,
-			 size_t len)
+long sof_card_diag(struct sof_host *h, uint32_t what, char *buf, size_t len)
 {
-	struct sof_host *h = sof_card_host(card);
 	size_t pos = 0;
 	long n;
 
@@ -820,6 +973,12 @@ static long sof_ctl_diag(struct snd_card *card, uint32_t what, char *buf,
 	return (long)pos;
 }
 
+static long sof_ctl_diag(struct snd_card *card, uint32_t what, char *buf,
+			 size_t len)
+{
+	return sof_card_diag(sof_card_host(card), what, buf, len);
+}
+
 static const struct snd_ctl_ops sof_ctl_ops = {
 	.get_volume = sof_ctl_get_volume,
 	.set_volume = sof_ctl_set_volume,
@@ -829,6 +988,7 @@ static const struct snd_ctl_ops sof_ctl_ops = {
 	.set_output = sof_ctl_set_output,
 	.get_inputs = sof_ctl_get_inputs,
 	.set_input = sof_ctl_set_input,
+	.capture_pcm = sof_ctl_capture_pcm,
 	.diag = sof_ctl_diag,
 };
 
@@ -898,6 +1058,10 @@ static void sof_codec_desc(struct sof_host *h, char *out, size_t len)
 /* Order of preference when the topology has more PCMs than a card holds. */
 static int sof_pcm_rank(const struct sof_tplg_pcm *p)
 {
+	/* A capture side nobody can listen to: the amplifiers' feedback.  And
+	 * the link to a Bluetooth radio, which plays nowhere by itself. */
+	if (p->has_capture && p->input == SOF_INPUT_NONE)
+		return 9;
 	if (p->has_playback) {
 		switch (p->output_type) {
 		case AUDIO_OUT_SPEAKER:
@@ -964,7 +1128,7 @@ int sof_card_create(struct sof_host *h)
 	for (i = 0; i < n; i++) {
 		const struct sof_tplg_pcm *p = sof_tplg_pcm_get(&h->s, i);
 
-		if (p && (p->has_playback || p->has_capture))
+		if (p && sof_pcm_rank(p) < 9)
 			order[norder++] = i;
 	}
 	/* stable sort by rank */
@@ -1029,6 +1193,7 @@ int sof_card_create(struct sof_host *h)
 		pd->idx = order[i];
 		pd->output_type = p->output_type;
 		pd->dai_type = p->dai_type;
+		pd->input = p->has_capture ? p->input : SOF_INPUT_NONE;
 		cs->pd[cs->npd++] = pd;
 		if (p->has_playback)
 			sof_fill_hw(&hp, p, !h->addr64);
@@ -1103,7 +1268,7 @@ int sof_card_create(struct sof_host *h)
 			flags |= AUDIO_INFO_HW_VOLUME;
 		for (j = 0; j < cs->npd; j++)
 			if (cs->pd[j]->pcm &&
-			    cs->pd[j]->pcm->hw[AUDIO_DIR_CAPTURE].formats)
+			    cs->pd[j]->input != SOF_INPUT_NONE)
 				card->num_inputs++;
 	}
 	card->info_flags = flags;
@@ -1126,6 +1291,50 @@ fail:
 	kfree(cs);
 	h->s.pcm_priv = NULL;
 	return rc ? rc : -ENODEV;
+}
+
+int sof_card_add_mic(struct sof_host *h)
+{
+	const struct sof_tplg_pcm *p = NULL;
+	struct sof_card_state *cs;
+	struct sof_pcm_dev *pd;
+	struct snd_pcm_hw hw;
+	int n = sof_tplg_pcm_count(&h->s), i, rc;
+
+	for (i = 0; i < n; i++) {
+		p = sof_tplg_pcm_get(&h->s, i);
+		if (p && p->has_capture && !p->has_playback &&
+		    p->dai_type == SOF_DAI_DMIC && p->input == SOF_INPUT_MIC)
+			break;
+	}
+	if (i >= n) {
+		sof_log(h, "the topology has no microphone device\n");
+		return -ENODEV;
+	}
+
+	cs = kcalloc(1, sizeof(*cs));
+	pd = kcalloc(1, sizeof(*pd));
+	if (!cs || !pd) {
+		kfree(cs);
+		kfree(pd);
+		return -ENOMEM;
+	}
+	pd->h = h;
+	pd->idx = i;
+	pd->dai_type = p->dai_type;
+	pd->input = p->input;
+	cs->pd[cs->npd++] = pd;
+	h->s.pcm_priv = cs;
+
+	sof_fill_hw(&hw, p, !h->addr64);
+	rc = hda_dsp_add_mic(h->peer, "Internal Microphone", &sof_pcm_ops, &hw,
+			     pd, &pd->pcm);
+	if (rc) {
+		h->s.pcm_priv = NULL;
+		kfree(pd);
+		kfree(cs);
+	}
+	return rc;
 }
 
 void sof_card_destroy(struct sof_host *h)

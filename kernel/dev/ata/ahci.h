@@ -1556,6 +1556,9 @@ int ahci_dma_map(struct ahci_port *port, struct ahci_cmd *cmd,
 		 const struct blk_sg_entry *sg, uint32_t nsg, int write);
 /* After completion: copy a read bounce back into the sg list, free it. */
 void ahci_dma_unmap(struct ahci_port *port, struct ahci_cmd *cmd, int write);
+/* A command given up while the port's DMA engine still runs: its bounce
+ * pages, if it has any, are never freed. */
+void ahci_dma_abandon(struct ahci_port *port, struct ahci_cmd *cmd);
 /* Ownership hand-off helpers (any context).  _for_device: the command
  * header + table (FIS, ACMD, PRDT) are complete -- written back from the
  * caches on a non-coherent platform, then ahci_wmb(); call right before

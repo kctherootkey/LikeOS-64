@@ -150,6 +150,7 @@ popover.lx-flyout { border-color: $cde-window-ts $cde-window-bs $cde-window-bs $
     &:hover { background-color: transparent; }
     &:active { background-color: cde-arm($bg_color); }
   }
+  label.st-value { color: $fg_color; }
   &.st-add-dialog {
     .st-add-head { background-color: $bg_color; }
     scrolledwindow.st-pick-scroll { @include cde-well; }

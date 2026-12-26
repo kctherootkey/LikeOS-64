@@ -117,6 +117,8 @@
 #define SOF_PCI_CGCTL 0x48
 #define SOF_PCI_CGCTL_ADSPDCGE (1u << 1)
 #define SOF_PCI_CGCTL_MISCBDCGE (1u << 6)
+#define SOF_PCI_DEVC 0x78 /* PCI Express device control */
+#define SOF_PCI_DEVC_NSNPEN (1u << 11) /* no-snoop accesses allowed */
 
 /* extended capability list in BAR0 */
 #define SOF_CAP_ID_SHIFT 16
@@ -277,6 +279,7 @@
 #define SOF_FSR_STATE_MASK 0x00ffffffu
 #define SOF_FSR_WAIT_SHIFT 24
 #define SOF_FSR_WAIT_MASK (0xfu << SOF_FSR_WAIT_SHIFT)
+#define SOF_FSR_WAIT_DMA_FULL (0x5u << SOF_FSR_WAIT_SHIFT)
 #define SOF_FSR_MODULE_SHIFT 28
 #define SOF_FSR_MODULE_MASK (0x7u << SOF_FSR_MODULE_SHIFT)
 #define SOF_FSR_HALTED (1u << 31)
@@ -532,6 +535,11 @@ struct sof_man4_module_config {
 #define SOF_MAX_MOD_CFGS 64 /* per module, kept for CPC lookups */
 #define SOF_MAX_SDW_CFG 16
 #define SOF_BOOT_ATTEMPTS 3
+#define SOF_BOOT_RETRY_US 20000u
+#define SOF_ROM_POLL_US 500u /* between two reads of the ROM's status */
+#define SOF_ROM_READY_US 20000u /* INIT_DONE until it waits for the image */
+#define SOF_ROM_HALT_US 1000000u /* halted for that long: it gave up */
+#define SOF_ROM_TRACE 16
 #define SOF_IPC_TIMEOUT_US 500000u /* sleeping context */
 #define SOF_IPC_ATOMIC_TIMEOUT_US 300000u /* interrupts off */
 #define SOF_FW_READY_TIMEOUT_US 3000000u
@@ -603,7 +611,7 @@ struct sof_hstream {
 	struct snd_pcm_substream *substream; /* when it carries a PCM */
 	void *owner;
 	int spib_on;
-	int l1_blocked; /* this stream holds DMI L1 off (cAVS capture) */
+	int l1_blocked; /* this stream holds DMI L1 off (cAVS) */
 };
 
 /* A firmware module from a manifest. */
@@ -649,6 +657,7 @@ struct sof_sdw_cfg {
 	uint32_t rate, channels, bits;
 	int pcm_idx, pcm_dir; /* the PCM being prepared when it came */
 	struct sof_hstream *link_dma; /* ACE2+: the HDA link DMA it uses */
+	int dmic; /* the PCH microphones: only link_dma counts */
 	uint16_t format;
 };
 
@@ -666,6 +675,8 @@ struct sof_mutex {
 #define SOF_BOOT_RUNNING 4 /* card registered */
 #define SOF_BOOT_FAILED 5
 #define SOF_BOOT_CRASHED 6
+
+struct hda_controller;
 
 struct sof_host {
 	struct sof_dev s; /* MUST stay first: see sof_host_of() */
@@ -688,7 +699,7 @@ struct sof_host {
 	uint64_t posbuf_phys;
 	spinlock_t reg_lock; /* INTCTL, PPCTL, SPBFCCTL, EM2 RMW */
 	int chip_up;
-	int capture_l1_blocks;
+	int l1_blocks; /* streams that hold DMI L1 off */
 
 	/* multi-link */
 	int nlinks;
@@ -703,6 +714,14 @@ struct sof_host {
 		int intc;
 		uint32_t base; /* alternate link register block, from BAR0 */
 	} link[SOF_ML_MAX_LINKS];
+
+	/* The HDA driver keeps the controller and the card: it drives the
+	 * codecs, this driver only the microphones behind the DSP, on DMA
+	 * engines borrowed from it. */
+	int companion;
+	struct hda_controller *peer; /* the HDA driver's, once joined */
+	uint32_t l1sen_saved; /* EM2.L1SEN as it was found */
+	int boot_engine[2]; /* by direction: set aside for the start, + 1 */
 
 	/* ownership: the HDA driver holds the controller until we boot */
 	int hda_release_pending;
@@ -719,10 +738,16 @@ struct sof_host {
 	int dsp_powered;
 	int core0_running;
 	int gating_off;
+	int nosnoop_set; /* DEVC.NSNPEN was off and is on for the DSP */
 	int boot_state;
 	int boot_error;
 	int boot_attempt;
 	uint32_t boot_rom_status;
+	uint64_t rom_start_us;
+	int rom_ntrace;
+	struct {
+		uint32_t us, fsr;
+	} rom_trace[SOF_ROM_TRACE]; /* status words seen during the start */
 	uint32_t boot_ms;
 	char fw_path[128];
 
@@ -765,6 +790,7 @@ struct sof_host {
 	struct sof_fw_lib lib[SOF_MAX_LIBS];
 	struct sof_dma_chunk cl_chunk[SOF_MAX_CHUNKS];
 	int cl_nchunks;
+	uint32_t cl_sum; /* of the image as it was put there */
 
 	/* SoundWire DAI configurations */
 	struct sof_sdw_cfg sdwcfg[SOF_MAX_SDW_CFG];
@@ -865,6 +891,8 @@ int sof_poll_hda32(struct sof_host *h, uint32_t off, uint32_t mask,
 		   uint32_t want, uint32_t timeout_us, uint32_t *last);
 int sof_poll_dsp32(struct sof_host *h, uint32_t off, uint32_t mask,
 		   uint32_t want, uint32_t timeout_us, uint32_t *last);
+int sof_poll_rom(struct sof_host *h, uint32_t mask, uint32_t want,
+		 uint32_t timeout_us, uint32_t *last);
 void sof_mutex_init(struct sof_mutex *m, const char *name);
 void sof_mutex_lock(struct sof_mutex *m);
 void sof_mutex_unlock(struct sof_mutex *m);
@@ -884,6 +912,8 @@ void sof_pp_enable(struct sof_host *h, int on);
 void sof_pp_int_enable(struct sof_host *h, int on);
 void sof_dsp_gating(struct sof_host *h, int enable);
 int sof_dsp_power_up(struct sof_host *h);
+void *sof_dma_alloc(struct sof_host *h, size_t bytes, int coherent,
+		    uint64_t *phys);
 int sof_dsp_power_down(struct sof_host *h);
 int sof_cavs_core_power_up(struct sof_host *h, uint32_t mask);
 int sof_cavs_core_run(struct sof_host *h, uint32_t mask);
@@ -908,6 +938,9 @@ long sof_dsp_diag(struct sof_host *h, char *buf, size_t len);
 int sof_streams_init(struct sof_host *h);
 void sof_streams_free(struct sof_host *h);
 struct sof_hstream *sof_stream_get(struct sof_host *h, int direction);
+struct sof_hstream *sof_stream_get_loader(struct sof_host *h, int direction);
+void sof_boot_engines_hold(struct sof_host *h);
+void sof_boot_engines_release(struct sof_host *h);
 void sof_stream_put(struct sof_hstream *st);
 struct sof_hstream *sof_link_stream_get(struct sof_host *h, int direction);
 void sof_link_stream_put(struct sof_hstream *st);
@@ -918,6 +951,9 @@ int sof_stream_program(struct sof_hstream *st,
 		       const struct sof_dma_chunk *chunk, int nchunks,
 		       uint32_t total_bytes, uint32_t period_bytes,
 		       uint16_t format, int decouple);
+int sof_stream_program_iccmax(struct sof_hstream *st,
+			      const struct sof_dma_chunk *chunk);
+void sof_stream_dump(struct sof_hstream *st, const char *what);
 void sof_stream_spib(struct sof_hstream *st, int enable, uint32_t value);
 int sof_stream_start(struct sof_hstream *st);
 int sof_stream_stop(struct sof_hstream *st);
@@ -975,7 +1011,15 @@ void sof_uuid_str(const uint8_t uuid[16], char *out, size_t len);
 int sof_dsp_sdw_dai_config(struct sof_dev *sdev, int link, int alh_stream,
 			   uint32_t rate, uint32_t channels, uint32_t bits);
 
+/* The same for the PCH microphones: on ACE 2.x+ they reach the DSP through
+ * an HDA link DMA, whose stream tag goes to *tag (0: none is needed). */
+int sof_dsp_dmic_dai_config(struct sof_dev *sdev, uint32_t rate,
+			    uint32_t channels, uint32_t bits, uint32_t *tag);
+
 int sof_card_create(struct sof_host *h);
+/* The microphones alone, on the HDA driver's card. */
+int sof_card_add_mic(struct sof_host *h);
+long sof_card_diag(struct sof_host *h, uint32_t what, char *buf, size_t len);
 void sof_card_destroy(struct sof_host *h);
 /* Start/stop the link DMAs that SoundWire DAI configurations attached to
  * PCM `idx' direction `dir' (ACE2+). */

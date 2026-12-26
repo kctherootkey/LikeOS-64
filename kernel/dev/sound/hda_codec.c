@@ -221,6 +221,15 @@ static int hda_has_amp(struct hda_widget *w, int dir)
 					       AC_WCAP_IN_AMP)) != 0;
 }
 
+/* The index that reaches the amplifier of connection `idx'. */
+static int hda_amp_index(struct hda_codec *c, uint8_t nid, int dir, int idx)
+{
+	return dir == HDA_INPUT && c->single_adc_amp &&
+			       hda_widget_type(c, nid) == AC_WID_AUD_IN ?
+		       0 :
+		       idx;
+}
+
 void hda_amp_set(struct hda_codec *c, uint8_t nid, int dir, int idx,
 		 uint32_t gain_l, uint32_t gain_r, int mute)
 {
@@ -229,6 +238,7 @@ void hda_amp_set(struct hda_codec *c, uint8_t nid, int dir, int idx,
 
 	if (!w || !hda_has_amp(w, dir))
 		return;
+	idx = hda_amp_index(c, nid, dir, idx);
 	caps = hda_amp_caps(c, nid, dir);
 	nsteps = hda_amp_nsteps(caps);
 	if (gain_l > nsteps)
@@ -263,6 +273,7 @@ uint32_t hda_amp_get(struct hda_codec *c, uint8_t nid, int dir, int idx,
 {
 	uint32_t pl, r;
 
+	idx = hda_amp_index(c, nid, dir, idx);
 	pl = (dir == HDA_OUTPUT ? AC_AMP_GET_OUTPUT : AC_AMP_GET_INPUT) |
 	     (left ? AC_AMP_GET_LEFT : AC_AMP_GET_RIGHT) | ((uint32_t)idx & 0xf);
 	r = hda_codec_read(c, nid, AC_VERB_GET_AMP_GAIN_MUTE, pl);
@@ -525,7 +536,9 @@ void hda_gpio_set(struct hda_codec *c, uint32_t mask, uint32_t dir,
 
 static void hda_conn_add(struct hda_widget *w, uint32_t nid, int *dropped)
 {
-	if (nid == 0 || nid > 0xff) {
+	/* An entry 0 leads nowhere but keeps its place: the entries behind
+	 * it are selected by their position in the list. */
+	if (nid > 0xff) {
 		(*dropped)++;
 		return;
 	}
@@ -1032,6 +1045,20 @@ void hda_codec_free(struct hda_codec *c)
 
 /* ---- jack events -------------------------------------------------------- */
 
+static void jacks_changed(struct hda_codec *c)
+{
+	int changed;
+
+	hda_codec_lock(c);
+	changed = hda_generic_sense_jacks(c, 1);
+	if (changed)
+		hda_codec_update_routing(c);
+	hda_codec_unlock(c);
+	/* what is plugged in here also counts for the other codecs */
+	if (changed && hda_group_member(c))
+		hda_group_update(c->ctrl);
+}
+
 void hda_codec_unsol(struct hda_codec *c, uint32_t res)
 {
 	struct hda_codec_priv *p;
@@ -1062,10 +1089,7 @@ void hda_codec_unsol(struct hda_codec *c, uint32_t res)
 
 	/* Re-sense every jack, not just the one that fired: combo jacks
 	 * and some codecs report several pins under one event. */
-	hda_codec_lock(c);
-	if (hda_generic_sense_jacks(c, 1))
-		hda_codec_update_routing(c);
-	hda_codec_unlock(c);
+	jacks_changed(c);
 }
 
 void hda_codec_poll_jacks(struct hda_codec *c)
@@ -1078,10 +1102,7 @@ void hda_codec_poll_jacks(struct hda_codec *c)
 	if (!p->probe_done || hda_is_display(c) ||
 	    (c->vendor && c->vendor->probe))
 		return;
-	hda_codec_lock(c);
-	if (hda_generic_sense_jacks(c, 1))
-		hda_codec_update_routing(c);
-	hda_codec_unlock(c);
+	jacks_changed(c);
 }
 
 uint8_t hda_jack_tag_for(struct hda_codec *c, uint8_t nid)

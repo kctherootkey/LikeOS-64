@@ -93,19 +93,17 @@ static inline bool is_direct_map_addr(uint64_t addr)
  * attempted on a value that is not a kernel address at all -- which is what
  * this answers, before any dereference.
  *
- * BOTH kernel ranges are accepted, and that is the point.  An allocation up to
- * the slab's size limit is returned from the slab's own virtual range, while a
- * larger one is served straight out of the direct map.  A predicate that knows
- * only about the first quietly stops recognising an object on the day its
- * structure grows past that limit -- a failure with no symptom at the point of
- * the mistake.
+ * BOTH kernel ranges are accepted, and that is the point: allocated objects
+ * lie in the direct map, static ones in the kernel image.  A predicate that
+ * knows only about one of them quietly stops recognising the other's objects
+ * -- a failure with no symptom at the point of the mistake.
  */
 static inline bool kptr_plausible(uint64_t addr)
 {
 	if (addr < 0x100000ULL)
 		return false; /* a tagged marker, not a pointer */
 	if (addr >= KERNEL_OFFSET)
-		return true; /* higher-half kernel, including the slab */
+		return true; /* the kernel image */
 	return is_direct_map_addr(addr);
 }
 
@@ -544,6 +542,9 @@ bool mm_phys_range_is_ram(uint64_t phys, uint64_t size);
 uint64_t mm_allocate_physical_page(void);
 void mm_free_physical_page(uint64_t physical_address);
 uint64_t mm_allocate_contiguous_pages(size_t page_count);
+/* The same for a big table no device looks at: from the memory above 4 GB
+ * where there is any.  Searches from the start, so for initialization only. */
+uint64_t mm_allocate_contiguous_pages_high(size_t page_count);
 void mm_free_contiguous_pages(uint64_t physical_address, size_t page_count);
 /* The allocator's slow path, for process context with no filesystem lock
  * held: when the free list has run dry, drop clean page-cache pages and try
@@ -863,6 +864,9 @@ void mm_print_memory_stats(void);
 void mm_print_heap_stats(void);
 bool mm_validate_heap(void);
 uint64_t mm_get_free_pages(void);
+/* Free pages an ordinary allocation can use: without what is kept of the
+ * memory below 4 GB for devices and contiguous runs. */
+uint64_t mm_get_avail_pages(void);
 uint64_t mm_get_usable_pages(void);
 /* Print which call sites hold the allocated pages (diagnostics). */
 /* Leak-hunt instrumentation, DEBUG builds only -- see the block comment in
@@ -1001,9 +1005,8 @@ void smap_enable(void); // Execute CLAC if SMAP is enabled
 //   [ slot_base + 0           .. slot_base + PAGE_SIZE - 1 ]  NOT PRESENT (guard)
 //   [ slot_base + PAGE_SIZE   .. slot_base + PAGE_SIZE + usable_size - 1 ]  usable
 //
-// Virtual range just above the slab allocator region (SLAB_VIRT_END).
 // 64 MB pool supports ~3200 fully-loaded 16 KB task stacks simultaneously.
-#define KSTACK_VIRT_BASE 0xFFFFFFFF90000000ULL /* just above SLAB_VIRT_END */
+#define KSTACK_VIRT_BASE 0xFFFFFFFF90000000ULL
 #define KSTACK_VIRT_LIMIT 0xFFFFFFFF94000000ULL /* 64 MB pool              */
 
 // Allocate a kernel stack with a guard page below the usable area.

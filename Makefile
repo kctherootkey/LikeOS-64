@@ -678,6 +678,7 @@ SOUND_OBJS = $(BUILD_DIR)/snd_core.o \
 	     $(BUILD_DIR)/hda_codec.o \
 	     $(BUILD_DIR)/hda_parse.o \
 	     $(BUILD_DIR)/hda_generic.o \
+	     $(BUILD_DIR)/hda_group.o \
 	     $(BUILD_DIR)/hda_realtek.o \
 	     $(BUILD_DIR)/hda_conexant.o \
 	     $(BUILD_DIR)/hda_idt.o \
@@ -1671,7 +1672,8 @@ GTK3_BAR_PROGS = $(BUILD_DIR)/datetime $(BUILD_DIR)/load $(BUILD_DIR)/taskbar \
 	$(BUILD_DIR)/likeos-display-settings $(BUILD_DIR)/likeos-settings \
 	$(BUILD_DIR)/likeos-keyboard-settings $(BUILD_DIR)/likeos-volume-agent \
 	$(BUILD_DIR)/likeos-journal-prompt $(BUILD_DIR)/likeos-network-settings \
-	$(BUILD_DIR)/likeos-themed $(BUILD_DIR)/likeos-theme-settings
+	$(BUILD_DIR)/likeos-themed $(BUILD_DIR)/likeos-theme-settings \
+	$(BUILD_DIR)/likeos-sound-settings
 # The shell's meson programs (user/bin/shell/<name>/), built like the bar
 # widgets against the GTK3 sysroot and installed into it; see their rule.
 SHELL_MESON_PROGS = gst-likeos-audio likeos-mediaplayer likeos-imageviewer \
@@ -3932,6 +3934,17 @@ NETMGR_GTK_LIBS = $$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 	ports/xorg/toolchain/likeos-pkg-config --libs libnetmgr)
 # ---- end of the Wi-Fi desktop block ------------------------------------------
 
+# The same for libaudio, for the programs that need its newest functions: the
+# Sound settings (the microphone's levels) and Settings (its Sound card).
+AUDIO_HDRS = user/lib/libaudio/include/audio/audio.h \
+	user/lib/libaudio/include/audio/protocol.h
+AUDIO_IMPORT = LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/import-libaudio.sh >/dev/null
+AUDIO_GTK_CFLAGS = $$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/toolchain/likeos-pkg-config --cflags libaudio)
+AUDIO_GTK_LIBS = $$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/toolchain/likeos-pkg-config --libs libaudio)
+
 $(BUILD_DIR)/taskbar: user/bin/shell/taskbar.c $(PANEL_SRC) $(KBDCONF_SRC) $(THEMECONF_SRC) \
 	$(GTK3_SENTINEL) $(NETMGR_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so
 	$(NETMGR_IMPORT)
@@ -3996,15 +4009,27 @@ $(BUILD_DIR)/likeos-journal-prompt: user/bin/shell/journal-prompt.c $(GTK3_SENTI
 		-o $@ $< $(GTK3_BAR_LIBS)
 
 # The Settings window: the cards that open each area's settings.
-# (libnetmgr for the Network card's state.)
+# (libnetmgr and libaudio for the Network and Sound cards' state.)
 $(BUILD_DIR)/likeos-settings: user/bin/shell/settings.c $(KBDCONF_SRC) $(THEMECONF_SRC) $(GTK3_SENTINEL) \
-	$(NETMGR_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so
+	$(NETMGR_HDRS) $(AUDIO_HDRS) \
+	| $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so $(BUILD_DIR)/libaudio.so
 	$(NETMGR_IMPORT)
+	$(AUDIO_IMPORT)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
-		$(NETMGR_GTK_CFLAGS) \
+		$(NETMGR_GTK_CFLAGS) $(AUDIO_GTK_CFLAGS) \
 		-o $@ $< user/bin/shell/keyboard-conf.c \
-		user/bin/shell/theme-conf.c $(GTK3_BAR_LIBS) $(NETMGR_GTK_LIBS)
+		user/bin/shell/theme-conf.c $(GTK3_BAR_LIBS) $(NETMGR_GTK_LIBS) \
+		$(AUDIO_GTK_LIBS)
+
+# The Sound settings window: GTK3, and libaudio for the audio service.
+$(BUILD_DIR)/likeos-sound-settings: user/bin/shell/sound-settings.c $(GTK3_SENTINEL) \
+	$(AUDIO_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libaudio.so
+	$(AUDIO_IMPORT)
+	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
+	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+		$(AUDIO_GTK_CFLAGS) -o $@ $< $(GTK3_BAR_LIBS) \
+		$(AUDIO_GTK_LIBS) -lm
 
 # The Network settings window: GTK3, and libnetmgr for netmgrd.
 $(BUILD_DIR)/likeos-network-settings: user/bin/shell/network-settings.c $(GTK3_SENTINEL) \
@@ -4461,6 +4486,8 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# Network settings (Settings' Network card, the Control Center's
 	# Wi-Fi page); its desktop entry comes with res/xorg/applications.
 	cp $(BUILD_DIR)/likeos-network-settings $(EXT4_STAGING)/usr/bin/likeos-network-settings
+	# Sound settings (Settings' Sound card); likewise.
+	cp $(BUILD_DIR)/likeos-sound-settings $(EXT4_STAGING)/usr/bin/likeos-sound-settings
 	# The desktop theme: the session's theme daemon (xinitrc starts it),
 	# Settings > Themes, and the CDE theme's window manager template (its
 	# palettes, backdrops and previews come with ports/xorg/gtk3/stage.sh).
@@ -4793,7 +4820,7 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	cp res/etc/shells        $(EXT4_STAGING)/etc/shells
 	cp res/etc/hosts         $(EXT4_STAGING)/etc/hosts
 	install -m 0644 $(BUILD_DIR)/likeos-release $(EXT4_STAGING)/etc/likeos-release
-	# adduser's defaults: new accounts join `audio' (microphone) and `users'.
+	# adduser's defaults: new accounts join `users'.
 	install -m 0644 res/etc/adduser.conf $(EXT4_STAGING)/etc/adduser.conf
 	# /etc/mtab is the kernel's mount table, as on the distributions: what
 	# setmntent("/etc/mtab") readers (lvm, e2fsprogs, df) look at.

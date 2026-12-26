@@ -36,7 +36,7 @@ typedef struct slab_page {
 	struct slab_page *next; // Next slab page in cache
 	struct slab_page *prev; // Previous slab page in cache
 	struct slab_cache *cache; // Back-pointer to parent cache
-	uint64_t phys_addr; // Physical address of this page (for unmapping)
+	uint64_t phys_addr; // Physical address of this page
 } slab_page_t;
 
 // Slab cache for a size class
@@ -58,7 +58,7 @@ typedef struct large_alloc_header {
 	uint32_t magic; // SLAB_LARGE_MAGIC
 	uint32_t page_count; // Number of pages allocated
 	uint64_t size; // Requested size
-	uint64_t phys_addr; // Physical address (for unmapping)
+	uint64_t phys_addr; // Physical address
 } large_alloc_header_t;
 
 // SLAB allocator statistics

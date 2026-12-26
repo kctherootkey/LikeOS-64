@@ -28,6 +28,7 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include "hda_codec_priv.h"
+#include "hda_regs.h"
 #include <kernel/mm/memory.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/io/console.h>
@@ -283,7 +284,10 @@ static int gp_classify(struct hda_codec *c, struct hda_widget *w,
 	pin->kind = (uint8_t)kind;
 	pin->dock = chassis == AC_JACK_LOC_SEPARATE;
 	pin->fixed = port == AC_JACK_PORT_FIXED;
-	pin->internal = pin->fixed || chassis == AC_JACK_LOC_INTERNAL;
+	/* "both a jack and built in" is how some machines describe their
+	 * internal microphone */
+	pin->internal = pin->fixed || port == AC_JACK_PORT_BOTH ||
+			chassis == AC_JACK_LOC_INTERNAL;
 	pin->jack = (uint8_t)hda_pin_has_presence(c, w->nid);
 	pin->assoc = (uint8_t)hda_cfg_assoc(cfg);
 	pin->seq = (uint8_t)hda_cfg_seq(cfg);
@@ -747,9 +751,9 @@ static void gp_pick_in_amps(struct hda_codec *c, struct hda_path *p)
 	int n = p->depth;
 
 	p->vol_nid = p->mute_nid = 0;
-	/* capture volume: nearest the ADC, never the pin (that is the
-	 * boost) */
-	for (int j = n - 1; j >= 1 && !p->vol_nid; j--) {
+	/* capture volume: at the ADC or one of the two nodes before it,
+	 * never the pin (what sits there is the boost) */
+	for (int j = n - 1; j >= 1 && j >= n - 3 && !p->vol_nid; j--) {
 		uint8_t nid = p->nid[j];
 
 		if (amp_has_steps(c, nid, HDA_INPUT)) {
@@ -774,6 +778,47 @@ static void gp_pick_in_amps(struct hda_codec *c, struct hda_path *p)
 			p->mute_dir = HDA_OUTPUT;
 			p->mute_idx = 0;
 		}
+	}
+}
+
+/* A preamplifier only adds gain, and is nobody's capture volume. */
+static int boost_ok(struct hda_codec *c, uint8_t nid, int dir)
+{
+	if (!amp_has_steps(c, nid, dir) ||
+	    hda_amp_offset(hda_amp_caps(c, nid, dir)))
+		return 0;
+	for (int i = 0; i < c->spec.nin; i++) {
+		const struct hda_path *p = &c->spec.in[i].path;
+
+		if (p->vol_nid == nid && p->vol_dir == dir)
+			return 0;
+	}
+	return 1;
+}
+
+/* The boost of an input: at the pin, or at one of the two nodes behind it
+ * (the selector in front of the ADC on many codecs). */
+static void gp_pick_boost(struct hda_codec *c, struct hda_in *in)
+{
+	const struct hda_path *p = &in->path;
+
+	in->boost_nid = 0;
+	if (in->type == AC_JACK_CD)
+		return;
+	for (int j = 0; j < 3 && j < p->depth - 1; j++) {
+		uint8_t nid = p->nid[j];
+
+		if (j && boost_ok(c, nid, HDA_OUTPUT)) {
+			in->boost_dir = HDA_OUTPUT;
+			in->boost_idx = 0;
+		} else if (boost_ok(c, nid, HDA_INPUT)) {
+			in->boost_dir = HDA_INPUT;
+			in->boost_idx = p->idx[j];
+		} else {
+			continue;
+		}
+		in->boost_nid = nid;
+		return;
 	}
 }
 
@@ -983,6 +1028,8 @@ int hda_generic_parse(struct hda_codec *c)
 		inmap[s->nin] = k;
 		s->nin++;
 	}
+	for (int i = 0; i < s->nin; i++)
+		gp_pick_boost(c, &s->in[i]);
 	/* Internal mics first among the mics would surprise nobody, but the
 	 * list stays in pin order; naming tells them apart. */
 	gp_name_inputs(c, x, inmap);
@@ -1100,9 +1147,28 @@ static int dac_amp_is_volume(struct hda_codec *c, uint8_t dac)
 	return 0;
 }
 
-static int boost_amp_of(struct hda_codec *c, const struct hda_in *in)
+/* The gain steps of an input's boost, 0 if it has none. */
+static uint32_t boost_caps(struct hda_codec *c, const struct hda_in *in)
 {
-	return in && amp_has_steps(c, in->pin, HDA_INPUT);
+	return in->boost_nid ? hda_amp_caps(c, in->boost_nid, in->boost_dir) :
+			       0;
+}
+
+/* The second channel of an internal microphone that delivers it inverted:
+ * mixed down to one, the two would cancel each other out. */
+static void silence_right(struct hda_codec *c, const struct hda_in *in,
+			  uint8_t nid, int dir, uint8_t idx)
+{
+	if (!c->inv_dmic || !in->internal || in->type != AC_JACK_MIC_IN ||
+	    !nid)
+		return;
+	hda_codec_write(c, nid, AC_VERB_SET_AMP_GAIN_MUTE,
+			(dir == HDA_OUTPUT ? AC_AMP_SET_OUTPUT :
+					     AC_AMP_SET_INPUT) |
+				AC_AMP_SET_RIGHT |
+				((uint32_t)idx << AC_AMP_SET_INDEX_SHIFT &
+				 AC_AMP_SET_INDEX) |
+				(amp_has_mute(c, nid, dir) ? AC_AMP_MUTE : 0));
 }
 
 void hda_generic_apply_amps(struct hda_codec *c)
@@ -1218,6 +1284,8 @@ void hda_generic_apply_amps(struct hda_codec *c)
 				    hda_amp_pct_to_step(
 					    caps, p->ctl_r[AUDIO_CTL_CAPTURE]),
 				    mute);
+			silence_right(c, in, path->vol_nid, path->vol_dir,
+				      path->vol_idx);
 		}
 		if (path->mute_nid &&
 		    !(path->mute_nid == path->vol_nid &&
@@ -1230,11 +1298,14 @@ void hda_generic_apply_amps(struct hda_codec *c)
 			hda_amp_set(c, path->mute_nid, path->mute_dir,
 				    path->mute_idx, g, g,
 				    p->ctl_mute[AUDIO_CTL_CAPTURE] != 0);
+			silence_right(c, in, path->mute_nid, path->mute_dir,
+				      path->mute_idx);
 		}
-		if (boost_amp_of(c, in)) {
-			uint32_t caps = hda_amp_caps(c, in->pin, HDA_INPUT);
+		if (in->boost_nid) {
+			uint32_t caps = boost_caps(c, in);
 
-			hda_amp_set(c, in->pin, HDA_INPUT, 0,
+			hda_amp_set(c, in->boost_nid, in->boost_dir,
+				    in->boost_idx,
 				    hda_amp_pct_to_step(
 					    caps, p->ctl_l[AUDIO_CTL_MIC_BOOST]),
 				    hda_amp_pct_to_step(
@@ -1246,6 +1317,8 @@ void hda_generic_apply_amps(struct hda_codec *c)
 }
 
 static void update_routing(struct hda_codec *c, int force);
+static void bind_converter(struct hda_codec *c, uint8_t nid, int tag,
+			   int channels, uint16_t fmt);
 
 /* ======================================================================== */
 /* init                                                                     */
@@ -1320,11 +1393,16 @@ static void mute_unused_mixer_inputs(struct hda_codec *c)
 	}
 }
 
-static uint8_t mic_vref(struct hda_widget *w)
+/* The bias voltage for a microphone: 80 %, unless the pin came up as an
+ * input at 50 %. */
+static uint8_t mic_vref(struct hda_codec *c, struct hda_widget *w)
 {
 	uint32_t v = (w->pincap & AC_PINCAP_VREF) >> AC_PINCAP_VREF_SHIFT;
+	uint32_t now = hda_codec_read(c, w->nid,
+				      AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
 
-	if (v & (1u << AC_PINCTL_VREF_80))
+	if ((v & (1u << AC_PINCTL_VREF_80)) &&
+	    now != (AC_PINCTL_IN_EN | AC_PINCTL_VREF_50))
 		return AC_PINCTL_VREF_80;
 	if (v & (1u << AC_PINCTL_VREF_50))
 		return AC_PINCTL_VREF_50;
@@ -1333,6 +1411,21 @@ static uint8_t mic_vref(struct hda_widget *w)
 	if (v & (1u << AC_PINCTL_VREF_GRD))
 		return AC_PINCTL_VREF_GRD;
 	return AC_PINCTL_VREF_HIZ;
+}
+
+/* Send the running capture stream, if there is one, from this converter. */
+static void capture_from(struct hda_codec *c, uint8_t adc)
+{
+	struct hda_codec_priv *p = hda_priv(c);
+
+	if (!p->cap_tag || p->bound_cap == adc)
+		return;
+	if (p->bound_cap)
+		hda_codec_write(c, p->bound_cap, AC_VERB_SET_CHANNEL_STREAMID,
+				0);
+	if (adc)
+		bind_converter(c, adc, p->cap_tag, p->cap_channels, p->cap_fmt);
+	p->bound_cap = adc;
 }
 
 /* Make input `idx' the one the ADC records. */
@@ -1370,42 +1463,95 @@ static void activate_input(struct hda_codec *c, int idx)
 	p->in_active = idx;
 
 	/* A running capture stream follows to the new ADC. */
-	if (p->cap_tag && p->bound_cap && in->adc != old_adc &&
-	    p->bound_cap != in->adc) {
-		hda_codec_write(c, p->bound_cap, AC_VERB_SET_CHANNEL_STREAMID,
-				0);
-		hda_codec_write(c, in->adc, AC_VERB_SET_STREAM_FORMAT,
-				p->cap_fmt);
-		hda_codec_write(c, in->adc, AC_VERB_SET_CHANNEL_STREAMID,
-				(uint32_t)(p->cap_tag & 0xf)
-					<< AC_CONV_STREAM_SHIFT);
-		p->bound_cap = in->adc;
-	}
+	if (p->bound_cap && in->adc != old_adc)
+		capture_from(c, in->adc);
 }
 
 /* AUTO input choice: a plugged external mic, else the internal mic, else
- * a plugged line in, else the first input. */
-static int auto_input(struct hda_codec *c)
+ * a mic whose jack cannot tell, else a plugged line in, else the first mic,
+ * else the first input.  *rank tells which of these it was, from 1. */
+static int auto_input(struct hda_codec *c, int *rank)
 {
 	struct hda_spec *s = &c->spec;
 
+	*rank = 1;
 	for (int i = 0; i < s->nin; i++)
 		if (s->in[i].type == AC_JACK_MIC_IN && !s->in[i].internal &&
 		    s->in[i].jack_detect && s->in[i].present)
 			return i;
+	*rank = 2;
 	for (int i = 0; i < s->nin; i++)
 		if (s->in[i].type == AC_JACK_MIC_IN && s->in[i].internal)
 			return i;
+	*rank = 3;
+	for (int i = 0; i < s->nin; i++)
+		if (s->in[i].type == AC_JACK_MIC_IN && !s->in[i].jack_detect)
+			return i;
+	*rank = 4;
 	for (int i = 0; i < s->nin; i++)
 		if (s->in[i].jack_detect && s->in[i].present)
 			return i;
+	*rank = 5;
+	for (int i = 0; i < s->nin; i++)
+		if (s->in[i].type == AC_JACK_MIC_IN)
+			return i;
+	*rank = 6;
 	return s->nin ? 0 : -1;
+}
+
+int hda_codec_input_rank(struct hda_codec *c)
+{
+	struct hda_codec_priv *p = hda_priv(c);
+	int rank;
+
+	if (p->in_mode == AUDIO_OUTSEL_ID)
+		return 0;
+	return auto_input(c, &rank) < 0 ? -1 : rank;
+}
+
+uint32_t hda_codec_set_recording(struct hda_codec *c, int on)
+{
+	struct hda_codec_priv *p = hda_priv(c);
+	struct hda_spec *s = &c->spec;
+	uint32_t id = 0;
+
+	hda_codec_lock(c);
+	p->in_off = !on;
+	if (p->in_active >= 0 && p->in_active < s->nin) {
+		id = s->in[p->in_active].id;
+		capture_from(c, on ? s->in[p->in_active].adc : 0);
+	}
+	hda_codec_unlock(c);
+	return id;
+}
+
+int hda_codec_has_live_mic(struct hda_codec *c)
+{
+	struct hda_codec_priv *p;
+	const struct hda_spec *s;
+
+	if (!c)
+		return 0;
+	p = hda_priv(c);
+	s = &c->spec;
+	if (hda_is_display(c) || !p->generic_parsed)
+		return 0;
+	for (int i = 0; i < s->nin; i++) {
+		const struct hda_in *in = &s->in[i];
+
+		if (p->in_mode == AUDIO_OUTSEL_ID && in->id == p->in_sel_id)
+			return 1;
+		if (in->type == AC_JACK_MIC_IN &&
+		    (in->internal || (in->jack_detect && in->present)))
+			return 1;
+	}
+	return 0;
 }
 
 static void select_input(struct hda_codec *c)
 {
 	struct hda_codec_priv *p = hda_priv(c);
-	int want = -1;
+	int want = -1, rank;
 
 	if (p->in_mode == AUDIO_OUTSEL_ID) {
 		for (int i = 0; i < c->spec.nin; i++)
@@ -1413,9 +1559,34 @@ static void select_input(struct hda_codec *c)
 				want = i;
 	}
 	if (want < 0)
-		want = auto_input(c);
-	if (want >= 0 && want != p->in_active)
+		want = auto_input(c, &rank);
+	if (want >= 0 && want != p->in_active) {
+		int had = p->in_active >= 0;
+
 		activate_input(c, want);
+		/* (a group reports what becomes of all its inputs) */
+		if (had && p->probe_done && c->ctrl && c->ctrl->card &&
+		    !hda_group_member(c))
+			snd_card_event(c->ctrl->card, AUDIO_EV_INPUT,
+				       c->spec.in[want].id, 0);
+	}
+}
+
+void hda_codec_drop_input(struct hda_codec *c, int i)
+{
+	struct hda_codec_priv *p = hda_priv(c);
+	struct hda_spec *s = &c->spec;
+
+	if (i < 0 || i >= s->nin)
+		return;
+	hda_codec_lock(c);
+	hda_pin_set_ctl(c, s->in[i].pin, 0);
+	for (int k = i; k + 1 < s->nin; k++)
+		s->in[k] = s->in[k + 1];
+	s->nin--;
+	p->in_active = -1;
+	select_input(c);
+	hda_codec_unlock(c);
 }
 
 static void init_controls(struct hda_codec *c)
@@ -1503,7 +1674,7 @@ int hda_generic_init(struct hda_codec *c)
 		if (!w)
 			continue;
 		if (in->type == AC_JACK_MIC_IN)
-			ctl |= mic_vref(w);
+			ctl |= mic_vref(c, w);
 		hda_pin_set_ctl(c, in->pin, ctl);
 	}
 
@@ -1606,6 +1777,8 @@ int hda_generic_sense_jacks(struct hda_codec *c, int report)
 	if (in_changed && p->in_mode == AUDIO_OUTSEL_AUTO)
 		select_input(c);
 	hda_codec_unlock(c);
+	if (in_changed && report)
+		hda_dsp_mic_changed(c->ctrl);
 	return changed;
 }
 
@@ -1614,12 +1787,53 @@ static int out_usable(const struct hda_out *o)
 	return !o->jack_detect || o->present;
 }
 
+/* What the other codecs of the group have. */
+struct peer_outs {
+	int plugged_hp; /* a headphone in its jack */
+	int usable; /* an analog output that can play now */
+	int analog; /* an analog output at all */
+	int any_usable; /* any output that can play now */
+	int chosen; /* the output with the wanted id */
+};
+
+static void look_at_peers(struct hda_codec *c, uint32_t id, struct peer_outs *o)
+{
+	struct hda_controller *h = c->ctrl;
+
+	kmemset(o, 0, sizeof(*o));
+	if (!hda_group_member(c))
+		return;
+	for (int g = 0; g < h->ngroup; g++) {
+		const struct hda_spec *s = &h->group[g]->spec;
+
+		if (h->group[g] == c)
+			continue;
+		for (int i = 0; i < s->nout; i++) {
+			const struct hda_out *out = &s->out[i];
+
+			if (out->type == AUDIO_OUT_HEADPHONE &&
+			    out->jack_detect && out->present)
+				o->plugged_hp = 1;
+			if (is_analog_out(out))
+				o->analog = 1;
+			if (is_analog_out(out) && out_usable(out))
+				o->usable = 1;
+			if (out_usable(out))
+				o->any_usable = 1;
+			if (out->id == id)
+				o->chosen = 1;
+		}
+	}
+}
+
 static void update_routing(struct hda_codec *c, int force)
 {
 	struct hda_codec_priv *p;
 	struct hda_spec *s;
 	uint32_t mask = 0, old;
 	int hp_present = 0, any_analog = 0;
+	int elsewhere = 0; /* another codec plays, this one is silent */
+	struct peer_outs peers;
 	struct snd_card *card;
 
 	if (!c)
@@ -1634,38 +1848,45 @@ static void update_routing(struct hda_codec *c, int force)
 		if (s->out[i].type == AUDIO_OUT_HEADPHONE &&
 		    s->out[i].jack_detect && s->out[i].present)
 			hp_present = 1;
+	look_at_peers(c, s->outsel_id, &peers);
 
 	if (s->outsel_mode == AUDIO_OUTSEL_ID) {
 		for (int i = 0; i < s->nout; i++)
 			if (s->out[i].id == s->outsel_id)
 				mask |= 1u << i;
+		elsewhere = peers.chosen;
 	} else if (s->outsel_mode == AUDIO_OUTSEL_ALL) {
 		for (int i = 0; i < s->nout; i++)
 			if (out_usable(&s->out[i]))
 				mask |= 1u << i;
+		elsewhere = peers.any_usable;
 	}
-	if (!mask) {
+	if (!mask && !elsewhere) {
 		/* AUTO (or an ID that no longer exists) */
-		if (s->auto_mute && hp_present) {
+		if (s->auto_mute && (hp_present || peers.plugged_hp)) {
 			/* A plugged headphone takes over from speakers and
 			 * line outs. */
 			for (int i = 0; i < s->nout; i++)
 				if (s->out[i].type == AUDIO_OUT_HEADPHONE &&
 				    out_usable(&s->out[i]))
 					mask |= 1u << i;
+			elsewhere = peers.plugged_hp;
 		} else {
 			for (int i = 0; i < s->nout; i++)
 				if (is_analog_out(&s->out[i]) &&
 				    out_usable(&s->out[i]))
 					mask |= 1u << i;
+			elsewhere = peers.usable;
 		}
 		for (int i = 0; i < s->nout; i++)
 			if (is_analog_out(&s->out[i]))
 				any_analog = 1;
+		if (!any_analog && peers.analog)
+			elsewhere = 1;
 		/* Every jack empty (a desktop with nothing plugged, or an
 		 * emulated codec that reports nothing): play everywhere
 		 * rather than nowhere. */
-		if (!mask) {
+		if (!mask && !elsewhere) {
 			for (int i = 0; i < s->nout; i++)
 				if (is_analog_out(&s->out[i]) || !any_analog)
 					mask |= 1u << i;
@@ -1822,8 +2043,9 @@ int hda_codec_setup_stream(struct hda_codec *c, int direction, int tag,
 			hda_codec_unlock(c);
 			return -ENODEV;
 		}
-		bind_converter(c, adc, tag, channels, format);
-		p->bound_cap = adc;
+		if (!p->in_off)
+			bind_converter(c, adc, tag, channels, format);
+		p->bound_cap = p->in_off ? 0 : adc;
 		p->cap_tag = tag;
 		p->cap_fmt = format;
 		p->cap_channels = channels;
@@ -1981,7 +2203,7 @@ static int has_out_type(struct hda_codec *c, uint32_t type)
 static int has_boost(struct hda_codec *c)
 {
 	for (int i = 0; i < c->spec.nin; i++)
-		if (boost_amp_of(c, &c->spec.in[i]))
+		if (c->spec.in[i].boost_nid)
 			return 1;
 	return 0;
 }
@@ -2053,12 +2275,9 @@ static uint32_t ctl_amp_caps(struct hda_codec *c, uint32_t ctl)
 	case AUDIO_CTL_MIC_BOOST: {
 		int k = p->in_active >= 0 ? p->in_active : 0;
 
-		if (k < s->nin && boost_amp_of(c, &s->in[k]))
-			return hda_amp_caps(c, s->in[k].pin, HDA_INPUT);
-		for (int i = 0; i < s->nin; i++)
-			if (boost_amp_of(c, &s->in[i]))
-				return hda_amp_caps(c, s->in[i].pin,
-						    HDA_INPUT);
+		/* another input's boost would do nothing for this one */
+		if (k < s->nin)
+			return boost_caps(c, &s->in[k]);
 		return 0;
 	}
 	default:
@@ -2331,7 +2550,7 @@ int hda_codec_get_inputs(struct hda_codec *c, struct audio_outputs *o)
 		if (kstrncmp(src->name, "Dock", 4) == 0)
 			d->flags |= AUDIO_OUTF_DOCK;
 		d->present = src->jack_detect ? src->present : 1;
-		d->active = (int)i == p->in_active;
+		d->active = (int)i == p->in_active && !p->in_off;
 		hda_strlcpy(d->name, src->name, sizeof(d->name));
 	}
 	o->count = n;

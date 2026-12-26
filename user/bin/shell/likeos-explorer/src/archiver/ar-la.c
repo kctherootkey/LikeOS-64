@@ -172,7 +172,7 @@ static struct archive *reopen_at(La *l, gboolean raw, int idx,
 typedef enum { COPY_OK, COPY_READ, COPY_WRITE, COPY_STOP } Copy;
 
 static Copy copy_data(La *l, struct archive *a, struct archive *w,
-		      const char *name, char **why, gboolean *nospace)
+		      const char *name, char **why, const char **trouble)
 {
 	const void *buf;
 	size_t size;
@@ -192,7 +192,7 @@ static Copy copy_data(La *l, struct archive *a, struct archive *w,
 			return COPY_READ;
 		}
 		if (archive_write_data_block(w, buf, size, off) < ARCHIVE_WARN) {
-			*nospace = archive_errno(w) == ENOSPC;
+			*trouble = ar_drive_trouble(archive_errno(w));
 			*why = g_strdup(archive_error_string(w) ?
 						archive_error_string(w) :
 						"it cannot be written");
@@ -333,7 +333,8 @@ void ar_la_extract(ArJob *j)
 		const char *name;
 		char *rel, *final, *why = NULL;
 		int r, ft;
-		gboolean is_dir, nospace = FALSE;
+		const char *trouble = NULL; /* the drive's, not the entry's */
+		gboolean is_dir;
 		ArPlace place;
 		Copy c;
 
@@ -500,18 +501,24 @@ retry_entry:
 			r = archive_write_header(w, e);
 			if (r >= ARCHIVE_WARN)
 				r = archive_write_finish_entry(w);
-			if (r < ARCHIVE_WARN)
+			if (r < ARCHIVE_WARN) {
+				trouble = ar_drive_trouble(archive_errno(w));
 				ar_job_entry_failed(j, name, "%s",
 						    archive_error_string(w) ?
 							    archive_error_string(w) :
 							    "it cannot be written");
-			else if (!existed)
+			} else if (!existed)
 				ar_note_created(j, final);
 			archive_read_data_skip(a);
 			if (!is_dir)
 				ar_job_file_done(j);
 			g_free(rel);
 			g_free(final);
+			if (trouble) {
+				ar_job_fail(j, "%s: %s could not be created.",
+					    trouble, name);
+				break;
+			}
 			continue;
 		}
 
@@ -525,22 +532,23 @@ retry_entry:
 			archive_entry_set_pathname_utf8(e, tmp_rel);
 			r = archive_write_header(w, e);
 			if (r < ARCHIVE_WARN) {
-				nospace = archive_errno(w) == ENOSPC;
+				trouble = ar_drive_trouble(archive_errno(w));
 				why = g_strdup(archive_error_string(w) ?
 						       archive_error_string(w) :
 						       "it cannot be written");
 				c = COPY_WRITE;
 			} else {
-				c = copy_data(&l, a, w, name, &why, &nospace);
+				c = copy_data(&l, a, w, name, &why, &trouble);
 				if (c == COPY_OK &&
 				    archive_write_finish_entry(w) < ARCHIVE_WARN) {
-					nospace = archive_errno(w) == ENOSPC;
+					trouble = ar_drive_trouble(archive_errno(w));
 					why = g_strdup(archive_error_string(w));
 					c = COPY_WRITE;
 				}
 			}
 			if (c == COPY_OK) {
 				if (!ar_commit(j, tmp_abs, final)) {
+					trouble = ar_drive_trouble(errno);
 					ar_job_entry_failed(j, name, "%s",
 							    g_strerror(errno));
 					unlink(tmp_abs);
@@ -559,6 +567,11 @@ retry_entry:
 
 		if (c == COPY_STOP)
 			break;
+		if (c == COPY_OK && trouble) {
+			ar_job_fail(j, "%s: %s could not be put into place.",
+				    trouble, name);
+			break;
+		}
 		if (c == COPY_READ && j->password_cancelled) {
 			g_free(why);
 			ar_job_cancel(j, j->keep);
@@ -594,9 +607,9 @@ retry_entry:
 			 * when it cannot, the next header says so. */
 			ar_job_entry_failed(j, name, "%s", why);
 		} else if (c == COPY_WRITE) {
-			if (nospace) {
-				ar_job_fail(j, "The drive is full: %s could not be "
-					    "written whole.", name);
+			if (trouble) {
+				ar_job_fail(j, "%s: %s could not be written "
+					    "whole.", trouble, name);
 				g_free(why);
 				break;
 			}

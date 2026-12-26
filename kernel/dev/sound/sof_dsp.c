@@ -11,6 +11,7 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include "sof_regs.h"
+#include "hda_regs.h"
 
 #include <kernel/hal/lapic.h>
 #include <kernel/ke/timer.h>
@@ -83,10 +84,12 @@ struct sof_budget {
 	uint64_t spent;
 	uint32_t timeout;
 	uint32_t polls;
+	uint32_t interval; /* 0: quick at first, then slower */
 };
 
 static void sof_budget_init(struct sof_budget *b, uint32_t timeout_us)
 {
+	b->interval = 0;
 	b->start = sof_now_us();
 	b->spent = 0;
 	b->timeout = timeout_us;
@@ -99,10 +102,11 @@ static int sof_budget_step(struct sof_budget *b)
 	uint64_t measured;
 
 	b->polls++;
-	if (b->polls > 64 && sof_can_sleep()) {
+	if (b->polls > (b->interval ? 8 : 64) && sof_can_sleep()) {
 		sof_nap_ticks(1);
 	} else {
-		uint32_t d = b->polls < 16 ? 5 : 20;
+		uint32_t d = b->interval ? b->interval :
+			     b->polls < 16 ? 5 : 20;
 		lapic_delay_us(d);
 		b->spent += d;
 	}
@@ -160,6 +164,47 @@ int sof_poll_dsp32(struct sof_host *h, uint32_t off, uint32_t mask,
 	if (last)
 		*last = v;
 	return 0;
+}
+
+/* Wait for the ROM's status word.  It lies in the DSP's own memory, which the
+ * ROM sets up and powers while it runs: reading it all the time from here
+ * can hang the DSP, so leave SOF_ROM_POLL_US between two reads.  What was seen
+ * is kept in h->rom_trace for the report of a failed start. */
+int sof_poll_rom(struct sof_host *h, uint32_t mask, uint32_t want,
+		 uint32_t timeout_us, uint32_t *last)
+{
+	struct sof_budget b;
+	uint64_t halted = 0;
+	uint32_t v;
+	int more = 1;
+
+	sof_budget_init(&b, timeout_us);
+	b.interval = SOF_ROM_POLL_US;
+	lapic_delay_us(SOF_ROM_POLL_US); /* since the read before this call */
+	for (;;) {
+		v = sof_dsp_r32(h, h->chip->rom_status);
+		if (h->rom_ntrace < SOF_ROM_TRACE &&
+		    (!h->rom_ntrace ||
+		     h->rom_trace[h->rom_ntrace - 1].fsr != v)) {
+			h->rom_trace[h->rom_ntrace].fsr = v;
+			h->rom_trace[h->rom_ntrace].us =
+				(uint32_t)(sof_now_us() - h->rom_start_us);
+			h->rom_ntrace++;
+		}
+		*last = v;
+		if ((v & mask) == want)
+			return 0;
+		/* a ROM that gave up does not come back */
+		if (!(v & SOF_FSR_HALTED) || v == 0xffffffffu)
+			halted = 0;
+		else if (!halted)
+			halted = b.spent + 1;
+		else if (b.spent + 1 - halted >= SOF_ROM_HALT_US)
+			more = 0;
+		if (!more)
+			return -ETIMEDOUT;
+		more = sof_budget_step(&b);
+	}
 }
 
 void sof_mutex_init(struct sof_mutex *m, const char *name)
@@ -538,6 +583,12 @@ void sof_pp_int_enable(struct sof_host *h, int on)
 	spin_unlock_irqrestore(&h->reg_lock, fl);
 }
 
+/* What "L1 allowed" means here: beside the HDA driver, as it was before. */
+static uint32_t sof_l1sen_on(struct sof_host *h)
+{
+	return h->companion ? h->l1sen_saved : SOF_HDA_VS_EM2_L1SEN;
+}
+
 /* cAVS: the DSP must not be clock or power gated while it boots. */
 void sof_dsp_gating(struct sof_host *h, int enable)
 {
@@ -554,9 +605,9 @@ void sof_dsp_gating(struct sof_host *h, int enable)
 	pci_cfg_write32_dev(h->s.pci, SOF_PCI_CGCTL, v);
 
 	spin_lock_irqsave(&h->reg_lock, &fl);
-	if (!enable || !h->capture_l1_blocks)
+	if (!enable || !h->l1_blocks)
 		sof_hda_upd32(h, SOF_HDA_VS_EM2, SOF_HDA_VS_EM2_L1SEN,
-			      enable ? SOF_HDA_VS_EM2_L1SEN : 0);
+			      enable ? sof_l1sen_on(h) : 0);
 	spin_unlock_irqrestore(&h->reg_lock, fl);
 
 	v = pci_cfg_read32_dev(h->s.pci, SOF_PCI_PGCTL);
@@ -744,9 +795,52 @@ static int sof_ace_subsystem_power(struct sof_host *h, int on)
 }
 
 /* Everything that must be powered before the ROM can be started. */
+/* The ROM copies the firmware into a protected piece of main memory that takes
+ * no snooped accesses.  With "no snoop" forbidden in the device control
+ * register it stops right after the first 32 KB of the image, with the
+ * status 0x80000003 and no error code.  The HDA driver forbids it, and some
+ * machines' firmware leaves it forbidden, so allow it for as long as the DSP
+ * is on.  Nothing depends on snooping meanwhile: the memory of all engines
+ * is mapped uncached or flushed before it is used. */
+static void sof_nosnoop(struct sof_host *h, int allow)
+{
+	uint16_t v = pci_cfg_read16(h->s.pci, SOF_PCI_DEVC);
+
+	if (v == 0xffff)
+		return;
+	if (allow && !(v & SOF_PCI_DEVC_NSNPEN)) {
+		pci_cfg_write16(h->s.pci, SOF_PCI_DEVC,
+				(uint16_t)(v | SOF_PCI_DEVC_NSNPEN));
+		if (pci_cfg_read16(h->s.pci, SOF_PCI_DEVC) &
+		    SOF_PCI_DEVC_NSNPEN)
+			h->nosnoop_set = 1;
+		else
+			sof_log(h, "no-snoop accesses cannot be allowed (DEVC %#x)\n",
+				v);
+	} else if (!allow && h->nosnoop_set) {
+		pci_cfg_write16(h->s.pci, SOF_PCI_DEVC,
+				(uint16_t)(v & ~SOF_PCI_DEVC_NSNPEN));
+		h->nosnoop_set = 0;
+	}
+}
+
+/* Memory for the DSP's start, below 4 GB where there is some: that is where
+ * it is known to work on every generation. */
+void *sof_dma_alloc(struct sof_host *h, size_t bytes, int coherent,
+		    uint64_t *phys)
+{
+	void *v = snd_dma_alloc(bytes, 1, coherent, phys);
+
+	if (!v && h->addr64)
+		v = snd_dma_alloc(bytes, 0, coherent, phys);
+	return v;
+}
+
 int sof_dsp_power_up(struct sof_host *h)
 {
 	int rc;
+
+	sof_nosnoop(h, 1);
 
 	if (!sof_is_ace(h)) {
 		if (sof_cavs_core_is_enabled(h, h->chip->host_managed_mask)) {
@@ -804,6 +898,7 @@ int sof_dsp_power_down(struct sof_host *h)
 	if (!sof_is_ace(h)) {
 		rc = sof_cavs_core_reset_power_down(h, h->chip->host_managed_mask);
 		sof_dsp_gating(h, 1);
+		sof_nosnoop(h, 0);
 		h->dsp_powered = 0;
 		h->core0_running = 0;
 		return rc;
@@ -812,6 +907,7 @@ int sof_dsp_power_down(struct sof_host *h)
 	if (rc)
 		return rc;
 	rc = sof_ace_subsystem_power(h, 0);
+	sof_nosnoop(h, 0);
 	h->dsp_powered = 0;
 	return rc;
 }
@@ -1177,7 +1273,16 @@ static size_t sof_dsp_state_text(struct sof_host *h, char *buf, size_t len,
 		pos = sof_append(buf, len, pos, " %#x",
 				 sof_dsp_r32(h, h->chip->rom_status +
 							(uint32_t)i * 4));
-	pos = sof_append(buf, len, pos, "\n");
+	pos = sof_append(buf, len, pos, "\n  seen at us:");
+	for (i = 0; i < h->rom_ntrace; i++)
+		pos = sof_append(buf, len, pos, " %u:%#x", h->rom_trace[i].us,
+				 h->rom_trace[i].fsr);
+	pos = sof_append(buf, len, pos,
+			 "\n  PCI DEVC %#x CGCTL %#x PGCTL %#x, HDA D0I3C %#x\n",
+			 pci_cfg_read16(h->s.pci, SOF_PCI_DEVC),
+			 pci_cfg_read32_dev(h->s.pci, SOF_PCI_CGCTL),
+			 pci_cfg_read32_dev(h->s.pci, SOF_PCI_PGCTL),
+			 sof_hda_r8(h, h->chip->d0i3c));
 
 	if (sof_is_ace(h)) {
 		pos = sof_append(buf, len, pos,
@@ -1225,14 +1330,14 @@ static size_t sof_dsp_state_text(struct sof_host *h, char *buf, size_t len,
 
 void sof_dsp_dump(struct sof_host *h, const char *why)
 {
-	char *buf = kalloc(1024);
+	char *buf = kalloc(2048);
 
 	if (!buf) {
 		sof_log(h, "%s: FSR %#x\n", why, sof_dsp_rom_status(h));
 		return;
 	}
 	buf[0] = 0;
-	sof_dsp_state_text(h, buf, 1024, 0);
+	sof_dsp_state_text(h, buf, 2048, 0);
 	sof_log(h, "%s\n", why);
 	kprintf("%s", buf);
 	kfree(buf);
@@ -1356,9 +1461,16 @@ long sof_dsp_diag(struct sof_host *h, char *buf, size_t len)
 			 h->gcap, h->num_iss, h->num_oss, h->num_bss,
 			 h->addr64 ? "64-bit" : "32-bit", h->ppcap, h->spbcap,
 			 h->mlcap, h->gtscap, h->drsmcap);
-	pos = sof_append(buf, len, pos, "codec mask %#x, interrupt %s%d\n",
-			 h->s.machine.hda_codec_mask, h->msi ? "MSI vector " : "GSI ",
-			 h->msi ? h->s.irq_vector : h->gsi);
+	if (h->companion)
+		pos = sof_append(buf, len, pos,
+				 "codec mask %#x, beside the HDA driver\n",
+				 h->s.machine.hda_codec_mask);
+	else
+		pos = sof_append(buf, len, pos,
+				 "codec mask %#x, interrupt %s%d\n",
+				 h->s.machine.hda_codec_mask,
+				 h->msi ? "MSI vector " : "GSI ",
+				 h->msi ? h->s.irq_vector : h->gsi);
 	for (i = 0; i < h->nlinks; i++) {
 		uint32_t lctl = sof_hda_r32(h, h->link[i].off + SOF_ML_LCTL);
 
@@ -1423,7 +1535,7 @@ int sof_streams_init(struct sof_host *h)
 			st->tag = i - h->num_iss + 1;
 		}
 		if (!st->bdl) {
-			st->bdl = snd_dma_alloc(SOF_BDL_BYTES, dma32, 0,
+			st->bdl = sof_dma_alloc(h, SOF_BDL_BYTES, 0,
 						&st->bdl_phys);
 			if (!st->bdl) {
 				sof_log(h, "no memory for stream %d's BDL\n", i);
@@ -1431,6 +1543,9 @@ int sof_streams_init(struct sof_host *h)
 			}
 		}
 	}
+	/* the position buffer belongs to whoever runs the controller */
+	if (h->companion)
+		return 0;
 	if (!h->posbuf) {
 		h->posbuf = snd_dma_alloc(4096, dma32, 0, &h->posbuf_phys);
 		if (!h->posbuf)
@@ -1464,13 +1579,62 @@ void sof_streams_free(struct sof_host *h)
 	}
 }
 
-struct sof_hstream *sof_stream_get(struct sof_host *h, int direction)
+static void sof_ppctl_procen(struct sof_host *h, int index, int on);
+
+/* The engines the ROM is fed with are set aside beside the HDA driver before
+ * anything can play: the first ones are then free when the DSP starts. */
+void sof_boot_engines_hold(struct sof_host *h)
+{
+	int d, index;
+
+	for (d = 0; d < 2; d++) {
+		if (h->boot_engine[d])
+			continue;
+		index = hda_dsp_stream_get(h->peer, d);
+		h->boot_engine[d] = index < 0 ? 0 : index + 1;
+	}
+}
+
+void sof_boot_engines_release(struct sof_host *h)
+{
+	int d;
+
+	for (d = 0; d < 2; d++) {
+		if (h->boot_engine[d])
+			hda_dsp_stream_put(h->peer, h->boot_engine[d] - 1);
+		h->boot_engine[d] = 0;
+	}
+}
+
+static int sof_boot_engine_held(struct sof_host *h, int index)
+{
+	return h->boot_engine[0] == index + 1 || h->boot_engine[1] == index + 1;
+}
+
+/* `loader': the engine feeds an image to the DSP or runs along with that. */
+static struct sof_hstream *sof_stream_take(struct sof_host *h, int direction,
+					   int loader)
 {
 	struct sof_hstream *found = NULL;
 	uint64_t fl;
-	int i;
+	int i, lent = -1;
 
+	if (h->companion) {
+		if (loader && h->boot_engine[direction])
+			lent = h->boot_engine[direction] - 1;
+		else
+			lent = hda_dsp_stream_get(h->peer, direction);
+		if (lent < 0)
+			return NULL;
+		if (lent >= h->nstreams) {
+			if (!sof_boot_engine_held(h, lent))
+				hda_dsp_stream_put(h->peer, lent);
+			return NULL;
+		}
+	}
 	spin_lock_irqsave(&h->reg_lock, &fl);
+	if (lent >= 0)
+		found = &h->st[lent];
 	/* prefer an engine whose link side is idle as well */
 	for (i = 0; i < h->nstreams && !found; i++) {
 		struct sof_hstream *st = &h->st[i];
@@ -1491,16 +1655,28 @@ struct sof_hstream *sof_stream_get(struct sof_host *h, int direction)
 		found->substream = NULL;
 		found->owner = NULL;
 		found->ioc_count = 0;
-		/* cAVS: capture DMA misbehaves across DMI L1 transitions */
-		if (direction == AUDIO_DIR_CAPTURE && !sof_is_ace(h)) {
+		/* cAVS: capture and image DMA misbehave across DMI L1
+		 * transitions */
+		if ((loader || direction == AUDIO_DIR_CAPTURE) &&
+		    !sof_is_ace(h)) {
 			found->l1_blocked = 1;
-			if (h->capture_l1_blocks++ == 0)
+			if (h->l1_blocks++ == 0)
 				sof_hda_upd32(h, SOF_HDA_VS_EM2,
 					      SOF_HDA_VS_EM2_L1SEN, 0);
 		}
 	}
 	spin_unlock_irqrestore(&h->reg_lock, fl);
 	return found;
+}
+
+struct sof_hstream *sof_stream_get(struct sof_host *h, int direction)
+{
+	return sof_stream_take(h, direction, 0);
+}
+
+struct sof_hstream *sof_stream_get_loader(struct sof_host *h, int direction)
+{
+	return sof_stream_take(h, direction, 1);
 }
 
 void sof_stream_put(struct sof_hstream *st)
@@ -1511,18 +1687,23 @@ void sof_stream_put(struct sof_hstream *st)
 	if (!st)
 		return;
 	h = st->host;
+	/* the HDA driver's streams run with both halves coupled */
+	if (h->companion)
+		sof_ppctl_procen(h, st->index, 0);
 	spin_lock_irqsave(&h->reg_lock, &fl);
 	st->host_in_use = 0;
 	st->substream = NULL;
 	st->owner = NULL;
 	if (st->l1_blocked) {
 		st->l1_blocked = 0;
-		if (h->capture_l1_blocks > 0 && --h->capture_l1_blocks == 0 &&
+		if (h->l1_blocks > 0 && --h->l1_blocks == 0 &&
 		    !h->gating_off)
 			sof_hda_upd32(h, SOF_HDA_VS_EM2, SOF_HDA_VS_EM2_L1SEN,
-				      SOF_HDA_VS_EM2_L1SEN);
+				      sof_l1sen_on(h));
 	}
 	spin_unlock_irqrestore(&h->reg_lock, fl);
+	if (h->companion && !sof_boot_engine_held(h, st->index))
+		hda_dsp_stream_put(h->peer, st->index);
 }
 
 struct sof_hstream *sof_link_stream_get(struct sof_host *h, int direction)
@@ -1534,17 +1715,19 @@ struct sof_hstream *sof_link_stream_get(struct sof_host *h, int direction)
 	if (!h->ppcap)
 		return NULL;
 	spin_lock_irqsave(&h->reg_lock, &fl);
-	for (i = 0; i < h->nstreams && !found; i++) {
+	for (i = 0; i < h->nstreams && !found && !h->companion; i++) {
 		struct sof_hstream *st = &h->st[i];
 
 		if (st->direction == direction && !st->link_in_use &&
 		    !st->host_in_use)
 			found = st;
 	}
+	/* beside the HDA driver only the link half of a borrowed engine */
 	for (i = 0; i < h->nstreams && !found; i++) {
 		struct sof_hstream *st = &h->st[i];
 
-		if (st->direction == direction && !st->link_in_use)
+		if (st->direction == direction && !st->link_in_use &&
+		    (!h->companion || st->host_in_use))
 			found = st;
 	}
 	if (found) {
@@ -1584,6 +1767,10 @@ static void sof_intctl_stream(struct sof_host *h, int index, int on)
 {
 	uint64_t fl;
 
+	if (h->companion) {
+		hda_dsp_stream_int(h->peer, index, on);
+		return;
+	}
 	spin_lock_irqsave(&h->reg_lock, &fl);
 	sof_hda_upd32(h, SOF_HDA_INTCTL, 1u << index, on ? (1u << index) : 0);
 	spin_unlock_irqrestore(&h->reg_lock, fl);
@@ -1642,28 +1829,14 @@ static void sof_bdl_entry(struct sof_hstream *st, uint32_t i, uint64_t addr,
 	e[3] = ioc ? 1u : 0u;
 }
 
-int sof_stream_program(struct sof_hstream *st,
-		       const struct sof_dma_chunk *chunk, int nchunks,
-		       uint32_t total_bytes, uint32_t period_bytes,
-		       uint16_t format, int decouple)
+/* Describe the buffer to the engine: its descriptor list. */
+static int sof_stream_fill_bdl(struct sof_hstream *st,
+			       const struct sof_dma_chunk *chunk, int nchunks,
+			       uint32_t total_bytes, uint32_t period_bytes)
 {
 	struct sof_host *h = st->host;
 	uint32_t n = 0, done = 0, period_left;
-	int c, rc;
-
-	if (!st->bdl || nchunks <= 0 || total_bytes == 0)
-		return -EINVAL;
-
-	if (decouple)
-		sof_ppctl_procen(h, st->index, 1);
-
-	sof_stream_halt(st);
-	rc = sof_stream_reset(st);
-	if (rc)
-		return rc;
-	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPL, 0);
-	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPU, 0);
-	sof_stream_halt(st);
+	int c;
 
 	/* Walk the chunks, cutting entries at period boundaries so every
 	 * period completion raises an interrupt. */
@@ -1713,12 +1886,40 @@ int sof_stream_program(struct sof_hstream *st,
 		n = 2;
 	}
 	st->nbdl = n;
+	return 0;
+}
+
+int sof_stream_program(struct sof_hstream *st,
+		       const struct sof_dma_chunk *chunk, int nchunks,
+		       uint32_t total_bytes, uint32_t period_bytes,
+		       uint16_t format, int decouple)
+{
+	struct sof_host *h = st->host;
+	int rc;
+
+	if (!st->bdl || nchunks <= 0 || total_bytes == 0)
+		return -EINVAL;
+
+	if (decouple)
+		sof_ppctl_procen(h, st->index, 1);
+
+	sof_stream_halt(st);
+	rc = sof_stream_reset(st);
+	if (rc)
+		return rc;
+	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPL, 0);
+	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPU, 0);
+	sof_stream_halt(st);
+
+	rc = sof_stream_fill_bdl(st, chunk, nchunks, total_bytes, period_bytes);
+	if (rc)
+		return rc;
 
 	sof_hda_upd32(h, st->sd_off + SOF_SD_CTL, SOF_SD_CTL_TAG_MASK,
 		      (uint32_t)st->tag << SOF_SD_CTL_TAG_SHIFT);
 	sof_hda_w32(h, st->sd_off + SOF_SD_CBL, total_bytes);
 	sof_hda_w16(h, st->sd_off + SOF_SD_FMT, format);
-	sof_hda_w16(h, st->sd_off + SOF_SD_LVI, (uint16_t)(n - 1));
+	sof_hda_w16(h, st->sd_off + SOF_SD_LVI, (uint16_t)(st->nbdl - 1));
 	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPL, (uint32_t)st->bdl_phys);
 	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPU,
 		    (uint32_t)(st->bdl_phys >> 32));
@@ -1732,6 +1933,58 @@ int sof_stream_program(struct sof_hstream *st,
 	st->format = format;
 	st->running = 0;
 	return 0;
+}
+
+/* The stream that runs along while the ROM fetches the image needs only its
+ * buffer: no reset, no tag, no format and no interrupts. */
+int sof_stream_program_iccmax(struct sof_hstream *st,
+			      const struct sof_dma_chunk *chunk)
+{
+	struct sof_host *h = st->host;
+	int rc;
+
+	if (!st->bdl)
+		return -EINVAL;
+	if (h->posbuf)
+		h->posbuf[st->index * 2] = 0;
+	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPL, 0);
+	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPU, 0);
+	rc = sof_stream_fill_bdl(st, chunk, 1, chunk->bytes, 0);
+	if (rc)
+		return rc;
+	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPL, (uint32_t)st->bdl_phys);
+	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPU,
+		    (uint32_t)(st->bdl_phys >> 32));
+	sof_hda_w32(h, st->sd_off + SOF_SD_CBL, chunk->bytes);
+	sof_hda_w16(h, st->sd_off + SOF_SD_LVI, (uint16_t)(st->nbdl - 1));
+	sof_ppctl_procen(h, st->index, 1);
+	st->buffer_bytes = chunk->bytes;
+	return 0;
+}
+
+/* What an engine is doing right now, for a transfer that got stuck. */
+void sof_stream_dump(struct sof_hstream *st, const char *what)
+{
+	struct sof_host *h = st->host;
+	uint32_t o = st->sd_off;
+
+	sof_log(h, "%s: engine %d tag %d CTL/STS %#x FMT %#x CBL %u LVI %u FIFO %u LPIB %u DPIB %u SPIB %u (enabled %#x) BDL %#x:%#x EM2 %#x LTRP %#x\n",
+		what, st->index, st->tag, sof_hda_r32(h, o + SOF_SD_CTL),
+		sof_hda_r16(h, o + SOF_SD_FMT), sof_hda_r32(h, o + SOF_SD_CBL),
+		sof_hda_r16(h, o + SOF_SD_LVI), sof_hda_r16(h, o + SOF_SD_FIFOS),
+		sof_hda_r32(h, o + SOF_SD_LPIB),
+		sof_hda_r32(h, SOF_HDA_VS_DPIB_BASE +
+				       SOF_HDA_VS_DPIB_STRIDE *
+					       (uint32_t)st->index),
+		h->spbcap ? sof_hda_r32(h, h->spbcap + SOF_SPB_BASE +
+						   SOF_SPB_STRIDE *
+							   (uint32_t)st->index +
+						   SOF_SPB_SPIB) :
+			    0,
+		h->spbcap ? sof_hda_r32(h, h->spbcap + SOF_SPB_SPBFCCTL) : 0,
+		sof_hda_r32(h, o + SOF_SD_BDLPU),
+		sof_hda_r32(h, o + SOF_SD_BDLPL),
+		sof_hda_r32(h, SOF_HDA_VS_EM2), sof_hda_r8(h, SOF_HDA_VS_LTRP));
 }
 
 void sof_stream_spib(struct sof_hstream *st, int enable, uint32_t value)
@@ -1795,6 +2048,7 @@ void sof_stream_release_hw(struct sof_hstream *st)
 		sof_stream_spib(st, 0, 0);
 	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPL, 0);
 	sof_hda_w32(h, st->sd_off + SOF_SD_BDLPU, 0);
+	sof_hda_w32(h, st->sd_off + SOF_SD_CTL, 0);
 	if (!st->link_in_use)
 		sof_ppctl_procen(h, st->index, 0);
 	st->buffer_bytes = 0;

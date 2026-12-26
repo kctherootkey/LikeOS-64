@@ -22,8 +22,8 @@ DESCRIPTION
        --probe opens the playback node itself.
 
        The sound devices are owned by root and the group audio with mode 0660,
-       so audioinfo works for root and for members of that group.  For  anyone
-       else it explains why it cannot look and what to  do,  and  then  prints
+       so audioinfo works for root, for members of that group and for the user
+       logged in at the machine. For anyone else it explains why it cannot look and what to  do,  and  then  prints
        what the audio service reports instead -- the card and  codec  in  use,
        the mixer format, the master volume, the outputs and the cards -- which
        needs no privilege. Ordinary programs never need the device; they  play

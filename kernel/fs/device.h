@@ -146,8 +146,13 @@ struct devfs_node {
 	 * seat's user, while that login lasts -- in addition to the mode
 	 * bits, never instead of them.  For a node meant for the person at
 	 * the machine (the GPU's render node), which an ordinary account
-	 * elsewhere -- over the network -- must not get. */
+	 * elsewhere -- over the network -- must not get.
+	 * DEVFS_UACCESS_USER goes by the user alone; DEVFS_UACCESS_LOGIN
+	 * only to the processes of the login at the console itself, not to
+	 * the same user's login over the network (the microphone). */
 	int uaccess;
+#define DEVFS_UACCESS_USER 1
+#define DEVFS_UACCESS_LOGIN 2
 	int registered;
 	/* When the node appeared, in epoch seconds: what stat() reports as
 	 * its access, modification and change times.  Set at registration. */

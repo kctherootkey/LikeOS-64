@@ -181,9 +181,11 @@ int snd_ctl_set_output(struct snd_card *card, const struct audio_setoutput *s,
 	else
 		rc = card->ctl->set_output ? card->ctl->set_output(card, &k) : -ENOENT;
 	snd_ctl_leave(card);
-	if (rc == 0)
-		snd_card_event(card, AUDIO_EV_OUTPUT, k.id,
-			       k.mode | (inputs ? 0x100u : 0));
+	if (rc == 0 && !inputs)
+		snd_card_event(card, AUDIO_EV_OUTPUT, k.id, k.mode);
+	else if (rc == 0)
+		snd_card_event(card, AUDIO_EV_INPUT, k.id,
+			       card->ctl->capture_pcm ? 1 : 0);
 	return rc;
 }
 
@@ -210,6 +212,7 @@ void snd_ctl_fill_info(struct snd_card *card, struct snd_pcm *pcm,
 		       struct audio_info *info)
 {
 	struct audio_outputs *o;
+	struct snd_pcm *cap;
 
 	mm_memset(info, 0, sizeof(*info));
 	info->version = AUDIO_API_VERSION;
@@ -220,10 +223,16 @@ void snd_ctl_fill_info(struct snd_card *card, struct snd_pcm *pcm,
 	snd_strlcpy(info->bus, card->bus, sizeof(info->bus));
 	info->flags = card->info_flags;
 
+	/* For the card as a whole (the mixer node) each direction is
+	 * described by the PCM device it uses: the microphones may have one
+	 * of their own. */
+	cap = pcm ? pcm : snd_card_capture_pcm(card);
 	pcm = snd_info_pcm(card, pcm);
+	if (!cap)
+		cap = pcm;
 	if (pcm) {
 		const struct snd_pcm_hw *ph = &pcm->hw[AUDIO_DIR_PLAYBACK];
-		const struct snd_pcm_hw *ch = &pcm->hw[AUDIO_DIR_CAPTURE];
+		const struct snd_pcm_hw *ch = &cap->hw[AUDIO_DIR_CAPTURE];
 		const struct snd_pcm_hw *main = ph->formats ? ph : ch;
 
 		info->formats = ph->formats;

@@ -483,6 +483,7 @@ struct sdw_ctx {
 	uint32_t jack; /* SDW_JACK_* now */
 	uint32_t vol[AUDIO_CTL_MAX + 1][2];
 	uint32_t mute[AUDIO_CTL_MAX + 1];
+	int capture_set; /* somebody set the capture volume */
 	int spk_active, hp_active;
 
 	volatile int routing_work_queued;

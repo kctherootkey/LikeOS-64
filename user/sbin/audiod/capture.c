@@ -45,6 +45,8 @@
  * the ring itself holds CAP_PERIODS periods. */
 #define CAP_PERIOD_MS 10
 #define CAP_PERIODS 8
+#define CAP_EVENT_MS 500
+#define CAP_LOGIN_MS 1000 /* between two looks whether a login still lasts */
 /* The most a client may have queued, whatever it asked for. */
 #define CAP_MAX_QUEUE_BYTES (256u * 1024u)
 
@@ -60,6 +62,7 @@ struct capstream {
 	size_t buffer_bytes; /* reply queue bound */
 	uint32_t period_frames;
 	int running;
+	int by_login; /* allowed while the login at the console lasts */
 
 	/* conversion from the device format the pipe was built for */
 	int pipe_ready;
@@ -93,6 +96,8 @@ struct cap_dev {
 	uint64_t reopen_due_ms;
 	uint32_t xruns_seen;
 	uint64_t frames_read;
+	float gain; /* applied to the last frame (mic_gain) */
+	uint64_t next_event_ms;
 
 	/* host test signal */
 	uint64_t synth_t0_ns;
@@ -103,6 +108,7 @@ struct cap_dev {
 static struct cap_dev cdev = { .fd = -1, .card = -1 };
 static uint32_t cap_next_id;
 static uint32_t cap_nstreams;
+static uint64_t cap_login_ms; /* the next such look */
 static uint8_t *cap_msg; /* one CAPTURE_DATA message being built */
 
 /* ---- choosing the device format ------------------------------------------- */
@@ -177,8 +183,11 @@ static void cap_dev_close(const char *why)
 	cdev.card = -1;
 }
 
+/* The buffer, and the start of the recording at the settings in force. */
 static int cap_alloc(void)
 {
+	mic_apply();
+	cdev.gain = mic_gain();
 	cdev.frame_bytes = sf_bytes(cdev.fmt) * (size_t)cdev.channels;
 	cdev.buf = malloc((size_t)cdev.buffer_frames * cdev.frame_bytes);
 	return cdev.buf ? 0 : -ENOMEM;
@@ -223,6 +232,19 @@ static int cap_probe(struct aud_capture_info *ci)
 	return 0;
 }
 #else
+static int cap_run_err; /* why it did not start last time, logged once */
+
+/* Set the device going. */
+static int cap_run(int fd)
+{
+	/* EBUSY: it runs already */
+	if (ioctl(fd, AUDIO_PREPARE) < 0 && errno != EBUSY)
+		return -errno;
+	if (ioctl(fd, AUDIO_START) < 0 && errno != EBUSY)
+		return -errno;
+	return 0;
+}
+
 static int cap_try_open(const char *path)
 {
 	struct audio_info info;
@@ -319,15 +341,16 @@ static int cap_try_open(const char *path)
 		cap_dev_close(NULL);
 		return -ENOMEM;
 	}
-	if (ioctl(fd, AUDIO_PREPARE) < 0 && (errno == ENODEV || errno == EIO)) {
+	int rc = cap_run(fd);
+	if (rc < 0) {
+		if (rc != cap_run_err)
+			log_err("%s: the recording does not start: %s", path,
+				strerror(-rc));
+		cap_run_err = rc;
 		cap_dev_close(NULL);
-		return -ENODEV;
+		return rc;
 	}
-	/* EBUSY/EINVAL: already running; the first read starts it anyway */
-	if (ioctl(fd, AUDIO_START) < 0 && (errno == ENODEV || errno == EIO)) {
-		cap_dev_close(NULL);
-		return -ENODEV;
-	}
+	cap_run_err = 0;
 	log_info("capture %s: %s%s%s, %s %u Hz %d ch, period %u frames x %u",
 		 path, cdev.card_name, cdev.codec[0] ? " / " : "", cdev.codec,
 		 sf_name(cdev.fmt), cdev.rate, cdev.channels, cdev.period_frames,
@@ -335,28 +358,30 @@ static int cap_try_open(const char *path)
 	return 0;
 }
 
-/* The playback card first, then every other one. */
+/* The playback card first, then every other one.  When none records, the
+ * reason of one that should have is worth more than "no such device". */
 static int cap_dev_open(void)
 {
 	char path[64];
-	int rc = -ENODEV;
+	int why = -ENODEV;
 	int first = srv.dev.null ? -1 : srv.dev.card;
 
-	if (first >= 0 && first < AUD_MAX_CARDS) {
-		snprintf(path, sizeof(path), "/dev/audio%d", first);
-		rc = cap_try_open(path);
-		if (rc == 0)
-			return 0;
-	}
-	for (int i = 0; i < AUD_MAX_CARDS; i++) {
-		if (i == first)
+	for (int k = -1; k < AUD_MAX_CARDS; k++) {
+		int card = k < 0 ? first : k;
+		int rc;
+
+		if (card < 0 || card >= AUD_MAX_CARDS ||
+		    (k >= 0 && card == first))
 			continue;
-		snprintf(path, sizeof(path), "/dev/audio%d", i);
+		snprintf(path, sizeof(path), "/dev/audio%d", card);
 		rc = cap_try_open(path);
 		if (rc == 0)
 			return 0;
+		if (why == -ENODEV && rc != -ENOENT && rc != -ENXIO &&
+		    rc != -ENOTTY)
+			why = rc;
 	}
-	return rc;
+	return why;
 }
 
 /* What the device would record at, from the card's control node, without
@@ -423,6 +448,16 @@ void capture_fill_info(struct aud_capture_info *ci)
 		ci->card = 0xffffffffu;
 		ci->streams = cap_nstreams;
 	}
+}
+
+int capture_card(void)
+{
+	struct aud_capture_info ci;
+
+	if (cdev.open)
+		return cdev.card;
+	memset(&ci, 0, sizeof(ci));
+	return cap_probe(&ci) == 0 ? (int)ci.card : -1;
 }
 
 /* ---- streams --------------------------------------------------------------- */
@@ -496,10 +531,10 @@ static uint32_t uid_capture_streams(uint32_t uid)
 	return n;
 }
 
-/* Is the peer root or in the `audio' group?  Its connection's group, and the
- * groups its account belongs to.  (The host test runs everything as one
+/* Is the peer root or in the `audio' group, whatever way it logged in?  Its
+ * connection's group, and the groups its account belongs to.  (The host test runs everything as one
  * unprivileged user, whose own group stands in for `audio' there.) */
-static int peer_may_record(const struct client *c)
+static int allowed_by_group(const struct client *c)
 {
 	gid_t groups[64];
 	int n = (int)(sizeof(groups) / sizeof(groups[0]));
@@ -526,6 +561,26 @@ static int peer_may_record(const struct client *c)
 				 n);
 }
 
+int capture_allowed(const struct client *c)
+{
+	return allowed_by_group(c) ||
+	       capture_console_ok(c->cred.uid, (int)c->cred.pid);
+}
+
+/* A program left behind by a login that is over must not go on listening to
+ * whoever sits there next. */
+static void cap_check_logins(uint64_t now)
+{
+	if (now < cap_login_ms)
+		return;
+	cap_login_ms = now + CAP_LOGIN_MS;
+	for (struct client *c = srv.clients; c; c = c->next)
+		if (!c->dead && c->cap && c->cap->running &&
+		    c->cap->by_login &&
+		    !capture_console_ok(c->cred.uid, (int)c->cred.pid))
+			client_close(c, "its login at the machine is over");
+}
+
 static void cap_open(struct client *c, const struct aud_capture_open *o)
 {
 	struct capture_req rq;
@@ -543,12 +598,13 @@ static void cap_open(struct client *c, const struct aud_capture_open *o)
 		client_close(c, "second CAPTURE_OPEN on one connection");
 		return;
 	}
-	if (!peer_may_record(c)) {
-		log_info("capture refused: uid %u (pid %d) is not in group %s",
+	if (!capture_allowed(c)) {
+		log_info("capture refused: uid %u (pid %d) is neither logged "
+			 "in at the machine nor in group %s",
 			 c->cred.uid, (int)c->cred.pid, AUDIOD_GROUP);
 		client_send_error(c, EACCES,
-				  "recording needs membership in group "
-				  AUDIOD_GROUP);
+				  "recording needs a login at the machine or "
+				  "membership in group " AUDIOD_GROUP);
 		return;
 	}
 	if (cap_nstreams >= CAP_MAX_STREAMS) {
@@ -571,6 +627,7 @@ static void cap_open(struct client *c, const struct aud_capture_open *o)
 	if (cs->id == 0)
 		cs->id = ++cap_next_id;
 	cs->owner = c;
+	cs->by_login = !allowed_by_group(c);
 	cs->fmt = rq.fmt;
 	cs->aud_fmt = rq.aud_fmt;
 	cs->rate = rq.rate;
@@ -609,14 +666,22 @@ static void cap_start(struct client *c, struct capstream *cs)
 		client_send_ok(c);
 		return;
 	}
+	if (cs->by_login &&
+	    !capture_console_ok(c->cred.uid, (int)c->cred.pid)) {
+		client_send_error(c, EACCES, "the login at the machine is over");
+		return;
+	}
 	if (!cdev.open) {
 		int rc = cap_dev_open();
 		if (rc < 0) {
 			cdev.reopen_due_ms = 0;
-			client_send_error(c, rc == -EBUSY ? EBUSY : ENODEV,
+			client_send_error(c, rc == -EBUSY || rc == -ENODEV ?
+						     -rc : EIO,
 					  rc == -EBUSY ? "the capture device is "
-							 "busy"
-						       : "no capture device");
+							 "busy" :
+					  rc == -ENODEV ? "no capture device" :
+							  "the microphone does "
+							  "not start");
 			return;
 		}
 		cdev.next_read_ms = now_ms() + CAP_PERIOD_MS;
@@ -738,9 +803,13 @@ static void cap_deliver(struct client *c, struct capstream *cs,
 
 /* Hand `n' device frames, the first recorded at `t_first', to every
  * running stream. */
-static void cap_distribute(const uint8_t *buf, size_t n, uint64_t t_first)
+static void cap_distribute(uint8_t *buf, size_t n, uint64_t t_first)
 {
 	uint64_t t_end = t_first + (uint64_t)((double)n * 1e9 / cdev.rate);
+	float gain = mic_gain();
+
+	cap_gain(cdev.fmt, cdev.channels, buf, n, cdev.gain, gain);
+	cdev.gain = gain;
 
 	for (struct client *c = srv.clients; c; c = c->next) {
 		struct capstream *cs = c->cap;
@@ -806,8 +875,27 @@ static void cap_read(uint64_t now)
 	cap_distribute(cdev.buf, (size_t)n, t_first);
 }
 #else
+/* The card in use for playback reports its events to the engine; one that
+ * only records is asked here. */
+static void cap_events(uint64_t now)
+{
+	struct audio_event ev;
+
+	if (now < cdev.next_event_ms ||
+	    (!srv.dev.null && cdev.card == srv.dev.card))
+		return;
+	cdev.next_event_ms = now + CAP_EVENT_MS;
+	for (int i = 0; i < 32 && cdev.open; i++) {
+		memset(&ev, 0, sizeof(ev));
+		if (ioctl(cdev.fd, AUDIO_GETEVENT, &ev) < 0)
+			return;
+		mic_event(ev.type, ev.id, ev.value);
+	}
+}
+
 static void cap_read(uint64_t now)
 {
+	cap_events(now);
 	for (int iter = 0; iter < 8 && cdev.open; iter++) {
 		struct audio_pos pos;
 		int have_pos;
@@ -831,19 +919,15 @@ static void cap_read(uint64_t now)
 			if (e == EPIPE) {
 				/* overrun: restart the ring */
 				cap_overrun_all();
-				ioctl(cdev.fd, AUDIO_PREPARE);
-				ioctl(cdev.fd, AUDIO_START);
-				continue;
+				e = -cap_run(cdev.fd);
+				if (e == 0)
+					continue;
 			}
-			if (e == ENODEV || e == EIO || e == ENXIO ||
-			    e == EBADF) {
-				cap_dev_close("the device is gone");
-				cdev.reopen_due_ms = now + REOPEN_INTERVAL_MS;
-				return;
-			}
-			log_warn("capture %s: read: %s", cdev.path,
-				 strerror(e));
-			break;
+			/* gone, or it does not record: look again later
+			 * rather than at every period */
+			cap_dev_close(strerror(e));
+			cdev.reopen_due_ms = now + REOPEN_INTERVAL_MS;
+			return;
 		}
 		size_t n = (size_t)r / cdev.frame_bytes;
 		if (n == 0)
@@ -897,6 +981,14 @@ int capture_timeout_ms(uint64_t now)
 	return -1;
 }
 
+void capture_reopen(void)
+{
+	if (!cdev.open)
+		return;
+	cap_dev_close("recording moves to another device of the card");
+	cdev.reopen_due_ms = 1; /* now */
+}
+
 void capture_service(uint64_t now)
 {
 	if (!cdev.open) {
@@ -923,6 +1015,7 @@ void capture_service(uint64_t now)
 	}
 	if (now < cdev.next_read_ms)
 		return;
+	cap_check_logins(now);
 	cap_read(now);
 	cdev.next_read_ms = now + cap_period_ms();
 }

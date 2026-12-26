@@ -22,6 +22,7 @@ cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
 	-Wno-missing-field-initializers \
 	-fsanitize=address,undefined -fno-omit-frame-pointer \
 	-I"$EX" -I"$OUT/la/include" $(pkg-config --cflags gio-2.0) \
+	-Wl,--wrap=write,--wrap=rename,--wrap=opendir \
 	-o "$WORK/test-engine" host/archiver/test-engine.c \
 	"$EX/backend/ex-archive.c" "$EX/archiver/ar-engine.c" \
 	"$EX/archiver/ar-la.c" "$EX/archiver/ar-7z.c" \

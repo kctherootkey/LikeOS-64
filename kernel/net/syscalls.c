@@ -289,16 +289,41 @@ static unix_socket_t *unix_sock_from_fd(uint64_t fd)
 
 // ---------------------------------------------------------------------------
 // UNIX-domain sendmsg / recvmsg helpers.
-// Both carry large stack objects (iov[256], 4 KB data buffer) so they are
-// kept out of syscall_handler_inner to avoid bloating the kernel stack.
+// Kept out of syscall_handler_inner to avoid bloating the kernel stack.
 // ---------------------------------------------------------------------------
+
+/* A message's list of buffers: at most this many are looked at in one call
+ * (a caller that passed more sees a short count), and up to UNIX_IOV_FEW are
+ * kept on the stack.  A longer list is kernel memory: 256 of them are 4 KB,
+ * a quarter of the stack, and below this call lie the page fault a user
+ * buffer may take -- the filesystem, the block layer, the disk's driver --
+ * and whatever interrupts arrive on top. */
+#define UNIX_IOV_MAX 256
+#define UNIX_IOV_FEW 8
+
+/* The array for `n' buffers: `few', or allocated (NULL: no memory). */
+static struct iovec *unix_iov_get(struct iovec *few, int n)
+{
+	if (n <= UNIX_IOV_FEW)
+		return few;
+	if (n > UNIX_IOV_MAX)
+		n = UNIX_IOV_MAX;
+	return (struct iovec *)kalloc(sizeof(struct iovec) * (size_t)n);
+}
+
+static void unix_iov_put(struct iovec *few, struct iovec *iov)
+{
+	if (iov != few)
+		kfree(iov);
+}
 
 /* Bytes of control data one sendmsg may carry: room for SCM_MAX_FD
  * descriptors and the credentials beside them. */
 #define UNIX_CTRL_MAX 4096
 
 static int unix_do_sendmsg_ents(unix_socket_t *ufd, struct msghdr *kmsg,
-				int flags, void **seq_entries);
+				int flags, void **seq_entries,
+				struct iovec *iov);
 
 /* The descriptors a message carries are collected into kernel memory, not
  * the stack: SCM_MAX_FD of them is more than a syscall frame should hold. */
@@ -306,22 +331,30 @@ __attribute__((noinline)) static int unix_do_sendmsg(unix_socket_t *ufd,
 						     struct msghdr *kmsg,
 						     int flags)
 {
+	struct iovec few[UNIX_IOV_FEW];
+	struct iovec *iov = unix_iov_get(few, kmsg->msg_iovlen);
 	void **ents = NULL;
 	int r;
 
+	if (!iov)
+		return -ENOBUFS;
 	if (kmsg->msg_control &&
 	    kmsg->msg_controllen >= sizeof(struct cmsghdr)) {
 		ents = (void **)kalloc(sizeof(void *) * SCM_MAX_FD);
-		if (!ents)
+		if (!ents) {
+			unix_iov_put(few, iov);
 			return -ENOBUFS;
+		}
 	}
-	r = unix_do_sendmsg_ents(ufd, kmsg, flags, ents);
+	r = unix_do_sendmsg_ents(ufd, kmsg, flags, ents, iov);
 	kfree(ents);
+	unix_iov_put(few, iov);
 	return r;
 }
 
 static int unix_do_sendmsg_ents(unix_socket_t *ufd, struct msghdr *kmsg,
-				int flags, void **seq_entries)
+				int flags, void **seq_entries,
+				struct iovec *iov)
 {
 	unix_socket_t *us = ufd;
 	if (!us)
@@ -529,11 +562,9 @@ dg_out:
 		}
 		return 0;
 	}
-	/* Cap the iov count so the on-stack copy of the array is bounded. */
 	int kiovcnt = kmsg->msg_iovlen;
-	if (kiovcnt > 256)
-		kiovcnt = 256;
-	struct iovec iov[256];
+	if (kiovcnt > UNIX_IOV_MAX)
+		kiovcnt = UNIX_IOV_MAX;
 	if (copy_from_user(iov, kmsg->msg_iov,
 			   sizeof(struct iovec) * (size_t)kiovcnt)) {
 		/* Nothing was queued: the descriptors taken are still
@@ -724,9 +755,26 @@ static int unix_take_rights(unix_socket_t *us, struct msghdr *kmsg,
 	return r;
 }
 
+static int unix_do_recvmsg_iov(unix_socket_t *ufd, struct msghdr *kmsg,
+			       int flags, struct iovec *iov);
+
 __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 						     struct msghdr *kmsg,
 						     int flags)
+{
+	struct iovec few[UNIX_IOV_FEW];
+	struct iovec *iov = unix_iov_get(few, kmsg->msg_iovlen);
+	int r;
+
+	if (!iov)
+		return -ENOBUFS;
+	r = unix_do_recvmsg_iov(ufd, kmsg, flags, iov);
+	unix_iov_put(few, iov);
+	return r;
+}
+
+static int unix_do_recvmsg_iov(unix_socket_t *ufd, struct msghdr *kmsg,
+			       int flags, struct iovec *iov)
 {
 	unix_socket_t *us = ufd;
 	if (!us)
@@ -797,9 +845,8 @@ __attribute__((noinline)) static int unix_do_recvmsg(unix_socket_t *ufd,
 	if (kmsg->msg_iovlen <= 0)
 		return 0;
 	int riovcnt = kmsg->msg_iovlen;
-	if (riovcnt > 256)
-		riovcnt = 256;
-	struct iovec iov[256];
+	if (riovcnt > UNIX_IOV_MAX)
+		riovcnt = UNIX_IOV_MAX;
 	if (copy_from_user(iov, kmsg->msg_iov,
 			   sizeof(struct iovec) * (size_t)riovcnt))
 		return -EFAULT;

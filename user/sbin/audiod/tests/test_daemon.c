@@ -959,6 +959,121 @@ static void scenario_capture(void)
 			      AUD_MSG_GET_SERVER_INFO,
 	      "server info on a capture connection");
 
+	/* the microphone's levels: the test signal has no card with
+	 * controls, so the service itself scales what the clients get */
+	{
+		struct aud_capture_controls cc;
+		struct aud_level lv;
+		struct aud_mute mu;
+		struct aud_subscribe sb;
+		struct aud_notify no;
+		struct aud_outputs in;
+		int sub = connect_sock();
+
+		CHECK(sub >= 0 && hello(sub, AUD_CLIENT_CONTROL, NULL) == 0,
+		      "mic: subscriber hello");
+		memset(&sb, 0, sizeof(sb));
+		sb.mask = AUD_SUB_CAPTURE;
+		send_msg(sub, AUD_MSG_SUBSCRIBE, &sb, sizeof(sb));
+		CHECK(recv_reply(sub, NULL, 0, &l) == AUD_MSG_OK,
+		      "mic: subscribe");
+
+		send_msg(ctl, AUD_MSG_GET_CAPTURE_CONTROLS, NULL, 0);
+		memset(&cc, 0xff, sizeof(cc));
+		CHECK(recv_reply(ctl, &cc, sizeof(cc), &l) ==
+				      AUD_MSG_GET_CAPTURE_CONTROLS &&
+			      l == sizeof(cc) && cc.volume == 100 &&
+			      cc.boost == 0 && cc.mute == 0 && cc.flags == 0 &&
+			      cc.boost_db == 0 && cc.boost_db_max == 3000,
+		      "mic: defaults volume %u boost %u mute %u flags %u",
+		      cc.volume, cc.boost, cc.mute, cc.flags);
+
+		memset(&lv, 0, sizeof(lv));
+		lv.level = 101;
+		send_msg(ctl, AUD_MSG_SET_MIC_BOOST, &lv, sizeof(lv));
+		CHECK(recv_reply(ctl, rep, sizeof(rep), &l) == AUD_MSG_ERROR,
+		      "mic: boost 101 accepted");
+
+		/* half volume: quieter, but there */
+		lv.level = 50;
+		send_msg(ctl, AUD_MSG_SET_CAPTURE_VOLUME, &lv, sizeof(lv));
+		CHECK(recv_reply(ctl, NULL, 0, &l) == AUD_MSG_OK,
+		      "mic: set volume");
+		CHECK(recv_msg(sub, &no, sizeof(no), &l) == AUD_MSG_NOTIFY &&
+			      no.what == AUD_NOTIFY_CAPTURE && no.a == 50 &&
+			      no.b == 0 && no.c == 0,
+		      "mic: volume notification");
+		cap_collect(b, &rb, 0.15, NULL, 0, NULL);
+		rb.peak = 0;
+		cap_collect(b, &rb, 0.2, NULL, 0, NULL);
+		CHECK(rb.peak > 0.01 && rb.peak < 0.4,
+		      "mic: peak %.3f at volume 50", rb.peak);
+
+		/* boost: louder than the signal, held at full scale */
+		lv.level = 100;
+		send_msg(ctl, AUD_MSG_SET_CAPTURE_VOLUME, &lv, sizeof(lv));
+		recv_reply(ctl, NULL, 0, &l);
+		recv_msg(sub, &no, sizeof(no), &l);
+		send_msg(ctl, AUD_MSG_SET_MIC_BOOST, &lv, sizeof(lv));
+		CHECK(recv_reply(ctl, NULL, 0, &l) == AUD_MSG_OK,
+		      "mic: set boost");
+		CHECK(recv_msg(sub, &no, sizeof(no), &l) == AUD_MSG_NOTIFY &&
+			      no.a == 100 && no.b == 100,
+		      "mic: boost notification");
+		cap_collect(b, &rb, 0.15, NULL, 0, NULL);
+		rb.peak = 0;
+		cap_collect(b, &rb, 0.2, NULL, 0, NULL);
+		CHECK(rb.peak > 0.99, "mic: peak %.3f boosted", rb.peak);
+
+		/* mute: silence, and the data keeps coming */
+		memset(&mu, 0, sizeof(mu));
+		mu.mute = 1;
+		send_msg(ctl, AUD_MSG_SET_CAPTURE_MUTE, &mu, sizeof(mu));
+		CHECK(recv_reply(ctl, NULL, 0, &l) == AUD_MSG_OK,
+		      "mic: set mute");
+		cap_collect(b, &rb, 0.15, NULL, 0, NULL);
+		rb.peak = 0;
+		uint64_t had = rb.frames;
+		cap_collect(b, &rb, 0.2, NULL, 0, NULL);
+		CHECK(rb.peak == 0.0 && rb.frames > had,
+		      "mic: peak %.3f muted", rb.peak);
+		send_msg(ctl, AUD_MSG_GET_CAPTURE_CONTROLS, NULL, 0);
+		CHECK(recv_reply(ctl, &cc, sizeof(cc), &l) ==
+				      AUD_MSG_GET_CAPTURE_CONTROLS &&
+			      cc.volume == 100 && cc.boost == 100 &&
+			      cc.mute == 1 && cc.boost_db == 3000,
+		      "mic: levels read back");
+		mu.mute = 0;
+		send_msg(ctl, AUD_MSG_SET_CAPTURE_MUTE, &mu, sizeof(mu));
+		recv_reply(ctl, NULL, 0, &l);
+		lv.level = 0;
+		send_msg(ctl, AUD_MSG_SET_MIC_BOOST, &lv, sizeof(lv));
+		recv_reply(ctl, NULL, 0, &l);
+
+		/* inputs */
+		struct aud_set_output so;
+		send_msg(ctl, AUD_MSG_GET_INPUTS, NULL, 0);
+		CHECK(recv_reply(ctl, &in, sizeof(in), &l) ==
+				      AUD_MSG_GET_INPUTS &&
+			      in.count == 1 && in.out[0].id == 1 &&
+			      in.mode == 0,
+		      "mic: inputs");
+		so.mode = 1;
+		so.id = 7;
+		send_msg(ctl, AUD_MSG_SET_INPUT, &so, sizeof(so));
+		CHECK(recv_reply(ctl, rep, sizeof(rep), &l) == AUD_MSG_ERROR,
+		      "mic: an input that is not there");
+		so.id = 1;
+		send_msg(ctl, AUD_MSG_SET_INPUT, &so, sizeof(so));
+		CHECK(recv_reply(ctl, NULL, 0, &l) == AUD_MSG_OK,
+		      "mic: choose an input");
+		so.mode = 0;
+		so.id = 0;
+		send_msg(ctl, AUD_MSG_SET_INPUT, &so, sizeof(so));
+		recv_reply(ctl, NULL, 0, &l);
+		close(sub);
+	}
+
 	close(a);
 	close(b);
 	/* the device closes once nobody records */

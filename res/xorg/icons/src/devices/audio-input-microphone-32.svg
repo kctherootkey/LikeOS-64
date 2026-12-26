@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- LikeOS icon: audio-input-microphone, 32 pixels.
+     Drawn by res/xorg/icons/draw-icons.py: edit that, not this file.
+     Copyright (C) 2026 The LikeOS Project -->
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<defs><linearGradient id="g1" gradientUnits="userSpaceOnUse" x1="0" y1="24" x2="0" y2="60"><stop offset="0" stop-color="#7d889c"/><stop offset="1" stop-color="#4f5b72"/></linearGradient><linearGradient id="g2" gradientUnits="userSpaceOnUse" x1="0" y1="56" x2="0" y2="60"><stop offset="0" stop-color="#535e75"/><stop offset="1" stop-color="#2c3344"/></linearGradient><linearGradient id="g3" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="42" y2="38"><stop offset="0" stop-color="#5b8ff9"/><stop offset="1" stop-color="#2049b8"/></linearGradient><linearGradient id="g4" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="42" y2="24.4"><stop offset="0" stop-color="#eef1f6"/><stop offset="1" stop-color="#a9b3c4"/></linearGradient></defs>
+<g transform="scale(0.5)">
+<path d="M16 26V31A16 16 0 0 0 48 31V26" fill="none" stroke="url(#g1)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 47V57" fill="none" stroke="url(#g1)" stroke-width="4" stroke-linecap="butt" stroke-linejoin="round"/>
+<path d="M20 56H44A2 2 0 0 1 46 58V58A2 2 0 0 1 44 60H20A2 2 0 0 1 18 58V58A2 2 0 0 1 20 56Z" fill="url(#g2)"/>
+<path d="M32 4H32A10 10 0 0 1 42 14V28A10 10 0 0 1 32 38H32A10 10 0 0 1 22 28V14A10 10 0 0 1 32 4Z" fill="url(#g3)"/>
+<path d="M22 24.4V14A10 10 0 0 1 42 14V24.4Z" fill="url(#g4)"/>
+<path d="M28 10.1H36" fill="none" stroke="#6b7486" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M26 15.2H38" fill="none" stroke="#6b7486" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M26 20.3H38" fill="none" stroke="#6b7486" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

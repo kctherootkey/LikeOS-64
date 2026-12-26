@@ -12,7 +12,8 @@
 #      for it from the same tree with DECKCRAFT_HOST=1
 #      (ports/xorg/packages/deckcraft/build.sh), or the one DECKCRAFT_CLI
 #      names;
-#   6. what LikeOS adds to the window: its colours are readable.  Needs the
+#   6. what LikeOS adds to the window: its colours are readable, and it moves
+#      by its title row.  Needs the
 #      compiled one as well.  Takes some minutes the first time: the tests of
 #      DeckCraft's window are compiled for it.
 #
@@ -155,7 +156,7 @@ window() (
 		CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=1 \
 		cargo --config .cargo/likeos.toml test --locked --release \
 			-j "${DECKCRAFT_JOBS:-1}" -p deckcraft-ui-egui --lib -- \
-			likeos_theme
+			likeos_theme likeos_window
 )
 if wanted window; then
 	if [ -d "$tree/.likeos-host" ] && [ -x "$toolchain/bin/cargo" ]; then

@@ -23,6 +23,12 @@
 #define SOF_DAI_SSP 3
 #define SOF_DAI_DMIC 4
 
+/* What a capture PCM records from. */
+#define SOF_INPUT_NONE 0 /* nothing to listen to: amplifier feedback, a radio */
+#define SOF_INPUT_MIC 1 /* the built-in microphones */
+#define SOF_INPUT_HEADSET 2 /* the jack */
+#define SOF_INPUT_LINE 3 /* the analog codec, whatever is wired to it */
+
 struct sof_tplg_pcm {
 	int id; /* the topology's PCM id */
 	char name[SOF_TPLG_NAME_MAX]; /* "Jack Out", "Speaker", "HDMI1" */
@@ -33,6 +39,7 @@ struct sof_tplg_pcm {
 	int dai_type; /* SOF_DAI_* the playback path ends at */
 	int dai_index; /* link number / SSP index / HDA codec pin */
 	uint32_t output_type; /* AUDIO_OUT_* this PCM feeds */
+	int input; /* SOF_INPUT_* this PCM records from */
 };
 
 /* Load and parse a topology file (path under /lib/firmware) and append

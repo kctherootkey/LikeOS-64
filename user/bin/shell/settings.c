@@ -15,6 +15,7 @@
 //
 // Copyright (C) 2026 The LikeOS Project
 
+#include <audio/audio.h>
 #include <gtk/gtk.h>
 #include <netmgr/netmgr.h>
 #include <string.h>
@@ -180,6 +181,43 @@ static void devices_state(GtkWidget *label)
 	g_object_unref(t);
 }
 
+/* Where the sound goes and how loud, from the audio service: on a worker
+ * thread as well. */
+static void sound_state_thread(GTask *t, gpointer src, gpointer data,
+			       GCancellable *cancel)
+{
+	struct aud_outputs o;
+	uint32_t l = 0, r = 0;
+	int err, mute = 0;
+	la_ctl *c = la_ctl_open("Settings", &err);
+	const char *out = NULL;
+	char *s = NULL;
+
+	(void)src;
+	(void)data;
+	(void)cancel;
+	if (c && la_get_volume(c, &l, &r) == 0 && la_get_mute(c, &mute) == 0 &&
+	    la_get_outputs(c, &o) == 0) {
+		for (uint32_t i = 0; i < o.count && i < AUD_MAX_OUTPUTS; i++)
+			if (o.out[i].active && !out)
+				out = o.out[i].name;
+		s = mute ? g_strdup_printf("%s, muted", out ? out : "Output")
+			 : g_strdup_printf("%s, %u %%", out ? out : "Volume",
+					   MAX(l, r));
+	}
+	la_ctl_close(c);
+	g_task_return_pointer(t, s, g_free);
+}
+
+static void sound_state(GtkWidget *label)
+{
+	GTask *t = g_task_new(NULL, NULL, network_state_done,
+			      g_object_ref(label));
+
+	g_task_run_in_thread(t, sound_state_thread);
+	g_object_unref(t);
+}
+
 static const struct area {
 	const char *group;	/* the heading it is listed under */
 	const char *icon, *title, *description;
@@ -192,6 +230,11 @@ static const struct area {
 	  "Resolution and layout of the screen",
 	  "screen monitor resolution size scale",
 	  "/usr/bin/likeos-display-settings", display_state, NULL },
+	{ "Devices", "audio-speakers", "Sound",
+	  "Volume, output, microphone and tests",
+	  "sound audio volume speaker headphones output hdmi mute microphone "
+	  "mic boost record recording input test",
+	  "/usr/bin/likeos-sound-settings", NULL, sound_state },
 	{ "Devices", "preferences-desktop-keyboard", "Keyboard",
 	  "Layouts and input languages",
 	  "keyboard layout language input typing keymap xkb console",

@@ -9,7 +9,8 @@
 //
 //   high  reclaim stops once free memory is back above it;
 //   low   below it the reclaim thread is woken;
-//   min   below it allocations reclaim inline (page cache only).
+//   min   below it allocations reclaim inline (page cache only); what is left
+//         then is for those that cannot, with interrupts off.
 //
 // Copyright (C) 2026 The LikeOS Project
 
@@ -46,6 +47,18 @@ void vm_unregister_shrinker(struct vm_shrinker *s);
 /* Free memory is short: let the reclaim thread run.  Callable from any
  * context, with interrupts off and spinlocks held; it never sleeps. */
 void vm_wake_reclaim(void);
+
+/* Free about `pages' pages for the caller here and now: clean file pages,
+ * looking through the whole cache before giving up.  Returns how many went;
+ * less than asked for means there are no more to give, and writeback has been
+ * asked for.  Never sleeps and takes only locks that are held with interrupts
+ * off, so any context with interrupts on may call it.  The reclaim thread is
+ * woken for the other caches, whose locks the caller may hold. */
+unsigned long vm_direct_reclaim(unsigned long pages);
+
+/* The same with a short bounded search, for an allocation made while free
+ * memory is below the minimum: it gives back about what it takes. */
+unsigned long vm_direct_reclaim_some(void);
 
 /* Below the low level: wake the reclaim thread.  For allocation paths. */
 void vm_check_free_memory(void);

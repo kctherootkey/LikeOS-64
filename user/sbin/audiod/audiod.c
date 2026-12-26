@@ -99,6 +99,11 @@ static void state_flush(void)
 	st.out_id = srv.out_id;
 	st.pcm_output = srv.dev.null ? 0 : srv.dev.pcm_output_id;
 	st.card = srv.card_pref;
+	st.mic_vol = srv.mic_vol;
+	st.mic_boost = srv.mic_boost;
+	st.mic_mute = srv.mic_mute;
+	st.in_mode = srv.in_mode;
+	st.in_id = srv.in_id;
 	if (state_save(AUDIOD_STATE_PATH, &st) == 0)
 		log_debug("state saved");
 	srv.state_dirty = 0;
@@ -350,6 +355,7 @@ static void engine_device_changed(void)
 	streams_retarget();
 	engine_master_changed();
 	engine_apply_output();
+	mic_apply();
 	srv.suspended = 0;
 	srv.dev.delay = 0;
 	g_prepared_written = srv.dev.written;
@@ -437,6 +443,11 @@ int engine_switch_card(int card)
 
 static void engine_event(uint32_t type, uint32_t id, uint32_t value)
 {
+	/* (while another card records, its events are read there) */
+	if ((type == AUDIO_EV_JACK || type == AUDIO_EV_INPUT ||
+	     (type == AUDIO_EV_VOLUME && id >= AUDIO_CTL_CAPTURE)) &&
+	    srv.dev.card == capture_card())
+		mic_event(type, id, value);
 	switch (type) {
 	case AUDIO_EV_JACK:
 	case AUDIO_EV_OUTPUT:
@@ -1137,6 +1148,10 @@ int main(int argc, char **argv)
 	st.out_id = 0;
 	st.pcm_output = 0;
 	st.card = -1;
+	st.mic_vol = st.mic_boost = MIC_UNSET;
+	st.mic_mute = 0;
+	st.in_mode = OUTSEL_AUTO;
+	st.in_id = 0;
 	state_load(AUDIOD_STATE_PATH, &st);
 	srv.vol_l = st.vol_l;
 	srv.vol_r = st.vol_r;
@@ -1144,6 +1159,11 @@ int main(int argc, char **argv)
 	srv.out_mode = st.out_mode;
 	srv.out_id = st.out_id;
 	srv.card_pref = st.card;
+	srv.mic_vol = st.mic_vol;
+	srv.mic_boost = st.mic_boost;
+	srv.mic_mute = st.mic_mute;
+	srv.in_mode = st.in_mode;
+	srv.in_id = st.in_id;
 
 	/* the device, while we still may */
 	if (dev_open(&srv.dev, &srv.cfg, srv.card_pref) < 0) {
@@ -1186,6 +1206,7 @@ int main(int argc, char **argv)
 			return 1;
 	}
 	engine_master_changed();
+	mic_apply();
 	srv.state_dirty = 0; /* nothing changed yet */
 	engine_apply_output();
 	if (!srv.dev.null)

@@ -292,7 +292,7 @@ struct il_config {
 	char hostname[IL_HOSTNAME_MAX + 1];
 	char root_password[IL_PASSWORD_MAX + 1];
 	struct il_user user;
-	int user_extra_groups;             /* add audio,render,users (default 1) */
+	int user_extra_groups;             /* also audio,render (default 0) */
 	/* Added in API 1 (answer files): a ready crypt(3) hash ("$y$...") used
 	 * instead of the plain password when the plain one is empty. */
 	char root_password_hash[256];

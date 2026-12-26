@@ -45,8 +45,18 @@ DESCRIPTION
        playing at the right speed, and looks for the card again every few sec-
        onds.
 
-       The master volume, mute, the chosen output and card survive restarts in
-       /var/lib/audiod/state.
+       Recording  works  the same way: the service opens the microphone while a
+       program of the user logged in at the machine, of root or of a member  of
+       the  group  audio  records, and hands everyone the sound in the format
+       asked for.  A login over the network does not count,  and  a  recording
+       ends with the login it belongs to.  The microphone's volume and
+       boost are set on the card where it can do that and applied to the record-
+       ed sound where it cannot, so both work on every machine; while it is mut-
+       ed every program gets silence.  A  headset's  microphone  is  used  while
+       one is plugged in, unless an input was chosen (audioctl(1)).
+
+       The  volume,  mute,  the  chosen  output  and  card and the microphone's
+       settings survive restarts in /var/lib/audiod/state.
 
 OPTIONS
        -f     Stay  in  the  foreground.   This is how init(8) starts it, from
@@ -192,7 +202,8 @@ FILES
               Where clients connect.
 
        /var/lib/audiod/state
-              Master volume, mute, output and card, written atomically.
+              Volume, mute, output, card and the microphone's settings,  writ-
+              ten atomically.
 
        /usr/share/sounds/likeos/*.wav
               The event sounds.

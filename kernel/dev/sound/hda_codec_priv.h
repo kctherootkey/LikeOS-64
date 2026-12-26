@@ -1,5 +1,5 @@
 // LikeOS Intel High Definition Audio - private state of the codec layer
-// (hda_codec.c, hda_parse.c, hda_generic.c).  Nothing outside these three
+// (hda_codec.c, hda_parse.c, hda_generic.c, hda_group.c).  Nothing outside these
 // files includes this header; the rest of the driver sees only hda.h.
 //
 // A codec is allocated as a struct hda_codec_priv whose first member is the
@@ -67,6 +67,7 @@ struct hda_codec_priv {
 	uint32_t in_mode; /* AUDIO_OUTSEL_AUTO or _ID */
 	uint32_t in_sel_id;
 	int in_active; /* index into spec.in[], -1 = none */
+	int in_off; /* another codec of the group records */
 	uint32_t fix_flags; /* HDA_FIX_* of applied fixups */
 
 	/* converters currently bound to a stream */
@@ -135,6 +136,14 @@ void hda_generic_apply_amps(struct hda_codec *c);
 /* Re-read presence of every jack pin; returns 1 if anything changed and
  * reports the changes to the card. */
 int hda_generic_sense_jacks(struct hda_codec *c, int report);
+/* How good the input is this codec would record from: 0 = the user chose it,
+ * higher = worse, -1 = none. */
+int hda_codec_input_rank(struct hda_codec *c);
+/* Record from this codec, or leave it to another of its group; a running
+ * stream is taken over or given up.  Returns the id of the input. */
+uint32_t hda_codec_set_recording(struct hda_codec *c, int on);
+/* Forget an input that turned out not to exist (before the card is up). */
+void hda_codec_drop_input(struct hda_codec *c, int i);
 /* dB (1/100) of a given step on an amp, and the step for a percentage. */
 int32_t hda_amp_step_db(uint32_t caps, uint32_t step);
 uint32_t hda_amp_pct_to_step(uint32_t caps, uint32_t pct);

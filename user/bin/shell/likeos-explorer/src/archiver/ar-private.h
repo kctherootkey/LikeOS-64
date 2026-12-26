@@ -136,6 +136,11 @@ void ar_note_parents(ArJob *j, const char *abs);
 void ar_note_created(ArJob *j, const char *abs);
 /* Undo the recorded creations (cancel, failure). */
 void ar_undo_created(ArJob *j);
+/* A write that failed because of the drive itself, not of the one entry:
+ * what is wrong with it, for the job's report.  NULL for anything else. */
+const char *ar_drive_trouble(int err);
+/* The same, read out of a message of 7-Zip's. */
+const char *ar_drive_trouble_in(const char *message);
 /* The smart folder: `root' holding only a folder named `stem' becomes
  * that folder. */
 void ar_unnest(ArJob *j, const char *stem);

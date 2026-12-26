@@ -963,12 +963,15 @@ static long ctl_parse(const uint8_t *buf, size_t size, size_t pos,
 				if (magic == SOF_ABI_MAGIC &&
 				    dsize <= psize - SOF_ABI_HDR_SIZE) {
 					out->bytes = kalloc(psize);
-					if (out->bytes) {
-						kmemcpy(out->bytes, pd, psize);
-						out->bytes_len = psize;
-					}
+					if (!out->bytes)
+						return -ENOMEM;
+					kmemcpy(out->bytes, pd, psize);
+					out->bytes_len = psize;
 				}
 			}
+			if (psize && !out->bytes)
+				tplg_err("control '%s': %u bytes of data in an unknown form, left out\n",
+					 h->name, psize);
 		}
 		break;
 	}
@@ -1140,8 +1143,17 @@ static int parse_widgets(struct load_ctx *lc, const uint8_t *p, size_t len,
 					 w->name, k);
 				return (int)sz;
 			}
-			if (kc)
+			if (kc) {
+				int j;
+
+				for (j = 0; j < w->nkctl; j++)
+					if (w->kctl[j].kind == kc->kind)
+						kc->index++;
 				w->nkctl++;
+			} else {
+				tplg_err("widget %s: more than %d controls\n",
+					 w->name, TPLG_MAX_KCTLS);
+			}
 			pos += (size_t)sz;
 			lc->controls++;
 		}
@@ -1886,6 +1898,20 @@ static uint32_t output_type_guess(const struct tplg_pcm_int *pc,
 	return 0;
 }
 
+static int input_guess(const struct tplg_pcm_int *pc)
+{
+	const char *n = pc->pub.name;
+
+	if (!pc->pub.has_capture || name_has(n, "feedback") ||
+	    name_has(n, "Feedback") || name_has(n, "Bluetooth"))
+		return SOF_INPUT_NONE;
+	if (name_has(n, "Jack") || name_has(n, "Headset"))
+		return SOF_INPUT_HEADSET;
+	if (name_has(n, "Mic") || name_has(n, "DMIC"))
+		return SOF_INPUT_MIC;
+	return SOF_INPUT_LINE;
+}
+
 /* Fill in what a PCM offers from its capabilities and its host copier's
  * format list (the host DMA can only deliver what the copier accepts). */
 static void pcm_describe(struct tplg_state *t, struct tplg_pcm_int *pc)
@@ -2007,6 +2033,7 @@ static void pcm_describe(struct tplg_state *t, struct tplg_pcm_int *pc)
 		pc->pub.has_playback ?
 			output_type_guess(pc, dai >= 0 ? &t->w[dai] : NULL) :
 			0;
+	pc->pub.input = input_guess(pc);
 }
 
 static int resolve_file(struct load_ctx *lc)
@@ -3318,6 +3345,15 @@ static int prepare_gateway(struct prep_ctx *pcx, struct tplg_widget *w)
 			tplg_err("%s: NHLT blob too large\n", w->name);
 			return -E2BIG;
 		}
+		if (w->dai_type == SOF_DAI_DMIC) {
+			ret = sof_dsp_dmic_dai_config(t->sdev, rate, ch, bits,
+						      &w->link_tag);
+			if (ret < 0) {
+				tplg_err("%s: no link DMA (%d)\n", w->name,
+					 ret);
+				return ret;
+			}
+		}
 		return 0;
 	}
 
@@ -3664,6 +3700,8 @@ static int build_init_payload(struct tplg_state *t, struct prep_ctx *pcx,
 			tag = (uint32_t)pcx->host_tag;
 			if (w->dai_type == SOF_DAI_ALH && w->alh_dma_tag[i])
 				tag = w->alh_dma_tag[i];
+			else if (w->dai_type == SOF_DAI_DMIC && w->link_tag)
+				tag = w->link_tag;
 			d.dma_channel_id = tag - 1;
 			d.stream_id = tag;
 			d.device_count = 1;
@@ -3831,32 +3869,123 @@ static int volume_send(struct tplg_state *t, struct tplg_widget *w,
 	return ipc_large_config_set(t, w, IPC4_GAIN_PARAM_ID, &gp, sizeof(gp));
 }
 
-/* Send the default data of the module's bytes controls (filter
- * coefficients, processing configuration) right after it exists. */
-static int widget_send_bytes(struct tplg_state *t, struct tplg_widget *w)
+/* The value a switch or a list starts with: off, the first entry. */
+static int widget_send_default(struct tplg_state *t, struct tplg_widget *w,
+			       const struct tplg_kctl *kc, uint32_t param)
 {
-	int i, ret;
+	struct ipc4_ctl_payload pl;
+	uint32_t i, n = kc->num_channels;
 
-	for (i = 0; i < w->nkctl; i++) {
-		const struct tplg_kctl *kc = &w->kctl[i];
-		uint32_t type, size;
+	if (!n)
+		return 0;
+	kmemset(&pl, 0, sizeof(pl));
+	pl.id = (uint16_t)kc->index;
+	pl.num_elems = (uint16_t)n;
+	for (i = 0; i < n; i++)
+		pl.chan[i].channel = i;
+	return ipc_large_config_set(t, w, param, &pl,
+				    (uint32_t)(sizeof(pl) - sizeof(pl.chan) +
+					       n * sizeof(pl.chan[0])));
+}
 
-		if (kc->kind != TPLG_TYPE_BYTES || !kc->bytes ||
-		    kc->bytes_len < SOF_ABI_HDR_SIZE)
-			continue;
-		kmemcpy(&type, kc->bytes + 4, 4);
-		kmemcpy(&size, kc->bytes + 8, 4);
-		if (!size || size > kc->bytes_len - SOF_ABI_HDR_SIZE)
-			continue;
-		ret = ipc_large_config_set(t, w, type & 0xffu,
-					   kc->bytes + SOF_ABI_HDR_SIZE, size);
-		if (ret < 0) {
-			tplg_err("%s: control '%s' data rejected (%d)\n",
-				 w->name, kc->name, ret);
-			return ret;
-		}
+/* The beamformer's data on some machines is for more channels than its
+ * stream has, and the module then refuses to run.  When that data only
+ * passes every channel through, what belongs to the channels beyond the
+ * stream's is cut out: a filter each, then one entry each in the lists of
+ * inputs, of outputs and of streams, then the angle.  Returns the new size,
+ * 0 when the data is to be used as it is. */
+#define BEAM_HDR 28u /* size, filters, outputs, ... */
+#define BEAM_FILTER 28u /* length, shift, 8 unused, 4 coefficients */
+#define BEAM_ANGLE 8u
+
+static uint32_t beam_data_fit(const struct tplg_widget *w, const uint8_t *d,
+			      uint32_t size, uint8_t *to, uint32_t room)
+{
+	static const uint8_t uuid[16] = { 0x49, 0x17, 0x51, 0xdd, 0xfa, 0xd9,
+					  0x5c, 0x45, 0xb3, 0xa7, 0x13, 0x58,
+					  0x56, 0x93, 0xf1, 0xaf };
+	uint32_t ch = w->out_format.fmt_cfg & 0xffu, n, i, pos;
+	uint16_t f[14];
+
+	/* the size has to be exact, and whole words */
+	if (kmemcmp(w->uuid, uuid, 16) || size < BEAM_HDR || !ch || (ch & 1))
+		return 0;
+	kmemcpy(f, d, BEAM_HDR);
+	n = f[2];
+	if (n != f[3] || n <= ch || f[5] || f[6] != 1 || f[7] ||
+	    size != BEAM_HDR + n * (BEAM_FILTER + 6) + BEAM_ANGLE ||
+	    BEAM_HDR + ch * (BEAM_FILTER + 6) + BEAM_ANGLE > room)
+		return 0;
+	for (i = 0; i < n; i++) {
+		uint16_t c[14];
+
+		kmemcpy(c, d + BEAM_HDR + i * BEAM_FILTER, BEAM_FILTER);
+		if (c[0] != 4 || c[10] != 0x4000 || c[11] || c[12] || c[13])
+			return 0;
 	}
-	return 0;
+	kmemset(to, 0, room);
+	f[2] = f[3] = (uint16_t)ch;
+	pos = BEAM_HDR;
+	kmemcpy(to + pos, d + BEAM_HDR, ch * BEAM_FILTER);
+	pos += ch * BEAM_FILTER;
+	for (i = 0; i < 3; i++, pos += ch * 2)
+		kmemcpy(to + pos, d + BEAM_HDR + n * BEAM_FILTER + i * n * 2,
+			ch * 2);
+	kmemcpy(to + pos, d + size - BEAM_ANGLE, BEAM_ANGLE);
+	pos += BEAM_ANGLE;
+	f[0] = (uint16_t)pos;
+	f[1] = 0;
+	kmemcpy(to, f, BEAM_HDR);
+	return pos;
+}
+
+/* Send what the module's controls start with (filter coefficients,
+ * processing configuration, switches, lists) right after it exists.  Some
+ * modules cannot run without their data.  A gain module is left alone: its
+ * level comes with its configuration, and its switch would mute it. */
+static int widget_send_controls(struct tplg_state *t, struct tplg_widget *w)
+{
+	int i, ret = 0;
+
+	for (i = 0; i < w->nkctl && ret >= 0; i++) {
+		const struct tplg_kctl *kc = &w->kctl[i];
+		const uint8_t *data;
+		uint8_t fitted[320];
+		uint32_t type, size, fit;
+
+		switch (kc->kind) {
+		case TPLG_TYPE_MIXER:
+			if (kc->max == 1 && w->id != DAPM_PGA)
+				ret = widget_send_default(
+					t, w, kc, IPC4_SWITCH_CONTROL_PARAM_ID);
+			break;
+		case TPLG_TYPE_ENUM:
+			ret = widget_send_default(t, w, kc,
+						  IPC4_ENUM_CONTROL_PARAM_ID);
+			break;
+		case TPLG_TYPE_BYTES:
+			if (!kc->bytes || kc->bytes_len < SOF_ABI_HDR_SIZE)
+				break;
+			kmemcpy(&type, kc->bytes + 4, 4);
+			kmemcpy(&size, kc->bytes + 8, 4);
+			if (!size || size > kc->bytes_len - SOF_ABI_HDR_SIZE)
+				break;
+			data = kc->bytes + SOF_ABI_HDR_SIZE;
+			fit = beam_data_fit(w, data, size, fitted,
+					    sizeof(fitted));
+			if (fit) {
+				data = fitted;
+				size = fit;
+			}
+			ret = ipc_large_config_set(t, w, type & 0xffu, data,
+						   size);
+			break;
+		}
+		if (ret < 0)
+			tplg_err("%s: control '%s' rejected (%d)\n", w->name,
+				 kc->name, ret);
+	}
+	return ret;
 }
 
 static int widget_init(struct tplg_state *t, struct prep_ctx *pcx,
@@ -3930,7 +4059,7 @@ static int widget_init(struct tplg_state *t, struct prep_ctx *pcx,
 		mod_instance_free(t, w);
 		return ret;
 	}
-	ret = widget_send_bytes(t, w);
+	ret = widget_send_controls(t, w);
 	if (ret < 0)
 		return ret;
 	if (pcx && w->id == DAPM_PGA && pcx->rt->gain == (int)(w - t->w) &&
@@ -4333,6 +4462,7 @@ static int stream_prepare(struct tplg_state *t, struct tplg_pcm_int *pc,
 	struct tplg_stream_rt *rt = &pc->rt[dir];
 	struct pparams outp[TPLG_MAX_PATH];
 	struct prep_ctx pcx;
+	int directed[TPLG_MAX_PATH];
 	int i, k, ret;
 
 	kmemset(&pcx, 0, sizeof(pcx));
@@ -4501,17 +4631,42 @@ static int stream_prepare(struct tplg_state *t, struct tplg_pcm_int *pc,
 		rt->w_acq[k] = 1;
 	}
 
-	/* bindings */
-	for (i = 0; i < rt->nr; i++) {
-		struct tplg_route *r = &t->r[rt->r[i]];
+	/* Bindings.  The firmware knows which way a stream runs from its
+	 * gateways only and passes that on from module to module as they are
+	 * bound; a pipeline with a module it never reached cannot start.  So
+	 * every binding begins at a module that knows. */
+	for (k = 0; k < rt->nw; k++) {
+		const struct tplg_widget *w = &t->w[rt->w[k]];
 
+		directed[k] = widget_is_host(w) || widget_is_dai(w) ||
+			      w->use_count > 1;
+	}
+	for (k = 0; k < rt->nr; k++) {
+		struct tplg_route *r;
+		int pick = -1;
+
+		for (i = 0; i < rt->nr; i++) {
+			if (rt->r_acq[i])
+				continue;
+			r = &t->r[rt->r[i]];
+			if (directed[in_list(rt->w, rt->nw, r->src)] ||
+			    directed[in_list(rt->w, rt->nw, r->sink)]) {
+				pick = i;
+				break;
+			}
+			if (pick < 0)
+				pick = i;
+		}
+		r = &t->r[rt->r[pick]];
 		if (r->refs == 0) {
 			ret = route_bind(t, r);
 			if (ret < 0)
 				return ret;
 		}
 		r->refs++;
-		rt->r_acq[i] = 1;
+		rt->r_acq[pick] = 1;
+		directed[in_list(rt->w, rt->nw, r->src)] = 1;
+		directed[in_list(rt->w, rt->nw, r->sink)] = 1;
 	}
 
 	rt->prepared = 1;
@@ -4589,6 +4744,18 @@ static void sdw_enable_all(struct tplg_state *t, struct tplg_stream_rt *rt,
 	}
 }
 
+/* A program may try again and again: the first few times tell it all. */
+static void start_failed(const struct tplg_pcm_int *pc,
+			 struct tplg_stream_rt *rt, const char *step, int err)
+{
+	if (rt->start_errors < 4)
+		tplg_err("PCM %s: the firmware refused the pipelines' step \"%s\" (%d)%s\n",
+			 pc->pub.name, step, err,
+			 rt->start_errors == 3 ? "; not reported again" : "");
+	if (rt->start_errors < 0x7fffffff)
+		rt->start_errors++;
+}
+
 static int stream_trigger(struct tplg_state *t, struct tplg_pcm_int *pc,
 			  int dir, int cmd)
 {
@@ -4646,9 +4813,7 @@ static int stream_trigger(struct tplg_state *t, struct tplg_pcm_int *pc,
 		if (n) {
 			ret = ipc_pipes_set_state(t, ids, n, IPC4_PIPE_PAUSED);
 			if (ret < 0) {
-				tplg_err("PCM %s: pause before start failed "
-					 "(%d)\n",
-					 pc->pub.name, ret);
+				start_failed(pc, rt, "complete", ret);
 				return ret;
 			}
 			for (i = 0; i < n; i++)
@@ -4659,8 +4824,7 @@ static int stream_trigger(struct tplg_state *t, struct tplg_pcm_int *pc,
 	if (n) {
 		ret = ipc_pipes_set_state(t, ids, n, state);
 		if (ret < 0) {
-			tplg_err("PCM %s: pipelines to %s failed (%d)\n",
-				 pc->pub.name, pipe_state_name(state), ret);
+			start_failed(pc, rt, pipe_state_name(state), ret);
 			return ret;
 		}
 		for (i = 0; i < n; i++)
@@ -4692,6 +4856,8 @@ static int stream_trigger(struct tplg_state *t, struct tplg_pcm_int *pc,
 	}
 	if (cmd == SND_TRIGGER_STOP)
 		sdw_enable_all(t, rt, dir, 0);
+	if (state == IPC4_PIPE_RUNNING)
+		rt->start_errors = 0;
 	rt->pushed = cmd == SND_TRIGGER_PAUSE;
 	rt->state = state;
 	return 0;

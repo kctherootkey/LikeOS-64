@@ -360,8 +360,6 @@ void mm_flush_tlb(uint64_t virtual_addr)
 	__asm__ volatile("invlpg (%0)" : : "r"(virtual_addr) : "memory");
 	// SMP note: cross-CPU TLB invalidation is NOT done here.
 	// User pages: per-process CR3 means only the local CPU needs invlpg.
-	// Kernel SLAB pages: slab_free() calls smp_tlb_shootdown_sync()
-	// explicitly after unmapping, before recycling virtual addresses.
 	// Doing broadcast IPIs here caused an IPI storm (every COW fault
 	// would shootdown all CPUs, flushing their entire TLBs).
 }
@@ -389,12 +387,16 @@ uint64_t mm_get_kernel_heap_start(void)
 static bool is_page_allocated(uint64_t page);
 static void set_page_bit(uint64_t page);
 static void clear_page_bit(uint64_t page);
+static uint64_t g_low_pages, g_low_free;
+static uint64_t free_index_init(uint64_t *mem);
+static void free_index_set(uint64_t word);
 
 // Page table pool - Reserved from start of physical memory range.
 // All page tables are allocated from this pool, which is outside the bitmap range.
 // Size is calculated dynamically based on RAM: ~1 PT page per 2MB of RAM (worst case)
 static uint64_t pt_pool_size = 0; // Calculated at runtime
 static uint64_t pt_pool_phys_start = 0;
+#define PT_POOL_MAX_PAGES 12288 /* 48 MB */
 static uint64_t pt_pool_next = 0;
 static uint64_t pt_pool_freelist = 0; // Phys addr of first free recycled page
 static int pt_pool_initialized = 0;
@@ -497,9 +499,10 @@ static void reserve_bootloader_mapped_pages(void)
 	uint64_t heap_start_virt = mm_get_kernel_heap_start();
 	uint64_t heap_end_virt = heap_start_virt + KERNEL_HEAP_SIZE;
 
-	// Also reserve pages for bitmap (refcount array is now allocated separately)
-	uint64_t bitmap_end_virt =
-		(uint64_t)mm_state.physical_bitmap + mm_state.bitmap_size;
+	// Also reserve pages for bitmap and the index behind it (refcount array
+	// is now allocated separately)
+	uint64_t bitmap_end_virt = (uint64_t)mm_state.physical_bitmap +
+				   mm_state.bitmap_size + free_index_init(NULL);
 
 	// Find the highest virtual address we need to scan
 	uint64_t scan_end = bitmap_end_virt;
@@ -586,6 +589,9 @@ static void mark_usable_uefi_regions(void)
 		// Fallback: mark all as free (old behavior)
 		mm_memset(mm_state.physical_bitmap, 0, mm_state.bitmap_size);
 		mm_state.free_pages = mm_state.total_pages;
+		g_low_free = g_low_pages;
+		for (uint64_t w = 0; w < (mm_state.total_pages + 31) / 32; w++)
+			free_index_set(w);
 		mm_state.usable_pages = mm_state.total_pages;
 		return;
 	}
@@ -845,20 +851,106 @@ bool mm_phys_range_is_ram(uint64_t phys, uint64_t size)
 // Allocation hint - start searching from here for faster subsequent allocations
 static uint64_t g_alloc_hint = 0;
 
+/* The memory below 4 GB on a machine that also has memory above it: how many
+ * pages it spans (they are the first ones; 0 when there is no such split),
+ * how many of them are free, and how many ordinary allocations leave alone.
+ *
+ * Ordinary allocations use the memory above 4 GB first, and once that is all
+ * in use they use the low memory as well -- but not the last of it: a file
+ * cache that has grown over the whole machine would otherwise leave nothing
+ * there for devices that can only address 32 bits, nor a contiguous run for
+ * an allocation of several pages.  What is kept is 1/256 of the memory above
+ * 4 GB, at most a quarter of the low memory.  Guarded by mm_phys_lock. */
+static uint64_t g_low_pages, g_low_free, g_low_reserve;
+
+/* Which words of the page bitmap have a free page in them.
+ *
+ * With memory full of cached files nearly every word of the bitmap is all
+ * ones, and looking for one that is not took a walk over most of it for every
+ * page allocated: 2 MB of bitmap on a machine with 64 GB, with the lock every
+ * allocation needs held.  Here the lowest level has a bit per bitmap word
+ * and each level above it a bit per word of the one below, so the next free
+ * page is a few steps away whatever the machine's size.  Lies right behind
+ * the bitmap and is kept by set_page_bit() and clear_page_bit(). */
+#define FREE_INDEX_LEVELS 3
+static uint64_t *g_free_index[FREE_INDEX_LEVELS];
+static uint64_t g_free_index_words[FREE_INDEX_LEVELS];
+
+/* Lay the index out at `mem' for the bitmap's pages, or with mem 0 only say
+ * how many bytes it takes. */
+static uint64_t free_index_init(uint64_t *mem)
+{
+	uint64_t n = (mm_state.total_pages + 31) / 32, used = 0;
+
+	for (int l = 0; l < FREE_INDEX_LEVELS; l++) {
+		n = (n + 63) / 64;
+		if (mem) {
+			g_free_index[l] = mem + used;
+			g_free_index_words[l] = n;
+			mm_memset(g_free_index[l], 0, n * sizeof(uint64_t));
+		}
+		used += n;
+	}
+	return used * sizeof(uint64_t);
+}
+
+static void free_index_set(uint64_t word)
+{
+	for (int l = 0; l < FREE_INDEX_LEVELS; l++) {
+		uint64_t old = g_free_index[l][word / 64];
+
+		g_free_index[l][word / 64] = old | (1ULL << (word % 64));
+		if (old)
+			return; /* the levels above know already */
+		word /= 64;
+	}
+}
+
+static void free_index_clear(uint64_t word)
+{
+	for (int l = 0; l < FREE_INDEX_LEVELS; l++) {
+		if (g_free_index[l][word / 64] &= ~(1ULL << (word % 64)))
+			return; /* others below the same bit above */
+		word /= 64;
+	}
+}
+
+/* The first bitmap word from `word' on with a free page, or ~0. */
+static uint64_t free_index_next(uint64_t word)
+{
+	int l = 0;
+
+	for (;;) {
+		uint64_t i = word / 64, bits;
+
+		if (i >= g_free_index_words[l])
+			return (uint64_t)-1;
+		bits = g_free_index[l][i] >> (word % 64);
+		if (bits) {
+			word += __builtin_ctzll(bits);
+			if (l == 0)
+				return word;
+			word *= 64; /* down: the first bit below it */
+			l--;
+		} else if (l + 1 < FREE_INDEX_LEVELS) {
+			word = i + 1; /* up: the next word of this level */
+			l++;
+		} else {
+			word = (i + 1) * 64;
+		}
+	}
+}
+
 // Find first free bit in bitmap
 // Uses hint to avoid rescanning already-allocated low pages
 /* First free page in the bitmap words [begin_word, end_word), or -1. */
 static uint64_t find_free_page_in(uint64_t begin_word, uint64_t end_word)
 {
-	for (uint64_t i = begin_word; i < end_word; i++) {
-		if (mm_state.physical_bitmap[i] == 0xFFFFFFFF)
-			continue;
-		for (int bit = 0; bit < 32; bit++) {
-			if (!(mm_state.physical_bitmap[i] & (1 << bit)))
-				return i * 32 + bit;
-		}
-	}
-	return (uint64_t)-1;
+	uint64_t w = free_index_next(begin_word);
+
+	if (w >= end_word)
+		return (uint64_t)-1;
+	return w * 32 + __builtin_ctz(~mm_state.physical_bitmap[w]);
 }
 
 /* The first page at or above 4 GB, as a page index, or 0 when the managed
@@ -886,11 +978,12 @@ static uint64_t dma_boundary_page(void)
  * buffer, for the rest of the session.
  *
  * Keeping the low region for the allocations that cannot use anything else
- * is what a DMA zone is.  It is a preference, not a reservation: when high
- * memory is gone the low region is used rather than failing, because an
- * allocation that fails is worse than one a device cannot reach.
+ * is what a DMA zone is.  When high memory is gone the low region is used too,
+ * down to the reserve kept there; `reserve' takes from that as well, for the
+ * allocation that would otherwise fail -- which is worse than one a device
+ * cannot reach.
  */
-static uint64_t find_free_page(void)
+static uint64_t find_free_page(int reserve)
 {
 	BUG_ON(mm_state.physical_bitmap == NULL);
 	uint64_t num_words = mm_state.bitmap_size / sizeof(uint32_t);
@@ -917,8 +1010,9 @@ static uint64_t find_free_page(void)
 
 	/* Low memory: either this machine has none above 4 GB (in which case
 	 * the scan above already covered everything and this is the only
-	 * pass), or high memory is exhausted and reaching down here is better
-	 * than failing. */
+	 * pass), or high memory is exhausted. */
+	if (dma_words < num_words && !reserve && g_low_free <= g_low_reserve)
+		return (uint64_t)-1;
 	page = find_free_page_in(0, dma_words ? dma_words : num_words);
 	if (page != (uint64_t)-1)
 		return page; /* deliberately does not move the high hint */
@@ -932,7 +1026,12 @@ static void set_page_bit(uint64_t page)
 	uint64_t index = page / 32;
 	uint64_t bit = page % 32;
 	if (index < mm_state.bitmap_size / sizeof(uint32_t)) {
-		mm_state.physical_bitmap[index] |= (1 << bit);
+		if (page < g_low_pages &&
+		    !(mm_state.physical_bitmap[index] & (1U << bit)))
+			g_low_free--;
+		mm_state.physical_bitmap[index] |= (1U << bit);
+		if (mm_state.physical_bitmap[index] == 0xFFFFFFFFU)
+			free_index_clear(index);
 	}
 }
 
@@ -942,7 +1041,12 @@ static void clear_page_bit(uint64_t page)
 	uint64_t index = page / 32;
 	uint64_t bit = page % 32;
 	if (index < mm_state.bitmap_size / sizeof(uint32_t)) {
-		mm_state.physical_bitmap[index] &= ~(1 << bit);
+		if (page < g_low_pages &&
+		    (mm_state.physical_bitmap[index] & (1U << bit)))
+			g_low_free++;
+		if (mm_state.physical_bitmap[index] == 0xFFFFFFFFU)
+			free_index_set(index);
+		mm_state.physical_bitmap[index] &= ~(1U << bit);
 	}
 }
 
@@ -989,6 +1093,12 @@ void mm_initialize_physical_memory(uint64_t memory_size)
 	pt_pool_size = (pt_pool_size * 5) / 4; // Add 25% overhead
 	if (pt_pool_size < 256)
 		pt_pool_size = 256; // Minimum 1MB pool
+	/* Not beyond 80 MB: the pool is taken without asking whether it is
+	 * memory at all, and on many machines firmware keeps ranges from about
+	 * 150 MB on.  With 64 GB the pool would have reached to 190 MB.
+	 * Tables beyond it come from the page allocator. */
+	if (pt_pool_size > PT_POOL_MAX_PAGES)
+		pt_pool_size = PT_POOL_MAX_PAGES;
 
 	// Start at 32MB
 	pt_pool_phys_start = 32 * 1024 * 1024;
@@ -1074,6 +1184,11 @@ void mm_initialize_physical_memory(uint64_t memory_size)
 	// Then we'll mark only pages in UEFI usable regions as free.
 	mm_memset(mm_state.physical_bitmap, 0xFF, mm_state.bitmap_size);
 	mm_state.free_pages = 0;
+	/* Whole words of the bitmap, as find_free_page() splits it. */
+	free_index_init((uint64_t *)((uint8_t *)mm_state.physical_bitmap +
+				     mm_state.bitmap_size));
+	g_low_pages = (dma_boundary_page() + 31) / 32 * 32;
+	g_low_free = 0;
 
 	// Compute refcount array size but DON'T place it yet — we need the allocator
 	// running first so we can use properly-tracked physical pages.
@@ -1122,10 +1237,12 @@ void mm_initialize_physical_memory(uint64_t memory_size)
 			(mm_state.refcount_array_size + PAGE_SIZE - 1) /
 			PAGE_SIZE;
 
-		// Find a contiguous run of free pages in the bitmap.
+		// Find a contiguous run of free pages in the bitmap: above 4 GB
+		// where there is any, as the array grows with memory and
+		// would take much of what lies below.
 		uint64_t run_start = (uint64_t)-1;
 		uint64_t run_len = 0;
-		for (uint64_t p = 0; p < mm_state.total_pages; p++) {
+		for (uint64_t p = g_low_pages; p < mm_state.total_pages; p++) {
 			if (!is_page_allocated(p)) {
 				if (run_len == 0)
 					run_start = p;
@@ -1134,6 +1251,19 @@ void mm_initialize_physical_memory(uint64_t memory_size)
 					break;
 			} else {
 				run_len = 0;
+			}
+		}
+
+		if (run_len < refcount_pages && g_low_pages) {
+			run_len = 0;
+			for (uint64_t p = 0; p < mm_state.total_pages &&
+					     run_len < refcount_pages; p++) {
+				if (is_page_allocated(p)) {
+					run_len = 0;
+					continue;
+				}
+				if (run_len++ == 0)
+					run_start = p;
 			}
 		}
 
@@ -1202,7 +1332,14 @@ void mm_initialize_physical_memory(uint64_t memory_size)
 		}
 	}
 
-	kprintf("  Free pages after reservations: %lu\n", mm_state.free_pages);
+	if (g_low_pages) {
+		g_low_reserve = (mm_state.free_pages - g_low_free) / 256;
+		if (g_low_reserve > g_low_free / 4)
+			g_low_reserve = g_low_free / 4;
+	}
+
+	kprintf("  Free pages after reservations: %lu (%lu kept below 4 GB)\n",
+		mm_state.free_pages, g_low_reserve);
 	kprintf("Physical Memory Manager initialized\n");
 }
 
@@ -1216,7 +1353,7 @@ void mm_initialize_physical_memory(uint64_t memory_size)
  * which is the largest entry in the report and says nothing about who filled
  * it.  Threading the caller through costs one argument and makes that bucket
  * name the fault site, the GEM object or the page-table walker instead. */
-static uint64_t mm_alloc_page_do(void *caller)
+static uint64_t mm_take_page(void *caller, int reserve)
 {
 	uint64_t flags;
 	spin_lock_irqsave(&mm_phys_lock, &flags);
@@ -1226,7 +1363,7 @@ static uint64_t mm_alloc_page_do(void *caller)
 		return 0; // Out of memory
 	}
 
-	uint64_t page = find_free_page();
+	uint64_t page = find_free_page(reserve);
 	if (page == (uint64_t)-1) {
 		spin_unlock_irqrestore(&mm_phys_lock, flags);
 		return 0; // No free pages found
@@ -1247,6 +1384,37 @@ static uint64_t mm_alloc_page_do(void *caller)
 	}
 
 	spin_unlock_irqrestore(&mm_phys_lock, flags);
+	return phys;
+}
+
+/* How often an allocation that found no page reclaims and looks again:
+ * others may take what one round freed. */
+#define MM_RECLAIM_ROUNDS 16
+
+static uint64_t mm_alloc_page_do(void *caller)
+{
+	/* With interrupts off this may be an interrupt, or the caller may
+	 * hold one of the locks reclaim takes (they are all taken with
+	 * interrupts off): it gets what is free, down to the last page, which
+	 * is what the minimum level is kept for.  Anybody else makes room for
+	 * itself first: below the minimum it frees about as much as it takes,
+	 * and when there is no page at all it reclaims and tries again rather
+	 * than fail while the machine is full of file pages it could drop. */
+	int can_reclaim = irqs_enabled();
+	uint64_t phys;
+
+	if (can_reclaim && mm_get_avail_pages() < vm_wmark_min())
+		vm_direct_reclaim_some();
+	phys = mm_take_page(caller, 0);
+	for (int i = 0; !phys && can_reclaim && i < MM_RECLAIM_ROUNDS; i++) {
+		if (!vm_direct_reclaim(32))
+			break;
+		phys = mm_take_page(caller, 0);
+	}
+	if (!phys)
+		phys = mm_take_page(caller, 1);
+	if (!phys)
+		return 0;
 
 	/* Running low: the reclaim thread gives cache memory back before
 	 * allocations start to fail (one comparison when there is plenty). */
@@ -1322,7 +1490,7 @@ void mm_free_physical_page(uint64_t physical_address)
 	mm_state.free_pages++;
 
 	// Update allocation hint to allow reusing freed pages
-	if (page < g_alloc_hint) {
+	if (page < g_alloc_hint && page >= g_low_pages) {
 		g_alloc_hint = page;
 	}
 
@@ -1463,7 +1631,7 @@ void mm_free_physical_pages_batch(const uint64_t *phys, unsigned n)
 
 		clear_page_bit(page);
 		mm_state.free_pages++;
-		if (page < g_alloc_hint)
+		if (page < g_alloc_hint && page >= g_low_pages)
 			g_alloc_hint = page;
 	}
 	spin_unlock_irqrestore(&mm_phys_lock, flags);
@@ -1523,6 +1691,15 @@ uint64_t mm_get_free_pages(void)
 	return mm_state.free_pages;
 }
 
+uint64_t mm_get_avail_pages(void)
+{
+	uint64_t free = __atomic_load_n(&mm_state.free_pages, __ATOMIC_RELAXED);
+	uint64_t low = __atomic_load_n(&g_low_free, __ATOMIC_RELAXED);
+	uint64_t kept = low < g_low_reserve ? low : g_low_reserve;
+
+	return free > kept ? free - kept : 0;
+}
+
 /* All the RAM the machine has, in pages -- what the memory map reported as
  * usable, not the address span it is scattered over. */
 uint64_t mm_get_usable_pages(void)
@@ -1532,9 +1709,8 @@ uint64_t mm_get_usable_pages(void)
 }
 
 // Allocate contiguous physical pages (SMP-safe)
-static uint64_t mm_allocate_contiguous_pages_do(size_t page_count,
-						 size_t align_pages,
-						 void *caller)
+static uint64_t mm_take_contiguous_pages(size_t page_count,
+					 size_t align_pages, void *caller)
 {
 	if (page_count == 0) {
 		kprintf("mm_allocate_contiguous_pages: page_count is 0\n");
@@ -1567,7 +1743,7 @@ static uint64_t mm_allocate_contiguous_pages_do(size_t page_count,
 	// densely allocated low region on EVERY call, which made each block-sized
 	// kalloc() (2 contiguous pages) cost a near-full bitmap scan under this
 	// global lock.  Two passes cover the wrap-around.
-	static uint64_t next_fit_hint;
+	static uint64_t next_fit_hint, next_fit_high;
 	uint64_t limit = mm_state.total_pages - page_count;
 
 	/* Prefer memory a 32-bit device can address.
@@ -1590,24 +1766,43 @@ static uint64_t mm_allocate_contiguous_pages_do(size_t page_count,
 	}
 	if (next_fit_hint > dma_limit)
 		next_fit_hint = 0;
-	for (int pass = 0; pass < 3; pass++) {
+	if (next_fit_high <= dma_limit || next_fit_high > limit)
+		next_fit_high = dma_limit + 1;
+	for (int pass = 0; pass < 4; pass++) {
 		uint64_t begin = pass ? 0 : next_fit_hint;
 		uint64_t end = pass ? next_fit_hint : dma_limit + 1;
 
-		if (pass == 2) {
+		if (pass >= 2 && dma_limit == limit)
+			break;
+		if (pass == 3) {
+			begin = dma_limit + 1;
+			end = next_fit_high;
+		} else if (pass == 2) {
 			/* Nothing below 4 GB left. */
-			if (dma_limit == limit)
-				break;
 			WARN_RATELIMIT(
 				1,
 				"contiguous allocation of %lu pages served from above 4 GB - a 32-bit DMA device cannot address this",
 				(unsigned long)page_count);
-			begin = dma_limit + 1;
+			begin = next_fit_high;
 			end = limit + 1;
 		}
 		for (uint64_t start_page = begin; start_page < end;
 		     start_page++) {
 			bool found = true;
+
+			/* Pages in use are passed in one step: with memory
+			 * full there are millions to look at, under a lock
+			 * every allocation needs. */
+			if (!(start_page % 32)) {
+				uint64_t w = free_index_next(start_page / 32);
+
+				if (w >= (end + 31) / 32)
+					break;
+				if (w > start_page / 32) {
+					start_page = w * 32 - 1;
+					continue;
+				}
+			}
 
 			/* Alignment is in physical address terms, and the
 			 * managed range need not start on the boundary. */
@@ -1649,7 +1844,10 @@ static uint64_t mm_allocate_contiguous_pages_do(size_t page_count,
 						mm_state.page_refcounts
 							[start_page + i] = 1;
 				}
-				next_fit_hint = start_page + page_count;
+				if (pass >= 2)
+					next_fit_high = start_page + page_count;
+				else
+					next_fit_hint = start_page + page_count;
 				uint64_t result = mm_state.memory_start +
 						  (start_page * PAGE_SIZE);
 				spin_unlock_irqrestore(&mm_phys_lock, flags);
@@ -1662,10 +1860,72 @@ static uint64_t mm_allocate_contiguous_pages_do(size_t page_count,
 	return 0; // No contiguous block found
 }
 
+/* Up to this many pages are worth reclaiming for until a run turns up; a
+ * longer one may never do, however much is given back for it. */
+#define MM_CONTIG_SMALL 8
+
+static uint64_t mm_allocate_contiguous_pages_do(size_t page_count,
+						 size_t align_pages,
+						 void *caller)
+{
+	int rounds = page_count <= MM_CONTIG_SMALL ? 32 : 4;
+	int can_reclaim = irqs_enabled(); /* see mm_alloc_page_do() */
+	unsigned long want = page_count * 4;
+	uint64_t phys;
+
+	if (want < 64)
+		want = 64;
+	if (want > 4096)
+		want = 4096;
+	if (can_reclaim && mm_get_avail_pages() < vm_wmark_min())
+		vm_direct_reclaim_some();
+	phys = mm_take_contiguous_pages(page_count, align_pages, caller);
+	while (!phys && page_count && page_count <= mm_state.total_pages &&
+	       can_reclaim && rounds-- > 0) {
+		if (!vm_direct_reclaim(want))
+			break;
+		phys = mm_take_contiguous_pages(page_count, align_pages,
+						caller);
+	}
+	vm_check_free_memory();
+	return phys;
+}
+
 uint64_t mm_allocate_contiguous_pages(size_t page_count)
 {
 	return mm_allocate_contiguous_pages_do(page_count, 1,
 					       __builtin_return_address(0));
+}
+
+uint64_t mm_allocate_contiguous_pages_high(size_t page_count)
+{
+	uint64_t flags, run = 0, phys = 0;
+	void *caller = __builtin_return_address(0);
+
+	(void)caller; /* recorded only when page-owner tracking is built */
+	spin_lock_irqsave(&mm_phys_lock, &flags);
+	for (uint64_t p = g_low_pages; page_count && g_low_pages &&
+				       p < mm_state.total_pages; p++) {
+		if (is_page_allocated(p)) {
+			run = 0;
+			continue;
+		}
+		if (++run < page_count)
+			continue;
+		p -= page_count - 1; /* the run's first page */
+		for (uint64_t i = p; i < p + page_count; i++) {
+			set_page_bit(i);
+			mm_state.free_pages--;
+			PAGE_OWNER_SET(i, caller);
+			if (mm_state.page_refcounts)
+				mm_state.page_refcounts[i] = 1;
+		}
+		phys = mm_state.memory_start + p * PAGE_SIZE;
+		break;
+	}
+	spin_unlock_irqrestore(&mm_phys_lock, flags);
+	return phys ? phys :
+		      mm_allocate_contiguous_pages_do(page_count, 1, caller);
 }
 
 uint64_t mm_allocate_contiguous_pages_aligned(size_t page_count,
@@ -2119,8 +2379,8 @@ void mm_initialize_virtual_memory(void)
 	g_kernel_pml4_phys = get_cr3() & ~0xFFFULL;
 
 	/* Device mappings outside the direct map get a bounded window of
-	 * their own: the few MB left after the heap and the bitmap end where
-	 * the slab's range begins. */
+	 * their own: the few MB left after the heap and the bitmap are not
+	 * enough. */
 	mm_state.next_virtual_addr = MMIO_VIRT_BASE;
 
 	kprintf("  Page tables at: %p\n", mm_state.pml4_table);
@@ -5909,20 +6169,12 @@ static bool mm_phys_is_mappable(uint64_t phys)
 	return phys != 0 && phys < g_direct_map_limit;
 }
 
-/* Allocate a page for a fault, reclaiming first if the free list has run dry.
+/* Allocate a page for a fault.
  *
- * The reference's allocator does not report failure until it has tried to
- * make room: its slow path reclaims and retries, and only an allocation that
- * still cannot be satisfied afterwards fails.  Ours reported failure straight
- * away, so a machine whose memory had all ended up in the page cache killed
- * whatever touched a lazy mapping next -- a browser tab, or the terminal it
- * was started from -- while megabytes of clean, droppable file pages sat
- * there unreclaimed.
- *
- * This sits at the fault rather than inside mm_allocate_physical_page()
- * because reclaim takes page-cache locks and the allocator is reached from
- * places that hold them; a fault is process context with nothing of the sort
- * held, which is why the page-in below is allowed to sleep on disk here.
+ * mm_alloc_page_do() has reclaimed before it reports failure.  A fault can do
+ * more: it is process context with no filesystem or page-cache lock held, so
+ * it may wait -- for the writeback thread, or for a killed process's memory --
+ * instead of failing a program that touched a perfectly valid mapping.
  *
  * Clean pages only.  Writing dirty ones back needs the filesystem's I/O lock
  * for writing, and a fault can already hold it shared -- the same reasoning
@@ -5941,18 +6193,8 @@ static uint64_t mm_alloc_page_reclaim_do(void *caller)
 	if (likely(phys != 0))
 		return phys;
 
-	/* A small batch, the size the reference uses for one reclaim round.
-	 * Asking for thousands here would not find them any faster -- the
-	 * scan is bounded either way -- and this runs on a fault, where the
-	 * work is paid for by whoever touched the page. */
-	pagecache_shrink(32, 0);
-	pagecache_request_writeback();
-	vm_wake_reclaim();
-	phys = mm_alloc_page_do(caller);
-	if (phys)
-		return phys;
-
-	/* Nothing to reclaim: the machine is out of memory.  The allocation
+	/* The allocator has reclaimed what it could already, and nothing is
+	 * left to give: the machine is out of memory.  The allocation
 	 * is not failed here: the process using the most memory is killed,
 	 * this waits for that memory to come back, and only an allocation
 	 * still unmet after that fails.  Failing at once instead
@@ -5976,7 +6218,6 @@ static uint64_t mm_alloc_page_reclaim_do(void *caller)
 		if (signal_pending(cur))
 			return 0;
 		hrtimer_sleep_until(hrtimer_now_ns() + MM_OOM_NAP_NS, NULL);
-		pagecache_shrink(32, 0);
 		phys = mm_alloc_page_do(caller);
 		if (phys)
 			return phys;
@@ -6007,30 +6248,13 @@ static uint64_t mm_alloc_page_for_fault(void)
  * allocates meanwhile.  For the same callers as above: process context, no
  * filesystem lock held.
  *
- * In batches, because pagecache_shrink() holds the LRU lock with interrupts
- * off for the whole of one call and bounds its scan by what it was asked
- * for: one request for a thousand frames would be one long interrupts-off
- * scan.  A batch that reclaims nothing means the cache has no clean pages
- * left to give, and asking again would only repeat the scan. */
+ * A short answer means the cache has no clean pages left to give. */
 uint64_t mm_reclaim_for_pages(uint64_t pages)
 {
 	uint64_t need = pages + PC_HIGH_WATERMARK_PAGES;
-	uint64_t reclaimed = 0;
+	uint64_t avail = mm_get_avail_pages();
 
-	while (mm_state.free_pages < need) {
-		uint64_t want = need - mm_state.free_pages;
-		unsigned long got;
-
-		if (want > 128)
-			want = 128;
-		got = pagecache_shrink(want, 0);
-		if (got == 0)
-			break;
-		reclaimed += got;
-	}
-	if (mm_state.free_pages < need)
-		pagecache_request_writeback();
-	return reclaimed;
+	return avail < need ? vm_direct_reclaim(need - avail) : 0;
 }
 
 /* ==========================================================================

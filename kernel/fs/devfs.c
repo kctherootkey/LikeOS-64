@@ -427,12 +427,13 @@ unsigned devfs_node_in_use(const struct devfs_node *node)
  * ever grants: read and write on a uaccess node, for the user logged in on
  * the console (tty_console_uid()), when every id the check could use is that
  * user's -- so a set-id program run by that user gets no more than its ids
- * would.  Everything else, including every refusal, is the ordinary
- * mode-bit and ACL decision. */
+ * would.  A DEVFS_UACCESS_LOGIN node also wants the process to belong to
+ * the login at the console (tty_console_session()).  Everything else,
+ * including every refusal, is the ordinary mode-bit and ACL decision. */
 static int devfs_permission(const char *path, unsigned long ino, int want)
 {
 	cred_t *c = current_cred();
-	uint32_t owner;
+	uint32_t owner, session;
 	uint64_t fl;
 	int uaccess = 0;
 	char resolved[DEVFS_NODE_PATH_MAX];
@@ -452,7 +453,17 @@ static int devfs_permission(const char *path, unsigned long ino, int want)
 		}
 	}
 	spin_unlock_irqrestore(&g_nodes_lock, fl);
-	if (!uaccess || !tty_console_uid(&owner) || owner == 0)
+	if (uaccess == DEVFS_UACCESS_LOGIN) {
+		task_t *t = sched_current();
+
+		if (!t || !tty_console_session(&owner, &session) ||
+		    __atomic_load_n(&t->login_session, __ATOMIC_ACQUIRE) !=
+			    session)
+			return ST_UNSUPPORTED;
+	} else if (!uaccess || !tty_console_uid(&owner)) {
+		return ST_UNSUPPORTED;
+	}
+	if (owner == 0)
 		return ST_UNSUPPORTED;
 	if (c->uid != owner || c->euid != owner || c->fsuid != owner)
 		return ST_UNSUPPORTED;

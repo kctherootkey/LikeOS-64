@@ -7587,7 +7587,7 @@ static void alc_apply_sku(struct hda_codec *c, struct alc_state *st)
 	const uint8_t *ports;
 	struct hda_widget *w;
 	uint8_t hp;
-	int i, have_hp = 0;
+	int i, have_hp = 0, have_spk = 0, lines = 0;
 
 	if ((st->ops & ALC_OP_SKU_IGNORE) || !st->sku_valid) {
 		if (st->init_amp == ALC_INIT_UNDEFINED)
@@ -7614,14 +7614,24 @@ static void alc_apply_sku(struct hda_codec *c, struct alc_state *st)
 		return;
 
 	/* Board says "mute speakers on headphone": make sure the parser sees
-	 * a headphone on the indicated port if the BIOS forgot to mark one. */
+	 * a headphone on the indicated port if the BIOS forgot to mark one.
+	 * Several line outs without a speaker are a surround set: there is
+	 * nothing to mute, and each of them is what it says. */
 	for (i = 0; i < c->num_nodes; i++) {
 		w = &c->w[i];
 		if (w->type == AC_WID_PIN && !cfg_unconnected(w->pin_cfg) &&
 		    cfg_device(w->pin_cfg) == AC_JACK_HP_OUT)
 			have_hp = 1;
+		if (w->type == AC_WID_PIN && !cfg_unconnected(w->pin_cfg) &&
+		    (cfg_device(w->pin_cfg) == AC_JACK_SPEAKER ||
+		     (cfg_device(w->pin_cfg) == AC_JACK_LINE_OUT &&
+		      cfg_internal(w->pin_cfg))))
+			have_spk = 1;
+		else if (w->type == AC_WID_PIN && !cfg_unconnected(w->pin_cfg) &&
+			 cfg_device(w->pin_cfg) == AC_JACK_LINE_OUT)
+			lines++;
 	}
-	if (have_hp)
+	if (have_hp || (!have_spk && lines > 1))
 		return;
 	switch (st->family) {
 	case ALC_FAM_269:
@@ -7658,17 +7668,6 @@ static void alc_apply_sku(struct hda_codec *c, struct alc_state *st)
  * Pin configuration sanity
  * ========================================================================== */
 
-static int cfg_is_output(uint32_t cfg)
-{
-	switch (cfg_device(cfg)) {
-	case AC_JACK_LINE_OUT:
-	case AC_JACK_SPEAKER:
-	case AC_JACK_HP_OUT:
-		return 1;
-	}
-	return 0;
-}
-
 static void alc_set_default(struct hda_codec *c, uint8_t nid, uint32_t cfg,
 			    int need_out)
 {
@@ -7685,10 +7684,12 @@ static void alc_set_default(struct hda_codec *c, uint8_t nid, uint32_t cfg,
 
 /* Firmware without a Realtek verb table (some coreboot builds, bare
  * evaluation boards) leaves every pin unconfigured, and the parser would
- * find nothing to play to.  Invent the usual layout for the chip family. */
+ * find nothing to play to.  Invent the usual layout for the chip family.
+ * A chip with any pin configured has just that: some boards use a second one
+ * for nothing but a digital output or a microphone. */
 static void alc_fill_missing_pins(struct hda_codec *c, struct alc_state *st)
 {
-	int i, outs = 0, zeros = 0, pins = 0, laptop;
+	int i, used = 0, zeros = 0, pins = 0, laptop;
 	uint8_t ignore = 0;
 
 	switch (st->family) {
@@ -7720,10 +7721,10 @@ static void alc_fill_missing_pins(struct hda_codec *c, struct alc_state *st)
 			zeros++;
 			continue;
 		}
-		if (!cfg_unconnected(w->pin_cfg) && cfg_is_output(w->pin_cfg))
-			outs++;
+		if (!cfg_unconnected(w->pin_cfg))
+			used++;
 	}
-	if (outs) {
+	if (used) {
 		/* a configured board: an all-zero word is "not programmed",
 		 * not "line out jack, association 0" */
 		if (zeros) {
@@ -7742,7 +7743,7 @@ static void alc_fill_missing_pins(struct hda_codec *c, struct alc_state *st)
 
 	laptop = st->sku_valid ? st->sku_platform_laptop :
 				 st->family == ALC_FAM_269;
-	snd_info("hda", "%s: BIOS left no output pin configured; "
+	snd_info("hda", "%s: BIOS left no pin configured; "
 		"using a default %s layout\n",
 		c->chip_name, laptop ? "laptop" : "desktop");
 
@@ -8606,9 +8607,7 @@ static void alc_recipe_pre(struct hda_codec *c, struct alc_state *st)
 			"amplifier's driver, headphones work directly\n",
 			c->chip_name);
 	if (ops & ALC_OP_INV_DMIC)
-		snd_info("hda", "%s: inverted stereo digital mic; record "
-			"it as mono\n",
-			c->chip_name);
+		c->inv_dmic = 1;
 }
 
 /* Jack behaviour the board needs, decided before the generic init. */
@@ -8829,6 +8828,7 @@ static int alc_pre_parse(struct hda_codec *c)
 	mm_memset(st, 0, sizeof(*st));
 	c->vendor_data = st;
 
+	c->single_adc_amp = 1;
 	st->vendor_id = c->vendor_id;
 	st->codec_ssid = c->subsystem_id;
 	st->sku_hp_port = -1;

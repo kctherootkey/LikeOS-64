@@ -169,6 +169,18 @@ uint64_t mm_get_free_pages(void)
 	return 1UL << 20; /* plenty: reclaim never runs on its own */
 }
 
+uint64_t mm_get_avail_pages(void)
+{
+	return mm_get_free_pages();
+}
+
+/* No table bigger than the boot one here. */
+uint64_t mm_allocate_contiguous_pages_high(size_t page_count)
+{
+	(void)page_count;
+	return 0;
+}
+
 /* Reclaim levels (kernel/mm/vmscan.c), far below the free pages above. */
 uint64_t vm_wmark_min(void)
 {

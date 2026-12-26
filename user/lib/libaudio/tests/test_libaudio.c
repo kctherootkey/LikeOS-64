@@ -1775,6 +1775,91 @@ static void tc4_service(struct scenario *sc)
 	/* the second request: as an old service would, hang up */
 }
 
+/* The microphone's levels and inputs; then an old service hangs up. */
+static void tc6_service(struct scenario *sc)
+{
+	struct aud_capture_controls cc;
+	struct aud_level l;
+	struct aud_mute m;
+	struct aud_set_output so;
+	struct aud_outputs in;
+	struct aud_subscribe sb;
+	struct aud_notify n;
+
+	if (srv_hello(sc->fd, AUD_CLIENT_CONTROL, NULL) < 0)
+		return;
+	CHECK(srv_expect(sc->fd, AUD_MSG_GET_CAPTURE_CONTROLS, NULL, 0) == 0);
+	memset(&cc, 0xff, sizeof(cc));
+	cc.boost = 40;
+	cc.boost_db = 1200;
+	srv_send(sc->fd, AUD_MSG_GET_CAPTURE_CONTROLS, &cc, sizeof(cc));
+	CHECK(srv_expect(sc->fd, AUD_MSG_SET_CAPTURE_VOLUME, &l, sizeof(l)) == 0);
+	CHECK_EQ(l.level, 73);
+	srv_send(sc->fd, AUD_MSG_OK, NULL, 0);
+	CHECK(srv_expect(sc->fd, AUD_MSG_SET_MIC_BOOST, &l, sizeof(l)) == 0);
+	CHECK_EQ(l.level, 0);
+	srv_send(sc->fd, AUD_MSG_OK, NULL, 0);
+	CHECK(srv_expect(sc->fd, AUD_MSG_SET_CAPTURE_MUTE, &m, sizeof(m)) == 0);
+	CHECK_EQ(m.mute, 1);
+	srv_send(sc->fd, AUD_MSG_OK, NULL, 0);
+	CHECK(srv_expect(sc->fd, AUD_MSG_GET_INPUTS, NULL, 0) == 0);
+	memset(&in, 0, sizeof(in));
+	in.count = 2;
+	in.out[1].id = 5;
+	in.out[1].active = 9;
+	srv_send(sc->fd, AUD_MSG_GET_INPUTS, &in, sizeof(in));
+	CHECK(srv_expect(sc->fd, AUD_MSG_SET_INPUT, &so, sizeof(so)) == 0);
+	CHECK(so.mode == 1 /* by id */ && so.id == 5);
+	srv_send(sc->fd, AUD_MSG_OK, NULL, 0);
+	CHECK(srv_expect(sc->fd, AUD_MSG_SUBSCRIBE, &sb, sizeof(sb)) == 0);
+	CHECK_EQ(sb.mask, AUD_SUB_CAPTURE);
+	srv_send(sc->fd, AUD_MSG_OK, NULL, 0);
+	memset(&n, 0, sizeof(n));
+	n.what = AUD_NOTIFY_CAPTURE;
+	n.a = 300;
+	n.b = 20;
+	n.c = 4;
+	srv_send(sc->fd, AUD_MSG_NOTIFY, &n, sizeof(n));
+	/* the next request: as an old service would, hang up */
+	CHECK(srv_expect(sc->fd, AUD_MSG_GET_INPUTS, NULL, 0) == 0);
+}
+
+static void test_mic_controls(void)
+{
+	struct scenario sc;
+	struct aud_capture_controls cc;
+	struct aud_outputs in;
+	struct aud_notify n;
+	int err = 0, i;
+	la_ctl *c;
+
+	printf("microphone: levels, inputs, notifications\n");
+	c = lai_ctl_open_fd(scenario_start(&sc, tc6_service), NULL, &err);
+	CHECK(c != NULL);
+	if (c) {
+		CHECK_EQ(la_get_capture_controls(c, NULL), -EINVAL);
+		CHECK_EQ(la_get_capture_controls(c, &cc), 0);
+		CHECK(cc.volume == 100 && cc.boost == 40 && cc.mute == 1 &&
+		      cc.boost_db == 1200 && cc.reserved[6] == 0);
+		CHECK_EQ(la_set_capture_volume(c, 101), -EINVAL);
+		CHECK_EQ(la_set_capture_volume(c, 73), 0);
+		CHECK_EQ(la_set_mic_boost(c, 0), 0);
+		CHECK_EQ(la_set_capture_mute(c, 2), 0);
+		CHECK_EQ(la_get_inputs(c, &in), 0);
+		CHECK(in.count == 2 && in.out[1].id == 5 &&
+		      in.out[1].active == 1);
+		CHECK_EQ(la_set_input(c, 1, 5), 0);
+		CHECK_EQ(la_subscribe(c, AUD_SUB_CAPTURE), 0);
+		for (i = 0; i < 200 && la_next_notify(c, &n) == 0; i++)
+			lai_sleep_ms(5);
+		CHECK(n.what == AUD_NOTIFY_CAPTURE && n.a == 100 &&
+		      n.b == 20 && n.c == 1);
+		CHECK_EQ(la_get_inputs(c, &in), -ENOTSUP);
+		la_ctl_close(c);
+	}
+	scenario_end(&sc);
+}
+
 static void test_capture_refusals(void)
 {
 	struct scenario sc;
@@ -1889,6 +1974,7 @@ int main(void)
 	test_capture_basic();
 	test_capture_overflow();
 	test_capture_refusals();
+	test_mic_controls();
 	test_latency_ts();
 
 	printf("\n%d checks, %d failures\n", g_checks, g_failures);

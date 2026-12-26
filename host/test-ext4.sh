@@ -53,6 +53,10 @@
 #                                filesystem e2fsck -fn finds clean
 #   host/test-ext4.sh fuzz [N]   metadata fuzzing, read-only and read-write,
 #                                new seeds (N iterations each, default 300)
+#   host/test-ext4.sh big        a folder unpacked and moved like an archive's
+#                                on 3 TB and 12 TB filesystems (sparse
+#                                images) whose only free blocks are at the
+#                                far end
 #
 # Every run is bounded (timeout, and a memory-capped scope when systemd
 # allows one).  Work files go to $TMPDIR/likeos-test-ext4.
@@ -543,6 +547,85 @@ t_regress() {
 		bad regress-rename
 	fi
 	rm -f "$c"
+
+	# No free block, no free inode: "no space left", not "out of memory"
+	f="$W/regress-full.img"
+	rm -f "$f"
+	truncate -s 8M "$f"
+	{
+		echo mount
+		for i in $(seq 1 21); do echo "write /f$i text:x"; done
+		echo "=NOSPC write /one-more text:x
+			=NOSPC mkdir /one-more-dir
+			umount"
+	} > "$W/regress-full.txt"
+	mkfs.ext4 -q -F -m 0 -b 1024 -N 32 "$f"
+	if run regress-full "$f" -s "$W/regress-full.txt" &&
+	   fsck_clean regress-full "$f"; then
+		ok regress-full-inodes
+	else
+		bad regress-full-inodes
+	fi
+	mkfs.ext4 -q -F -m 0 -b 1024 -N 32 "$f"
+	n=$(dumpe2fs -h "$f" 2>/dev/null | awk '/^Free blocks/{print $3}')
+	printf 'write /dev/null fill\nfallocate fill 0 %s\n' $((n - 1)) > "$W/full.dbg"
+	debugfs -w -f "$W/full.dbg" "$f" > /dev/null 2>&1
+	if run regress-full "$f" -c "mount
+		=NOSPC mkdir /no-room
+		umount" && fsck_clean regress-full "$f"; then
+		ok regress-full-blocks
+	else
+		bad regress-full-blocks
+	fi
+	rm -f "$f"
+
+	# A directory with an index (more names than one block holds) moved to
+	# another parent: its ".." is in the root of the index, whose checksum
+	# is not a leaf's.  What an archive unpacked into a folder of its own
+	# does at its end.  3000 names on 1 KB blocks give the index many
+	# leaves.
+	for v in 4096-64csum 4096-no64 1024-64csum 4096-nocsum; do
+		img=$(mkimg $v)
+		c=$(copy "$img" regress-index-move-$v)
+		n=300
+		[ $v = 1024-64csum ] && n=3000
+		{
+			echo "mount
+				mkdir /out
+				mkdir /out/in"
+			for i in $(seq 1 $n); do
+				echo "write /out/in/.unpack-$i text:$i"
+				echo "mv /out/in/.unpack-$i /out/in/IMG_$i.MOV"
+			done
+			echo "mv /out/in /.tmp-in
+				rmdir /out
+				mv /.tmp-in /out
+				ls /out
+				cycle
+				ls /out
+				check /out/IMG_$n.MOV text:$n
+				mkdir /p
+				mv /out /p/moved
+				write /p/moved/new-after-the-move text:x
+				unlink /p/moved/IMG_7.MOV
+				sync
+				dropcaches
+				ls /p/moved
+				check /p/moved/IMG_8.MOV text:8
+				=NOT_FOUND stat /p/moved/IMG_7.MOV
+				stat /p/moved/..
+				stat /p
+				umount"
+		} > "$W/regress-index-move.txt"
+		if run regress-index-move-$v "$c" -s "$W/regress-index-move.txt" &&
+		   [ "$(grep -c 'IMG_[0-9]*\.MOV' "$W/regress-index-move-$v.out")" -ge $((3 * n - 1)) ] &&
+		   fsck_clean regress-index-move-$v "$c"; then
+			ok regress-index-move-$v
+		else
+			bad regress-index-move-$v
+		fi
+		rm -f "$c"
+	done
 
 	# ext2/ext3 (no extents feature): files and directories get the
 	# classic block map (an extent tree there is what every other reader
@@ -1314,6 +1397,59 @@ EOF2
 	done
 }
 
+t_big() {
+	local s f b i left n
+	for s in 3 12; do
+		f="$W/big-$s.img"
+		rm -f "$f"
+		truncate -s ${s}T "$f"
+		mkfs.ext4 -q -F -m 0 -O ^64bit \
+			-E lazy_itable_init=1,lazy_journal_init=1 "$f"
+		b=$(dumpe2fs -h "$f" 2>/dev/null | awk '/^Block count/{print $3}')
+		# All but the last 3 % (the inode tables are half of that) given to
+		# files nobody reads.
+		left=$((b / 1000 * 970))
+		i=0
+		while [ $left -gt 0 ]; do
+			n=$((left > 2000000000 ? 2000000000 : left))
+			echo "write /dev/null fill$i"
+			echo "fallocate fill$i 0 $n"
+			left=$((left - n))
+			i=$((i + 1))
+		done > "$W/big.dbg"
+		debugfs -w -f "$W/big.dbg" "$f" > /dev/null 2>&1
+		{
+			echo "mount
+				mkdir /out
+				mkdir /out/in"
+			for i in $(seq 1 300); do
+				echo "write /out/in/.unpack-$i text:$i"
+				echo "mv /out/in/.unpack-$i /out/in/IMG_$i.MOV"
+			done
+			echo "mv /out/in /.tmp-in
+				rmdir /out
+				mv /.tmp-in /out
+				cycle
+				ls /out"
+			for i in $(seq 1 300); do
+				echo "check /out/IMG_$i.MOV text:$i"
+			done
+			echo umount
+		} > "$W/big.txt"
+		n=0
+		if run big-$s "$f" -s "$W/big.txt"; then
+			n=$(debugfs -R "blocks /out/IMG_300.MOV" "$f" 2>/dev/null |
+				awk '{print $1}')
+		fi
+		if [ "${n:-0}" -gt $((b / 100 * 95)) ] && fsck_clean big-$s "$f"; then
+			ok "big-$s-TB"
+		else
+			bad "big-$s-TB"
+		fi
+		rm -f "$f"
+	done
+}
+
 case $WHAT in
 all)
 	t_sector; t_idle; t_journal; t_locks; t_dircsum; t_handles; t_regress
@@ -1331,7 +1467,8 @@ statfs) t_statfs ;;
 matrix) t_matrix ;;
 powercut) t_powercut ;;
 fuzz) t_fuzz "${2:-300}" ;;
-*) echo "usage: host/test-ext4.sh [all|sector|idle|journal|locks|dircsum|handles|regress|badblk|errors|statfs|matrix|powercut|fuzz [N]]" >&2; exit 2 ;;
+big) t_big ;;
+*) echo "usage: host/test-ext4.sh [all|sector|idle|journal|locks|dircsum|handles|regress|badblk|errors|statfs|matrix|powercut|fuzz [N]|big]" >&2; exit 2 ;;
 esac
 echo "test-ext4: $PASS passed, $FAIL failed${FAILS:+ (}${FAILS# }${FAILS:+)}"
 [ $FAIL = 0 ]

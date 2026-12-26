@@ -1469,7 +1469,7 @@ int drm_dev_register(struct drm_device *dev, const struct drm_driver *drv,
 	 * for as long as that login lasts (devfs: uaccess) -- the desktop's
 	 * GL clients and the X server rendering for them run as that user.
 	 * The primary node does not: holding it is reading the screen. */
-	n->uaccess = 1;
+	n->uaccess = DEVFS_UACCESS_USER;
 	n->major = DRM_MAJOR;
 	n->minor = (uint32_t)(DRM_RENDER_MINOR_BASE + dev->index);
 	n->ops = &drm_node_ops;

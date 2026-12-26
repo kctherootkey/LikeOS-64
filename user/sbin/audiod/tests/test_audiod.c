@@ -1148,6 +1148,54 @@ static void test_config(void)
 	CHECK(state_parse(sb, strlen(sb), &st) < 0 && st.vol_l == 0 &&
 		      st.mute == 0,
 	      "bad state values accepted");
+
+	/* the microphone's: absent keys leave a level unset */
+	st.mic_vol = st.mic_boost = MIC_UNSET;
+	st.mic_mute = 0;
+	const char *sm = "mic_boost=40\nmic_mute=1\ninput_mode=id\n"
+			 "input_id=2\nmic_volume=101\n";
+	CHECK(state_parse(sm, strlen(sm), &st) == 0 &&
+		      st.mic_vol == MIC_UNSET && st.mic_boost == 40 &&
+		      st.mic_mute == 1 && st.in_mode == OUTSEL_ID &&
+		      st.in_id == 2,
+	      "microphone state parse");
+}
+
+/* The microphone's gain: scaled in place, held at full scale, silent when
+ * muted, and moving without a jump. */
+static void test_cap_gain(void)
+{
+	int16_t s[2 * 100];
+	float f[2 * 100];
+
+	CHECK(cap_boost_gain(0) == 1.0f && cap_boost_gain(100) > 31.6f &&
+		      cap_boost_gain(100) < 31.7f &&
+		      cap_boost_gain(1000) == cap_boost_gain(100),
+	      "boost range");
+	for (int i = 0; i < 200; i++)
+		s[i] = (int16_t)(i & 1 ? -1000 : 1000);
+	cap_gain(SF_S16LE, 2, s, 100, 1.0f, 1.0f);
+	CHECK(s[0] == 1000 && s[199] == -1000, "unity changed the samples");
+	cap_gain(SF_S16LE, 2, s, 100, 4.0f, 4.0f);
+	CHECK(abs(s[0] - 4000) <= 1 && abs(s[199] + 4000) <= 1,
+	      "gain 4: %d %d", s[0], s[199]);
+	cap_gain(SF_S16LE, 2, s, 100, 100.0f, 100.0f);
+	CHECK(s[0] > 32700 && s[1] < -32700, "not held at full scale: %d %d",
+	      s[0], s[1]);
+	for (int i = 0; i < 200; i++)
+		f[i] = 0.5f;
+	cap_gain(SF_F32LE, 2, f, 100, 1.0f, 0.0f);
+	int falling = 1;
+	for (int i = 2; i < 200; i += 2)
+		if (f[i] > f[i - 2] || f[i - 2] - f[i] > 0.006f)
+			falling = 0;
+	CHECK(falling && f[0] > 0.49f && fabsf(f[199]) < 1e-5f,
+	      "the gain does not glide");
+	cap_gain(SF_F32LE, 2, f, 100, 0.0f, 0.0f);
+	int quiet = 1;
+	for (int i = 0; i < 200; i++)
+		quiet = quiet && f[i] == 0.0f;
+	CHECK(quiet, "muted samples are not silent");
 }
 
 /* Recording: root, or the `audio' group as the connection's group or one of
@@ -1171,12 +1219,31 @@ static void test_capture_access(void)
 	      "an account without groups is refused");
 	CHECK(!capture_access_ok(1000, 29, (uint32_t)-1, with, 3),
 	      "without an audio group only root records");
+
+	CHECK(capture_console_decide(1000, "1000\n", "7 1000\n", "7"),
+	      "the user at the machine records");
+	CHECK(capture_console_decide(1000, "1000\n", "7 1000\n", "7\n"),
+	      "a final newline is no difference");
+	CHECK(!capture_console_decide(1000, "1000\n", "7 1000\n", "8"),
+	      "the same user over the network is refused");
+	CHECK(!capture_console_decide(1000, "1000\n", "7 1000\n",
+				      "4294967295"),
+	      "a process of no login is refused");
+	CHECK(!capture_console_decide(1001, "1000\n", "7 1000\n", "7"),
+	      "another user is refused");
+	CHECK(!capture_console_decide(1000, "1000\n", "7 1001\n", "7"),
+	      "a console that changed hands is refused");
+	CHECK(!capture_console_decide(1000, "", "", ""), "nobody logged in");
+	CHECK(!capture_console_decide(1000, "1000\n", "7 1000\n", "7 1000"),
+	      "a session text with more in it is refused");
+	CHECK(!capture_console_ok(1000, 0), "no process, no login");
 }
 
 int main(void)
 {
 	log_set_level(AL_ERR);
 	test_capture_access();
+	test_cap_gain();
 	test_convert();
 	test_chmap();
 	test_resample();

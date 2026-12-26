@@ -15,8 +15,8 @@
 // patch, interrupt masks, jack detection set-up and defaults.
 //
 // Data ports: DP5 (headphone path), DP6 (speaker path), DP7 (spare)
-// playback; DP1 (headset microphone, up to 4 channels) and DP2 (digital
-// microphones) capture.  The internal mixer routes DP5/DP6 to the speaker
+// playback; DP1 (digital microphones, up to 4 channels) and DP2 (headset
+// microphone) capture.  The internal mixer routes DP5/DP6 to the speaker
 // (AMP1/AMP2) and headphone (AMP3/AMP4) outputs; with only one playback
 // stream both outputs take it and the routing decides what sounds.
 //
@@ -64,12 +64,19 @@
 #define CS_ADC_B_CTRL1 0x00008000
 #define CS_ADC_B_CTRL2 0x00008004
 #define CS_PGA_WIDESWING 0x80u
+#define CS_DECIM_HPF_CTRL1 0x0000803C
+#define CS_DECIM_HPF_CTRL3 0x00008044
+#define CS_DECIM_HPF_CTRL4 0x00008048
+#define CS_B_DECIM_HPF_CTRL5 0x000082A0
+#define CS_B_DECIM_HPF_CTRL6 0x000082A4
+#define CS_DECIM_HPF_EN 0x1u
+#define CS_DECIM_HPF_CF 0x6u /* corner frequency, 3 = settles fastest */
 #define CS_DECIM_VOL_CTRL_CH1_CH2 0x00008050
 #define CS_DECIM_VOL_CTRL_CH3_CH4 0x00008054
 #define CS_DECIM_VOL_CTRL_UPDATE 0x00008058
 #define CS_B_DECIM_VOL_CTRL_CH1_CH2 0x00008280
 #define CS_B_DECIM_VOL_CTRL_CH3_CH4 0x00008284
-#define CS_B_DECIM_VOL_CTRL_UPDATE 0x0000829C
+#define CS_B_DECIM_VOL_CTRL_CH5_CH6 0x00008290
 #define CS_DECIM_LO_MUTE 0x00008000u /* first decimator of a pair */
 #define CS_DECIM_LO_VOL 0x00003FC0u
 #define CS_DECIM_HI_MUTE 0x80000000u
@@ -82,6 +89,8 @@
 #define CS_SPK_VOL_0DB 128u /* the limit: 0 dB */
 #define CS_SWIRE_DP1_CH1_INPUT 0x0000C280
 #define CS_SWIRE_DP1_CH2_INPUT 0x0000C290
+#define CS_SWIRE_DP1_CH3_INPUT 0x0000C2A0
+#define CS_SWIRE_DP1_CH4_INPUT 0x0000C2B0
 #define CS_SWIRE_DP2_CH1_INPUT 0x0000C2C0
 #define CS_SWIRE_DP2_CH2_INPUT 0x0000C2D0
 #define CS_AMP1MIX_INPUT1 0x0000C620
@@ -123,6 +132,8 @@
 #define CS_ADC2_EN 0x2u
 #define CS_PDM1_DIN_L_EN 0x4u
 #define CS_PDM1_DIN_R_EN 0x8u
+#define CS_PDM2_DIN_L_EN 0x10u
+#define CS_PDM2_DIN_R_EN 0x20u
 #define CS_BLOCK_EN6 0x00010114
 #define CS_MIXER_EN 0x1u
 #define CS_BLOCK_EN8 0x0001011C
@@ -251,9 +262,12 @@
 /* mixer sources */
 #define CS_SRC_NONE 0x00
 #define CS_SRC_DECIM1 0x10
-#define CS_SRC_DECIM2 0x11
-#define CS_SRC_DECIM3 0x12
-#define CS_SRC_DECIM4 0x13
+/* the decimators behind PDM2: numbers 3/4 on the A part, 5/6 on the B part */
+#define CS_SRC_PDM2_L 0x12
+#define CS_SRC_PDM2_R 0x13
+/* the decimators behind PDM1 on the B part (3/4) */
+#define CS_SRC_B_PDM1_L 0x80
+#define CS_SRC_B_PDM1_R 0x81
 #define CS_SRC_DP5RX1 0x28
 #define CS_SRC_DP5RX2 0x29
 #define CS_SRC_DP6RX1 0x2A
@@ -262,8 +276,8 @@
 #define CS_SRC_DP7RX2 0x2D
 
 /* data ports */
-#define CS_DP_HS_MIC 1
-#define CS_DP_DMIC 2
+#define CS_DP_DMIC 1
+#define CS_DP_HS_MIC 2
 #define CS_DP_HP 5
 #define CS_DP_SPK 6
 #define CS_DP_SPARE 7
@@ -272,6 +286,7 @@
 #define CS_SPK_TIMEOUT_MS 100
 #define CS_HP_TIMEOUT_MS 2000
 #define CS_LOAD_TIMEOUT_MS 1000
+#define CS_MIC_SETTLE_MS 150
 #define CS_FW_MAX_BYTES (256u * 1024u)
 
 /* ==========================================================================
@@ -307,6 +322,9 @@ struct cs42l43 {
 	uint32_t rate;
 	uint32_t play_ports; /* bit n: playback data port n prepared */
 	uint32_t cap_ports;
+	uint32_t dmic_ch; /* channels of the digital microphone stream */
+	uint32_t mic_en; /* microphone inputs switched on (CS_BLOCK_EN3) */
+	int mic_settling; /* just switched on: keep them muted */
 
 	/* outputs */
 	int spk_on, hp_on; /* routing wants */
@@ -940,58 +958,98 @@ static void cs_apply_power(struct cs42l43 *cs)
 
 static void cs_decim_apply(struct cs42l43 *cs)
 {
-	uint32_t reg = cs->variant_b ? CS_B_DECIM_VOL_CTRL_CH1_CH2 :
-				       CS_DECIM_VOL_CTRL_CH1_CH2;
-	uint32_t upd = cs->variant_b ? CS_B_DECIM_VOL_CTRL_UPDATE :
-				       CS_DECIM_VOL_CTRL_UPDATE;
+	static const uint32_t regs_a[] = { CS_DECIM_VOL_CTRL_CH1_CH2,
+					   CS_DECIM_VOL_CTRL_CH3_CH4 };
+	static const uint32_t regs_b[] = { CS_B_DECIM_VOL_CTRL_CH1_CH2,
+					   CS_B_DECIM_VOL_CTRL_CH3_CH4,
+					   CS_B_DECIM_VOL_CTRL_CH5_CH6 };
+	const uint32_t *regs = cs->variant_b ? regs_b : regs_a;
+	int pairs = cs->variant_b ? 3 : 2;
 	uint32_t vol = cs->cap_vol > 100 ? 100 : cs->cap_vol;
 	uint32_t code = vol * 0xBF / 100; /* -64 dB .. +31.5 dB */
-	int mute = cs->cap_mute || !vol;
+	int mute = cs->cap_mute || !vol || cs->mic_settling;
 
-	/* pair 1/2 (A: ADC/PDM1, B: ADCs) and pair 3/4 (B: PDM1) */
-	for (int pair = 0; pair < 2; pair++) {
-		uint32_t r = reg + 4u * (uint32_t)pair;
+	for (int pair = 0; pair < pairs; pair++) {
 		uint32_t v = ((code << 6) & CS_DECIM_LO_VOL) |
 			     ((code << 22) & CS_DECIM_HI_VOL);
 		if (mute)
 			v |= CS_DECIM_LO_MUTE | CS_DECIM_HI_MUTE;
-		cs_upd(cs, r,
+		cs_upd(cs, regs[pair],
 		       CS_DECIM_LO_VOL | CS_DECIM_HI_VOL | CS_DECIM_LO_MUTE |
 			       CS_DECIM_HI_MUTE,
 		       v);
 	}
-	cs_wr(cs, upd, 0xf);
-	cs_wr(cs, upd, 0);
+	if (!cs->variant_b) {
+		cs_wr(cs, CS_DECIM_VOL_CTRL_UPDATE, 0xf);
+		cs_wr(cs, CS_DECIM_VOL_CTRL_UPDATE, 0);
+	}
 }
 
+/* The high-pass filters of the decimators in use: at their fastest corner
+ * while an input settles, else at the lowest one. */
+static void cs_decim_filter(struct cs42l43 *cs, int fast)
+{
+	uint32_t v = CS_DECIM_HPF_EN | (fast ? CS_DECIM_HPF_CF : 0);
+
+	cs_upd(cs, CS_DECIM_HPF_CTRL1, CS_DECIM_HPF_EN | CS_DECIM_HPF_CF, v);
+	cs_upd(cs, CS_DECIM_HPF_CTRL3, CS_DECIM_HPF_EN | CS_DECIM_HPF_CF, v);
+	cs_upd(cs, CS_DECIM_HPF_CTRL4, CS_DECIM_HPF_EN | CS_DECIM_HPF_CF, v);
+	if (cs->variant_b) {
+		cs_upd(cs, CS_B_DECIM_HPF_CTRL5,
+		       CS_DECIM_HPF_EN | CS_DECIM_HPF_CF, v);
+		cs_upd(cs, CS_B_DECIM_HPF_CTRL6,
+		       CS_DECIM_HPF_EN | CS_DECIM_HPF_CF, v);
+	}
+}
+
+/* Codec lock held.  May sleep: a microphone that is switched on is kept
+ * silent until its bias and offset have settled, so a recording does not
+ * begin with a thump. */
 static void cs_capture_route(struct cs42l43 *cs)
 {
+	const uint32_t all = CS_ADC1_EN | CS_PDM1_DIN_L_EN | CS_PDM1_DIN_R_EN |
+			     CS_PDM2_DIN_L_EN | CS_PDM2_DIN_R_EN;
 	uint32_t en = 0;
-	uint32_t d1 = CS_SRC_DECIM1, d2 = CS_SRC_DECIM2;
 
 	if (cs->cap_ports & (1u << CS_DP_HS_MIC)) {
 		/* headset microphone: ADC1, mono on both channels */
 		en |= CS_ADC1_EN;
-		cs_upd(cs, CS_SWIRE_DP1_CH1_INPUT, CS_MIXER_SRC_MASK, d1);
-		cs_upd(cs, CS_SWIRE_DP1_CH2_INPUT, CS_MIXER_SRC_MASK, d1);
+		cs_upd(cs, CS_SWIRE_DP2_CH1_INPUT, CS_MIXER_SRC_MASK,
+		       CS_SRC_DECIM1);
+		cs_upd(cs, CS_SWIRE_DP2_CH2_INPUT, CS_MIXER_SRC_MASK,
+		       CS_SRC_DECIM1);
 	}
 	if (cs->cap_ports & (1u << CS_DP_DMIC)) {
-		/* digital microphones on PDM1: decimators 1/2 on the A
-		 * part (shared with ADC1), 3/4 on the B part */
-		if (cs->variant_b) {
-			d1 = CS_SRC_DECIM3;
-			d2 = CS_SRC_DECIM4;
-		} else if (en & CS_ADC1_EN) {
-			/* both at once on an A part: the headset wins */
-			d1 = d2 = CS_SRC_DECIM1;
-		}
-		if (d1 != CS_SRC_DECIM1 || !(en & CS_ADC1_EN))
+		/* The built-in digital microphones are wired to PDM2.  A
+		 * second pair on PDM1 can be had on the B part only: on the
+		 * A part that input shares its decimators with the headset
+		 * microphone. */
+		int four = cs->variant_b && cs->dmic_ch > 2;
+
+		en |= CS_PDM2_DIN_L_EN | CS_PDM2_DIN_R_EN;
+		if (four)
 			en |= CS_PDM1_DIN_L_EN | CS_PDM1_DIN_R_EN;
-		cs_upd(cs, CS_SWIRE_DP2_CH1_INPUT, CS_MIXER_SRC_MASK, d1);
-		cs_upd(cs, CS_SWIRE_DP2_CH2_INPUT, CS_MIXER_SRC_MASK, d2);
+		cs_upd(cs, CS_SWIRE_DP1_CH1_INPUT, CS_MIXER_SRC_MASK,
+		       CS_SRC_PDM2_L);
+		cs_upd(cs, CS_SWIRE_DP1_CH2_INPUT, CS_MIXER_SRC_MASK,
+		       CS_SRC_PDM2_R);
+		cs_upd(cs, CS_SWIRE_DP1_CH3_INPUT, CS_MIXER_SRC_MASK,
+		       four ? CS_SRC_B_PDM1_L : CS_SRC_NONE);
+		cs_upd(cs, CS_SWIRE_DP1_CH4_INPUT, CS_MIXER_SRC_MASK,
+		       four ? CS_SRC_B_PDM1_R : CS_SRC_NONE);
 	}
-	cs_upd(cs, CS_BLOCK_EN3,
-	       CS_ADC1_EN | CS_PDM1_DIN_L_EN | CS_PDM1_DIN_R_EN, en);
+	if (en & ~cs->mic_en) {
+		cs->mic_settling = 1;
+		cs_decim_apply(cs);
+		cs_decim_filter(cs, 1);
+		cs_upd(cs, CS_BLOCK_EN3, all, en);
+		sdw_msleep(CS_MIC_SETTLE_MS);
+		cs_decim_filter(cs, 0);
+		cs->mic_settling = 0;
+	} else {
+		cs_upd(cs, CS_BLOCK_EN3, all, en);
+	}
+	cs->mic_en = en;
 	cs_decim_apply(cs);
 }
 
@@ -1298,6 +1356,7 @@ static int cs_init(struct sdw_slave *s)
 	cs->booted = 0;
 	cs->pll_on = 0;
 	cs->spk_powered = cs->hp_powered = 0;
+	cs->mic_en = 0;
 	cs->jack_present = 0;
 	for (int i = 0; i < CS_IRQ_NREG; i++)
 		cs->irq_seen[i] = 0;
@@ -1435,7 +1494,6 @@ static int cs_prepare(struct sdw_slave *s, int dir, int port, uint32_t rate,
 	struct cs42l43 *cs = cs_of(s);
 	int code, rc;
 
-	(void)ch;
 	(void)bits;
 	if (!cs || !cs->booted)
 		return -ENODEV;
@@ -1461,6 +1519,8 @@ static int cs_prepare(struct sdw_slave *s, int dir, int port, uint32_t rate,
 		cs_apply_power(cs);
 	} else {
 		cs->cap_ports |= 1u << port;
+		if (port == CS_DP_DMIC)
+			cs->dmic_ch = ch;
 		cs_capture_route(cs);
 	}
 	snd_mutex_unlock(&cs->lock);
@@ -1727,6 +1787,10 @@ static long cs_dump(struct sdw_slave *s, char *buf, size_t len)
 			      cs->hp_powered ? " powered" : "", cs->hp_vol[0],
 			      cs->hp_vol[1], cs->master_vol,
 			      cs->master_mute ? " muted" : "");
+	pos = sdw_dump_printf(buf, len, pos,
+			      "    microphones: inputs 0x%x, %u channels, vol %u%s\n",
+			      cs->mic_en, cs->dmic_ch, cs->cap_vol,
+			      cs->cap_mute ? " muted" : "");
 	pos = sdw_dump_printf(buf, len, pos,
 			      "    jack %s%s report 0x%x tip/ring 0x%x faults %u\n",
 			      cs->jack_present ? "plugged" : "empty",

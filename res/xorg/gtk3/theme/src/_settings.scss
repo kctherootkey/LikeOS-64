@@ -141,6 +141,15 @@ $st-badge-bg: $color-control-pressed;
     padding-bottom: 0;
   }
 
+  // ---- sound -----------------------------------------------------------------------
+
+  // Rows of one height, whatever stands at their right.
+  .st-tall-row { min-height: 44px; }
+  .st-tall-row scale { padding-top: 8px; padding-bottom: 8px; }
+  label.st-value { color: $color-text; font-size: $type-body; }
+  // Muted: the level stays to be seen, its colour goes.
+  scale.st-muted highlight { background-image: none; background-color: $color-text-disabled; }
+
   // ---- footer --------------------------------------------------------------------
 
   .st-footer {

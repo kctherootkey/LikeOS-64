@@ -311,6 +311,52 @@ int hda_controller_dsp_owned(const pci_device_t *pci);
 /* For the SOF driver taking a controller over: stop all DMA, disable and
  * free the interrupt, disconnect the HDA card.  0 or -ENODEV. */
 int hda_controller_release(const pci_device_t *pci);
+
+/* ---- the DSP beside the HDA driver -------------------------------------------- */
+
+/* On many notebooks the HDA codec plays the speakers and the headset jack
+ * while the built-in microphones are digital ones wired to the audio DSP.
+ * The HDA driver then keeps the controller, its interrupt and the card; the
+ * DSP driver runs its firmware beside it, borrows DMA engines while it needs
+ * them, and adds the microphones to the card as one more PCM device. */
+struct hda_controller;
+
+struct hda_dsp_ops {
+	/* Interrupt handler: `streams' are the borrowed engines whose
+	 * status is pending, by index.  1 when the DSP had something. */
+	int (*irq)(void *priv, uint32_t streams);
+	/* 1 while the microphones can record.  Any context. */
+	int (*usable)(void *priv);
+	long (*diag)(void *priv, char *buf, size_t len);
+};
+
+/* The codecs this driver found on the function's link; 0 when it does not
+ * drive the function or found none. */
+uint16_t hda_dsp_codec_mask(const pci_device_t *pci);
+/* Join the controller the HDA driver runs.  NULL when it has no card. */
+struct hda_controller *hda_dsp_attach(const pci_device_t *pci,
+				      const struct hda_dsp_ops *ops,
+				      void *priv);
+/* Leave again; every engine must have been given back. */
+void hda_dsp_detach(struct hda_controller *ctrl);
+/* The interrupt reaches the driver (0: positions must be polled). */
+int hda_dsp_has_irq(struct hda_controller *ctrl);
+/* Add the microphones to the card: `cap' describes what they record,
+ * `priv' becomes the PCM device's private data.  0 or -errno. */
+int hda_dsp_add_mic(struct hda_controller *ctrl, const char *name,
+		    const struct snd_pcm_ops *ops, const struct snd_pcm_hw *cap,
+		    void *priv, struct snd_pcm **out);
+/* Which microphone records may have changed: tell the card's listeners. */
+void hda_dsp_mic_changed(struct hda_controller *ctrl);
+
+/* hda_stream.c: borrow an engine for the DSP.  Its index, or -EBUSY. */
+int hda_dsp_stream_get(struct hda_controller *ctrl, int direction);
+void hda_dsp_stream_put(struct hda_controller *ctrl, int index);
+/* The engine's bit in INTCTL, which both drivers change. */
+void hda_dsp_stream_int(struct hda_controller *ctrl, int index, int on);
+/* End of an interrupt served for both drivers: when a source is still
+ * pending, make the controller signal it again. */
+void hda_dsp_irq_rearm(struct hda_controller *ctrl);
 /* For the display driver (Haswell/Broadwell display HDA): the current
  * CDCLK in kHz, so the link BCLK M/N divider can be reprogrammed. */
 void hda_controller_set_cdclk(int cdclk_khz);

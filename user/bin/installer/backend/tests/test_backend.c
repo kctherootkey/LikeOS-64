@@ -430,6 +430,8 @@ static void test_answers(void)
 	strcpy(a.cfg.layouts[1], "us");
 	strcpy(a.cfg.hostname, "box-1");
 	strcpy(a.cfg.root_password, "r00t pass \"quoted\" # not a comment");
+	CHECK(a.cfg.user_extra_groups == 0, "no device groups by default");
+	a.cfg.user_extra_groups = 1;
 	strcpy(a.cfg.user.fullname, "Ada Lovelace");
 	strcpy(a.cfg.user.username, "ada");
 	strcpy(a.cfg.user.password, "secret\\backslash");
@@ -549,6 +551,7 @@ static void test_answers_nomem(void)
 	memset(a.cfg.user.fullname, 'n', 120);
 	a.cfg.user.fullname[120] = '\0';
 	strcpy(a.cfg.user.username, "longuser");
+	a.cfg.user_extra_groups = 1;
 	CHECK(il_answers_save(ctx, path, &a, 1) == 0, "save long values: %s",
 	      il_last_error(ctx));
 	CHECK(il_answers_load(ctx, path, &b) == 0 &&
@@ -1206,7 +1209,7 @@ static void test_config_accounts(const char *resetc)
 	CHECK(file_has(p, "root:x:0:0:root:/root:/bin/bash\n"), "root kept");
 	CHECK(stat(p, &st) == 0 && (st.st_mode & 0777) == 0644, "passwd 0644");
 	snprintf(p, sizeof(p), "%s/etc/group", root);
-	CHECK(file_has(p, "\naudio:x:29:ada\n") && file_has(p, "\nrender:x:108:ada\n")
+	CHECK(file_has(p, "\naudio:x:29:\n") && file_has(p, "\nrender:x:108:\n")
 	      && file_has(p, "\nusers:x:100:ada\n") &&
 	      file_has(p, "\nada:x:1000:\n") && file_has(p, "\nvideo:x:44:\n"),
 	      "groups");

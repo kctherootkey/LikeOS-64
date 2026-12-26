@@ -483,6 +483,11 @@ void mm_free_physical_page(uint64_t physical_address)
 	mm_free_contiguous_pages(physical_address, 1);
 }
 
+uint64_t mm_allocate_contiguous_pages_high(size_t page_count)
+{
+	return mm_allocate_contiguous_pages(page_count);
+}
+
 uint64_t mm_allocate_physical_page_reclaim(void)
 {
 	uint64_t p = mm_allocate_physical_page();
@@ -500,6 +505,11 @@ uint64_t mm_get_free_pages(void)
 	return test_pages_limit > test_pages_live ?
 		       test_pages_limit - test_pages_live :
 		       0;
+}
+
+uint64_t mm_get_avail_pages(void)
+{
+	return mm_get_free_pages();
 }
 
 void mm_close_deferred(struct task *t)

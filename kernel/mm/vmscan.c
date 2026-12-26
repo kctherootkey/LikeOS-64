@@ -148,28 +148,46 @@ static unsigned long vm_shrink_caches(int priority)
 
 /* ---- the reclaim thread ----------------------------------------------- */
 
-/* Batches of the page cache's own reclaim: it holds its LRU lock with
- * interrupts off for the length of one call, so one call stays short. */
-#define VM_PC_BATCH 128
+/* Pages looked at in one go before free memory is checked again. */
+#define VM_PC_SCAN 2048
 
+/* The page cache's share at priority p: 1/2^p of it is LOOKED AT, and what is
+ * not in use of that is freed.  A stretch of pages that are all in use is
+ * passed over, not taken for the end of what there is to free. */
 static unsigned long vm_shrink_pagecache(int priority)
 {
 	pc_stats_t st;
-	unsigned long want, got = 0;
+	unsigned long scan, got = 0;
 
 	pagecache_get_stats(&st);
-	want = (unsigned long)(st.total_pages >> priority);
-	if (want < 32)
-		want = 32;
-	while (want) {
-		unsigned long n = want > VM_PC_BATCH ? VM_PC_BATCH : want;
-		unsigned long r = pagecache_shrink(n, 0);
+	scan = (unsigned long)(st.total_pages >> priority);
+	if (scan < 256)
+		scan = 256;
+	while (scan && mm_get_avail_pages() < vm_wmark_high()) {
+		unsigned long n = scan > VM_PC_SCAN ? VM_PC_SCAN : scan;
 
-		got += r;
-		want -= n;
-		if (r == 0 || mm_get_free_pages() >= vm_wmark_high())
-			break;
+		got += pagecache_reclaim(n, n);
+		scan -= n;
 	}
+	return got;
+}
+
+unsigned long vm_direct_reclaim(unsigned long pages)
+{
+	unsigned long got = pagecache_reclaim(pages, 0);
+
+	if (got < pages)
+		pagecache_request_writeback();
+	vm_wake_reclaim();
+	return got;
+}
+
+unsigned long vm_direct_reclaim_some(void)
+{
+	unsigned long got = pagecache_reclaim(32, 256);
+
+	if (!got)
+		pagecache_request_writeback();
 	return got;
 }
 
@@ -179,15 +197,17 @@ static unsigned long vm_shrink_pagecache(int priority)
  * can be dropped too. */
 #define VM_PRIORITY_START 10
 
-static void vm_reclaim(void)
+static unsigned long vm_reclaim(void)
 {
 	int priority = VM_PRIORITY_START;
+	unsigned long total = 0;
 
-	while (mm_get_free_pages() < vm_wmark_high() && priority >= 0) {
+	while (mm_get_avail_pages() < vm_wmark_high() && priority >= 0) {
 		unsigned long freed = vm_shrink_pagecache(priority);
 
 		freed += vm_shrink_caches(priority);
-		if (mm_get_free_pages() >= vm_wmark_high())
+		total += freed;
+		if (mm_get_avail_pages() >= vm_wmark_high())
 			break;
 		if (!freed) {
 			if (priority == 0)
@@ -197,8 +217,9 @@ static void vm_reclaim(void)
 			priority--;
 		}
 	}
-	if (mm_get_free_pages() < vm_wmark_high())
+	if (mm_get_avail_pages() < vm_wmark_high())
 		pagecache_request_writeback();
+	return total;
 }
 
 static volatile int g_reclaim_wanted;
@@ -215,14 +236,21 @@ static void vm_reclaim_thread(void *arg)
 	g_reclaim_ready = 1;
 	for (;;) {
 		task_t *self = sched_current();
+		int woken = 1; /* a request ends the wait early */
 
-		if (g_reclaim_wanted || mm_get_free_pages() < vm_wmark_low()) {
+		if (g_reclaim_wanted || mm_get_avail_pages() < vm_wmark_low()) {
 			g_reclaim_wanted = 0;
-			vm_reclaim();
-			continue;
+			if (vm_reclaim() ||
+			    mm_get_avail_pages() >= vm_wmark_low())
+				continue;
+			/* Memory is short and no cache has any to give:
+			 * looking again at once would find the same.  Wait
+			 * the full time, whoever asks. */
+			woken = 0;
 		}
 		if (self) {
-			self->wait_channel = (void *)&g_reclaim_wanted;
+			self->wait_channel =
+				woken ? (void *)&g_reclaim_wanted : NULL;
 			self->wakeup_tick =
 				timer_ticks() + (timer_get_frequency() / 10);
 			task_set_blocked(self);
@@ -244,7 +272,7 @@ void vm_wake_reclaim(void)
 
 void vm_check_free_memory(void)
 {
-	if (mm_get_free_pages() < vm_wmark_low())
+	if (mm_get_avail_pages() < vm_wmark_low())
 		vm_wake_reclaim();
 }
 

@@ -7,6 +7,8 @@
 //     user sitting at the machine who turns the volume down);
 //   - another stream's volume, or killing it: its owner (same uid) or root;
 //   - switching the card: root only;
+//   - the microphone's settings: whoever may record (nobody else gets to
+//     unmute it);
 //   - the stream list: everyone sees every stream, but the names of other
 //     users' streams (window titles, file names) are blanked unless the
 //     caller is root.
@@ -169,6 +171,48 @@ static void set_output(struct client *c, const struct aud_set_output *so)
 		 so->mode, so->id);
 }
 
+static void set_mic(struct client *c, uint32_t type, const uint8_t *p)
+{
+	struct aud_level l;
+	struct aud_mute m;
+	struct aud_set_output so;
+	int rc;
+
+	if (!capture_allowed(c)) {
+		client_send_error(c, EACCES,
+				  "the microphone's settings need a login at "
+				  "the machine or membership in group "
+				  AUDIOD_GROUP);
+		return;
+	}
+	switch (type) {
+	case AUD_MSG_SET_CAPTURE_VOLUME:
+		memcpy(&l, p, sizeof(l));
+		rc = mic_set_volume(l.level);
+		break;
+	case AUD_MSG_SET_MIC_BOOST:
+		memcpy(&l, p, sizeof(l));
+		rc = mic_set_boost(l.level);
+		break;
+	case AUD_MSG_SET_CAPTURE_MUTE:
+		memcpy(&m, p, sizeof(m));
+		rc = mic_set_mute(m.mute);
+		break;
+	default:
+		memcpy(&so, p, sizeof(so));
+		rc = mic_set_input(so.mode, so.id);
+		break;
+	}
+	if (rc < 0)
+		client_send_error(c, -rc,
+				  rc == -ENOENT ? "no such input"
+				  : rc == -EINVAL
+					  ? "invalid microphone setting"
+					  : "the card refused the setting");
+	else
+		client_send_ok(c);
+}
+
 int control_handle(struct client *c, uint32_t type, const uint8_t *p,
 		   uint32_t len)
 {
@@ -190,6 +234,24 @@ int control_handle(struct client *c, uint32_t type, const uint8_t *p,
 		client_send(c, AUD_MSG_GET_CAPTURE_INFO, &ci, sizeof(ci));
 		return 0;
 	}
+	case AUD_MSG_GET_CAPTURE_CONTROLS: {
+		struct aud_capture_controls cc;
+		mic_fill(&cc);
+		client_send(c, AUD_MSG_GET_CAPTURE_CONTROLS, &cc, sizeof(cc));
+		return 0;
+	}
+	case AUD_MSG_GET_INPUTS: {
+		struct aud_outputs in;
+		mic_get_inputs(&in);
+		client_send(c, AUD_MSG_GET_INPUTS, &in, sizeof(in));
+		return 0;
+	}
+	case AUD_MSG_SET_CAPTURE_VOLUME:
+	case AUD_MSG_SET_MIC_BOOST:
+	case AUD_MSG_SET_CAPTURE_MUTE:
+	case AUD_MSG_SET_INPUT:
+		set_mic(c, type, p);
+		return 0;
 	case AUD_MSG_GET_MASTER_VOLUME: {
 		struct aud_volume v;
 		memset(&v, 0, sizeof(v));

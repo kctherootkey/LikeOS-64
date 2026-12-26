@@ -1343,7 +1343,7 @@ void il_config_defaults(struct il_config *cfg)
 	cfg->nlayouts = 1;
 	copy_str(cfg->layouts[0], sizeof(cfg->layouts[0]), "us");
 	il_suggest_hostname(cfg->hostname, sizeof(cfg->hostname));
-	cfg->user_extra_groups = 1;
+	cfg->user_extra_groups = 0;
 	copy_str(cfg->theme, sizeof(cfg->theme), "classic");
 }
 

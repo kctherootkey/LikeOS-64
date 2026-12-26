@@ -596,6 +596,7 @@ void ahci_port_free(struct ahci_port *port)
 {
 	struct ahci_hba *hba;
 	uint64_t fl;
+	int stuck;
 
 	if (!port)
 		return;
@@ -615,8 +616,8 @@ void ahci_port_free(struct ahci_port *port)
 	spin_lock_irqsave(&port->lock, &fl);
 	ahci_port_irq_disable_locked(port);
 	spin_unlock_irqrestore(&port->lock, fl);
-	(void)ahci_port_stop_engine(port);
-	(void)ahci_port_stop_fis_rx(port);
+	stuck = ahci_port_stop_engine(port) != 0;
+	stuck |= ahci_port_stop_fis_rx(port) != 0;
 	/* The deferred command's issue on kblockd must not find the port
 	 * freed: take it off the list, or wait for the run under way. */
 	if (blk_work_cancel_sync(&port->deferred_work, 1000)) {
@@ -628,6 +629,11 @@ void ahci_port_free(struct ahci_port *port)
 	 * memory goes. */
 	(void)ahci_cmd_run_deferred_completions(port);
 
+	if (stuck) {
+		WARN(1, "[ahci] %s: the DMA engines do not stop; leaking the port",
+		     port->name);
+		return;
+	}
 	ahci_port_dma_free(port);
 	if (port->trace) {
 		kfree(port->trace);

@@ -33,7 +33,7 @@ LIBS = -lc -l:ld-likeos.so
 
 SRCS = audiod.c device.c clients.c control.c events.c config.c state.c \
 	log.c mixer.c convert.c resample.c stream.c proto.c wav.c \
-	capture.c cappipe.c access.c
+	capture.c cappipe.c access.c mic.c
 OBJS = $(SRCS:.c=.o)
 
 all: audiod

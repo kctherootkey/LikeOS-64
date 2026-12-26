@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- LikeOS icon: audio-input-microphone, master drawing.
+     Drawn by res/xorg/icons/draw-icons.py: edit that, not this file.
+     Copyright (C) 2026 The LikeOS Project -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<defs><linearGradient id="g1" gradientUnits="userSpaceOnUse" x1="0" y1="24" x2="0" y2="60"><stop offset="0" stop-color="#7d889c"/><stop offset="1" stop-color="#4f5b72"/></linearGradient><filter id="f2" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="1.1"/></filter><linearGradient id="g3" gradientUnits="userSpaceOnUse" x1="0" y1="55" x2="0" y2="60"><stop offset="0" stop-color="#535e75"/><stop offset="1" stop-color="#2c3344"/></linearGradient><filter id="f4" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="1.1"/></filter><linearGradient id="g5" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="42" y2="38"><stop offset="0" stop-color="#5b8ff9"/><stop offset="1" stop-color="#2049b8"/></linearGradient><linearGradient id="g6" gradientUnits="userSpaceOnUse" x1="22" y1="4" x2="42" y2="24.4"><stop offset="0" stop-color="#eef1f6"/><stop offset="1" stop-color="#a9b3c4"/></linearGradient></defs>
+<g transform="scale(1)">
+<path d="M15 26V30A17 17 0 0 0 49 30V26" fill="none" stroke="url(#g1)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 47V56" fill="none" stroke="url(#g1)" stroke-width="4" stroke-linecap="butt" stroke-linejoin="round"/>
+<path d="M20.5 55H43.5A2.5 2.5 0 0 1 46 57.5V57.5A2.5 2.5 0 0 1 43.5 60H20.5A2.5 2.5 0 0 1 18 57.5V57.5A2.5 2.5 0 0 1 20.5 55Z" fill="#0b1730" opacity="0.22" transform="translate(0 1.2)" filter="url(#f2)"/>
+<path d="M20.5 55H43.5A2.5 2.5 0 0 1 46 57.5V57.5A2.5 2.5 0 0 1 43.5 60H20.5A2.5 2.5 0 0 1 18 57.5V57.5A2.5 2.5 0 0 1 20.5 55Z" fill="url(#g3)"/>
+<path d="M32 4H32A10 10 0 0 1 42 14V28A10 10 0 0 1 32 38H32A10 10 0 0 1 22 28V14A10 10 0 0 1 32 4Z" fill="#0b1730" opacity="0.22" transform="translate(0 1.2)" filter="url(#f4)"/>
+<path d="M32 4H32A10 10 0 0 1 42 14V28A10 10 0 0 1 32 38H32A10 10 0 0 1 22 28V14A10 10 0 0 1 32 4Z" fill="url(#g5)"/>
+<path d="M22 24.4V14A10 10 0 0 1 42 14V24.4Z" fill="url(#g6)"/>
+<path d="M28 10.1H36" fill="none" stroke="#6b7486" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M26 15.2H38" fill="none" stroke="#6b7486" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M26 20.3H38" fill="none" stroke="#6b7486" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 4H32A10 10 0 0 1 42 14V28A10 10 0 0 1 32 38H32A10 10 0 0 1 22 28V14A10 10 0 0 1 32 4Z" fill="none" stroke="#ffffff" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" opacity="0.16"/>
+</g>
+</svg>

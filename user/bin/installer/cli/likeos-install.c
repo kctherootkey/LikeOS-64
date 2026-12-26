@@ -1204,8 +1204,7 @@ static int st_user(struct app *a)
 
 	step_header("Your account", ST_USER);
 	ui_para("An account for everyday use, so that root is needed only for "
-		"changing the system. It is a member of the groups audio, "
-		"render and users.");
+		"changing the system.");
 	ui_blank();
 	rc = ui_yes_no("Create an account?", 1, &want);
 	if (rc)

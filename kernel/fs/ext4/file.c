@@ -71,7 +71,7 @@ int ext4_open_impl(ext4_fs_t *fs, const char *path, int flags, unsigned cmode,
 		ext4_init_owner(puid, pgid, pmode, 0, &nuid, &ngid, &nmode);
 		unsigned long newino = ext4_alloc_inode(fs, parent, 0);
 		if (newino == 0)
-			return ST_NOMEM;
+			return ST_NOSPC;
 		if (ext4_create_inode(fs, newino, nmode, nuid, ngid) != ST_OK) {
 			ext4_abandon_new_inode(fs, newino, 0);
 			return ST_IO;

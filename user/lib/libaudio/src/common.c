@@ -740,6 +740,12 @@ static int is_reply_type(uint32_t t)
 	case AUD_MSG_CAPTURE_START:
 	case AUD_MSG_CAPTURE_STOP:
 	case AUD_MSG_GET_CAPTURE_INFO:
+	case AUD_MSG_GET_CAPTURE_CONTROLS:
+	case AUD_MSG_SET_CAPTURE_VOLUME:
+	case AUD_MSG_SET_MIC_BOOST:
+	case AUD_MSG_SET_CAPTURE_MUTE:
+	case AUD_MSG_GET_INPUTS:
+	case AUD_MSG_SET_INPUT:
 		return 1;
 	default:
 		return 0;
