@@ -99,6 +99,12 @@ build_wide_string() {
 			"$overlay/build/lib/wide-string.o"
 }
 
+# The files of a port with a directory here, without the script that takes a new
+# release: nothing is compiled from that one.
+sources_of() {
+	find "$here/$1" -type f ! -name update.sh | LC_ALL=C sort
+}
+
 # What a port is made from, as one hash.
 inputs_of() {
 	{
@@ -107,25 +113,29 @@ inputs_of() {
 			[ -f "$p" ] && cat "$p"
 		done
 		if [ "$1" = wordcraft ]; then
-			cat "$here/wordcraft"/* "$here/rust"/*.py \
+			cat $(sources_of wordcraft) "$here/rust"/*.py \
 				"$root/packages/wordcraft/icons"/*/*/apps/*.png
 			grep ' craft-' "$list"
 		fi
 		if [ "$1" = gridcraft ]; then
-			cat "$here/gridcraft"/* "$here/rust"/*.py \
+			cat $(sources_of gridcraft) "$here/rust"/*.py \
 				"$root/packages/gridcraft/icons"/*/*/apps/*.png
 			grep ' fonts-gridcraft ' "$list"
 		fi
 		if [ "$1" = pdfcraft ]; then
-			cat "$here/pdfcraft"/* "$here/rust"/*.py \
+			cat $(sources_of pdfcraft) "$here/rust"/*.py \
 				"$root/packages/pdfcraft/icons"/*/*/apps/*.png
 			grep -E ' (fonts|i18n)-pdfcraft ' "$list"
 		fi
 		if [ "$1" = deckcraft ]; then
-			find "$here/deckcraft" -type f | LC_ALL=C sort |
-				xargs -d '\n' cat "$here/rust"/*.py \
+			cat $(sources_of deckcraft) "$here/rust"/*.py \
 				"$root/packages/deckcraft/icons"/*/*/apps/*.png
 			grep ' fonts-deckcraft ' "$list"
+		fi
+		if [ "$1" = lightcraft ]; then
+			cat $(sources_of lightcraft) "$here/rust"/*.py \
+				"$root/packages/lightcraft/icons"/*/*/apps/*.png
+			grep ' fonts-lightcraft ' "$list"
 		fi
 		cat "$here/wide-string.h" "$here/wide-string.cpp"
 	} | sha256sum | cut -d' ' -f1
@@ -341,6 +351,15 @@ build_fonts_deckcraft() {
 
 build_deckcraft() {
 	sh "$here/deckcraft/build.sh"
+}
+
+# And LightCraft's.
+build_fonts_lightcraft() {
+	[ -d fonts ]
+}
+
+build_lightcraft() {
+	sh "$here/lightcraft/build.sh"
 }
 
 if [ "$dry" = 0 ] && ! build_wide_string; then

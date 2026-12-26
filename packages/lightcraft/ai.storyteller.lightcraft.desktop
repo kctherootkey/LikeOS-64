@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=LightCraft
+GenericName=Photo Library and Raw Developer
+GenericName[de]=Fotobibliothek und Raw-Entwickler
+Comment=Organise photos and develop raw files without changing the originals
+Comment[de]=Fotos ordnen und Raw-Dateien entwickeln, ohne die Originale zu verändern
+Exec=lightcraft %F
+TryExec=lightcraft
+Icon=lightcraft
+Terminal=false
+StartupNotify=true
+StartupWMClass=ai.storyteller.lightcraft
+Categories=Graphics;2DGraphics;RasterGraphics;Photography;
+Keywords=photo;raw;camera;library;develop;album;
+MimeType=image/x-adobe-dng;image/x-canon-crw;image/x-canon-cr2;image/x-canon-cr3;image/x-fuji-raf;image/x-kodak-kdc;image/x-mamiya-mef;image/x-minolta-mrw;image/x-nikon-nef;image/x-nikon-nrw;image/x-olympus-orf;image/x-panasonic-rw;image/x-panasonic-rw2;image/x-pentax-pef;image/x-phaseone-iiq;image/x-samsung-srw;image/x-sigma-x3f;image/x-sony-arw;image/x-sony-sr2;image/x-sony-srf;image/jpeg;image/png;image/tiff;image/webp;image/jxl;

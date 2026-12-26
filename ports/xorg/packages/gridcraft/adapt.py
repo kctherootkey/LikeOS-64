@@ -47,7 +47,7 @@ MAIN = "apps/gridcraft/src/main.rs"
 TREE = [
     (UI + "lib.rs", "the modules of LikeOS",
      r'\npub mod keytips;\n', '\npub mod keytips;\npub mod likeos_keys;'
-     '\npub mod likeos_theme;\n', 1),
+     '\npub mod likeos_theme;\npub mod likeos_window;\n', 1),
     (UI + "theme.rs", "the colours of LikeOS",
      r'(pub fn light\(\) -> Tokens \{\s*)Tokens::palette\(false\)',
      r'\1crate::likeos_theme::light(Tokens::palette(false))', 1),
@@ -85,6 +85,21 @@ TREE = [
      r'(ai\.storyteller\.gridcraft\.png"\));',
      r'let bytes: &[u8] = if gridcraft_ui_egui::likeos_theme::is_cde() {'
      r' \1cde-\2 } else { \1\2 };', 1),
+    # The window manager keeps the release of the mouse button.
+    (UI + "ribbon/title_bar.rs", "moving the window",
+     r'ui\.ctx\(\)\.send_viewport_cmd\((egui::ViewportCommand::StartDrag)\);',
+     r'crate::likeos_window::send(ui.ctx(), \1);', 1),
+    (UI + "ribbon/title_bar.rs", "its edges",
+     r'(    let Some\(pos\) = ctx\.input\(\|i\| i\.pointer\.hover_pos\(\)\) else \{\s*return;\s*\};\s*'
+     r'let l = pos\.x <= screen\.min\.x \+ RESIZE_BAND;)',
+     r'    crate::likeos_window::edges(ctx, RESIZE_BAND, controls);\n\1', 1),
+    (UI + "app.rs", "resizing it",
+     r'(for command in self\.viewport_commands\.drain\(\.\.\) \{\s*)'
+     r'ctx\.send_viewport_cmd\(command\);',
+     r'\1crate::likeos_window::send(ctx, command);', 1),
+    (UI + "viewports.rs", "one title bar for every window",
+     r'(let mut viewport = builder\(id, data\))\.with_decorations\(true\);',
+     r'\1;', 1),
     # The kernel has no Landlock: every program would be refused at its
     # start.  This way GridCraft knows beforehand, and says why.
     ("crates/sandbox/Cargo.toml", "no crates for confining programs",
@@ -172,7 +187,7 @@ def main():
         return
     stand_ins(tree, vendor)
 
-    for module in ("likeos_theme.rs", "likeos_keys.rs"):
+    for module in ("likeos_theme.rs", "likeos_keys.rs", "likeos_window.rs"):
         shutil.copy(HERE / module, tree / UI)
     # The pictures inside the program are LikeOS's: window icon, dialogs.
     icons = HERE.parents[3] / "packages/gridcraft/icons"

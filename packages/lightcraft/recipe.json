@@ -1,0 +1,58 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "ai.storyteller.lightcraft",
+  "name": "LightCraft",
+  "version": "0.24.0-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "lightcraft" },
+  "type": "application",
+  "category": "Graphics",
+  "summary": "Organise photos and develop raw files",
+  "description": [
+    "LightCraft is a photo library and raw developer.  It keeps photos in albums with ratings, labels, keywords and people, and finds them again by what is written about them.",
+    "Raw files of most cameras (.dng, .cr2, .cr3, .nef, .arw, .raf, .orf, .rw2 and others), JPEG, PNG, TIFF, WebP and JPEG XL can be developed: light, colour, curves, sharpness, noise, lens faults, crop, masks and retouching.  The files themselves are not changed; finished pictures are exported as copies.",
+    "Pictures still open in the Image Viewer; LightCraft is in their \"Open With\" menu and opens the raw files.",
+    "LightCraft is young and changes quickly, and a newer version may change its library so that an older one cannot open it: keep a copy of important photos.",
+    "With \"Sync with System\" as its appearance it has the colours of LikeOS Classic."
+  ],
+  "homepage": "https://getartcraft.com/apps/lightcraft",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "overlay:usr/share/doc/lightcraft/LICENSE-MIT",
+    "overlay:usr/share/doc/lightcraft/LICENSE-APACHE",
+    "overlay:usr/share/doc/lightcraft/NOTICE"
+  ],
+  "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
+  "entrypoint": "bin/lightcraft",
+  "desktop_entry": "ai.storyteller.lightcraft.desktop",
+  "icon": "lightcraft",
+  "dependencies": [
+    { "name": "org.freedesktop.fontconfig", "version": ">=2.13",
+      "reason": "Loaded by the program while it runs, to find fonts." },
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.x.libx11", "version": ">=1.6",
+      "reason": "Loaded by the program while it runs, for its window." }
+  ],
+  "files": [
+    { "from": "overlay:usr/bin/lightcraft", "to": "bin/" },
+    { "from": "overlay:usr/bin/lightcraft-cli", "to": "bin/" },
+    { "from": "overlay:usr/bin/lightcraft-desktop", "to": "bin/",
+      "comment": "The desktop's file dialogs; the program looks for it beside itself." },
+    { "from": "overlay:usr/share/doc/lightcraft", "to": "share/doc/lightcraft/",
+      "comment": "The licences of the fonts and of the libraries inside the program." },
+    { "from": "ai.storyteller.lightcraft.desktop", "to": "share/applications/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/lightcraft.desktop" },
+    { "from": "icons/hicolor", "to": "share/icons/hicolor/" },
+    { "from": "icons/hicolor", "to": "share/icons/LikeOS/" },
+    { "from": "icons/LikeOS-CDE", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/lightcraft", "source": "bin/lightcraft" },
+    { "kind": "link", "path": "/usr/bin/lightcraft-cli", "source": "bin/lightcraft-cli" },
+    { "kind": "copy", "path": "/usr/share/applications/ai.storyteller.lightcraft.desktop",
+      "source": "share/applications/ai.storyteller.lightcraft.desktop" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*.png" },
+    { "kind": "shortcut", "path": "lightcraft.desktop",
+      "source": "share/desktop/lightcraft.desktop" }
+  ]
+}

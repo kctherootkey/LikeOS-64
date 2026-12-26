@@ -4,7 +4,7 @@
 #   ports/xorg/packages/wordcraft/update.sh             the newest release
 #   ports/xorg/packages/wordcraft/update.sh 0.23.1      this one
 #   ports/xorg/packages/wordcraft/update.sh --check     only say what there is
-#   ... --build    afterwards compile it and make packages/out/wordcraft.lpkg
+#   ... --build    afterwards compile it and make the package, wordcraft.lpkg
 #
 # Changes ports/xorg/packages/packages.list and checksums.sha256 (the release,
 # and the fonts and translations upstream builds that release with) and the
@@ -132,11 +132,12 @@ fi
 cd "$root"
 key=res/etc/likeos/packages/keys/likeos.pub
 version=$(sed -n 's/^LIKEOS_VERSION *[:?]*= *//p' Makefile | head -1)
-python3 host/lpkg-build.py build packages/wordcraft --out packages/out \
+out=packages/out/$(sed -n 's/^CODENAME *= *//p' Makefile)
+python3 host/lpkg-build.py build packages/wordcraft --out "$out" \
 	--work packages/.work --recipes packages --public-key $key \
 	--likeos-version "$version" \
 	--system-libs build/xorg-sysroot/usr/lib build
-env -u SOURCE_DATE_EPOCH python3 host/lpkg-build.py index packages/out \
+env -u SOURCE_DATE_EPOCH python3 host/lpkg-build.py index "$out" \
 	--public-key $key
-python3 host/lpkg-build.py verify packages/out/wordcraft.lpkg
-echo "packages/out is ready to be uploaded."
+python3 host/lpkg-build.py verify "$out/wordcraft.lpkg"
+echo "$out is ready to be uploaded."
