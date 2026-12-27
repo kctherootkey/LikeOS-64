@@ -87,6 +87,8 @@ extern "C" {
 #define AUDIO_INFO_JACK_DETECT (1u << 3)
 #define AUDIO_INFO_HDMI (1u << 4)
 #define AUDIO_INFO_HW_VOLUME (1u << 5) /* a hardware amplifier exists */
+#define AUDIO_INFO_EMULATED (1u << 6) /* a virtual machine's card: its position
+				       * moves in steps, when the host gets to it */
 
 struct audio_info {
 	uint32_t version; /* AUDIO_API_VERSION */

@@ -45,6 +45,11 @@
  * the ring itself holds CAP_PERIODS periods. */
 #define CAP_PERIOD_MS 10
 #define CAP_PERIODS 8
+/* The card of a virtual machine hands over what its host recorded in steps,
+ * of a tenth of a second and more, and a step that fills the ring looks like
+ * none at all: a ring of many such steps. */
+#define CAP_EMULATED_PERIOD_MS 20
+#define CAP_EMULATED_PERIODS 32
 #define CAP_EVENT_MS 500
 #define CAP_LOGIN_MS 1000 /* between two looks whether a login still lasts */
 /* The most a client may have queued, whatever it asked for. */
@@ -82,6 +87,7 @@ struct cap_dev {
 	int fd; /* -1 when closed */
 	int open;
 	int synth; /* host test: a generated signal instead of a device */
+	int emulated; /* the card of a virtual machine */
 	int card;
 	char path[64];
 	char card_name[64];
@@ -279,8 +285,10 @@ static int cap_try_open(const char *path)
 	cap_choose(&info, &sf, &rate, &ch);
 
 	uint32_t fb = (uint32_t)(sf_bytes(sf) * ch);
-	uint32_t period = rate / 1000u * CAP_PERIOD_MS;
-	uint32_t periods = CAP_PERIODS;
+	int emulated = (info.flags & AUDIO_INFO_EMULATED) != 0;
+	uint32_t period = rate / 1000u * (emulated ? CAP_EMULATED_PERIOD_MS :
+						     CAP_PERIOD_MS);
+	uint32_t periods = emulated ? CAP_EMULATED_PERIODS : CAP_PERIODS;
 	if (period == 0)
 		period = 64;
 	if (info.min_period_bytes && period * fb < info.min_period_bytes)
@@ -325,6 +333,7 @@ static int cap_try_open(const char *path)
 	cap_dev_close(NULL);
 	cdev.fd = fd;
 	cdev.open = 1;
+	cdev.emulated = emulated;
 	cdev.card = (int)(info.card < AUD_MAX_CARDS ? info.card : 0);
 	snprintf(cdev.path, sizeof(cdev.path), "%s", path);
 	dev_copy_name(cdev.card_name, sizeof(cdev.card_name), info.card_name,
@@ -416,6 +425,8 @@ static int cap_probe(struct aud_capture_info *ci)
 		ci->rate = rate;
 		ci->channels = ch;
 		ci->format = sf_to_proto(sf);
+		if (info.flags & AUDIO_INFO_EMULATED)
+			ci->flags |= AUD_CAPTURE_INFO_EMULATED;
 		dev_copy_name(ci->card_name, sizeof(ci->card_name),
 			      info.card_name, sizeof(info.card_name));
 		dev_copy_name(ci->codec, sizeof(ci->codec), info.codec,
@@ -438,6 +449,8 @@ void capture_fill_info(struct aud_capture_info *ci)
 		ci->rate = cdev.rate;
 		ci->channels = (uint32_t)cdev.channels;
 		ci->format = sf_to_proto(cdev.fmt);
+		if (cdev.emulated)
+			ci->flags |= AUD_CAPTURE_INFO_EMULATED;
 		snprintf(ci->card_name, sizeof(ci->card_name), "%s",
 			 cdev.card_name);
 		snprintf(ci->codec, sizeof(ci->codec), "%s", cdev.codec);
@@ -761,6 +774,10 @@ static void cap_deliver(struct client *c, struct capstream *cs,
 		     cs->frame_bytes;
 	size_t done = 0;
 
+	/* a message as large as the client's whole buffer would never find
+	 * room in it */
+	if (max > cs->buffer_bytes / 2 / cs->frame_bytes)
+		max = cs->buffer_bytes / 2 / cs->frame_bytes;
 	if (!cap_msg) {
 		cap_msg = malloc(AUDIOD_MAX_PAYLOAD);
 		if (!cap_msg)

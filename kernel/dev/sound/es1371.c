@@ -2658,6 +2658,8 @@ static int es_probe_one(const pci_device_t *pci, const struct es_model *m,
 	es->card->num_inputs = es_num_inputs(es);
 	if (es->codec_ok)
 		es->card->info_flags |= AUDIO_INFO_HW_VOLUME;
+	if (snd_cpu_has_hypervisor())
+		es->card->info_flags |= AUDIO_INFO_EMULATED;
 	ksnprintf(es->card->name, sizeof(es->card->name), "%s", m->name);
 	ksnprintf(es->card->driver, sizeof(es->card->driver), "%s", ES_DRV);
 	ksnprintf(es->card->codec, sizeof(es->card->codec), "%s",

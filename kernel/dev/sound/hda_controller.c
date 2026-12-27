@@ -2604,6 +2604,8 @@ static int hda_create_card(struct hda_priv *p)
 	card->private_data = c;
 	card->ctl = &hda_ctl_ops;
 	card->info_flags |= AUDIO_INFO_MMAP;
+	if (c->flags & HDA_F_VM)
+		card->info_flags |= AUDIO_INFO_EMULATED;
 
 	hda_join_codecs(p);
 	an = analog_codec(c);

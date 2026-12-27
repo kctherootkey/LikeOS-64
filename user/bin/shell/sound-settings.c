@@ -45,6 +45,9 @@
 
 #define REC_RATE 48000
 #define SAMPLE_MAX_S 30 /* the longest microphone test */
+/* What was just said when the test is stopped is still on its way from the
+ * host of a virtual machine. */
+#define REC_TAIL_MS 500
 #define METER_MS 50
 #define METER_FLOOR_DB 60.0 /* the meter's left end below full scale */
 #define CONTROL_WIDTH 300 /* the column at the right of the rows */
@@ -145,6 +148,7 @@ static struct {
 	GtkWidget *play_owner; /* the button that started it */
 	gint64 rec_started;
 	gboolean recording;
+	guint rec_tail; /* stopped, and waiting for the last words */
 } S;
 
 /* ---- the control thread ------------------------------------------------------- */
@@ -795,6 +799,9 @@ static void rec_stop(void)
 {
 	if (!S.recording)
 		return;
+	if (S.rec_tail)
+		g_source_remove(S.rec_tail);
+	S.rec_tail = 0;
 	S.recording = FALSE;
 	g_mutex_lock(&rec.lock);
 	rec.keep = FALSE;
@@ -805,11 +812,27 @@ static void rec_stop(void)
 	show();
 }
 
+static gboolean rec_tail_over(gpointer data)
+{
+	(void)data;
+	S.rec_tail = 0;
+	rec_stop();
+	return G_SOURCE_REMOVE;
+}
+
 static void on_record(GtkButton *b, gpointer data)
 {
 	(void)data;
+	if (S.rec_tail)
+		return;
 	if (S.recording) {
-		rec_stop();
+		if (S.snap && S.snap->cap.flags & AUD_CAPTURE_INFO_EMULATED) {
+			S.rec_tail = g_timeout_add(REC_TAIL_MS, rec_tail_over,
+						   NULL);
+			show();
+		} else {
+			rec_stop();
+		}
 		return;
 	}
 	play_stop();
@@ -860,7 +883,7 @@ static gboolean on_meter(gpointer data)
 
 		if (frames >= (size_t)REC_RATE * SAMPLE_MAX_S) {
 			rec_stop();
-		} else {
+		} else if (!S.rec_tail) {
 			t = g_strdup_printf("Recording, %d second%s\xe2\x80\xa6 "
 					    "Speak now",
 					    s, s == 1 ? "" : "s");
@@ -1109,7 +1132,8 @@ static void show_mic(const struct snapshot *s, gboolean ok)
 	gtk_widget_set_sensitive(S.mic, may);
 	gtk_widget_set_sensitive(S.mic_mute, may);
 	gtk_widget_set_sensitive(S.boost, may);
-	gtk_widget_set_sensitive(S.rec_button, works || S.recording);
+	gtk_widget_set_sensitive(S.rec_button,
+				 (works || S.recording) && !S.rec_tail);
 	gtk_widget_set_sensitive(S.play_button, !S.recording && rec.frames > 0);
 
 	t = device_text(s->cap.card_name, sizeof(s->cap.card_name), s->cap.rate,

@@ -480,22 +480,13 @@ static const struct ac97_bus_ops ich_bus_ops = {
 
 /* ---- helpers -------------------------------------------------------------- */
 
-static int cpu_has_hypervisor(void)
-{
-	uint32_t a = 1, b, cx = 0, d;
-	__asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(cx), "=d"(d));
-	(void)b;
-	(void)d;
-	return (cx >> 31) & 1;
-}
-
 static int detect_vm(const struct ich_chip *c)
 {
 	if (c->ssvid == 0x1af4 && c->ssdid == 0x1100)
 		return 1; /* QEMU/KVM emulated sound */
 	if (c->ssvid == 0x1ab8)
 		return 1; /* Parallels */
-	return cpu_has_hypervisor();
+	return snd_cpu_has_hypervisor();
 }
 
 static uint32_t clock_quirk(const struct ich_chip *c)
@@ -2019,6 +2010,8 @@ static int ich_probe_one(const pci_device_t *pci, const struct ich_id *id)
 	card->ctl = &ich_ctl_ops;
 	card->private_data = c;
 	card->info_flags |= AUDIO_INFO_HW_VOLUME;
+	if (c->in_vm)
+		card->info_flags |= AUDIO_INFO_EMULATED;
 	card->num_outputs = (uint32_t)c->codec.num_outputs;
 	card->num_inputs = AC97_REC_NSOURCES;
 

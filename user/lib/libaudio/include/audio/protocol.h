@@ -344,13 +344,16 @@ struct aud_capture_data {
 	uint32_t overruns; /* times data was dropped so far, for this stream */
 };
 
+/* The card of a virtual machine: its host hands over late what is spoken. */
+#define AUD_CAPTURE_INFO_EMULATED (1u << 0)
+
 struct aud_capture_info {
 	uint32_t present; /* a capture device exists */
 	uint32_t card; /* its card index, 0xffffffff when none */
 	uint32_t rate, channels, format; /* what the service records at */
 	uint32_t streams; /* capture streams open now */
 	uint32_t running; /* the device is recording now */
-	uint32_t reserved;
+	uint32_t flags; /* AUD_CAPTURE_INFO_* */
 	char card_name[64];
 	char codec[64];
 };

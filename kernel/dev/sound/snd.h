@@ -191,6 +191,15 @@ struct snd_card {
 
 /* ---- driver API ----------------------------------------------------------- */
 
+/* Is this a virtual machine? */
+static inline int snd_cpu_has_hypervisor(void)
+{
+	uint32_t a = 1, b, c = 0, d;
+
+	__asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+	return (c >> 31) & 1;
+}
+
 /* Allocate a card.  `pci' may be NULL for non-PCI hardware. */
 int snd_card_new(const char *driver, const pci_device_t *pci,
 		 struct snd_card **out);

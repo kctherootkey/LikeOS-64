@@ -347,6 +347,7 @@ static void show_info(const struct audio_info *in)
 	if (in->flags & AUDIO_INFO_JACK_DETECT) printf(" jack-detect");
 	if (in->flags & AUDIO_INFO_HDMI) printf(" hdmi");
 	if (in->flags & AUDIO_INFO_HW_VOLUME) printf(" hw-volume");
+	if (in->flags & AUDIO_INFO_EMULATED) printf(" emulated");
 	if (!in->flags) printf(" none");
 	putchar('\n');
 	if (in->flags & AUDIO_INFO_PLAYBACK) {
