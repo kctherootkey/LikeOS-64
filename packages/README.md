@@ -172,11 +172,12 @@ FileZilla into a directory of its own (`fetch.sh`, then `build.sh`), so that
 nothing of them gets into the image.  The icons of FileZilla are drawn by
 `filezilla/draw-icons.py`.
 
-WordCraft, GridCraft, PdfCraft, DeckCraft and LightCraft are there too, Rust
-programs by the same makers.  They are compiled with the Rust compiler of the
-Chromium port, which is only read: the crates and LikeOS's changes to them are
-these ports' own (`rust/adapt_crates.py`, and `adapt.py` in the directory of
-each port).  Their icons are drawn by the `draw-icons.py` of each package.
+WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft and PhotoCraft are there
+too, Rust programs by the same makers.  They are compiled with the Rust
+compiler of the Chromium port, which is only read: the crates and LikeOS's
+changes to them are these ports' own (`rust/adapt_crates.py`, and `adapt.py` in
+the directory of each port).  Their icons are drawn by the `draw-icons.py` of
+each package.
 
 **A new release** of one of them takes one command,
 
@@ -185,6 +186,7 @@ each port).  Their icons are drawn by the `draw-icons.py` of each package.
     ports/xorg/packages/pdfcraft/update.sh --build
     ports/xorg/packages/deckcraft/update.sh --build
     ports/xorg/packages/lightcraft/update.sh --build
+    ports/xorg/packages/photocraft/update.sh --build
 
 which finds the newest stable release, puts it into the port, compiles it and
 makes and signs the package.  Without `--build` it stops before compiling, with
@@ -196,8 +198,8 @@ port as it was.  For a change of the package alone raise the revision in its
 
 They are linked with thin link-time optimisation, which takes a machine with
 12 GB of memory; `WORDCRAFT_LTO=false`, `GRIDCRAFT_LTO=false`,
-`PDFCRAFT_LTO=false`, `DECKCRAFT_LTO=false` or `LIGHTCRAFT_LTO=false` before
-the command does without.
+`PDFCRAFT_LTO=false`, `DECKCRAFT_LTO=false`, `LIGHTCRAFT_LTO=false` or
+`PHOTOCRAFT_LTO=false` before the command does without.
 After a build that was interrupted, `LIKEOS_KEEP_TREE=1 ./build.sh gridcraft`
 in `ports/xorg/packages` goes on with what is compiled already.
 
@@ -212,6 +214,10 @@ program.
 
 LightCraft opens the raw files of cameras while it is installed, by its desktop
 entry alone.  Other pictures stay with the Image Viewer.
+
+PhotoCraft opens in the same way what the Image Viewer cannot show: its own
+documents, those of Photoshop, GIMP, Krita and Paint.NET, OpenRaster and
+OpenEXR.
 
 fzssh is under the GNU Affero General Public License with additional terms
 (`lib-fzssh/NOTICE`): whoever passes on the package has to offer the source

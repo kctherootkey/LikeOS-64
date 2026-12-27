@@ -137,6 +137,11 @@ inputs_of() {
 				"$root/packages/lightcraft/icons"/*/*/apps/*.png
 			grep ' fonts-lightcraft ' "$list"
 		fi
+		if [ "$1" = photocraft ]; then
+			cat $(sources_of photocraft) "$here/rust"/*.py \
+				"$root/packages/photocraft/icons"/*/*/apps/*.png
+			grep -E ' (fonts|i18n)-photocraft ' "$list"
+		fi
 		cat "$here/wide-string.h" "$here/wide-string.cpp"
 	} | sha256sum | cut -d' ' -f1
 }
@@ -360,6 +365,18 @@ build_fonts_lightcraft() {
 
 build_lightcraft() {
 	sh "$here/lightcraft/build.sh"
+}
+
+# And PhotoCraft's.
+build_fonts_photocraft() {
+	[ -d fonts ]
+}
+build_i18n_photocraft() {
+	[ -n "$(ls)" ]
+}
+
+build_photocraft() {
+	sh "$here/photocraft/build.sh"
 }
 
 if [ "$dry" = 0 ] && ! build_wide_string; then

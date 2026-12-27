@@ -83,3 +83,12 @@
 # above.
 -         fonts-lightcraft   b076417b5880bd4154bd22f00695b1d28c6bea83  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
 -         lightcraft         0.24.0     https://github.com/storytold/lightcraft/archive/refs/tags/v%VERSION%.tar.gz
+
+# ---- PhotoCraft ---------------------------------------------------------
+# The sister for pictures.  photocraft/update.sh takes a new release: it changes
+# the three lines below and the package's version.  Fonts and translations are
+# the ones upstream's release is built with, by commit, under names of their
+# own as above.
+-         fonts-photocraft   cc9269cd8d8258785dac603fba3122e5d2556795  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
+-         i18n-photocraft    e56d26244bbac099bfd42e23fb12f78a4be418a7  https://github.com/storytold/craft-i18n/archive/%VERSION%.tar.gz
+-         photocraft         0.24.6     https://github.com/storytold/photocraft/archive/refs/tags/v%VERSION%.tar.gz

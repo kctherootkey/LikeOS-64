@@ -1,0 +1,62 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "ai.storyteller.photocraft",
+  "name": "PhotoCraft",
+  "version": "0.24.6-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "photocraft" },
+  "type": "application",
+  "category": "Graphics",
+  "summary": "Edit photos and paint, with layers, and open Photoshop files",
+  "description": [
+    "PhotoCraft is an image editor with layers, masks, selections, adjustments, filters, brushes, retouching, text and shapes, laid out like the best-known program of its kind.",
+    "It opens and saves Photoshop documents (.psd, .psb) and its own .pcraft files, and PNG, JPEG, TIFF, WebP and more; it also reads the documents of GIMP, Krita and Paint.NET, raw files of cameras and the HEIC photos of telephones.",
+    "Pictures still open in the Image Viewer; PhotoCraft is in their \"Open With\" menu and opens what the Image Viewer cannot show.",
+    "It draws with the graphics card through OpenGL, and with the processor where there is none.",
+    "PhotoCraft is young and changes quickly: keep a copy of important pictures.",
+    "It starts in the colours of LikeOS Classic; its own dark and light themes are in the settings."
+  ],
+  "homepage": "https://getartcraft.com/apps/photocraft",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "overlay:usr/share/doc/photocraft/LICENSE-MIT",
+    "overlay:usr/share/doc/photocraft/LICENSE-APACHE",
+    "overlay:usr/share/doc/photocraft/NOTICE"
+  ],
+  "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
+  "entrypoint": "bin/photocraft",
+  "desktop_entry": "ai.storyteller.photocraft.desktop",
+  "icon": "photocraft",
+  "dependencies": [
+    { "name": "org.freedesktop.fontconfig", "version": ">=2.13",
+      "reason": "Loaded by the program while it runs, to find fonts." },
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.x.libx11", "version": ">=1.6",
+      "reason": "Loaded by the program while it runs, for its window." }
+  ],
+  "files": [
+    { "from": "overlay:usr/bin/photocraft", "to": "bin/" },
+    { "from": "overlay:usr/bin/photocraft-cli", "to": "bin/" },
+    { "from": "overlay:usr/bin/photocraft-desktop", "to": "bin/",
+      "comment": "The desktop's file dialogs; the program looks for it beside itself." },
+    { "from": "overlay:usr/share/doc/photocraft", "to": "share/doc/photocraft/",
+      "comment": "The licences of the fonts and of the libraries inside the program." },
+    { "from": "ai.storyteller.photocraft.desktop", "to": "share/applications/" },
+    { "from": "photocraft.xml", "to": "share/mime/packages/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/photocraft.desktop" },
+    { "from": "icons/hicolor", "to": "share/icons/hicolor/" },
+    { "from": "icons/hicolor", "to": "share/icons/LikeOS/" },
+    { "from": "icons/LikeOS-CDE", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/photocraft", "source": "bin/photocraft" },
+    { "kind": "link", "path": "/usr/bin/photocraft-cli", "source": "bin/photocraft-cli" },
+    { "kind": "copy", "path": "/usr/share/applications/ai.storyteller.photocraft.desktop",
+      "source": "share/applications/ai.storyteller.photocraft.desktop" },
+    { "kind": "copy", "path": "/usr/share/mime/packages/ai.storyteller.photocraft.xml",
+      "source": "share/mime/packages/photocraft.xml" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*.png" },
+    { "kind": "shortcut", "path": "photocraft.desktop",
+      "source": "share/desktop/photocraft.desktop" }
+  ]
+}
