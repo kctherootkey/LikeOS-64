@@ -58,6 +58,7 @@ struct fake_drv {
 	u8 key[32];
 	int key_len;
 	struct cfg80211_scan_request *scan_req;
+	int scan_err;
 	struct cfg80211_bss *auth_bss, *assoc_bss;
 	u8 bssid[ETH_ALEN];
 	struct wiphy_work resp_work;
@@ -169,6 +170,25 @@ static int fake_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req)
 	struct fake_drv *d = drv_of(wiphy);
 
 	d->scans++;
+	if (d->scan_err)
+		return d->scan_err;
+	T_ASSERT(!d->scan_req);
+	T_ASSERT(req->n_channels);
+	T_ASSERT(req->n_ssids || !req->ssids);
+	/* a split-scan firmware: 6 GHz channels in a scan of their own,
+	 * and room for 67 of them */
+	if (wiphy->flags & WIPHY_FLAG_SPLIT_SCAN_6GHZ) {
+		T_ASSERT(req->n_channels <= 67);
+		for (u32 i = 0; i < req->n_channels; i++)
+			T_EQ(req->channels[i]->band == NL80211_BAND_6GHZ,
+			     req->scan_6ghz);
+		T_ASSERT(req->scan_6ghz || !req->n_6ghz_params);
+		for (u32 i = 0; i < req->n_6ghz_params; i++) {
+			T_ASSERT(req->scan_6ghz_params[i].channel_idx <
+				 req->n_channels);
+			T_ASSERT(is_valid_ether_addr(req->scan_6ghz_params[i].bssid));
+		}
+	}
 	d->scan_req = req;
 	return 0;
 }
@@ -1814,6 +1834,221 @@ static void t_nl_scan(void)
 	T_EQ(nl_wait_cmd(g_events, NL80211_CMD_SCAN_ABORTED, 1000, NULL, 0), 0);
 }
 
+static void split_flag(struct wiphy *wiphy)
+{
+	wiphy->flags |= WIPHY_FLAG_SPLIT_SCAN_6GHZ;
+}
+
+static int split_trigger(struct fake_drv *d, const char *ssid, u32 flags,
+			 const u8 *bssid, const u32 *freqs, int n_freqs)
+{
+	struct nlb b;
+	struct nlattr *n;
+
+	nlb_start(&b, g_nl80211_id, 0, NL80211_CMD_TRIGGER_SCAN);
+	nlb_u32(&b, NL80211_ATTR_IFINDEX, (u32)d->ndev->ifindex);
+	if (ssid) {
+		n = nlb_nest(&b, NL80211_ATTR_SCAN_SSIDS);
+		nlb_put(&b, 1, ssid, (int)strlen(ssid));
+		nlb_nest_end(&b, n);
+	}
+	if (n_freqs) {
+		n = nlb_nest(&b, NL80211_ATTR_SCAN_FREQUENCIES);
+		for (int i = 0; i < n_freqs; i++)
+			nlb_u32(&b, i + 1, freqs[i]);
+		nlb_nest_end(&b, n);
+	}
+	if (flags)
+		nlb_u32(&b, NL80211_ATTR_SCAN_FLAGS, flags);
+	if (bssid)
+		nlb_put(&b, NL80211_ATTR_BSSID, bssid, ETH_ALEN);
+	nlb_put(&b, NL80211_ATTR_IE, "\xdd\x04\x00\x50\xf2\x01", 6);
+	return nl_req(g_port, &b, NULL, NULL);
+}
+
+/* the driver reports its part done; the core's work ran when this returns */
+static void split_done(struct fake_drv *d, u64 tsf, bool aborted)
+{
+	struct cfg80211_scan_info info = { .scan_start_tsf = tsf,
+					   .aborted = aborted };
+	struct cfg80211_scan_request *req = d->scan_req;
+
+	T_ASSERT(req);
+	d->scan_req = NULL;
+	wiphy_lock(d->wiphy);
+	cfg80211_scan_done(req, &info);
+	wiphy_unlock(d->wiphy);
+	flush_work(&wiphy_to_rdev(d->wiphy)->wiphy_work);
+}
+
+static bool split_scans(struct fake_drv *d, int freq)
+{
+	for (u32 i = 0; i < d->scan_req->n_channels; i++)
+		if ((int)d->scan_req->channels[i]->center_freq == freq)
+			return true;
+	return false;
+}
+
+/* a 2.4 GHz access point whose report names its 6 GHz radios */
+static void split_ap(struct fake_drv *d, u8 last, const char *ssid,
+		     const u8 *rnr, size_t len)
+{
+	u8 ap[ETH_ALEN] = { 0x00, 0x61, 0x61, 0x61, 0x61, last };
+
+	cfg80211_put_bss(d->wiphy, inform(d, true, ap, ssid, 1, rnr, len, -4100));
+}
+
+/* 6 GHz channels go to a driver that wants them so in a second scan */
+static void t_nl_scan_split(void)
+{
+	static const u8 coloc[ETH_ALEN] = { 0x00, 0x62, 0x62, 0x62, 0x62, 0x05 };
+	/* channel 9 (6 GHz, 20 MHz, not a preferred one): one network of
+	 * the same name, on the same device; 13 byte entries */
+	u8 rnr[] = { WLAN_EID_REDUCED_NEIGHBOR_REPORT, 4 + 13,
+		     0x00, 13, 131, 9,
+		     0xff, 0x00, 0x62, 0x62, 0x62, 0x62, 0x05,
+		     0, 0, 0, 0, /* short SSID, set below */
+		     0x40 | 0x02 | 0x20, 0x10 };
+	/* the 8 byte kind, all of its kind reported; channel 5 (preferred) */
+	static const u8 rnr8[] = { WLAN_EID_REDUCED_NEIGHBOR_REPORT, 4 + 8,
+				   0x00, 8, 131, 5,
+				   0xff, 0x00, 0x62, 0x62, 0x62, 0x62, 0x06,
+				   0x40 | 0x02 | 0x10 };
+	static const u8 bad[] = { WLAN_EID_REDUCED_NEIGHBOR_REPORT, 6,
+				  0xf0, 13, 131, 9, 1, 2 };
+	const u32 cf = NL80211_SCAN_FLAG_COLOCATED_6GHZ;
+	const u32 only6[] = { 5955, 5975, 5995 }, only2[] = { 2412 };
+	u32 shrt = cpu_to_le32(~crc32_le(~0U, (const u8 *)"six", 3));
+	struct fake_drv *d;
+	int n6 = 0, npsc = 0, s0;
+
+	memcpy(rnr + 13, &shrt, 4);
+	g_pre_register = split_flag;
+	d = fake_create(false, 0, 0x21);
+	g_pre_register = NULL;
+	fake_up(d);
+	for (int i = 0; i < 59; i++) {
+		if (d->ch6[i].flags & IEEE80211_CHAN_DISABLED)
+			continue;
+		n6++;
+		npsc += cfg80211_channel_is_psc(&d->ch6[i]);
+	}
+	if (!n6) {
+		/* the running domain has no 6 GHz: open it for the test */
+		for (int i = 0; i < 59; i++) {
+			d->ch6[i].flags = 0;
+			npsc += cfg80211_channel_is_psc(&d->ch6[i]);
+		}
+		n6 = 59;
+	}
+	T_EQ(npsc, 15);
+	hn_drain(g_events);
+
+	/* all channels: 2.4/5 GHz first, then all of 6 GHz; one result */
+	T_EQ(split_trigger(d, "", 0, NULL, NULL, 0), 0);
+	T_EQ(nl_wait_cmd(g_events, NL80211_CMD_TRIGGER_SCAN, 500, NULL, 0), 0);
+	T_ASSERT(!d->scan_req->scan_6ghz && d->scan_req->first_part);
+	T_EQ(d->scan_req->n_channels, enabled_channels(d) - n6);
+	T_EQ(d->scan_req->ie_len, 6);
+	T_EQ(split_trigger(d, "", 0, NULL, NULL, 0), -EBUSY);
+	split_done(d, 1234, false);
+	T_ASSERT(d->scan_req && d->scan_req->scan_6ghz);
+	T_ASSERT(!d->scan_req->first_part);
+	T_EQ(d->scan_req->n_channels, n6);
+	T_EQ(d->scan_req->n_ssids, 1);
+	T_EQ(memcmp(d->scan_req->ie, "\xdd\x04\x00\x50\xf2\x01", 6), 0);
+	T_ASSERT(nl_wait_cmd(g_events, NL80211_CMD_NEW_SCAN_RESULTS, 50, NULL, 0) != 0);
+	split_done(d, 9999, false);
+	T_ASSERT(!d->scan_req);
+	T_EQ(nl_wait_cmd(g_events, NL80211_CMD_NEW_SCAN_RESULTS, 500, NULL, 0), 0);
+
+	/* co-located only: the preferred channels and the reported one */
+	split_ap(d, 1, "six", rnr, sizeof(rnr));
+	split_ap(d, 2, "broken", bad, sizeof(bad));
+	T_EQ(split_trigger(d, "", cf, NULL, NULL, 0), 0);
+	split_done(d, 0, false);
+	T_EQ(d->scan_req->n_channels, 16);
+	T_ASSERT(split_scans(d, 5995));
+	T_EQ(d->scan_req->n_6ghz_params, 1);
+	T_EQ(memcmp(d->scan_req->scan_6ghz_params[0].bssid, coloc, ETH_ALEN), 0);
+	T_EQ(d->scan_req->channels[d->scan_req->scan_6ghz_params[0].channel_idx]
+		     ->center_freq, 5995);
+	T_ASSERT(d->scan_req->scan_6ghz_params[0].short_ssid_valid);
+	T_EQ(d->scan_req->scan_6ghz_params[0].short_ssid, le32_to_cpu(shrt));
+	T_ASSERT(d->scan_req->scan_6ghz_params[0].unsolicited_probe);
+	T_EQ(d->scan_req->scan_6ghz_params[0].psd_20, 0x10);
+	split_done(d, 0, false);
+	/* another network looked for: the reported one is not */
+	T_EQ(split_trigger(d, "other", cf, NULL, NULL, 0), 0);
+	split_done(d, 0, false);
+	T_EQ(d->scan_req->n_channels, 15);
+	T_EQ(d->scan_req->n_6ghz_params, 0);
+	split_done(d, 0, false);
+	/* this one, and its access point says it named all there are */
+	split_ap(d, 3, "all", rnr8, sizeof(rnr8));
+	T_EQ(split_trigger(d, "all", cf, NULL, NULL, 0), 0);
+	split_done(d, 0, false);
+	T_EQ(d->scan_req->n_channels, 1);
+	T_ASSERT(split_scans(d, 5975));
+	T_ASSERT(d->scan_req->scan_6ghz_params[0].psc_no_listen);
+	split_done(d, 0, false);
+	/* one access point */
+	T_EQ(split_trigger(d, "", cf, coloc, NULL, 0), 0);
+	split_done(d, 0, false);
+	T_EQ(d->scan_req->n_6ghz_params, 1);
+	split_done(d, 0, false);
+
+	/* only 6 GHz channels asked for: one part; only 2.4 GHz: no second */
+	T_EQ(split_trigger(d, "", 0, NULL, only6, 3), 0);
+	T_ASSERT(d->scan_req->scan_6ghz && d->scan_req->first_part);
+	T_EQ(d->scan_req->n_channels, 3);
+	split_done(d, 0, false);
+	T_ASSERT(!d->scan_req);
+	T_EQ(split_trigger(d, NULL, 0, NULL, only2, 1), 0);
+	T_EQ(d->scan_req->n_channels, 1);
+	split_done(d, 0, false);
+	T_ASSERT(!d->scan_req);
+
+	/* the first part aborted: no second */
+	hn_drain(g_events);
+	T_EQ(split_trigger(d, "", 0, NULL, NULL, 0), 0);
+	split_done(d, 0, true);
+	T_ASSERT(!d->scan_req);
+	T_EQ(nl_wait_cmd(g_events, NL80211_CMD_SCAN_ABORTED, 500, NULL, 0), 0);
+	/* the driver refuses the second: what there is gets reported */
+	T_EQ(split_trigger(d, "", 0, NULL, NULL, 0), 0);
+	d->scan_err = -EIO;
+	split_done(d, 0, false);
+	T_ASSERT(!d->scan_req);
+	T_EQ(nl_wait_cmd(g_events, NL80211_CMD_NEW_SCAN_RESULTS, 500, NULL, 0), 0);
+	/* it refuses all: the error, and the next scan starts */
+	s0 = d->scans;
+	T_EQ(split_trigger(d, "", 0, NULL, NULL, 0), -EIO);
+	T_EQ(split_trigger(d, "", 0, NULL, only6, 3), -EIO);
+	T_EQ(d->scans, s0 + 2);
+	d->scan_err = 0;
+
+	/* the interface goes down in either part; the driver reports the
+	 * end only afterwards */
+	for (int part = 0; part < 2; part++) {
+		T_EQ(split_trigger(d, "", 0, NULL, NULL, 0), 0);
+		if (part)
+			split_done(d, 0, false);
+		rtnl_lock();
+		T_EQ(dev_change_flags(d->ndev, 0), 0);
+		rtnl_unlock();
+		T_EQ(nl_wait_cmd(g_events, NL80211_CMD_SCAN_ABORTED, 500, NULL, 0), 0);
+		split_done(d, 0, true);
+		fake_up(d);
+	}
+	/* and all is well again */
+	T_EQ(split_trigger(d, "", 0, NULL, NULL, 0), 0);
+	split_done(d, 0, false);
+	split_done(d, 0, false);
+	T_EQ(nl_wait_cmd(g_events, NL80211_CMD_NEW_SCAN_RESULTS, 500, NULL, 0), 0);
+	fake_destroy(d);
+}
+
 static void sta_cb(const struct nlmsghdr *nlh, void *ctx)
 {
 	int *n = ctx;
@@ -3172,6 +3407,7 @@ int main(int argc, char **argv)
 			test_case("nl_wiphy_dump", t_nl_wiphy_dump);
 			test_case("nl_interface", t_nl_interface);
 			test_case("nl_scan", t_nl_scan);
+			test_case("nl_scan_split", t_nl_scan_split);
 			test_case("nl_connect_wpa", t_nl_connect_wpa);
 			test_case("nl_frames", t_nl_frames);
 			test_case("nl_ap", t_nl_ap);

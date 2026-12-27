@@ -28,11 +28,14 @@ static int nl80211_add_scan_req(sk_buff_t *msg,
 				struct cfg80211_registered_device *rdev)
 {
 	struct cfg80211_scan_request_int *req = rdev->scan_req;
+	const struct cfg80211_scan_info *info;
 	struct nlattr *nest;
 	int i;
 
 	if (WARN_ON(!req))
 		return 0;
+	/* a split scan's times are with its last part */
+	info = rdev->int_scan_req ? &rdev->int_scan_req->info : &req->info;
 	nest = nla_nest_start_noflag(msg, NL80211_ATTR_SCAN_SSIDS);
 	if (!nest)
 		goto nla_put_failure;
@@ -68,11 +71,11 @@ static int nl80211_add_scan_req(sk_buff_t *msg,
 	if (req->req.flags &&
 	    nla_put_u32(msg, NL80211_ATTR_SCAN_FLAGS, req->req.flags))
 		goto nla_put_failure;
-	if (req->info.scan_start_tsf &&
+	if (info->scan_start_tsf &&
 	    (nla_put_u64_64bit(msg, NL80211_ATTR_SCAN_START_TIME_TSF,
-			       req->info.scan_start_tsf, NL80211_BSS_PAD) ||
+			       info->scan_start_tsf, NL80211_BSS_PAD) ||
 	     nla_put(msg, NL80211_ATTR_SCAN_START_TIME_TSF_BSSID, ETH_ALEN,
-		     req->info.tsf_bssid)))
+		     info->tsf_bssid)))
 		goto nla_put_failure;
 	return 0;
 nla_put_failure:

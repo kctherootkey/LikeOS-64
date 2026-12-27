@@ -40,6 +40,8 @@ static inline void cfg80211_memzero_explicit(void *s, size_t n)
 struct cfg80211_scan_request_int {
 	struct cfg80211_scan_info info;
 	bool notified;
+	bool driver_owns; /* handed to the driver, not reported done yet */
+	bool stale; /* over for the core: the driver's report frees it */
 	/* must be last: the channel array follows */
 	struct cfg80211_scan_request req;
 };
@@ -72,6 +74,7 @@ struct cfg80211_registered_device {
 	u32 bss_generation;
 	u32 bss_entries;
 	struct cfg80211_scan_request_int *scan_req; /* wiphy lock */
+	/* the part of a split scan the driver works on (else NULL) */
 	struct cfg80211_scan_request_int *int_scan_req;
 	sk_buff_t *scan_msg;
 	struct list_head sched_scan_req_list; /* wiphy lock */
@@ -186,6 +189,8 @@ void cfg80211_bss_expire(struct cfg80211_registered_device *rdev);
 void cfg80211_bss_flush_all(struct cfg80211_registered_device *rdev);
 void cfg80211_scan_done_wk(struct wiphy *wiphy, struct wiphy_work *wk);
 void ___cfg80211_scan_done(struct cfg80211_registered_device *rdev, bool send);
+/* Start rdev->scan_req; on an error it stays the caller's to free. */
+int cfg80211_scan(struct cfg80211_registered_device *rdev);
 void cfg80211_sched_scan_results_wk(struct work_struct *work);
 void cfg80211_sched_scan_stop_wk(struct wiphy *wiphy, struct wiphy_work *wk);
 int cfg80211_stop_sched_scan_req(struct cfg80211_registered_device *rdev,

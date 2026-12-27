@@ -34,8 +34,9 @@
 #                MCC parsers, res/firmware/wifi.list (groups testbeds tables
 #                fw_real pnvm_real fw_fuzz pnvm_fuzz nvm, after "iwl --");
 #                then the mvm op mode end to end over a fake transport and
-#                firmware that checks every command (iwl-mvm alone: that
-#                part; tests mvm_fw_checks mvm_scan mvm_connect_24
+#                firmware that checks every command, once per card: an
+#                AX201 and an AX211 with 6 GHz (iwl-mvm alone: that part;
+#                tests mvm_fw_checks mvm_scan mvm_scan_all mvm_connect_24
 #                mvm_connect_5 after "iwl-mvm --"); then the dvm op mode
 #                the same way over a fake device and firmware, one run
 #                per part (iwl-dvm alone; tests dvm_fw_checks dvm_scan
@@ -431,9 +432,13 @@ iwl_om() {
 		o="$O/k/i_$(echo "$f" | tr / _ ).o"
 		[ -f "$o" ] && [ "$o" -nt "$f" ] && continue
 		# the op modes take the private area of a NULL interface
-		# before they check for NULL (pointer arithmetic only)
+		# before they check for NULL (pointer arithmetic only), and
+		# move the 6 GHz band number into the top bits of an int (as
+		# in the kernel, which is built without this check)
 		x=
-		case $f in */dvm/* | */mld/* | */mvm/*) x=-fno-sanitize=null ;; esac
+		case $f in */dvm/* | */mld/* | */mvm/*)
+			x="-fno-sanitize=null -fno-sanitize=shift-base" ;;
+		esac
 		timeout 300 nice -n 10 cc $KFLAGS $IFLAGS $x \
 			-DKBUILD_MODNAME='"iwlwifi"' -c "$f" -o "$o" || return 1
 	done
@@ -477,6 +482,12 @@ iwl_om() {
 			echo "iwl dvm: part $p"
 			IWL_FW_DIR="$TMP/iwl/fw" timeout 1800 nice -n 10 \
 				"$O/test-iwl-$om" "dev=$p" "$@" || return 1
+		done ;;
+	mvm)
+		for p in ax201 ax211; do
+			echo "iwl mvm: card $p"
+			IWL_FW_DIR="$TMP/iwl/fw" timeout 1800 nice -n 10 \
+				"$O/test-iwl-$om" "card=$p" "$@" || return 1
 		done ;;
 	*)
 		IWL_FW_DIR="$TMP/iwl/fw" timeout 1800 nice -n 10 "$O/test-iwl-$om" "$@" ;;

@@ -411,7 +411,7 @@ int nl80211_trigger_scan(sk_buff_t *skb, struct genl_info *info)
 	request->req.wiphy = &rdev->wiphy;
 	request->req.scan_start = jiffies;
 	rdev->scan_req = request;
-	err = rdev->ops->scan(&rdev->wiphy, &request->req);
+	err = cfg80211_scan(rdev);
 	if (err)
 		goto out_free;
 	nl80211_send_scan_start(rdev, wdev);

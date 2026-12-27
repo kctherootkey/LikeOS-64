@@ -812,12 +812,18 @@ struct sof_fw_module_info {
 	uint32_t module_id; /* (library id << 12) | index */
 	uint32_t type; /* manifest type flags (IPC4_MODULE_*) */
 	uint32_t instance_max; /* 0 = unknown */
-	uint32_t cpc; /* cycles per chunk from the module config, 0 = none */
 	uint32_t is_pages; /* instance bss pages, 0 = none */
 };
 
 int sof_fw_module_find(struct sof_dev *sdev, const uint8_t uuid[16],
 		       struct sof_fw_module_info *out);
+/* The cycles a module needs for one chunk of `ibs' bytes in and `obs'
+ * bytes out, as measured for the firmware; 0 when it was not measured for
+ * these.  The firmware chooses the DSP's clock by the sum of them, and
+ * takes the fastest for a module that says 0: a figure of another size
+ * must never stand in, the DSP would be too slow for the stream. */
+uint32_t sof_fw_module_cpc(struct sof_dev *sdev, const uint8_t uuid[16],
+			   uint32_t ibs, uint32_t obs);
 int sof_nhlt_get_blob(struct sof_dev *sdev, int link_type, int instance,
 		      int dir, uint32_t rate, uint32_t channels, uint32_t bits,
 		      const void **blob, uint32_t *len) __attribute__((weak));
@@ -908,7 +914,6 @@ struct tplg_widget {
 	uint32_t core;
 	uint32_t domain; /* TPLG_DOMAIN_* */
 	uint32_t domain_id, stack_bytes, heap_bytes;
-	uint32_t cpc;
 	uint32_t is_pages;
 	uint32_t num_input_pins, num_output_pins;
 	char in_bind[TPLG_MAX_PINS][SOF_TPLG_NAME_MAX];

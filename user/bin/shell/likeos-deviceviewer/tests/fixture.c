@@ -579,6 +579,18 @@ void fx_notebook(const char *root)
 	fx_hwdata(root);
 }
 
+void fx_sound_handover(const char *root, gboolean stale)
+{
+	pci(root, "0000:00:1f.3", 0x8086, 0x7728, 0x1028, 0x0cc7, 0, 0x040100,
+	    "sof", "msi 130", -1, NULL);
+	if (stale) {
+		sound_node(root, "audio0", "0000:00:1f.3", 4);
+		sound_node(root, "mixer", "0000:00:1f.3", 0);
+	}
+	sound_node(root, "audio1", "0000:00:1f.3", 20);
+	sound_node(root, "mixer1", "0000:00:1f.3", 16);
+}
+
 void fx_vm(const char *root)
 {
 	pci(root, "0000:00:00.0", 0x8086, 0x29c0, 0x1af4, 0x1100, 0x00,

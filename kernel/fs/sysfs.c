@@ -403,33 +403,41 @@ static long chr_show_dev(struct pfs_node *n, char *buf, long cap)
 			  (unsigned)(n->arg2 & 0xFFFFF));
 }
 
-int sysfs_add_char_device(const char *name, uint32_t major, uint32_t minor,
-			  const char *class, const pci_device_t *pci)
+/* The directory of character device `name', relative to /sys; returns the
+ * name's last part.  It lives with its PCI parent (or under
+ * /sys/devices/virtual when it has none); everything else links to it,
+ * which is how the consumers walk it: realpath() of
+ * /sys/dev/char/M:m/device must end in the PCI slot name. */
+static const char *chr_base(const char *name, const char *class,
+			    const pci_device_t *pci, char *base, size_t cap)
 {
-	char base[64], path[128], target[128];
 	const char *bn = name;
 
 	for (const char *q = name; *q; q++)
 		if (*q == '/')
 			bn = q + 1;
-
-	/* The device's own directory lives with its PCI parent (or under
-	 * /sys/devices/virtual when it has none); everything else links to
-	 * it, which is how the consumers walk it: realpath() of
-	 * /sys/dev/char/M:m/device must end in the PCI slot name. */
 	if (pci) {
 		char pcirel[64];
 		pci_relpath(pci, pcirel, sizeof(pcirel));
-		ksnprintf(base, sizeof(base), "%s/%s/%s", pcirel, class, bn);
+		ksnprintf(base, cap, "%s/%s/%s", pcirel, class, bn);
 	} else {
-		ksnprintf(base, sizeof(base), "devices/virtual/%s/%s", class, bn);
+		ksnprintf(base, cap, "devices/virtual/%s/%s", class, bn);
 	}
+	return bn;
+}
+
+int sysfs_add_char_device(const char *name, uint32_t major, uint32_t minor,
+			  const char *class, const pci_device_t *pci)
+{
+	char base[64], path[128], target[128];
+	const char *bn = chr_base(name, class, pci, base, sizeof(base));
+
 	if (!pfs_mkdir(&g_sysfs, base))
 		return -ENOMEM;
 
-	/* Static nodes are never removed: a device registered again under
-	 * the same name (a hot re-plug) gets the same nodes back, refreshed,
-	 * and keeps its name buffer. */
+	/* Removed nodes are only hidden: a device registered again under the
+	 * same name (a hot re-plug) gets them back, refreshed, and keeps its
+	 * name buffer. */
 	char *devname = NULL;
 	ksnprintf(path, sizeof(path), "%s/uevent", base);
 	struct pfs_node *old = pfs_lookup(&g_sysfs, path);
@@ -465,6 +473,19 @@ int sysfs_add_char_device(const char *name, uint32_t major, uint32_t minor,
 	ksnprintf(path, sizeof(path), "class/%s/%s", class, bn);
 	pfs_add_link(&g_sysfs, path, target);
 	return 0;
+}
+
+void sysfs_remove_char_device(const char *name, uint32_t major, uint32_t minor,
+			      const char *class, const pci_device_t *pci)
+{
+	char base[64], path[128];
+	const char *bn = chr_base(name, class, pci, base, sizeof(base));
+
+	ksnprintf(path, sizeof(path), "class/%s/%s", class, bn);
+	(void)pfs_remove(&g_sysfs, path);
+	ksnprintf(path, sizeof(path), "dev/char/%u:%u", major, minor);
+	(void)pfs_remove(&g_sysfs, path);
+	(void)pfs_remove(&g_sysfs, base);
 }
 
 int sysfs_add_class_device(const char *class, const char *name,

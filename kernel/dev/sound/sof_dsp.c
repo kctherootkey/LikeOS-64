@@ -1364,6 +1364,38 @@ static const char *sof_debug_slot_name(uint32_t type)
 	}
 }
 
+/* A request went unanswered on a living DSP: say whether its audio rounds
+ * (one per millisecond) still go on and how long they take.  The first
+ * words of the telemetry slot after its marker are the primary core's:
+ * rounds so far, cycles of the last one, cycles of the longest. */
+void sof_dsp_load_note(struct sof_host *h)
+{
+	int i;
+
+	if (!h->debug_off ||
+	    h->debug_off + SOF_IPC4_DEBUG_SLOT_SIZE * (SOF_IPC4_DEBUG_SLOTS + 1) >
+		    h->bar4_map_size)
+		return;
+	for (i = 0; i < SOF_IPC4_DEBUG_SLOTS; i++) {
+		uint32_t slot = h->debug_off +
+				SOF_IPC4_DEBUG_SLOT_SIZE * (uint32_t)(i + 1);
+		uint32_t type = sof_dsp_r32(h, h->debug_off + 4 +
+						       SOF_IPC4_DEBUG_DESC_SIZE *
+							       (uint32_t)i);
+		uint32_t rounds;
+
+		if ((type & SOF_IPC4_DEBUG_SLOT_TYPE_MASK) !=
+		    SOF_IPC4_DEBUG_SLOT_TELEMETRY)
+			continue;
+		rounds = sof_dsp_r32(h, slot + 4);
+		lapic_delay_us(4000);
+		sof_log(h, "DSP: %u audio rounds in 4 ms, the last took %u cycles, the longest %u\n",
+			sof_dsp_r32(h, slot + 4) - rounds,
+			sof_dsp_r32(h, slot + 8), sof_dsp_r32(h, slot + 12));
+		return;
+	}
+}
+
 /* The firmware crashed (exception notification, IPC timeout with a halted
  * core): print what it left in the SRAM windows.  The telemetry slot holds
  * the core dump header and register file; the critical log slot holds the

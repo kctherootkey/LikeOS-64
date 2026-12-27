@@ -30,6 +30,10 @@ void sysfs_cpu_init(void);
  */
 int sysfs_add_char_device(const char *name, uint32_t major, uint32_t minor,
 			  const char *class, const pci_device_t *pci);
+/* The node went: what sysfs_add_char_device() made for it goes too.  The
+ * arguments are those it was registered with. */
+void sysfs_remove_char_device(const char *name, uint32_t major, uint32_t minor,
+			      const char *class, const pci_device_t *pci);
 
 /* A PCI function's directory /sys/bus/pci/devices/SSSS:BB:DD.F with its
  * attribute files: every function present at boot gets one from

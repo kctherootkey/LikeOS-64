@@ -31,11 +31,14 @@ static int fails, checks;
 /* ---- the firmware's modules, from its manifest --------------------------- */
 
 #define MAXMOD 128
+#define MAXCFG 64
 static struct {
 	uint8_t uuid[16];
 	char name[9];
 	uint32_t type, inst_max;
 	uint16_t id;
+	int ncfg;
+	struct sof_man4_module_config cfg[MAXCFG];
 } mods[MAXMOD];
 static int nmods;
 static const char *lib_dir;
@@ -53,6 +56,8 @@ static void load_modules(const char *file, int lib)
 	uint8_t *fw = d + ext + 0x2000;
 	const struct sof_man4_fw_hdr *h = (void *)fw;
 	const struct sof_man4_module *m = (void *)(fw + h->len);
+	const struct sof_man4_module_config *cfg =
+		(const void *)(m + h->num_module_entries);
 
 	for (uint32_t i = 0; i < h->num_module_entries && nmods < MAXMOD; i++) {
 		kmemcpy(mods[nmods].uuid, m[i].uuid, 16);
@@ -60,6 +65,13 @@ static void load_modules(const char *file, int lib)
 		mods[nmods].type = m[i].type;
 		mods[nmods].inst_max = m[i].instance_max_count;
 		mods[nmods].id = (uint16_t)((lib << 12) | i);
+		mods[nmods].ncfg = (int)m[i].cfg_count;
+		CHECK(m[i].cfg_count <= MAXCFG, "%s: %u configurations",
+		      mods[nmods].name, (unsigned)m[i].cfg_count);
+		if (mods[nmods].ncfg > MAXCFG)
+			mods[nmods].ncfg = MAXCFG;
+		kmemcpy(mods[nmods].cfg, cfg + m[i].cfg_offset,
+			(size_t)mods[nmods].ncfg * sizeof(*cfg));
 		nmods++;
 	}
 	firmware_release(v);
@@ -97,6 +109,38 @@ again:
 		 uuid[3], uuid[2], uuid[1], uuid[0], uuid[5], uuid[4], uuid[7],
 		 uuid[6]);
 	return -ENOENT;
+}
+
+/* the figure measured for these chunks, 0 without one */
+static uint32_t cfg_cpc(int mod, uint32_t ibs, uint32_t obs)
+{
+	uint32_t cpc = 0;
+
+	for (int k = 0; k < mods[mod].ncfg; k++) {
+		const struct sof_man4_module_config *c = &mods[mod].cfg[k];
+
+		if (c->ibs == ibs && c->obs == obs && c->cpc > cpc)
+			cpc = c->cpc;
+	}
+	return cpc;
+}
+
+uint32_t sof_fw_module_cpc(struct sof_dev *sdev, const uint8_t uuid[16],
+			   uint32_t ibs, uint32_t obs)
+{
+	(void)sdev;
+	for (int i = 0; i < nmods; i++)
+		if (!kmemcmp(mods[i].uuid, uuid, 16))
+			return cfg_cpc(i, ibs, obs);
+	return 0;
+}
+
+static uint32_t manifest_cpc(uint32_t id, uint32_t ibs, uint32_t obs)
+{
+	for (int i = 0; i < nmods; i++)
+		if (mods[i].id == id)
+			return cfg_cpc(i, ibs, obs);
+	return 0;
 }
 
 /* ---- the firmware -------------------------------------------------------- */
@@ -584,7 +628,8 @@ static void all_machines(void)
 					fits[k].plat);
 			}
 	}
-	shim_say("%d machines with %d streams\n", devices, streams);
+	shim_say("%d machines with %d streams, %d starts at the slow clock, %d at the fast one\n",
+		 devices, streams, dsp_clocks[0], dsp_clocks[1]);
 }
 
 int main(int argc, char **argv)

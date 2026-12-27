@@ -23,6 +23,7 @@
  * Copyright (C) 2026 The LikeOS Project
  */
 #include "core.h"
+#include <wl/crc32.h>
 #include "reg.h"
 #include "nl80211_events.h"
 
@@ -1159,13 +1160,427 @@ struct cfg80211_bss *__cfg80211_get_bss(struct wiphy *wiphy,
 	return &res->pub;
 }
 
+/* ---- starting a scan ----
+ *
+ * A driver with WIPHY_FLAG_SPLIT_SCAN_6GHZ takes the 6 GHz channels only
+ * in a request of their own: its firmware is told apart by scan_6ghz what
+ * the channel list means, and it has no room for the channels of all
+ * bands in one command.  rdev->scan_req stays what user space asked for;
+ * the driver gets copies of it (rdev->int_scan_req): first the 2.4 and
+ * 5 GHz channels, and when those are done the 6 GHz ones.
+ *
+ * The 6 GHz band is searched by what the first part found: access points
+ * announce their 6 GHz radio in the reduced neighbor report of their
+ * 2.4/5 GHz beacons.  With NL80211_SCAN_FLAG_COLOCATED_6GHZ only the
+ * channels named there are visited, and the preferred scanning channels
+ * (every fourth one), where all other 6 GHz networks have to be. */
+
+/* a 6 GHz access point to look for */
+struct coloc_ap {
+	struct list_head list;
+	u8 bssid[ETH_ALEN];
+	u8 ssid[IEEE80211_MAX_SSID_LEN];
+	size_t ssid_len; /* 0: not known */
+	u32 short_ssid;
+	u32 center_freq;
+	u8 params; /* the report's BSS parameters */
+	bool short_ssid_valid;
+	s8 psd_20;
+};
+
+struct coloc_ctx {
+	struct list_head *aps;
+	unsigned int n;
+	const struct element *ssid; /* of the reporting network */
+};
+
+static u32 short_ssid_of(const u8 *ssid, size_t len)
+{
+	return ~crc32_le(~0U, ssid, len);
+}
+
+static bool coloc_known(const struct coloc_ctx *c, const u8 *bssid, u32 freq)
+{
+	const struct coloc_ap *ap;
+
+	list_for_each_entry(ap, c->aps, list)
+		if (ap->center_freq == freq && ether_addr_equal(ap->bssid, bssid))
+			return true;
+	return false;
+}
+
+static void coloc_set_ssid(struct coloc_ap *ap, const struct element *ssid)
+{
+	memcpy(ap->ssid, ssid->data, ssid->datalen);
+	ap->ssid_len = ssid->datalen;
+	ap->short_ssid = short_ssid_of(ssid->data, ssid->datalen);
+	ap->short_ssid_valid = true;
+}
+
+/* One entry of a neighbor report (cfg80211_iter_rnr() checked that `len'
+ * bytes are there). */
+static enum cfg80211_rnr_iter_ret
+coloc_report(void *data, u8 type, const struct ieee80211_neighbor_ap_info *info,
+	     const u8 *tbtt, u8 len)
+{
+	struct coloc_ctx *c = data;
+	enum nl80211_band band;
+	struct coloc_ap found = {
+		.psd_20 = IEEE80211_RNR_TBTT_PARAMS_PSD_RESERVED,
+	};
+	struct coloc_ap *ap;
+
+	if (type != IEEE80211_TBTT_INFO_TYPE_TBTT ||
+	    !ieee80211_operating_class_to_band(info->op_class, &band) ||
+	    band != NL80211_BAND_6GHZ)
+		return RNR_ITER_CONTINUE;
+	/* the lengths that carry a BSSID and the BSS parameters */
+	if (len >= offsetofend(struct ieee80211_tbtt_info_ge_11, bss_params)) {
+		const struct ieee80211_tbtt_info_ge_11 *t = (const void *)tbtt;
+
+		if (len >= offsetofend(struct ieee80211_tbtt_info_ge_11,
+				       mld_params) &&
+		    le16_get_bits(t->mld_params.params,
+				  IEEE80211_RNR_MLD_PARAMS_DISABLED_LINK))
+			return RNR_ITER_CONTINUE;
+		memcpy(found.bssid, t->bssid, ETH_ALEN);
+		found.short_ssid = le32_to_cpu(t->short_ssid);
+		found.short_ssid_valid = true;
+		found.params = t->bss_params;
+		if (len >= offsetofend(struct ieee80211_tbtt_info_ge_11, psd_20))
+			found.psd_20 = t->psd_20;
+	} else if (len == offsetofend(struct ieee80211_tbtt_info_7_8_9,
+				      bss_params) ||
+		   len == sizeof(struct ieee80211_tbtt_info_7_8_9)) {
+		const struct ieee80211_tbtt_info_7_8_9 *t = (const void *)tbtt;
+
+		memcpy(found.bssid, t->bssid, ETH_ALEN);
+		found.params = t->bss_params;
+		if (len == sizeof(*t))
+			found.psd_20 = t->psd_20;
+	} else {
+		return RNR_ITER_CONTINUE;
+	}
+	if (!is_valid_ether_addr(found.bssid) ||
+	    !(found.params & IEEE80211_RNR_TBTT_PARAMS_COLOC_AP))
+		return RNR_ITER_CONTINUE;
+	found.center_freq =
+		(u32)ieee80211_channel_to_frequency(info->channel, band);
+	if (coloc_known(c, found.bssid, found.center_freq))
+		return RNR_ITER_CONTINUE;
+	if (found.params & IEEE80211_RNR_TBTT_PARAMS_SAME_SSID)
+		coloc_set_ssid(&found, c->ssid);
+	ap = kmalloc(sizeof(*ap), GFP_ATOMIC);
+	if (!ap)
+		return RNR_ITER_BREAK;
+	*ap = found;
+	list_add_tail(&ap->list, c->aps);
+	c->n++;
+	return RNR_ITER_CONTINUE;
+}
+
+static void coloc_free(struct list_head *aps)
+{
+	struct coloc_ap *ap, *tmp;
+
+	list_for_each_entry_safe(ap, tmp, aps, list) {
+		list_del(&ap->list);
+		kfree(ap);
+	}
+}
+
+/* The 6 GHz access points the table's networks tell of; and the one the
+ * scan is for, when it is there on 6 GHz.  Returns their number. */
+static unsigned int coloc_collect(struct cfg80211_registered_device *rdev,
+				  const struct cfg80211_scan_request *req,
+				  struct list_head *aps)
+{
+	struct coloc_ctx c = { .aps = aps };
+	struct cfg80211_internal_bss *bss;
+
+	spin_lock_bh(&rdev->bss_lock);
+	list_for_each_entry(bss, &rdev->bss_list, list) {
+		const struct cfg80211_bss_ies *ies =
+			rcu_dereference_protected(bss->pub.ies, 1);
+		struct coloc_ap *ap;
+
+		if (!ies)
+			continue;
+		c.ssid = cfg80211_find_elem(WLAN_EID_SSID, ies->data, (int)ies->len);
+		if (!c.ssid || c.ssid->datalen > IEEE80211_MAX_SSID_LEN)
+			continue;
+		cfg80211_iter_rnr(ies->data, ies->len, coloc_report, &c);
+		if (bss->pub.channel->band != NL80211_BAND_6GHZ ||
+		    is_broadcast_ether_addr(req->bssid) ||
+		    !ether_addr_equal(req->bssid, bss->pub.bssid) ||
+		    coloc_known(&c, bss->pub.bssid, bss->pub.channel->center_freq))
+			continue;
+		ap = kzalloc(sizeof(*ap), GFP_ATOMIC);
+		if (!ap)
+			continue;
+		memcpy(ap->bssid, bss->pub.bssid, ETH_ALEN);
+		ap->center_freq = bss->pub.channel->center_freq;
+		ap->psd_20 = IEEE80211_RNR_TBTT_PARAMS_PSD_RESERVED;
+		coloc_set_ssid(ap, c.ssid);
+		list_add_tail(&ap->list, aps);
+		c.n++;
+	}
+	spin_unlock_bh(&rdev->bss_lock);
+	return c.n;
+}
+
+/* a network of a multiple-BSSID set that does not beacon itself: found
+ * with the one that does */
+static bool coloc_nontransmitted(const struct coloc_ap *ap)
+{
+	return (ap->params & IEEE80211_RNR_TBTT_PARAMS_MULTI_BSSID) &&
+	       !(ap->params & IEEE80211_RNR_TBTT_PARAMS_TRANSMITTED_BSSID);
+}
+
+/* does the request look for this one's network? */
+static bool coloc_wanted(const struct coloc_ap *ap,
+			 const struct cfg80211_scan_request *req)
+{
+	for (int i = 0; i < req->n_ssids; i++) {
+		const struct cfg80211_ssid *s = &req->ssids[i];
+
+		if (!s->ssid_len) {
+			if (!coloc_nontransmitted(ap))
+				return true;
+		} else if (ap->ssid_len == s->ssid_len) {
+			if (!memcmp(ap->ssid, s->ssid, s->ssid_len))
+				return true;
+		} else if (ap->short_ssid_valid &&
+			   ap->short_ssid == short_ssid_of(s->ssid, s->ssid_len)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool scan_has_channel(const struct cfg80211_scan_request *req,
+			     const struct ieee80211_channel *chan, u32 *idx)
+{
+	for (u32 i = 0; i < req->n_channels; i++) {
+		if (req->channels[i] == chan) {
+			*idx = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* A copy of the request with room for `n_channels' channels (none set) and
+ * `n_params' 6 GHz access points. */
+static struct cfg80211_scan_request_int *
+scan_part_alloc(const struct cfg80211_scan_request_int *whole, u32 n_channels,
+		unsigned int n_params)
+{
+	const struct cfg80211_scan_request *req = &whole->req;
+	struct cfg80211_scan_request_int *part;
+	size_t ssids, params, ie, size;
+
+	/* the largest alignment first */
+	size = sizeof(*part) + n_channels * sizeof(req->channels[0]);
+	params = size;
+	size += n_params * sizeof(*req->scan_6ghz_params);
+	ssids = size;
+	size += (size_t)req->n_ssids * sizeof(*req->ssids);
+	ie = size;
+	size += req->ie_len;
+	part = kzalloc(size, GFP_KERNEL);
+	if (!part)
+		return NULL;
+	part->info = whole->info;
+	part->req = *req;
+	part->req.n_channels = 0;
+	part->req.n_6ghz_params = 0;
+	part->req.scan_6ghz_params = n_params ? (void *)((u8 *)part + params) : NULL;
+	part->req.ssids = NULL;
+	if (req->n_ssids) {
+		part->req.ssids = (void *)((u8 *)part + ssids);
+		memcpy(part->req.ssids, req->ssids,
+		       (size_t)req->n_ssids * sizeof(*req->ssids));
+	}
+	part->req.ie = NULL;
+	if (req->ie_len) {
+		memcpy((u8 *)part + ie, req->ie, req->ie_len);
+		part->req.ie = (u8 *)part + ie;
+	}
+	return part;
+}
+
+static int scan_to_driver(struct cfg80211_registered_device *rdev,
+			  struct cfg80211_scan_request_int *request)
+{
+	int err;
+
+	request->driver_owns = true;
+	err = rdev->ops->scan(&rdev->wiphy, &request->req);
+	if (err)
+		request->driver_owns = false;
+	return err;
+}
+
+/* the core is done with it; the driver may still be cancelling it */
+static void scan_put(struct cfg80211_scan_request_int *request)
+{
+	if (!request)
+		return;
+	if (request->driver_owns)
+		request->stale = true;
+	else
+		kfree(request);
+}
+
+/* The 6 GHz part, alone or after the other bands.  An error means there is
+ * nothing (more) to scan. */
+static int cfg80211_scan_6ghz(struct cfg80211_registered_device *rdev,
+			      bool first_part)
+{
+	struct ieee80211_supported_band *sband =
+		rdev->wiphy.bands[NL80211_BAND_6GHZ];
+	struct cfg80211_scan_request_int *whole = rdev->scan_req, *part;
+	const struct ieee80211_sband_iftype_data *iftd;
+	const struct cfg80211_scan_request *req = &whole->req;
+	bool coloc_only = req->flags & NL80211_SCAN_FLAG_COLOCATED_6GHZ;
+	bool all_psc = true;
+	unsigned int n_aps = 0;
+	struct coloc_ap *ap;
+	LIST_HEAD(aps);
+	u32 idx;
+	int err;
+
+	whole->req.scan_6ghz = true;
+	whole->req.first_part = first_part;
+	if (!sband)
+		return -EOPNOTSUPP;
+	iftd = ieee80211_get_sband_iftype_data(sband, req->wdev->iftype);
+	if (!iftd || !iftd->he_cap.has_he)
+		return -EOPNOTSUPP;
+
+	if (coloc_only)
+		n_aps = coloc_collect(rdev, req, &aps);
+	part = scan_part_alloc(whole, req->n_channels, n_aps);
+	if (!part) {
+		coloc_free(&aps);
+		return -ENOMEM;
+	}
+
+	/* One network is looked for, and an access point of it reports all
+	 * of its kind: those reported are all there are. */
+	if (req->n_ssids == 1 && req->ssids[0].ssid_len) {
+		list_for_each_entry(ap, &aps, list) {
+			if ((ap->params & IEEE80211_RNR_TBTT_PARAMS_COLOC_ESS) &&
+			    coloc_wanted(ap, req)) {
+				all_psc = false;
+				break;
+			}
+		}
+	}
+	for (u32 i = 0; i < req->n_channels; i++) {
+		struct ieee80211_channel *chan = req->channels[i];
+
+		if (chan->band != NL80211_BAND_6GHZ ||
+		    scan_has_channel(&part->req, chan, &idx))
+			continue;
+		if (!coloc_only || (all_psc && cfg80211_channel_is_psc(chan)))
+			part->req.channels[part->req.n_channels++] = chan;
+	}
+	list_for_each_entry(ap, &aps, list) {
+		struct ieee80211_channel *chan =
+			ieee80211_get_channel(&rdev->wiphy, (int)ap->center_freq);
+		struct cfg80211_scan_6ghz_params *p;
+
+		if (!chan || (chan->flags & IEEE80211_CHAN_DISABLED) ||
+		    !cfg80211_wdev_channel_allowed(req->wdev, chan) ||
+		    !scan_has_channel(req, chan, &idx))
+			continue;
+		if (req->n_ssids ? !coloc_wanted(ap, req) :
+				   coloc_nontransmitted(ap))
+			continue;
+		if (!is_broadcast_ether_addr(req->bssid) &&
+		    !ether_addr_equal(req->bssid, ap->bssid))
+			continue;
+		if (!scan_has_channel(&part->req, chan, &idx)) {
+			idx = part->req.n_channels++;
+			part->req.channels[idx] = chan;
+		}
+		p = &part->req.scan_6ghz_params[part->req.n_6ghz_params++];
+		p->channel_idx = idx;
+		memcpy(p->bssid, ap->bssid, ETH_ALEN);
+		p->short_ssid = ap->short_ssid;
+		p->short_ssid_valid = ap->short_ssid_valid;
+		p->unsolicited_probe =
+			ap->params & IEEE80211_RNR_TBTT_PARAMS_PROBE_ACTIVE;
+		p->psd_20 = ap->psd_20;
+		/* everything of interest there is known: no need to listen
+		 * before the first probe request */
+		p->psc_no_listen = !all_psc && cfg80211_channel_is_psc(chan);
+	}
+	coloc_free(&aps);
+
+	err = -EINVAL;
+	if (part->req.n_channels) {
+		struct cfg80211_scan_request_int *old = rdev->int_scan_req;
+
+		/* the scan began with its first part */
+		if (!first_part && !WARN_ON(!old))
+			part->info = old->info;
+		rdev->int_scan_req = part;
+		err = scan_to_driver(rdev, part);
+		if (!err) {
+			scan_put(old);
+			return 0;
+		}
+		rdev->int_scan_req = old;
+	}
+	kfree(part);
+	return err;
+}
+
+int cfg80211_scan(struct cfg80211_registered_device *rdev)
+{
+	struct cfg80211_scan_request_int *whole = rdev->scan_req, *part;
+	struct cfg80211_scan_request *req = &whole->req;
+	u32 n = 0;
+	int err;
+
+	lockdep_assert_held(&rdev->wiphy.mtx);
+	req->scan_6ghz = false;
+	req->first_part = true;
+	if (!(rdev->wiphy.flags & WIPHY_FLAG_SPLIT_SCAN_6GHZ))
+		return scan_to_driver(rdev, whole);
+
+	for (u32 i = 0; i < req->n_channels; i++)
+		n += req->channels[i]->band != NL80211_BAND_6GHZ;
+	if (!n)
+		return cfg80211_scan_6ghz(rdev, true);
+	part = scan_part_alloc(whole, n, 0);
+	if (!part)
+		return -ENOMEM;
+	for (u32 i = 0; i < req->n_channels; i++)
+		if (req->channels[i]->band != NL80211_BAND_6GHZ)
+			part->req.channels[part->req.n_channels++] =
+				req->channels[i];
+	/* the driver may report it done before it returns */
+	rdev->int_scan_req = part;
+	err = scan_to_driver(rdev, part);
+	if (err) {
+		rdev->int_scan_req = NULL;
+		kfree(part);
+	}
+	return err;
+}
+
 /* ---- scan completion ---- */
 
 void ___cfg80211_scan_done(struct cfg80211_registered_device *rdev, bool send)
 {
-	struct cfg80211_scan_request_int *request;
+	struct cfg80211_scan_request_int *whole, *last;
 	struct wireless_dev *wdev;
 	sk_buff_t *msg;
+	bool aborted;
 
 	lockdep_assert_held(&rdev->wiphy.mtx);
 	(void)send;
@@ -1174,30 +1589,38 @@ void ___cfg80211_scan_done(struct cfg80211_registered_device *rdev, bool send)
 		rdev->scan_msg = NULL;
 		return;
 	}
-	request = rdev->scan_req;
-	if (!request)
+	whole = rdev->scan_req;
+	if (!whole)
 		return;
-	wdev = request->req.wdev;
+	wdev = whole->req.wdev;
+	last = rdev->int_scan_req ? rdev->int_scan_req : whole;
+	aborted = whole->info.aborted || last->info.aborted;
+
+	/* the other bands are done: now 6 GHz */
+	if ((rdev->wiphy.flags & WIPHY_FLAG_SPLIT_SCAN_6GHZ) &&
+	    !whole->req.scan_6ghz && !aborted && wdev_running(wdev) &&
+	    !cfg80211_scan_6ghz(rdev, false))
+		return;
 
 	/* results older than this scan go (unless held); before the
 	 * event, so that a dump after it sees the clean table */
-	if (!request->info.aborted) {
+	if (!aborted) {
 		spin_lock_bh(&rdev->bss_lock);
-		__cfg80211_bss_expire(rdev, request->req.scan_start -
+		__cfg80211_bss_expire(rdev, whole->req.scan_start -
 						    IEEE80211_SCAN_RESULT_EXPIRE);
-		if (request->req.flags & NL80211_SCAN_FLAG_FLUSH)
-			__cfg80211_bss_expire(rdev, request->req.scan_start);
+		if (whole->req.flags & NL80211_SCAN_FLAG_FLUSH)
+			__cfg80211_bss_expire(rdev, whole->req.scan_start);
 		spin_unlock_bh(&rdev->bss_lock);
 	}
 
-	msg = nl80211_build_scan_msg(rdev, wdev, request->info.aborted);
+	msg = nl80211_build_scan_msg(rdev, wdev, aborted);
 	if (wdev->netdev)
 		cfg80211_sme_scan_done(wdev->netdev);
 	if (wdev->netdev)
 		dev_put(wdev->netdev);
-	kfree(rdev->int_scan_req);
+	scan_put(rdev->int_scan_req);
 	rdev->int_scan_req = NULL;
-	kfree(rdev->scan_req);
+	scan_put(whole);
 	rdev->scan_req = NULL;
 	if (msg)
 		nl80211_send_scan_msg(rdev, msg);
@@ -1216,8 +1639,21 @@ void cfg80211_scan_done(struct cfg80211_scan_request *request,
 		container_of(request, struct cfg80211_scan_request_int, req);
 	struct cfg80211_registered_device *rdev = wiphy_to_rdev(request->wiphy);
 
+	struct cfg80211_scan_info first = intreq->info;
+
+	intreq->driver_owns = false;
+	if (intreq->stale) {
+		/* reported long ago (the interface went down) */
+		kfree(intreq);
+		return;
+	}
 	WARN_ON(intreq != rdev->scan_req && intreq != rdev->int_scan_req);
 	intreq->info = *info;
+	/* of a split scan, the time its first part started */
+	if (request->scan_6ghz && first.scan_start_tsf) {
+		intreq->info.scan_start_tsf = first.scan_start_tsf;
+		memcpy(intreq->info.tsf_bssid, first.tsf_bssid, ETH_ALEN);
+	}
 	intreq->notified = true;
 	wiphy_work_queue(request->wiphy, &rdev->scan_done_wk);
 }

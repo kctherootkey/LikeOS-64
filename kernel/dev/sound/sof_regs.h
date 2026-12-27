@@ -764,6 +764,8 @@ struct sof_host {
 	volatile int tx_waiting_reply;
 	volatile int tx_acked; /* DSP took our message (IDA done) */
 	uint32_t tx_primary, tx_extension;
+	uint64_t late_since; /* when a request nobody waits for was sent */
+	uint32_t late_primary; /* 0: none */
 	uint8_t *rx_buf; /* SOF_IPC4_MAILBOX_SIZE, reply payload bounce */
 	volatile uint32_t rx_len;
 	uint32_t rx_want; /* bytes the waiter wants copied */
@@ -882,6 +884,7 @@ extern int g_sof_can_block;
 
 
 uint64_t sof_now_us(void);
+void sof_dsp_load_note(struct sof_host *h);
 int sof_can_sleep(void);
 /* Sleep (when possible) or busy-wait for `us' microseconds. */
 void sof_wait_us(uint32_t us);

@@ -880,6 +880,9 @@ static void snd_card_unregister_nodes(struct snd_card *card)
 	for (int i = 0; i < 3; i++) {
 		if (cp->node_ok[i]) {
 			device_unregister(nodes[i]);
+			sysfs_remove_char_device(cp->sysname[i], AUDIO_MAJOR,
+						 nodes[i]->minor, "sound",
+						 card->pci);
 			cp->node_ok[i] = 0;
 		}
 	}

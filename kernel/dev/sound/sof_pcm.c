@@ -488,12 +488,24 @@ static int sof_pcm_trigger(struct snd_pcm_substream *ss, int cmd)
 
 	switch (cmd) {
 	case SND_TRIGGER_START:
-		/* host DMA first, so data is there when the pipeline runs */
-		rc = sof_stream_start(rt->st);
-		if (rc)
-			return rc;
+		/* Playback: the DSP opens its end of the host DMA when the
+		 * pipelines start, and only then may the engine push data at
+		 * it.  Recording: the engine is ready to take the first
+		 * samples before the pipelines produce them. */
+		if (ss->direction == AUDIO_DIR_CAPTURE) {
+			rc = sof_stream_start(rt->st);
+			if (rc)
+				return rc;
+		}
 		sof_pcm_link_dmas(h, pd->idx, ss->direction, 1);
 		rc = sof_tplg_pcm_trigger(&h->s, pd->idx, ss->direction, cmd);
+		if (rc == 0 && ss->direction == AUDIO_DIR_PLAYBACK) {
+			rc = sof_stream_start(rt->st);
+			if (rc)
+				(void)sof_tplg_pcm_trigger(&h->s, pd->idx,
+							   ss->direction,
+							   SND_TRIGGER_STOP);
+		}
 		if (rc) {
 			sof_pcm_link_dmas(h, pd->idx, ss->direction, 0);
 			sof_stream_stop(rt->st);

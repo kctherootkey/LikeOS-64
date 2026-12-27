@@ -80,12 +80,16 @@ static char **g_argv;
 
 static bool want(const char *name)
 {
-	if (g_argc < 2)
-		return true;
-	for (int i = 1; i < g_argc; i++)
+	int n = 0;
+
+	for (int i = 1; i < g_argc; i++) {
+		if (!strncmp(g_argv[i], "card=", 5))
+			continue;
+		n++;
 		if (!strcmp(g_argv[i], name))
 			return true;
-	return false;
+	}
+	return n == 0;
 }
 
 /* ===========================================================================
@@ -341,12 +345,15 @@ static struct {
 	struct cmd_rec log[4096];
 	int nlog;
 	int scans, scan_uid;
+	int scan_ver, scan_channels; /* of the last scan command */
+	bool scan_6ghz;
 	bool scanning;
 	bool init_done;
 	/* notifications to deliver */
 	u8 pend[256][1024];
 	int pend_len[256];
 	int npend;
+	void *deliverer; /* the thread that hands them to the op mode */
 	int session_prot;
 	/* the link of the client once associated (MAC associated) */
 	struct iwl_link_config_cmd assoc_link;
@@ -972,17 +979,29 @@ static void fw_rx_packet(const void *pkt, int len)
 	__free_pages(pg, 0);
 }
 
-static void fw_deliver_pending(void)
+/* All that is in the receive ring to the op mode, in its order: one thread
+ * at a time.  `wait': return when it is all delivered, by whom ever. */
+static void fw_deliver_pending(bool wait)
 {
 	for (;;) {
 		static u8 buf[1024];
 		int len;
 
 		spin_lock_bh(&g_fw.lock);
+		if (g_fw.deliverer) {
+			bool mine = g_fw.deliverer == __builtin_thread_pointer();
+
+			spin_unlock_bh(&g_fw.lock);
+			if (mine || !wait)
+				return; /* (goes on after this one) */
+			h_usleep(50);
+			continue;
+		}
 		if (!g_fw.npend) {
 			spin_unlock_bh(&g_fw.lock);
 			break;
 		}
+		g_fw.deliverer = __builtin_thread_pointer();
 		len = g_fw.pend_len[0];
 		memcpy(buf, g_fw.pend[0], (size_t)len);
 		g_fw.npend--;
@@ -992,10 +1011,27 @@ static void fw_deliver_pending(void)
 			(size_t)g_fw.npend * sizeof(g_fw.pend_len[0]));
 		spin_unlock_bh(&g_fw.lock);
 		fw_rx_packet(buf, len);
+		spin_lock_bh(&g_fw.lock);
+		g_fw.deliverer = NULL;
+		spin_unlock_bh(&g_fw.lock);
 	}
 }
 
-#define FW_N_CHANNELS 110 /* the 2.4/5/6 GHz channel table of the part */
+/* The parts the op mode is run on: chosen with "card=" on the command
+ * line. */
+static const struct card {
+	const char *arg, *name, *fw;
+	u16 device, subdevice;
+	u32 hw_rev, rf_id;
+	int n_channels; /* of the firmware's channel tables */
+	u32 alive_ver; /* the firmware release */
+} cards[] = {
+	{ "ax201", "AX201", "iwlwifi-QuZ-a0-hr-b0-77.ucode", 0xA0F0, 0x0074,
+	  0x351, 0x10a100, 51, 77 },
+	/* 2.4/5/6 GHz */
+	{ "ax211", "AX211", "iwlwifi-bz-b0-gf-a0-100.ucode", 0x7740, 0x4090,
+	  0x461, 0x2010d000, 110, 100 },
+}, *g_card = &cards[0];
 
 static u32 fw_chan_flags(void)
 {
@@ -1008,7 +1044,7 @@ static u32 fw_chan_flags(void)
 static int fw_nvm_rsp(u8 *out)
 {
 	struct iwl_nvm_get_info_rsp_v4 *r = (void *)out;
-	int n = 51; /* the 2.4 + 5 GHz channel table of the 22000 family */
+	int n = g_card->n_channels;
 
 	memset(r, 0, sizeof(*r));
 	r->general.n_hw_addrs = 1;
@@ -1046,7 +1082,7 @@ static int fw_mcc_rsp(u8 *out, const void *cmd)
 {
 	const struct iwl_mcc_update_cmd *c = cmd;
 	struct iwl_mvm *mvm = fw_mvm();
-	int n = 51;
+	int n = g_card->n_channels;
 	u32 flags = NVM_CHANNEL_VALID | NVM_CHANNEL_IBSS | NVM_CHANNEL_ACTIVE |
 		    NVM_CHANNEL_40MHZ | NVM_CHANNEL_80MHZ | NVM_CHANNEL_160MHZ;
 	u32 cap = fw_mcc_cap(mvm);
@@ -1076,6 +1112,8 @@ static int fw_mcc_rsp(u8 *out, const void *cmd)
 		return (int)struct_size(r, channels, n);
 	}
 }
+
+#include "iwl_t_scan.h"
 
 static void fw_scan_done(void)
 {
@@ -1158,6 +1196,7 @@ static int fw_handle(u32 id, const void *data, u16 len, u8 *rsp)
 				fw_assert("SCAN_REQ_UMAC while a scan runs");
 				return 0;
 			}
+			fw_scan_cmd(data, len);
 			g_fw.scans++;
 			g_fw.scanning = true;
 			fw_log(R_SCAN, id, 0, 0, 0, 0);
@@ -1230,7 +1269,7 @@ int iwl_trans_pcie_send_hcmd(struct iwl_trans *trans, struct iwl_host_cmd *cmd)
 	/* (what the device sent before this command is ahead of its
 	 * response in the receive ring: a flush's read pointers come
 	 * after the TX responses of the frames that went out) */
-	fw_deliver_pending();
+	fw_deliver_pending(!(cmd->flags & CMD_ASYNC));
 	spin_lock_bh(&g_fw.lock);
 	rlen = fw_handle(iwl_cmd_groupid(id) ? id : WIDE_ID(LEGACY_GROUP, id),
 			 data, len, rsp);
@@ -1255,7 +1294,7 @@ int iwl_trans_pcie_send_hcmd(struct iwl_trans *trans, struct iwl_host_cmd *cmd)
 		cmd->_rx_page_order = 1;
 	}
 	if (!(cmd->flags & CMD_ASYNC))
-		fw_deliver_pending();
+		fw_deliver_pending(true);
 	return 0;
 }
 
@@ -1415,17 +1454,17 @@ int iwl_trans_pcie_gen2_start_fw(struct iwl_trans *trans,
 	(void)run_in_rfkill;
 	fw_reset_state();
 	alive.status = cpu_to_le16(IWL_ALIVE_STATUS_OK);
-	alive.lmac_data[0].ucode_major = cpu_to_le32(77);
+	alive.lmac_data[0].ucode_major = cpu_to_le32(g_card->alive_ver);
 	/* the error log addresses the image's own tables name */
 	alive.lmac_data[0].dbg_ptrs.error_event_table_ptr =
 		cpu_to_le32(trans->dbg.lmac_error_event_table[0]);
 	alive.umac_data.dbg_ptrs.error_info_addr =
 		cpu_to_le32(trans->dbg.umac_error_event_table);
-	alive.umac_data.umac_major = cpu_to_le32(77);
+	alive.umac_data.umac_major = cpu_to_le32(g_card->alive_ver);
 	spin_lock_bh(&g_fw.lock);
 	fw_queue_notif(LEGACY_GROUP, UCODE_ALIVE_NTFY, &alive, sizeof(alive));
 	spin_unlock_bh(&g_fw.lock);
-	fw_deliver_pending();
+	fw_deliver_pending(true);
 	return 0;
 }
 
@@ -1717,7 +1756,7 @@ static void mvm_pump(void *ctx)
 	spin_lock_bh(&g_fw.lock);
 	g2_run();
 	spin_unlock_bh(&g_fw.lock);
-	fw_deliver_pending();
+	fw_deliver_pending(true);
 }
 
 static void mvm_scan_done(void *ctx)
@@ -1726,7 +1765,7 @@ static void mvm_scan_done(void *ctx)
 	spin_lock_bh(&g_fw.lock);
 	fw_scan_done();
 	spin_unlock_bh(&g_fw.lock);
-	fw_deliver_pending();
+	fw_deliver_pending(true);
 }
 
 static void dump_log(int from);
@@ -1759,11 +1798,12 @@ static void t_bringup(void)
 {
 	const struct iwl_mac_cfg *mac;
 	const struct iwl_dev_info *di;
-	struct iwl_trans_info info = { .hw_rev = 0x351, .hw_rf_id = 0x10a100 };
+	struct iwl_trans_info info = { .hw_rev = g_card->hw_rev,
+				       .hw_rf_id = g_card->rf_id };
 	struct iwl_trans_pcie *tp;
 	const char *fwdir = iwlh_getenv("IWL_FW_DIR");
 	char path[512];
-	const char *name = "iwlwifi-QuZ-a0-hr-b0-77.ucode";
+	const char *name = g_card->fw;
 	unsigned char *fw;
 	size_t len;
 	struct iwl_mvm *mvm;
@@ -1780,10 +1820,9 @@ static void t_bringup(void)
 	wl_host_fw_set(name, fw, len);
 	iwlh_free(fw);
 
-	/* the HP ProBook 650 G8's AX201 */
-	mac = iwlt_pci_mac_cfg(0xA0F0, 0x0074);
+	mac = iwlt_pci_mac_cfg(g_card->device, g_card->subdevice);
 	T_ASSERT(mac);
-	di = iwlt_dev_info(mac, 0xA0F0, 0x0074, 0x10a100);
+	di = iwlt_dev_info(mac, g_card->device, g_card->subdevice, g_card->rf_id);
 	T_ASSERT(di && di->cfg);
 	g_trans = iwl_trans_alloc(sizeof(struct iwl_trans_pcie), &g_dev, mac);
 	T_ASSERT(g_trans);
@@ -1825,7 +1864,7 @@ static void t_bringup(void)
 				g_ndev = wdev->netdev;
 	}
 	T_ASSERT(g_ndev);
-	g_cs.name = "AX201";
+	g_cs.name = g_card->name;
 	g_cs.hw = g_hw;
 	g_cs.ndev = g_ndev;
 	g_cs.pump = mvm_pump;
@@ -2143,6 +2182,40 @@ static void t_scan(void)
 	T_EQ(g_fw.scans - s0, 1);
 }
 
+/* Every channel, as wpa_supplicant scans: with one name, with none and a
+ * name, and passively; a card with 6 GHz gets that band in a second
+ * command. */
+static void t_scan_all(void)
+{
+	bool has6 = g_skip ? false :
+		g_hw->wiphy->bands[NL80211_BAND_6GHZ] != NULL;
+	static const struct {
+		int n_ssids;
+		u32 flags;
+	} v[] = {
+		{ 1, NL80211_SCAN_FLAG_COLOCATED_6GHZ },
+		{ 2, NL80211_SCAN_FLAG_COLOCATED_6GHZ },
+		{ 0, NL80211_SCAN_FLAG_COLOCATED_6GHZ },
+		{ 1, 0 },
+	};
+
+	if (g_skip)
+		return;
+	T_EQ(has6, g_card->n_channels > 51);
+	for (unsigned int i = 0; i < ARRAY_SIZE(v); i++) {
+		int s0 = g_fw.scans;
+
+		T_EQ(cs_scan_all(v[i].n_ssids, v[i].flags), 0);
+		T_EQ(g_fw.asserts, 0);
+		T_EQ(g_fw.scans - s0, has6 ? 2 : 1);
+		if (has6)
+			T_ASSERT(g_fw.scan_6ghz);
+		if (i == 0)
+			kprintf("  scan command version %d, %d channels in the last\n",
+				g_fw.scan_ver, g_fw.scan_channels);
+	}
+}
+
 static void t_connect_24(void)
 {
 	int r0 = g2.retried, f0 = g2.failed, b0 = g2.bars;
@@ -2337,11 +2410,18 @@ int main(int argc, char **argv)
 	T_EQ(wl_init_cfg80211(), 0);
 	T_EQ(wl_init_net80211(), 0);
 	spin_lock_init(&g_fw.lock);
+	for (int i = 1; i < argc; i++)
+		for (unsigned int k = 0; k < ARRAY_SIZE(cards); k++)
+			if (!strncmp(argv[i], "card=", 5) &&
+			    !strcmp(argv[i] + 5, cards[k].arg))
+				g_card = &cards[k];
 	test_case("mvm_bringup", t_bringup);
 	if (want("mvm_fw_checks"))
 		test_case("mvm_fw_checks", t_fw_checks);
 	if (want("mvm_scan"))
 		test_case("mvm_scan", t_scan);
+	if (want("mvm_scan_all"))
+		test_case("mvm_scan_all", t_scan_all);
 	if (want("mvm_connect_24"))
 		test_case("mvm_connect_24", t_connect_24);
 	if (want("mvm_connect_5"))

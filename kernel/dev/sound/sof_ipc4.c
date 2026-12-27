@@ -110,6 +110,7 @@ void sof_ipc4_reset(struct sof_host *h)
 	h->tx_busy = 0;
 	h->tx_waiting_reply = 0;
 	h->tx_acked = 0;
+	h->late_primary = 0;
 	h->s.ipc_reply_ready = 0;
 	h->crashed = 0;
 	h->panic_dumped = 0;
@@ -455,8 +456,16 @@ int sof_ipc4_service(struct sof_host *h)
 				 * payload copy are stored before the flag */
 				__asm__ volatile("" ::: "memory");
 				h->s.ipc_reply_ready = 1;
+			} else if (h->late_primary) {
+				/* its sender gave up waiting */
+				if (h->ipc_timeouts <= 8)
+					kprintf("[snd] sof: %s: IPC %#x answered after %u ms: status %u\n",
+						h->id->tag, h->late_primary,
+						(uint32_t)((sof_now_us() -
+							    h->late_since) / 1000),
+						primary & SOF_IPC4_STATUS_MASK);
+				h->late_primary = 0;
 			}
-			/* else: a reply nobody waits for (timed out) */
 		} else {
 			sof_ipc_notification(h, primary, ext, &crash);
 		}
@@ -613,7 +622,7 @@ static int sof_ipc_tx(struct sof_host *h, uint32_t primary, uint32_t ext,
 					     SOF_IPC_ATOMIC_TIMEOUT_US;
 	uint32_t last = 0;
 	uint32_t status;
-	uint64_t fl;
+	uint64_t fl, sent;
 	int rc;
 
 	if (reply_len)
@@ -645,8 +654,12 @@ static int sof_ipc_tx(struct sof_host *h, uint32_t primary, uint32_t ext,
 		sof_ipc_release(h);
 		return -ETIMEDOUT;
 	}
+	/* a late reply to the previous one must not pass for this one's */
+	if (h->late_primary)
+		sof_ipc4_service(h);
 
 	spin_lock_irqsave(&h->s.ipc_lock, &fl);
+	h->late_primary = 0;
 	if (len)
 		sof_mbox_write(h, h->outbox_off, data, len);
 	h->rx_want = (uint32_t)reply_max;
@@ -660,6 +673,7 @@ static int sof_ipc_tx(struct sof_host *h, uint32_t primary, uint32_t ext,
 	sof_dsp_w32(h, r.idr, (primary & SOF_IPC_MSG_MASK) | SOF_IPC_BUSY);
 	spin_unlock_irqrestore(&h->s.ipc_lock, fl);
 	h->ipc_tx_count++;
+	sent = sof_now_us();
 
 	rc = sof_ipc_wait_flag(h, &h->s.ipc_reply_ready, timeout);
 	if (rc) {
@@ -669,6 +683,8 @@ static int sof_ipc_tx(struct sof_host *h, uint32_t primary, uint32_t ext,
 				rc == -EIO ? "aborted: firmware crashed" :
 					     "timed out");
 			sof_ipc4_dump_regs(h);
+			if (rc == -ETIMEDOUT)
+				sof_dsp_load_note(h);
 		}
 		if (sof_dsp_rom_status(h) & SOF_FSR_HALTED) {
 			h->crashed = 1;
@@ -676,6 +692,10 @@ static int sof_ipc_tx(struct sof_host *h, uint32_t primary, uint32_t ext,
 			(void)sysfs_pci_set_driver_error(h->s.pci, "sof", -EIO,
 							 SOF_TEXT_DSP_CRASHED);
 			snd_schedule_work(sof_panic_work, h, 0);
+		}
+		if (rc == -ETIMEDOUT && !h->crashed) {
+			h->late_since = sent;
+			h->late_primary = primary;
 		}
 		sof_ipc_release(h);
 		return rc;

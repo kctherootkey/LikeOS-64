@@ -92,6 +92,9 @@ void cs_detach(void);
 void cs_run_ms(int ms);
 /* A scan through nl80211 until NEW_SCAN_RESULTS; 0 or -ETIME. */
 int cs_scan(void);
+/* every channel the card may use, with `n_ssids' names (the last one
+ * empty) and NL80211_SCAN_FLAG_* */
+int cs_scan_all(int n_ssids, u32 flags);
 /* Whether the radio can connect to the AP (its band). */
 int cs_can_use(const struct cs_ap *ap);
 /* The whole connection to `ap' and its disconnection, with the checks;

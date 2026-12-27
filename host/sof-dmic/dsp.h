@@ -16,6 +16,8 @@ enum { ST_INIT, ST_READY, ST_PREPARED, ST_PAUSED, ST_ACTIVE };
 struct dsp_module {
 	uint32_t id; /* instance << 16 | module */
 	uint32_t pipe, core, dp;
+	uint32_t cpc; /* cycles for a chunk of 1 ms, 0: not said */
+	uint32_t need; /* what it should have said, 0: nobody knows */
 	int directed, capture, gateway, state;
 	char name[9];
 	struct ipc4_audio_format in, out;
@@ -42,6 +44,8 @@ static struct {
 	char why[160];
 	int refused; /* messages turned down */
 } dsp;
+
+static int dsp_clocks[2]; /* starts at the slow clock and at the fast one */
 
 #define DSP_NO(...)                                                \
 	do {                                                       \
@@ -70,6 +74,18 @@ static int dsp_left(void)
 	for (int i = 0; i < DSP_LINKS; i++)
 		n += dsp.l[i].used;
 	return n;
+}
+
+/* What a module says it needs is the firmware's own figure for its chunks,
+ * or nothing. */
+static int dsp_cpc(struct dsp_module *m, const struct ipc4_base_module_cfg *b)
+{
+	m->cpc = b->cpc;
+	m->need = manifest_cpc(m->id & 0xffff, b->ibs, b->obs);
+	if (m->cpc && m->cpc != m->need)
+		DSP_NO("%s: says %u cycles for %u/%u bytes, not %u", m->name,
+		       m->cpc, b->ibs, b->obs, m->need);
+	return 0;
 }
 
 static int dsp_init(uint32_t primary, uint32_t ext, const char *name,
@@ -104,11 +120,21 @@ static int dsp_init(uint32_t primary, uint32_t ext, const char *name,
 	m->state = ST_READY;
 	m->data_len = -1;
 	kmemcpy(m->name, name, 8);
-	if (ext & IPC4_MOD_EXT_EXTENDED_INIT)
-		return 0; /* its setup is not looked at */
+	if (ext & IPC4_MOD_EXT_EXTENDED_INIT) {
+		/* only what it needs is looked at, behind the objects */
+		size_t pre = sizeof(struct ipc4_module_init_ext_init) + 4 +
+			     sizeof(struct ipc4_dp_memory_data);
+
+		if (len < pre + sizeof(*b))
+			DSP_NO("%s: setup of %u bytes", name, (unsigned)len);
+		b = (const void *)((const uint8_t *)data + pre);
+		return dsp_cpc(m, b);
+	}
 	if (len < sizeof(*b))
 		DSP_NO("%s: setup of %u bytes", name, (unsigned)len);
 	m->in = m->out = b->audio_fmt;
+	if (dsp_cpc(m, b))
+		return -22;
 	if (!b->ibs || !b->obs)
 		DSP_NO("%s: buffers of %u and %u bytes", name, b->ibs, b->obs);
 	if (!kstrncmp(name, "COPIER", 6)) {
@@ -368,6 +394,49 @@ static void dsp_all(uint32_t pipe, int state)
 			dsp.m[i].state = state;
 }
 
+/* The firmware sets the DSP's clock when a pipeline starts: by what the
+ * modules said they need, those of this pipeline and those that run
+ * already; one that said nothing gets the fastest.  Pipelines started by
+ * the same message do not run yet, so the last one decides.  At the slow
+ * clock (38.4 MHz) a stream that needs more leaves no time to answer the
+ * driver.  Returns the kHz asked for. */
+#define DSP_SLOW_KHZ 38400u
+#define DSP_FAST_KHZ 393216u
+static uint32_t dsp_clock(uint32_t pipe)
+{
+	uint32_t khz = 20000;
+
+	for (int i = 0; i < dsp.nm; i++) {
+		const struct dsp_module *m = &dsp.m[i];
+
+		if (!m->used || (m->state != ST_ACTIVE && m->pipe != pipe))
+			continue;
+		khz = m->cpc && khz < DSP_FAST_KHZ ? khz + m->cpc : DSP_FAST_KHZ;
+	}
+	return khz;
+}
+
+static int dsp_clock_check(const uint32_t *data)
+{
+	uint32_t khz = dsp_clock(data[data[0]]), need = 20000;
+
+	for (int i = 0; i < dsp.nm; i++) {
+		const struct dsp_module *m = &dsp.m[i];
+		int runs = m->state == ST_ACTIVE;
+
+		for (uint32_t k = 1; k <= data[0]; k++)
+			runs |= m->pipe == data[k];
+		if (m->used && runs)
+			need += m->need ? m->need : DSP_FAST_KHZ;
+	}
+	if (khz < DSP_SLOW_KHZ && need >= DSP_SLOW_KHZ)
+		DSP_NO("the slow clock for a stream that needs %u kHz", need);
+	if (khz >= DSP_SLOW_KHZ && need < DSP_SLOW_KHZ)
+		DSP_NO("the fast clock for a stream that needs %u kHz", need);
+	dsp_clocks[khz >= DSP_SLOW_KHZ]++;
+	return 0;
+}
+
 static int dsp_set_state(uint32_t primary, uint32_t ext, const uint32_t *data,
 			 size_t len)
 {
@@ -399,6 +468,11 @@ static int dsp_set_state(uint32_t primary, uint32_t ext, const uint32_t *data,
 		default:
 			DSP_NO("state %u", want);
 		}
+		if (rc)
+			return rc;
+	}
+	if (want == IPC4_PIPE_RUNNING && data[0]) {
+		rc = dsp_clock_check(data);
 		if (rc)
 			return rc;
 	}

@@ -1741,6 +1741,30 @@ int cs_scan(void)
 	return wait_ev(g_events, NL80211_CMD_NEW_SCAN_RESULTS, 5000, NULL, 0);
 }
 
+int cs_scan_all(int n_ssids, u32 flags)
+{
+	struct nlb b;
+	struct nlattr *n;
+	int ret;
+
+	nlb_start(&b, g_nl80211_id, 0, NL80211_CMD_TRIGGER_SCAN);
+	nlb_u32(&b, NL80211_ATTR_IFINDEX, (u32)g_d->ndev->ifindex);
+	if (n_ssids) {
+		n = nlb_nest(&b, NL80211_ATTR_SCAN_SSIDS);
+		if (n_ssids > 1)
+			nlb_put(&b, 1, "a hidden network", 16);
+		nlb_put(&b, (u16)n_ssids, "", 0);
+		nlb_nest_end(&b, n);
+	}
+	if (flags)
+		nlb_u32(&b, NL80211_ATTR_SCAN_FLAGS, flags);
+	hn_drain(g_events);
+	ret = nl_req(g_port, &b, NULL, NULL);
+	if (ret)
+		return ret;
+	return wait_ev(g_events, NL80211_CMD_NEW_SCAN_RESULTS, 5000, NULL, 0);
+}
+
 /* ---- the steps of a connection (as wpa_supplicant makes them) ---- */
 
 static void do_connect(struct cs_ap *ap)

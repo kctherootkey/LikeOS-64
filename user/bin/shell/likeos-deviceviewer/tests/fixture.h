@@ -31,6 +31,10 @@ void fx_notebook(const char *root);
 /* A small virtual machine: no DMI, no names in /proc/cpuinfo. */
 void fx_vm(const char *root);
 
+/* A sound controller whose first card was replaced by a second one; `stale':
+ * the first one's class entries are still there. */
+void fx_sound_handover(const char *root, gboolean stale);
+
 /* The hardware databases, cut down to what the fixtures use. */
 void fx_hwdata(const char *root);
 

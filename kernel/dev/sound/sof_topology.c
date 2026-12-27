@@ -702,8 +702,7 @@ static int widget_tuple(void *ctx, const struct tuple *tp)
 		w->core = v;
 		break;
 	case TKN_COMP_CPC:
-		w->cpc = v;
-		break;
+		break; /* the firmware's own figure counts */
 	case TKN_COMP_IS_PAGES:
 		w->is_pages = v;
 		break;
@@ -3015,12 +3014,12 @@ static int dai_find_blob(struct tplg_state *t, int link_type, int instance,
  * Per-module preparation: formats, base config, gateway
  * ========================================================================== */
 
-static void base_from(struct tplg_widget *w, int in_idx, int out_idx)
+static void base_from(struct tplg_state *t, struct tplg_widget *w, int in_idx,
+		      int out_idx)
 {
 	struct ipc4_base_module_cfg *b = &w->base;
 
 	kmemset(b, 0, sizeof(*b));
-	b->cpc = w->cpc ? w->cpc : w->mod.cpc;
 	b->is_pages = w->is_pages ? w->is_pages : w->mod.is_pages;
 	if (in_idx >= 0) {
 		fmt_to_ipc4(&w->in_fmts[in_idx], &b->audio_fmt);
@@ -3036,6 +3035,7 @@ static void base_from(struct tplg_widget *w, int in_idx, int out_idx)
 		/* modules without inputs (generators) describe their output */
 		b->audio_fmt = w->out_format;
 	}
+	b->cpc = sof_fw_module_cpc(t->sdev, w->uuid, b->ibs, b->obs);
 	w->in_fmt_idx = in_idx;
 	w->out_fmt_idx = out_idx;
 }
@@ -3234,7 +3234,7 @@ static int prepare_module(struct prep_ctx *pcx, struct tplg_widget *w,
 		tplg_err("%s: the topology gives no audio formats\n", w->name);
 		return -EINVAL;
 	}
-	base_from(w, ii, oi);
+	base_from(pcx->t, w, ii, oi);
 	ipc4_to_params(&w->out_format, out);
 	w->fmt_valid = 1;
 	return 0;
@@ -4455,6 +4455,55 @@ static void chain_teardown(struct tplg_state *t, struct tplg_stream_rt *rt)
 	rt->state = IPC4_PIPE_UNINITIALIZED;
 }
 
+/* The DSP runs at its slow clock until the modules ask for more than that
+ * together: this much for the system, and what each module needs. */
+#define DSP_BASE_KHZ 20000u
+#define DSP_SLOW_KHZ 38400u
+
+/* The firmware adds up what the modules need whenever a pipeline starts,
+ * but of the pipelines one message starts it only sees the last: a stream
+ * whose pipelines need the fast clock together may be left at the slow one,
+ * where it takes nearly all the time and the messages wait.  Each of its
+ * pipelines that would not get the fast clock alone asks for it then, by a
+ * module that gives no figure. */
+static void stream_clock(struct tplg_state *t, struct tplg_stream_rt *rt)
+{
+	uint32_t khz = DSP_BASE_KHZ;
+	int fast = 0, i, k;
+
+	for (i = 0; i < t->nw; i++) {
+		const struct tplg_widget *w = &t->w[i];
+
+		if (w->use_count == 0 && in_list(rt->w, rt->nw, i) < 0)
+			continue;
+		khz += w->base.cpc;
+		if (!w->base.cpc)
+			fast = 1;
+	}
+	if (!fast && khz < DSP_SLOW_KHZ)
+		return;
+
+	for (i = 0; i < rt->np; i++) {
+		struct tplg_widget *first = NULL;
+
+		khz = DSP_BASE_KHZ;
+		fast = 0;
+		for (k = 0; k < rt->nw; k++) {
+			struct tplg_widget *w = &t->w[rt->w[k]];
+
+			if (w->pipe != rt->p[i] || w->use_count > 0)
+				continue;
+			if (!first)
+				first = w;
+			khz += w->base.cpc;
+			if (!w->base.cpc)
+				fast = 1;
+		}
+		if (first && !fast && khz < DSP_SLOW_KHZ)
+			first->base.cpc = 0;
+	}
+}
+
 static int stream_prepare(struct tplg_state *t, struct tplg_pcm_int *pc,
 			  int dir, uint32_t rate, uint32_t channels,
 			  uint32_t bits, int host_tag)
@@ -4572,6 +4621,8 @@ static int stream_prepare(struct tplg_state *t, struct tplg_pcm_int *pc,
 				return ret;
 		}
 	}
+
+	stream_clock(t, rt);
 
 	/* pipelines first, holding their memory budget */
 	for (i = 0; i < rt->np; i++)

@@ -36,6 +36,12 @@ done
 wait
 $CC $SAN -o "$TMP/boot" "$TMP/sof_loader.o" "$TMP/sof_dsp.o" "$TMP/boot.o" "$TMP/shim.o"
 
+# the card's part calls all over the sound core: what the test never reaches
+# stays open
+$CC $K -Ikernel/dev/sound -c host/sof-dmic/order.c -o "$TMP/order.o"
+$CC $SAN -Wl,--unresolved-symbols=ignore-all -o "$TMP/order" "$TMP/order.o" "$TMP/shim.o"
+"$TMP/order"
+
 timeout 100 "$TMP/boot" "$@" >"$TMP/boot.out" 2>&1 || echo x >"$TMP/bad" &
 timeout 100 "$TMP/test" "$@" || echo x >"$TMP/bad"
 wait

@@ -336,12 +336,15 @@ static struct {
 	struct cmd_rec log[4096];
 	int nlog;
 	int scans, scan_uid;
+	int scan_ver, scan_channels; /* of the last scan command */
+	bool scan_6ghz;
 	bool scanning;
 	bool init_done;
 	/* notifications to deliver */
 	u8 pend[256][1024];
 	int pend_len[256];
 	int npend;
+	void *deliverer; /* the thread that hands them to the op mode */
 	int session_prot;
 	/* the link of the client once associated (MAC associated) */
 	struct iwl_link_config_cmd assoc_link;
@@ -943,17 +946,29 @@ static void fw_rx_packet(const void *pkt, int len)
 	__free_pages(pg, 0);
 }
 
-static void fw_deliver_pending(void)
+/* All that is in the receive ring to the op mode, in its order: one thread
+ * at a time.  `wait': return when it is all delivered, by whom ever. */
+static void fw_deliver_pending(bool wait)
 {
 	for (;;) {
 		static u8 buf[1024];
 		int len;
 
 		spin_lock_bh(&g_fw.lock);
+		if (g_fw.deliverer) {
+			bool mine = g_fw.deliverer == __builtin_thread_pointer();
+
+			spin_unlock_bh(&g_fw.lock);
+			if (mine || !wait)
+				return; /* (goes on after this one) */
+			h_usleep(50);
+			continue;
+		}
 		if (!g_fw.npend) {
 			spin_unlock_bh(&g_fw.lock);
 			break;
 		}
+		g_fw.deliverer = __builtin_thread_pointer();
 		len = g_fw.pend_len[0];
 		memcpy(buf, g_fw.pend[0], (size_t)len);
 		g_fw.npend--;
@@ -963,6 +978,9 @@ static void fw_deliver_pending(void)
 			(size_t)g_fw.npend * sizeof(g_fw.pend_len[0]));
 		spin_unlock_bh(&g_fw.lock);
 		fw_rx_packet(buf, len);
+		spin_lock_bh(&g_fw.lock);
+		g_fw.deliverer = NULL;
+		spin_unlock_bh(&g_fw.lock);
 	}
 }
 
@@ -1026,6 +1044,8 @@ static int fw_mcc_rsp(u8 *out, const void *cmd)
 		r->channels[i] = cpu_to_le32(fw_chan_flags());
 	return (int)struct_size(r, channels, FW_N_CHANNELS);
 }
+
+#include "iwl_t_scan.h"
 
 static void fw_scan_done(void)
 {
@@ -1111,6 +1131,7 @@ static int fw_handle(u32 id, const void *data, u16 len, u8 *rsp)
 			g_fw.scanning = true;
 			fw_log(R_SCAN, id, 0, 0, 0, 0);
 			g_fw.scan_uid = (int)le32_to_cpu(*(const __le32 *)data);
+			fw_scan_cmd(data, len);
 			return 0;
 		case SCAN_ABORT_UMAC:
 			if (g_fw.scanning)
@@ -1179,7 +1200,7 @@ int iwl_trans_pcie_send_hcmd(struct iwl_trans *trans, struct iwl_host_cmd *cmd)
 	/* (what the device sent before this command is ahead of its
 	 * response in the receive ring: a flush's read pointers come
 	 * after the TX responses of the frames that went out) */
-	fw_deliver_pending();
+	fw_deliver_pending(!(cmd->flags & CMD_ASYNC));
 	spin_lock_bh(&g_fw.lock);
 	rlen = fw_handle(iwl_cmd_groupid(id) ? id : WIDE_ID(LEGACY_GROUP, id),
 			 data, len, rsp);
@@ -1204,7 +1225,7 @@ int iwl_trans_pcie_send_hcmd(struct iwl_trans *trans, struct iwl_host_cmd *cmd)
 		cmd->_rx_page_order = 1;
 	}
 	if (!(cmd->flags & CMD_ASYNC))
-		fw_deliver_pending();
+		fw_deliver_pending(true);
 	return 0;
 }
 
@@ -1375,7 +1396,7 @@ int iwl_trans_pcie_gen2_start_fw(struct iwl_trans *trans,
 	fw_queue_notif(LEGACY_GROUP, UCODE_ALIVE_NTFY, &alive,
 		       ver >= 8 ? sizeof(alive) : sizeof(struct iwl_alive_ntf_v7));
 	spin_unlock_bh(&g_fw.lock);
-	fw_deliver_pending();
+	fw_deliver_pending(true);
 	return 0;
 }
 
@@ -1667,7 +1688,7 @@ static void mld_pump(void *ctx)
 	spin_lock_bh(&g_fw.lock);
 	g2_run();
 	spin_unlock_bh(&g_fw.lock);
-	fw_deliver_pending();
+	fw_deliver_pending(true);
 }
 
 static void mld_scan_done(void *ctx)
@@ -1676,7 +1697,7 @@ static void mld_scan_done(void *ctx)
 	spin_lock_bh(&g_fw.lock);
 	fw_scan_done();
 	spin_unlock_bh(&g_fw.lock);
-	fw_deliver_pending();
+	fw_deliver_pending(true);
 }
 
 static void dump_log(int from);
@@ -2078,6 +2099,40 @@ static void t_scan(void)
 	T_EQ(g_fw.scans - s0, 1);
 }
 
+/* Every channel, as wpa_supplicant scans: with one name, with none and a
+ * name, and passively; a card with 6 GHz gets that band in a second
+ * command. */
+static void t_scan_all(void)
+{
+	bool has6 = g_skip ? false :
+		g_hw->wiphy->bands[NL80211_BAND_6GHZ] != NULL;
+	static const struct {
+		int n_ssids;
+		u32 flags;
+	} v[] = {
+		{ 1, NL80211_SCAN_FLAG_COLOCATED_6GHZ },
+		{ 2, NL80211_SCAN_FLAG_COLOCATED_6GHZ },
+		{ 0, NL80211_SCAN_FLAG_COLOCATED_6GHZ },
+		{ 1, 0 },
+	};
+
+	if (g_skip)
+		return;
+	T_EQ(has6, FW_N_CHANNELS > 51);
+	for (unsigned int i = 0; i < ARRAY_SIZE(v); i++) {
+		int s0 = g_fw.scans;
+
+		T_EQ(cs_scan_all(v[i].n_ssids, v[i].flags), 0);
+		T_EQ(g_fw.asserts, 0);
+		T_EQ(g_fw.scans - s0, has6 ? 2 : 1);
+		if (has6)
+			T_ASSERT(g_fw.scan_6ghz);
+		if (i == 0)
+			kprintf("  scan command version %d, %d channels in the last\n",
+				g_fw.scan_ver, g_fw.scan_channels);
+	}
+}
+
 static void t_connect_24(void)
 {
 	int r0 = g2.retried, f0 = g2.failed, b0 = g2.bars;
@@ -2259,6 +2314,8 @@ int main(int argc, char **argv)
 		test_case("mld_fw_checks", t_fw_checks);
 	if (want("mld_scan"))
 		test_case("mld_scan", t_scan);
+	if (want("mld_scan_all"))
+		test_case("mld_scan_all", t_scan_all);
 	if (want("mld_connect_24"))
 		test_case("mld_connect_24", t_connect_24);
 	if (want("mld_connect_5"))

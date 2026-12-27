@@ -2469,14 +2469,16 @@ static void scan_sound(Ctx *c)
 
 			dv_prop_add(d, "Sound device files", devnode);
 			/* One question per card, on its mixer node: opening
-			 * a sound node claims its stream. */
+			 * a sound node claims its stream.  A node without an
+			 * answer is of a card another driver has replaced. */
 			if (c->in->audio && g_str_has_prefix(node, "mixer") &&
 			    !g_hash_table_contains(probed, d->id)) {
 				DvAudioCard *ac = g_new0(DvAudioCard, 1);
 
-				g_hash_table_add(probed, g_strdup(d->id));
 				if (c->in->audio(devnode, ac,
 						 c->in->audio_data)) {
+					g_hash_table_add(probed,
+							 g_strdup(d->id));
 					dv_prop_add(d, "Sound card",
 						    ac->card_name);
 					dv_prop_add(d, "Codec", ac->codec);

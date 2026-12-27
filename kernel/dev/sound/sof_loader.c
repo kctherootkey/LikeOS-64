@@ -993,7 +993,6 @@ int sof_fw_module_find(struct sof_dev *sdev, const uint8_t uuid[16],
 {
 	const struct sof_fw_module *m = NULL;
 	int rc;
-	uint16_t i;
 
 	if (!out)
 		return -EINVAL;
@@ -1004,11 +1003,22 @@ int sof_fw_module_find(struct sof_dev *sdev, const uint8_t uuid[16],
 	out->module_id = m->id;
 	out->type = m->type;
 	out->instance_max = m->instance_max;
-	for (i = 0; i < m->ncfg; i++) {
-		if (m->cfg[i].cpc > out->cpc)
-			out->cpc = m->cfg[i].cpc;
-	}
 	if (m->ncfg)
 		out->is_pages = (m->cfg[0].is_bytes + 4095u) / 4096u;
 	return 0;
+}
+
+uint32_t sof_fw_module_cpc(struct sof_dev *sdev, const uint8_t uuid[16],
+			   uint32_t ibs, uint32_t obs)
+{
+	const struct sof_fw_module *m = NULL;
+	uint32_t cpc = 0;
+
+	if (sof_fw_find_module(sdev, uuid, &m))
+		return 0;
+	for (uint16_t i = 0; i < m->ncfg; i++)
+		if (m->cfg[i].ibs == ibs && m->cfg[i].obs == obs &&
+		    m->cfg[i].cpc > cpc)
+			cpc = m->cfg[i].cpc;
+	return cpc;
 }

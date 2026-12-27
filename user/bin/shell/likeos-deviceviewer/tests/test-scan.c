@@ -596,6 +596,49 @@ static void test_garbage(void)
 	fx_remove(root);
 }
 
+static gboolean second_card(const char *devnode, DvAudioCard *card,
+			    gpointer data)
+{
+	int *calls = data;
+
+	(*calls)++;
+	if (strcmp(devnode, "/dev/mixer1"))
+		return FALSE; /* no such node any more */
+	memset(card, 0, sizeof(*card));
+	g_strlcpy(card->card_name, "SOF ARL cs42l43", sizeof(card->card_name));
+	card->n_out = 1;
+	card->out[0].type = 1;
+	card->n_in = 1;
+	card->in[0].type = 1;
+	return TRUE;
+}
+
+/* The controller's first card gave way to the audio DSP's: its inputs and
+ * outputs show whether or not the first one's entries are still there. */
+static void test_second_card(void)
+{
+	for (int stale = 0; stale < 2; stale++) {
+		char *root = fx_new_root();
+		DvScanInput in = { 0 };
+		int calls = 0;
+		DvScan *s;
+
+		fx_sound_handover(root, stale);
+		in.sysroot = root;
+		in.audio = second_card;
+		in.audio_data = &calls;
+		s = dv_scan_run(&in);
+		g_assert_cmpint(calls, ==, 1 + stale);
+		g_assert_cmpstr(dv_device_prop(need(s, "pci:0000:00:1f.3"),
+					       "Sound card"),
+				==, "SOF ARL cs42l43");
+		need(s, "audio:0000:00:1f.3:out:0");
+		need(s, "audio:0000:00:1f.3:in:0");
+		dv_scan_unref(s);
+		fx_remove(root);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
@@ -604,5 +647,6 @@ int main(int argc, char **argv)
 	g_test_add_func("/scan/failures", test_failures);
 	g_test_add_func("/scan/empty", test_empty);
 	g_test_add_func("/scan/garbage", test_garbage);
+	g_test_add_func("/scan/second-card", test_second_card);
 	return g_test_run();
 }

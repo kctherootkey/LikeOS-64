@@ -103,9 +103,12 @@ static int cfg80211_conn_scan(struct wireless_dev *wdev)
 	request->req.n_channels = 0;
 	if (wdev->conn->params.channel) {
 		struct ieee80211_channel *ch = wdev->conn->params.channel;
+		struct ieee80211_supported_band *sband = wdev->wiphy->bands[ch->band];
 
-		if (!(ch->flags & IEEE80211_CHAN_DISABLED))
+		if (sband && !(ch->flags & IEEE80211_CHAN_DISABLED)) {
 			request->req.channels[request->req.n_channels++] = ch;
+			request->req.rates[ch->band] = (1 << sband->n_bitrates) - 1;
+		}
 	} else {
 		for (int b = 0; b < NUM_NL80211_BANDS; b++) {
 			struct ieee80211_supported_band *sband = wdev->wiphy->bands[b];
@@ -136,7 +139,7 @@ static int cfg80211_conn_scan(struct wireless_dev *wdev)
 	request->req.wiphy = &rdev->wiphy;
 	request->req.scan_start = jiffies;
 	rdev->scan_req = request;
-	err = rdev->ops->scan(&rdev->wiphy, &request->req);
+	err = cfg80211_scan(rdev);
 	if (!err) {
 		wdev->conn->state = CFG80211_CONN_SCANNING;
 		nl80211_send_scan_start(rdev, wdev);
