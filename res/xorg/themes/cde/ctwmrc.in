@@ -134,6 +134,14 @@ Color
     TitleFocusBackground  "@ACTIVE_BG@"
     TitleFocusForeground  "@ACTIVE_FG@"
     FrameBackground       "@WINDOW_BG@"
+    # An application's window: its own background if it says so (GTK 3
+    # programs), white for a program with colours of its own.  The two that
+    # take the theme's colours without saying so are listed.
+    PlainFrameBackground  "#ffffff"
+    {
+        "XTerm"           "@WINDOW_BG@"
+        "Hexchat"         "@WINDOW_BG@"
+    }
     DefaultBackground     "@WINDOW_BG@"
     DefaultForeground     "@WINDOW_FG@"
     # Menus in the front panel's colours, as a CDE workspace menu is,

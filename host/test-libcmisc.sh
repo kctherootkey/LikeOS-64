@@ -3,7 +3,7 @@
 # machine: the message-catalog reader (src/misc/nl_catalog.c) and glob()
 # (src/string/glob.c: GLOB_TILDE, missing directories, sorting, wildcards in
 # directory components, GLOB_MARK/ONLYDIR/APPEND/DOOFFS and the other
-# flags), with AddressSanitizer and UndefinedBehaviorSanitizer; the
+# flags) and strtof(), strtod() and strtold() (src/stdlib/strtod.c), with AddressSanitizer and UndefinedBehaviorSanitizer; the
 # control-message functions of <sys/socket.h>; the C++ meaning of __THROW in
 # <sys/cdefs.h> (noexcept, throw() before C++11); and the headers as
 # Chromium's C++ sees them (host/libcmisc/headers.cc: NULL, the allocator
@@ -59,6 +59,14 @@ $CC $SAN -Wall -Wextra -Werror -I"$OUT/globinc" \
 	host/libcmisc/test_glob.c user/lib/libc/src/string/glob.c \
 	-o "$OUT/test_glob"
 TMPDIR="$OUT" "$OUT/test_glob"
+
+# Numbers from text, bit for bit.
+$CC $SAN -Wall -Wextra -Werror \
+	-c -Dstrtof=lk_strtof -Dstrtod=lk_strtod -Dstrtold=lk_strtold \
+	user/lib/libc/src/stdlib/strtod.c -o "$OUT/strtod.o"
+$CC $SAN -Wall -Wextra -Werror host/libcmisc/test_strtod.c "$OUT/strtod.o" \
+	-lm -o "$OUT/test_strtod"
+"$OUT/test_strtod"
 
 # CMSG_FIRSTHDR / CMSG_NXTHDR / CMSG_DATA: inline in the header, built
 # against the C library's headers only.

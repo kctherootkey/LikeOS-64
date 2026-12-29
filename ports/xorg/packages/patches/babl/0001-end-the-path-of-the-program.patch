@@ -1,0 +1,15 @@
+babl finds its parts through a string that has no end: what follows the path in
+memory became part of it.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/babl/babl.c
++++ b/babl/babl.c
+@@ -500,6 +500,7 @@
+           path = NULL;
+           break;
+         }
++      path[nbytes] = '\0';  /* readlink() does not end the string */
+ 
+       /* Check whether the symlink's target is also a symlink.
+        * We want to get the final target.

@@ -5538,6 +5538,9 @@ deps:
 	# The package manager installs packages into the image with a build of
 	# itself for this machine (packages/packages.mk).
 	sudo apt install -y libsqlite3-dev libssl-dev zlib1g-dev || true
+	# GIMP's build draws its pictures from SVG files with librsvg, by a
+	# script; unsquashfs is for gimp/update.sh (ports/xorg/packages).
+	sudo apt install -y python3-gi gir1.2-rsvg-2.0 squashfs-tools || true
 	# zstd unpacks the Intel graphics firmware blobs, which the vendor
 	# firmware package stores compressed, at image-build time.
 	sudo apt install -y zstd || true

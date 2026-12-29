@@ -29,6 +29,13 @@
 #   host/test-ext4.sh regress    regression cases (stale cached block tail
 #                                after a truncate on 1 KB blocks, ...),
 #                                badblk included
+#   host/test-ext4.sh nomem      every operation on names with the memory
+#                                running out at each point of it in turn: it
+#                                fails or succeeds, no name ever leads to an
+#                                inode that was not stored, nothing is taken
+#                                for damage and e2fsck -fn finds none; and
+#                                questions about inode numbers that are not
+#                                in use (regress runs it too)
 #   host/test-ext4.sh badblk     damaged block numbers (block maps, extents,
 #                                xattr block, group descriptors, journal
 #                                inode and tags, block bitmaps): never a
@@ -789,6 +796,7 @@ t_regress() {
 
 	t_badblk
 	t_errors
+	t_nomem
 }
 
 # ---- block numbers from the disk ------------------------------------------
@@ -1450,6 +1458,84 @@ t_big() {
 	done
 }
 
+# ---- no memory: names and their inodes ------------------------------------
+nomem_one() { # nomem_one IMAGE OP N COUNT SETUP COMMAND: one failure point
+	local img=$1 op=$2 n=$3 count=$4 setup=$5 cmd=$6
+	local c="$W/nomem-$op-$n-$count.img" o="$W/nomem-$op-$n-$count.out" why=""
+	cp --sparse=always "$img" "$c"
+	timeout -k 5 100 "$BIN" "$c" --allow-warn -c "mount
+		mkdir /nm; mkdir /nm/a; mkdir /nm/b; write /nm/a/f text:f
+		write /nm/a/g text:g; $setup
+		?kfault $n $count; ?$cmd; ?kfault 0; ls /nm/a; ls /nm/b
+		tree /; write /nm/after text:ok; cycle; tree /
+		check /nm/after text:ok; umount" > "$o" 2>&1 || why="run failed"
+	grep -qE 'mismatch|ext4: ERROR|read-only|corrupt' "$o" && why="taken for damage"
+	e2fsck -fn "$c" > "$o.fsck" 2>&1 || {
+		# an inode or block marked in use with no name is a leak and
+		# no more; anything else is damage
+		grep -vE '^(e2fsck|Pass|$|/|Fix\?|Clear\?|.*(WARNING: Filesystem still has errors))' "$o.fsck" |
+			grep -qvE 'bitmap differences|Free (blocks|inodes) count wrong|Padding|[Dd]eleted inode .* has zero dtime' &&
+			why="${why:+$why, }e2fsck"
+	}
+	if [ -n "$why" ]; then
+		echo "$op, allocation $n and $((count - 1)) after it: $why"
+	else
+		rm -f "$o" "$o.fsck"
+	fi
+	rm -f "$c"
+}
+
+t_nomem() {
+	local img op setup cmd n count long
+	long=$(printf 'x%.0s' $(seq 1 200))
+	export -f nomem_one
+	export W BIN
+	img=$(mkimg 4096-64csum)
+	rm -f "$W"/nomem-*
+	while IFS='|' read -r op setup cmd; do
+		for n in $(seq 1 14); do
+			for count in 1 100000; do
+				printf '%s\0' "$img" "$op" "$n" "$count" "$setup" "$cmd"
+			done
+		done
+	done > "$W/nomem.args" <<-EOF
+	create||create /nm/a/new
+	mkdir||mkdir /nm/a/new
+	mknod||mknod /nm/a/new fifo
+	symlink||symlink short /nm/a/new
+	symlong||symlink $long /nm/a/new
+	link||link /nm/a/f /nm/b/new
+	unlink||unlink /nm/a/f
+	rmdir|mkdir /nm/a/d|rmdir /nm/a/d
+	rename||mv /nm/a/f /nm/b/new
+	replace||mv /nm/a/f /nm/a/g
+	replacedir|mkdir /nm/a/d; mkdir /nm/a/e|mv /nm/a/d /nm/a/e
+	EOF
+	capped 600 xargs -0 -n 6 -P 4 bash -c 'nomem_one "$@"' _ \
+		< "$W/nomem.args" > "$W/nomem.out" 2>&1
+	for op in create mkdir mknod symlink symlong link unlink rmdir rename replace replacedir; do
+		if grep -q "^$op," "$W/nomem.out"; then
+			grep "^$op," "$W/nomem.out" | sed 's/^/    /' | head -8
+			bad nomem-$op
+		else
+			ok nomem-$op
+		fi
+	done
+	# questions about numbers: in use, never used (its slot in the inode
+	# table never written), out of range
+	if run nomem-inonr "$img" --cow -c "mount
+		inonr 2
+		=NOT_FOUND inonr $(dumpe2fs -h "$img" 2>/dev/null | awk '/^Inode count/{print $3 - 5}')
+		=NOT_FOUND inonr 0
+		=NOT_FOUND inonr 4000000000
+		write /in text:x; umount" &&
+	   ! grep -q 'mismatch' "$W/nomem-inonr.out"; then
+		ok nomem-inonr
+	else
+		bad nomem-inonr
+	fi
+}
+
 case $WHAT in
 all)
 	t_sector; t_idle; t_journal; t_locks; t_dircsum; t_handles; t_regress
@@ -1461,6 +1547,7 @@ locks) t_locks ;;
 dircsum) t_dircsum ;;
 handles) t_handles ;;
 regress) t_regress ;;
+nomem) t_nomem ;;
 badblk) t_badblk ;;
 errors) t_errors ;;
 statfs) t_statfs ;;
@@ -1468,7 +1555,7 @@ matrix) t_matrix ;;
 powercut) t_powercut ;;
 fuzz) t_fuzz "${2:-300}" ;;
 big) t_big ;;
-*) echo "usage: host/test-ext4.sh [all|sector|idle|journal|locks|dircsum|handles|regress|badblk|errors|statfs|matrix|powercut|fuzz [N]|big]" >&2; exit 2 ;;
+*) echo "usage: host/test-ext4.sh [all|sector|idle|journal|locks|dircsum|handles|regress|nomem|badblk|errors|statfs|matrix|powercut|fuzz [N]|big]" >&2; exit 2 ;;
 esac
 echo "test-ext4: $PASS passed, $FAIL failed${FAILS:+ (}${FAILS# }${FAILS:+)}"
 [ $FAIL = 0 ]

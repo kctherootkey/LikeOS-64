@@ -255,13 +255,12 @@ static int scan_engine(struct src *sp, const char *format, va_list ap_in)
 			if (!seen_digit)
 				goto done;
 			if (!suppress) {
-				double dv = strtod(buf, NULL);
 				if (length == LEN_L)
-					*va_arg(ap, double *) = dv;
+					*va_arg(ap, double *) = strtod(buf, NULL);
 				else if (length == LEN_CAP_L)
-					*va_arg(ap, long double *) = (long double)dv;
+					*va_arg(ap, long double *) = strtold(buf, NULL);
 				else
-					*va_arg(ap, float *) = (float)dv;
+					*va_arg(ap, float *) = strtof(buf, NULL);
 				matched++;
 			}
 			break;

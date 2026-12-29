@@ -1,0 +1,267 @@
+What a frame shows before and after the application's window is the
+application's own background.
+
+A frame has one background colour, FrameBackground.  It is seen for a moment
+when a window opens, until the application has drawn, and when it closes,
+where the application's window goes before the frame does.  In the LikeOS CDE
+theme it is the palette's colour, which is right for the programs that take
+the theme's colours and wrong for those that bring their own: their windows
+flashed in it.
+
+PlainFrameBackground "colour" { "window" "colour" ... } gives the application
+windows a background of their own.  A window that says what its background
+is, in the property _LIKEOS_WINDOW_BACKGROUND (CARDINAL, 0xRRGGBB; LikeOS's
+GTK 3 sets it), gets that, also when it changes; one in the list the colour
+given there; every other one the plain colour.  The window manager's own
+windows keep FrameBackground, and so does everything without the setting.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/add_window.c
++++ b/add_window.c
+@@ -1537,9 +1537,8 @@
+ 		            | CWCursor | CWEventMask;
+ 		attributes.background_pixmap = None;
+ 		attributes.border_pixel = tmp_win->border_tile.back;
+-		attributes.background_pixel = Scr->FrameBackgroundSet
+-		                              ? Scr->FrameBackground
+-		                              : tmp_win->border_tile.back;
++		tmp_win->frame_back = WindowFrameBackground(tmp_win);
++		attributes.background_pixel = tmp_win->frame_back;
+ 		attributes.cursor = Scr->FrameCursor;
+ 		attributes.event_mask = (SubstructureRedirectMask
+ 		                         | ButtonPressMask | ButtonReleaseMask
+--- a/ctwm_atoms.in
++++ b/ctwm_atoms.in
+@@ -25,3 +25,4 @@
+ CTWM_OTP_AFLAGS
+ CTWM_WM_NAME
+ CTWM_WM_ICON_NAME
++_LIKEOS_WINDOW_BACKGROUND
+--- a/event_handlers.c
++++ b/event_handlers.c
+@@ -1461,6 +1461,10 @@
+ 				FetchWmProtocols(Tmp_win);
+ 				break;
+ 			}
++			else if(Event.xproperty.atom == XA__LIKEOS_WINDOW_BACKGROUND) {
++				UpdateFrameBackground(Tmp_win);
++				break;
++			}
+ 			else if(Event.xproperty.atom == XA_WM_OCCUPATION) {
+ 				unsigned char *prop;
+ 				if(XGetWindowProperty(dpy, Tmp_win->w, Event.xproperty.atom, 0L, MAX_NAME_LEN,
+--- a/parse_be.c
++++ b/parse_be.c
+@@ -210,6 +210,7 @@
+ #define kwcl_IconManagerBackground      11
+ #define kwcl_MapWindowBackground        12
+ #define kwcl_MapWindowForeground        13
++#define kwcl_PlainFrameBackground       14
+ 
+ #define kwc_DefaultForeground           1
+ #define kwc_DefaultBackground           2
+@@ -399,6 +400,7 @@
+ 	{ "packnewwindows",         KEYWORD, kw0_PackNewWindows },
+ 	{ "pixmapdirectory",        SKEYWORD, kws_PixmapDirectory },
+ 	{ "pixmaps",                PIXMAPS, 0 },
++	{ "plainframebackground",   CLKEYWORD, kwcl_PlainFrameBackground },
+ 	{ "prioritynotswitching",   PRIORITY_NOT_SWITCHING, 0 },
+ 	{ "priorityswitching",      PRIORITY_SWITCHING, 0 },
+ 	{ "r",                      ROOT, 0 },
+@@ -1537,6 +1539,11 @@
+ 			GetColor(colormode, &Scr->workSpaceMgr.windowcp.fore, s);
+ 			Scr->workSpaceMgr.windowcpgiven = true;
+ 			return &Scr->workSpaceMgr.windowForegroundL;
++
++		case kwcl_PlainFrameBackground:
++			GetColor(colormode, &Scr->PlainFrameBackground, s);
++			Scr->PlainFrameBackgroundSet = true;
++			return &Scr->PlainFrameBackgroundL;
+ 	}
+ 	return NULL;
+ }
+--- a/screen.h
++++ b/screen.h
+@@ -444,6 +444,14 @@
+ 	Pixel FrameBackground;
+ 	bool FrameBackgroundSet;
+ 
++	/// With PlainFrameBackground: the same for the application windows,
++	/// whose colours need not be those of the window manager.  A window's
++	/// own background when it says which that is (the property
++	/// _LIKEOS_WINDOW_BACKGROUND), the colour the list gives it, or this.
++	Pixel PlainFrameBackground;
++	bool PlainFrameBackgroundSet;
++	name_list *PlainFrameBackgroundL;
++
+ 	/// The title bar of the window that has the focus, when
+ 	/// TitleFocusBackgroundSet: its background and its text (the text
+ 	/// defaults to TitleForeground).  Without ModernTitles only; the
+--- a/twm_window_struct.h
++++ b/twm_window_struct.h
+@@ -167,6 +167,10 @@
+ 	/// (TitleFocusBackground); the same as title without it.
+ 	ColorPair title_focus;
+ 
++	/// What the frame shows where the application has not drawn.
++	/// \sa WindowFrameBackground()
++	Pixel frame_back;
++
+ 	/// Has the window ever been iconified?
+ 	/// \todo This is almost write-only, and the one reader seems bogus
+ 	/// in light of what it does.  Investigate further and possibly
+--- a/win_decorations.c
++++ b/win_decorations.c
+@@ -4,16 +4,19 @@
+ 
+ 
+ #include "ctwm.h"
++#include "ctwm_atoms.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include <X11/Xatom.h>
+ #include <X11/extensions/shape.h>
+ 
+ #include "gram.tab.h"
+ #include "image.h"
+ #include "iconmgr.h"
++#include "list.h"
+ #include "screen.h"
+ #include "drawing.h"
+ #include "occupation.h"
+@@ -76,6 +79,68 @@
+ }
+ 
+ /*
++ * The colour a window's frame shows where the application has not drawn:
++ * between the moment the frame appears and the first drawing, and when the
++ * application's window goes before the frame does.  With a
++ * PlainFrameBackground that is the application's own background, as far as
++ * it is known, rather than one colour for all of them.
++ */
++Pixel
++WindowFrameBackground(TwmWindow *tmp_win)
++{
++	Pixel back;
++	Atom type;
++	int format;
++	unsigned long nitems, after;
++	unsigned char *prop = NULL;
++
++	if(!Scr->FrameBackgroundSet) {
++		return tmp_win->border_tile.back;
++	}
++	if(!Scr->PlainFrameBackgroundSet || tmp_win->isiconmgr
++	                || tmp_win->iswspmgr || tmp_win->isoccupy) {
++		return Scr->FrameBackground;
++	}
++	if(GetColorFromList(Scr->PlainFrameBackgroundL, tmp_win->name,
++	                    &tmp_win->class, &back)) {
++		return back;
++	}
++
++	back = Scr->PlainFrameBackground;
++	if(XGetWindowProperty(dpy, tmp_win->w, XA__LIKEOS_WINDOW_BACKGROUND,
++	                      0L, 1L, False, XA_CARDINAL, &type, &format,
++	                      &nitems, &after, &prop) == Success && prop) {
++		if(type == XA_CARDINAL && format == 32 && nitems == 1) {
++			unsigned long rgb = *(unsigned long *)prop;
++			XColor c;
++
++			c.red   = ((rgb >> 16) & 0xff) * 0x101;
++			c.green = ((rgb >>  8) & 0xff) * 0x101;
++			c.blue  = (rgb & 0xff) * 0x101;
++			c.flags = DoRed | DoGreen | DoBlue;
++			if(XAllocColor(dpy, Scr->RootColormaps.cwins[0]->colormap->c,
++			                &c)) {
++				back = c.pixel;
++			}
++		}
++		XFree(prop);
++	}
++	return back;
++}
++
++/* The application changed its background (a theme change): from now on. */
++void
++UpdateFrameBackground(TwmWindow *tmp_win)
++{
++	Pixel back = WindowFrameBackground(tmp_win);
++
++	if(back != tmp_win->frame_back) {
++		tmp_win->frame_back = back;
++		XSetWindowBackground(dpy, tmp_win->frame, back);
++	}
++}
++
++/*
+  * After the frame grew without a background, and before the application's
+  * window does: the old right and bottom borders are still on the screen,
+  * inside the frame now.  Cover them with the strip next to them, which
+@@ -408,9 +473,7 @@
+ 		 */
+ 		if(see_through) {
+ 			XSetWindowBackground(dpy, tmp_win->frame,
+-			                     Scr->FrameBackgroundSet
+-			                     ? Scr->FrameBackground
+-			                     : tmp_win->border_tile.back);
++			                     tmp_win->frame_back);
+ 			XClearWindow(dpy, tmp_win->frame);
+ 		}
+ 	}
+@@ -1553,21 +1616,28 @@
+ 	/*
+ 	 * If there's no height to the title bar (e.g., on NoTitle windows),
+ 	 * there's nothing much to corner around, so we can just border up
+-	 * the whole thing.  Since the bordering on the frame is "below" the
+-	 * real window, we can just draw one giant square, and then one
+-	 * slightly smaller (but still larger than the real-window itself)
+-	 * square on top of it, and voila; border!
++	 * the whole thing: the four sides, then one giant square around the
++	 * outside and one slightly smaller (but still larger than the
++	 * real-window itself) along the inside, and voila; border!  What is
++	 * below the real window is left alone, since it shows for a moment
++	 * when that window goes away.
+ 	 */
+ 	if(tmp_win->title_height == 0) {
+-		Draw3DBorder(tmp_win->frame, 0, 0,
+-		             tmp_win->frame_width, tmp_win->frame_height,
+-		             Scr->BorderShadowDepth, cp, off, true, false);
++		const int fw = tmp_win->frame_width, fh = tmp_win->frame_height;
++		const int bw = tmp_win->frame_bw3D;
++
++		Draw3DBorder(tmp_win->frame, 0, 0, fw, bw, 0, cp, off, true, false);
++		Draw3DBorder(tmp_win->frame, 0, fh - bw, fw, bw, 0, cp, off, true, false);
++		Draw3DBorder(tmp_win->frame, 0, bw, bw, fh - 2 * bw, 0, cp, off, true, false);
++		Draw3DBorder(tmp_win->frame, fw - bw, bw, bw, fh - 2 * bw, 0, cp, off, true, false);
++		Draw3DBorder(tmp_win->frame, 0, 0, fw, fh,
++		             Scr->BorderShadowDepth, cp, off, false, false);
+ 		Draw3DBorder(tmp_win->frame,
+-		             tmp_win->frame_bw3D - Scr->BorderShadowDepth,
+-		             tmp_win->frame_bw3D - Scr->BorderShadowDepth,
+-		             tmp_win->frame_width  - 2 * tmp_win->frame_bw3D + 2 * Scr->BorderShadowDepth,
+-		             tmp_win->frame_height - 2 * tmp_win->frame_bw3D + 2 * Scr->BorderShadowDepth,
+-		             Scr->BorderShadowDepth, cp, on, true, false);
++		             bw - Scr->BorderShadowDepth,
++		             bw - Scr->BorderShadowDepth,
++		             fw - 2 * bw + 2 * Scr->BorderShadowDepth,
++		             fh - 2 * bw + 2 * Scr->BorderShadowDepth,
++		             Scr->BorderShadowDepth, cp, on, false, false);
+ 		return;
+ 	}
+ 
+--- a/win_decorations.h
++++ b/win_decorations.h
+@@ -11,6 +11,8 @@
+ void SetupFrame(TwmWindow *tmp_win,
+                 int x, int y, int w, int h, int bw, bool sendEvent);
+ void SetFrameShape(TwmWindow *tmp);
++Pixel WindowFrameBackground(TwmWindow *tmp_win);
++void UpdateFrameBackground(TwmWindow *tmp_win);
+ 
+ void ComputeTitleLocation(TwmWindow *tmp);
+ void CreateWindowTitlebarButtons(TwmWindow *tmp_win);

@@ -897,6 +897,23 @@ int fseek(FILE *stream, long offset, int whence)
 	/* Flush any pending writes */
 	__flush_wbuf(stream);
 
+	/* The descriptor is ahead of the stream by what was read into the buffer
+	 * and not taken from it yet, and by a character put back. */
+	if (whence == SEEK_CUR) {
+		long ahead = stream->ungetc_buf >= 0 ? 1 : 0;
+
+		if (stream->buffer && stream->buf_end > stream->buf_pos)
+			ahead += (long)(stream->buf_end - stream->buf_pos);
+		if (__builtin_sub_overflow(offset, ahead, &offset)) {
+			errno = EINVAL;
+			return -1;
+		}
+	}
+
+	/* A seek that fails leaves the stream where it was, buffer included. */
+	if (__io_seek(stream, offset, whence) < 0)
+		return -1;
+
 	/* Invalidate read buffer */
 	stream->buf_pos = 0;
 	stream->buf_end = 0;
@@ -904,12 +921,6 @@ int fseek(FILE *stream, long offset, int whence)
 
 	/* Clear EOF flag on seek */
 	stream->eof = 0;
-
-	off_t result = __io_seek(stream, offset, whence);
-	if (result < 0) {
-		stream->error = 1;
-		return -1;
-	}
 	return 0;
 }
 

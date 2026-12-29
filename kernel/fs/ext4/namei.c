@@ -1038,7 +1038,7 @@ static int ext4_dir_add_disk(ext4_fs_t *fs, unsigned long dir_ino,
 	unsigned tail = fs->has_metadata_csum ? EXT4_DIR_TAIL_SIZE : 0;
 	unsigned scan_limit = fs->block_size - tail;
 
-	uint8_t *blk = (uint8_t *)kalloc(fs->block_size);
+	uint8_t *blk = (uint8_t *)ext4_bget(fs);
 	if (!blk)
 		return ST_NOMEM;
 
@@ -1047,7 +1047,7 @@ static int ext4_dir_add_disk(ext4_fs_t *fs, unsigned long dir_ino,
 		int mrc = ext4_map_blk(fs, dir_ino, b, &pbn);
 		if (mrc != ST_OK) {
 			/* A damaged map (reported): not a place to skip. */
-			kfree(blk);
+			ext4_bput(fs, blk);
 			return mrc;
 		}
 		if (pbn == 0)
@@ -1055,7 +1055,7 @@ static int ext4_dir_add_disk(ext4_fs_t *fs, unsigned long dir_ino,
 		if (ext4_read_block(fs, pbn, blk) != ST_OK)
 			continue;
 		if (!ext4_dir_csum_ok(fs, dir_ino, din.i_generation, blk)) {
-			kfree(blk);
+			ext4_bput(fs, blk);
 			ext4_fs_error(fs, "directory leaf checksum mismatch",
 				      dir_ino);
 			return ST_IO;
@@ -1088,7 +1088,7 @@ static int ext4_dir_add_disk(ext4_fs_t *fs, unsigned long dir_ino,
 				ext4_dir_csum_set(fs, dir_ino, din.i_generation,
 						  blk);
 				int st = ext4_write_block(fs, pbn, blk);
-				kfree(blk);
+				ext4_bput(fs, blk);
 				return st;
 			}
 			off += rec;
@@ -1100,7 +1100,7 @@ static int ext4_dir_add_disk(ext4_fs_t *fs, unsigned long dir_ino,
      * and add via the index path. */
 	if (nblocks == 1 && !(din.i_flags & EXT4_INODE_INDEX_FL) &&
 	    (fs->sb_copy.s_feature_compat & EXT4_FEATURE_COMPAT_DIR_INDEX)) {
-		kfree(blk);
+		ext4_bput(fs, blk);
 		int cv = ext4_htree_make_indexed(fs, dir_ino, &din);
 		if (cv != ST_OK)
 			return cv;
@@ -1112,7 +1112,7 @@ static int ext4_dir_add_disk(ext4_fs_t *fs, unsigned long dir_ino,
 	unsigned alloc =
 		ext4_alloc_blocks_for_file(fs, dir_ino, &din, nblocks, 1);
 	if (alloc != 1) {
-		kfree(blk);
+		ext4_bput(fs, blk);
 		return ST_NOMEM;
 	}
 	/* The block just mapped is in `din' only (not yet stored): map it from
@@ -1121,7 +1121,7 @@ static int ext4_dir_add_disk(ext4_fs_t *fs, unsigned long dir_ino,
 	unsigned long pbn = ext4_map_in(fs, dir_ino, &din, nblocks);
 	if (pbn == 0) {
 		ext4_free_blocks_from(fs, dir_ino, &din, nblocks);
-		kfree(blk);
+		ext4_bput(fs, blk);
 		return ST_IO;
 	}
 	mm_memset(blk, 0, fs->block_size);
@@ -1133,13 +1133,15 @@ static int ext4_dir_add_disk(ext4_fs_t *fs, unsigned long dir_ino,
 	mm_memcpy(ne->name, name, name_len);
 	ext4_dir_csum_set(fs, dir_ino, din.i_generation, blk);
 	int st = ext4_write_block(fs, pbn, blk);
-	kfree(blk);
+	ext4_bput(fs, blk);
 	if (st != ST_OK)
 		return st;
 	/* grow directory size + persist the inode (with the new extent). */
 	din.i_size_lo = (uint32_t)(dsize + fs->block_size);
-	ext4_write_inode_struct(fs, dir_ino, &din);
-	return ST_OK;
+	st = ext4_write_inode_struct(fs, dir_ino, &din);
+	if (st != ST_OK) /* the directory is still without the block */
+		ext4_free_blocks_from(fs, dir_ino, &din, nblocks);
+	return st;
 }
 
 /*
@@ -1181,7 +1183,9 @@ static int ext4_dir_del_disk(ext4_fs_t *fs, unsigned long dir_ino,
 	unsigned long nblocks = ext4_inode_size(&din) / fs->block_size;
 	unsigned scan_limit = fs->block_size -
 			      (fs->has_metadata_csum ? EXT4_DIR_TAIL_SIZE : 0);
-	uint8_t *blk = (uint8_t *)kalloc(fs->block_size);
+	/* From the buffer pool, so that taking a name back never fails for
+	 * want of memory. */
+	uint8_t *blk = (uint8_t *)ext4_bget(fs);
 	if (!blk)
 		return ST_NOMEM;
 
@@ -1190,7 +1194,7 @@ static int ext4_dir_del_disk(ext4_fs_t *fs, unsigned long dir_ino,
 		int mrc = ext4_map_blk(fs, dir_ino, b, &pbn);
 		if (mrc != ST_OK) {
 			/* A damaged map (reported): not a place to skip. */
-			kfree(blk);
+			ext4_bput(fs, blk);
 			return mrc;
 		}
 		if (pbn == 0)
@@ -1198,7 +1202,7 @@ static int ext4_dir_del_disk(ext4_fs_t *fs, unsigned long dir_ino,
 		if (ext4_read_block(fs, pbn, blk) != ST_OK)
 			continue;
 		if (!ext4_dir_csum_ok(fs, dir_ino, din.i_generation, blk)) {
-			kfree(blk);
+			ext4_bput(fs, blk);
 			ext4_fs_error(fs, "directory leaf checksum mismatch",
 				      dir_ino);
 			return ST_IO;
@@ -1228,14 +1232,14 @@ static int ext4_dir_del_disk(ext4_fs_t *fs, unsigned long dir_ino,
 				ext4_dir_csum_set(fs, dir_ino, din.i_generation,
 						  blk);
 				int st = ext4_write_block(fs, pbn, blk);
-				kfree(blk);
+				ext4_bput(fs, blk);
 				return st;
 			}
 			prev = off;
 			off += rec;
 		}
 	}
-	kfree(blk);
+	ext4_bput(fs, blk);
 	return ST_NOT_FOUND;
 }
 
@@ -1343,8 +1347,10 @@ int ext4_unlink_impl(ext4_fs_t *fs, const char *path)
 	if ((cin.i_mode & S_IFMT) == S_IFDIR)
 		return ST_ISDIR;
 
-	if (ext4_dir_del(fs, parent, name, nl, 0, 0) != ST_OK)
-		return ST_NOT_FOUND;
+	/* The inode is only let go of once its name is gone. */
+	int st = ext4_dir_del(fs, parent, name, nl, 0, 0);
+	if (st != ST_OK)
+		return st;
 
 	if (cin.i_links_count > 0)
 		cin.i_links_count--;
@@ -1620,13 +1626,18 @@ int ext4_mkdir_impl(ext4_fs_t *fs, const char *path, unsigned mode)
 		return ST_NOMEM;
 	}
 	ext4_init_dir_block(fs, blk, nino, parent, in.i_generation);
-	ext4_write_block(fs, pbn, blk); /* dir block is metadata           */
+	int st = ext4_write_block(fs, pbn, blk); /* dir block is metadata */
 	kfree(blk);
 	ext4_inode_cache_flush(fs);
-	ext4_write_inode_new(fs, nino,
-			     &in); /* fresh inode: clear stale ibody xattrs */
-
-	if (ext4_dir_add(fs, parent, name, nl, nino, EXT4_FT_DIR) != ST_OK) {
+	/* No name for an inode that is not stored: it would lead to whatever
+	 * the slot held before. */
+	if (st == ST_OK)
+		st = ext4_write_inode_new(
+			fs, nino,
+			&in); /* fresh inode: clear stale ibody xattrs */
+	if (st == ST_OK)
+		st = ext4_dir_add(fs, parent, name, nl, nino, EXT4_FT_DIR);
+	if (st != ST_OK) {
 		ext4_free_blocks_from(fs, nino, &in, 0);
 		ext4_abandon_new_inode(fs, nino, 1);
 		ext4_flush_meta(fs);
@@ -1732,11 +1743,11 @@ int ext4_mknod_impl(ext4_fs_t *fs, const char *path, unsigned mode,
 		mm_memcpy(in.i_block, w, sizeof(w));
 	}
 	ext4_inode_cache_flush(fs);
-	ext4_write_inode_new(fs, nino, &in);
-
 	unsigned ft = ext4_mode_to_ft(mode);
 
-	if (ext4_dir_add(fs, parent, name, nl, nino, ft) != ST_OK) {
+	/* (the name only once the inode is stored, as in ext4_mkdir_impl) */
+	if (ext4_write_inode_new(fs, nino, &in) != ST_OK ||
+	    ext4_dir_add(fs, parent, name, nl, nino, ft) != ST_OK) {
 		ext4_abandon_new_inode(fs, nino, 0);
 		ext4_flush_meta(fs);
 		return ST_IO;
@@ -1774,8 +1785,9 @@ int ext4_rmdir_impl(ext4_fs_t *fs, const char *path)
 	if (!ext4_dir_is_empty(fs, child))
 		return ST_NOTEMPTY;
 
-	if (ext4_dir_del(fs, parent, name, nl, 0, 0) != ST_OK)
-		return ST_NOT_FOUND;
+	int st = ext4_dir_del(fs, parent, name, nl, 0, 0);
+	if (st != ST_OK)
+		return st;
 	/* Cache before blocks -- see ext4_truncate_impl(). */
 	pagecache_invalidate_file(&fs->sb, EXT4_BID_ENC(child, 0));
 	ext4_free_blocks_from(fs, child, &cin, 0);
@@ -1865,7 +1877,9 @@ int ext4_rename_impl(ext4_fs_t *fs, const char *oldp, const char *newp)
 		if (dst_is_dir) {
 			/* An empty directory is replaced, removed the way
 			 * rmdir removes one (ext4_rmdir_impl). */
-			ext4_dir_del(fs, np, nname, nnl, 0, 0);
+			rc = ext4_dir_del(fs, np, nname, nnl, 0, 0);
+			if (rc != ST_OK)
+				return rc; /* still there, and kept */
 			pagecache_invalidate_file(&fs->sb,
 						  EXT4_BID_ENC(dst, 0));
 			ext4_free_blocks_from(fs, dst, &din, 0);
@@ -1881,7 +1895,9 @@ int ext4_rename_impl(ext4_fs_t *fs, const char *oldp, const char *newp)
 			ext4_inode_cache_flush(fs);
 			goto replaced;
 		}
-		ext4_dir_del(fs, np, nname, nnl, 0, 0);
+		rc = ext4_dir_del(fs, np, nname, nnl, 0, 0);
+		if (rc != ST_OK)
+			return rc; /* still there, and kept */
 		if (din.i_links_count > 0)
 			din.i_links_count--;
 		if (din.i_links_count == 0 &&
@@ -1911,7 +1927,16 @@ replaced:
 
 	if (ext4_dir_add(fs, np, nname, nnl, src, sft) != ST_OK)
 		return ST_IO;
-	ext4_dir_del(fs, op, oname, onl, 0, 0);
+	rc = ext4_dir_del(fs, op, oname, onl, 0, 0);
+	if (rc != ST_OK) {
+		/* Two names for one link: removing either would free the
+		 * inode under the other.  The new one goes again. */
+		if (ext4_dir_del(fs, np, nname, nnl, 0, 0) != ST_OK)
+			ext4_fs_error(fs, "rename: a file is left with two "
+					  "names",
+				      src);
+		return rc;
+	}
 
 	if (src_is_dir && op != np) {
 		rc = ext4_dir_set_dotdot(fs, src, np);
@@ -1971,14 +1996,21 @@ int ext4_link(ext4_fs_t *fs, const char *oldpath, const char *newpath,
 		return ST_EXISTS;
 	}
 	unsigned ft = ext4_mode_to_ft(sin.i_mode);
-	if (ext4_dir_add(fs, parent, name, nl, src, ft) != ST_OK) {
-		ext4_io_unlock(fs);
-		return ST_IO;
-	}
+	/* The count first: a name it does not include would be left behind
+	 * when the others are removed, leading to a freed inode. */
 	sin.i_links_count++;
 	ext4_stamp_now(fs, &sin, EXT4_T_CTIME);
 	ext4_inode_cache_flush(fs);
-	ext4_write_inode_struct(fs, src, &sin);
+	if (ext4_write_inode_struct(fs, src, &sin) != ST_OK) {
+		ext4_io_unlock(fs);
+		return ST_IO;
+	}
+	if (ext4_dir_add(fs, parent, name, nl, src, ft) != ST_OK) {
+		sin.i_links_count--;
+		ext4_write_inode_struct(fs, src, &sin);
+		ext4_io_unlock(fs);
+		return ST_IO;
+	}
 	ext4_flush_meta(fs);
 	ext4_io_unlock(fs);
 	return ST_OK;

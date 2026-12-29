@@ -1,0 +1,29 @@
+LikeOS: bring the module that lets GdkPixbuf read SVG
+
+The system's GdkPixbuf has its modules built in, and none for SVG.
+
+Copyright (C) 2026 The LikeOS Project
+---
+diff --git a/app/main.c b/app/main.c
+index ab421fd..e4a4cf8 100644
+--- a/app/main.c
++++ b/app/main.c
+@@ -832,6 +832,18 @@ main (int    argc,
+ 
+   gimp_env_init (FALSE);
+ 
++  /*  LikeOS: the system's GdkPixbuf does not read SVG, which most of our icons
++   *  are.  The module for it comes with us; plug-ins inherit the setting.
++   */
++  {
++    gchar *loaders = g_build_filename (gimp_installation_directory (),
++                                       "lib", "gdk-pixbuf", "loaders.cache",
++                                       NULL);
++
++    g_setenv ("GDK_PIXBUF_MODULE_FILE", loaders, TRUE);
++    g_free (loaders);
++  }
++
+   gimp_log_init ();
+ 
+   gimp_init_i18n ();

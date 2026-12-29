@@ -683,7 +683,9 @@ static int ext4_getxattr_ino_op(vfs_mount_t *m, unsigned long ino,
 	if (idx == 0)
 		return ST_NODATA; /* slen==0 is valid for POSIX-ACL names */
 	ext4_meta_rlock(fs);
-	int r = ext4_xattr_get_ino(fs, ino, idx, suf, slen, val, size);
+	int r = ext4_inode_nr_used(fs, ino);
+	if (r == ST_OK)
+		r = ext4_xattr_get_ino(fs, ino, idx, suf, slen, val, size);
 	ext4_meta_runlock(fs);
 	return r;
 }
@@ -834,8 +836,12 @@ static int ext4_inode_flags_op(vfs_mount_t *m, unsigned long ino,
 		return ST_NO_DEVICE;
 	ext4_inode in;
 	ext4_meta_rlock(fs);
-	int r = ext4_read_inode_loc(fs, ino, &in, 0, 0);
+	int r = ext4_inode_nr_used(fs, ino);
+	if (r == ST_OK)
+		r = ext4_read_inode_loc(fs, ino, &in, 0, 0);
 	ext4_meta_runlock(fs);
+	if (r == ST_NOT_FOUND)
+		return r;
 	if (r != ST_OK)
 		return ST_IO;
 	if (in.i_flags & EXT4_INODE_IMMUTABLE_FL)

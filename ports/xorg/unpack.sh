@@ -55,7 +55,8 @@ while read -r section name version deb repo rest; do
 	# unpacked and built.  fetch.sh reports which version it took.
 	tarball=""
 	for cand in "$port/$name-"*.tar.xz "$port/$name-"*.tar.gz \
-		"$port/$name-"*.tar.bz2 "$port/$name-"*.zip; do
+		"$port/$name-"*.tar.bz2 "$port/$name-"*.zip \
+		"$port/$name-"*.ttf; do
 		[ -f "$cand" ] || continue
 		tarball="$cand"
 		break
@@ -70,7 +71,7 @@ while read -r section name version deb repo rest; do
 	# tarball rather than the pin.
 	base=$(basename "$tarball")
 	have_ver=$(printf '%s' "$base" |
-		sed "s/^$name-//; s/\.tar\..*$//; s/\.zip$//")
+		sed "s/^$name-//; s/\.tar\..*$//; s/\.zip$//; s/\.ttf$//")
 	dest="$port/$name-$have_ver"
 	if [ -d "$dest" ]; then
 		echo "  have $name-$have_ver/"
@@ -97,6 +98,16 @@ while read -r section name version deb repo rest; do
 		mkdir -p "$tmp/$name-$have_ver"
 		if ! unzip -q "$tarball" -d "$tmp/$name-$have_ver" 2>/dev/null; then
 			echo "  FAIL $name-$have_ver (cannot unpack $base)" >&2
+			rm -rf "$tmp"
+			fail_n=$((fail_n + 1))
+			continue
+		fi
+		;;
+	*.ttf)
+		# A font that comes as itself: a directory with that one file.
+		mkdir -p "$tmp/$name-$have_ver"
+		if ! cp "$tarball" "$tmp/$name-$have_ver/$name.ttf"; then
+			echo "  FAIL $name-$have_ver (cannot copy $base)" >&2
 			rm -rf "$tmp"
 			fail_n=$((fail_n + 1))
 			continue

@@ -1,0 +1,399 @@
+LikeOS: GIMP looks like LikeOS Classic, in either theme of the desktop
+
+The light colours of GIMP's own theme become those of LikeOS Classic, and they
+are what GIMP starts with; gray and dark can still be chosen.  Whatever GIMP's
+theme leaves to GTK's has the LikeOS theme, also in LikeOS CDE.  The icons of
+tools and menus stay GIMP's.
+
+Only the icon of the windows follows the desktop's theme.
+
+Copyright (C) 2026 The LikeOS Project
+---
+diff --git a/app/config/gimpguiconfig.c b/app/config/gimpguiconfig.c
+index 5a118f2..f4214c2 100644
+--- a/app/config/gimpguiconfig.c
++++ b/app/config/gimpguiconfig.c
+@@ -316,7 +316,7 @@ gimp_gui_config_class_init (GimpGuiConfigClass *klass)
+                             "Theme's Color Scheme",
+                             THEME_SCHEME_BLURB,
+                             GIMP_TYPE_THEME_SCHEME,
+-                            GIMP_THEME_DARK,
++                            GIMP_THEME_LIGHT, /* LikeOS: Classic */
+                             GIMP_PARAM_STATIC_STRINGS);
+   GIMP_CONFIG_PROP_BOOLEAN (object_class, PROP_OVERRIDE_THEME_ICON_SIZE,
+                             "override-theme-icon-size",
+diff --git a/app/gui/themes.c b/app/gui/themes.c
+index a6bc4fd..0f2193c 100644
+--- a/app/gui/themes.c
++++ b/app/gui/themes.c
+@@ -398,7 +398,7 @@ themes_apply_theme (Gimp          *gimp,
+           g_printerr ("%s\n", error->message);
+           g_clear_error (&error);
+ 
+-          color_scheme = (config->theme_scheme == GIMP_THEME_SYSTEM) ? GIMP_THEME_DARK : config->theme_scheme;
++          color_scheme = (config->theme_scheme == GIMP_THEME_SYSTEM) ? GIMP_THEME_LIGHT : config->theme_scheme;
+           prefer_dark_theme = (color_scheme == GIMP_THEME_DARK ||
+                                color_scheme == GIMP_THEME_GRAY);
+         }
+@@ -420,7 +420,7 @@ themes_apply_theme (Gimp          *gimp,
+   else
+ #endif
+     {
+-      color_scheme = (config->theme_scheme == GIMP_THEME_SYSTEM) ? GIMP_THEME_DARK : config->theme_scheme;
++      color_scheme = (config->theme_scheme == GIMP_THEME_SYSTEM) ? GIMP_THEME_LIGHT : config->theme_scheme;
+       prefer_dark_theme = (color_scheme == GIMP_THEME_DARK ||
+                            color_scheme == GIMP_THEME_GRAY);
+     }
+diff --git a/libgimpwidgets/gimpwidgets-private.c b/libgimpwidgets/gimpwidgets-private.c
+index 98f50c7..1c9fb15 100644
+--- a/libgimpwidgets/gimpwidgets-private.c
++++ b/libgimpwidgets/gimpwidgets-private.c
+@@ -235,6 +235,82 @@ gimp_widgets_init_foreign_enums (void)
+   gimp_enum_set_value_descriptions (GDK_TYPE_INPUT_MODE, input_mode_descs);
+ }
+ 
++/*  LikeOS: the icon theme of the desktop, not the one GIMP uses itself.  */
++static gchar *desktop_icon_theme = NULL;
++
++static void
++gimp_widgets_follow_desktop (GtkSettings *settings)
++{
++  static const gint  sizes[] = { 16, 24, 32, 48, 64, 128, 256 };
++  static gchar      *shown   = NULL;
++  const gchar       *theme   = "hicolor";
++  GValue             value   = G_VALUE_INIT;
++  GList             *icons   = NULL;
++  gint               i;
++
++  g_value_init (&value, G_TYPE_STRING);
++  if (gdk_screen_get_setting (gdk_screen_get_default (),
++                              "gtk-icon-theme-name", &value))
++    {
++      g_free (desktop_icon_theme);
++      desktop_icon_theme = g_value_dup_string (&value);
++    }
++  g_value_unset (&value);
++
++  if (desktop_icon_theme && g_str_has_prefix (desktop_icon_theme, "LikeOS-CDE"))
++    theme = "LikeOS-CDE";
++
++  if (! g_strcmp0 (theme, shown))
++    return;
++
++  /*  LikeOS CDE has a font of its own, too.  */
++  if (strcmp (theme, "hicolor"))
++    {
++      GKeyFile *defaults = g_key_file_new ();
++      gchar    *font     = NULL;
++
++      if (g_key_file_load_from_file (defaults, "/etc/gtk-3.0/settings.ini",
++                                     G_KEY_FILE_NONE, NULL))
++        font = g_key_file_get_string (defaults, "Settings", "gtk-font-name",
++                                      NULL);
++      if (font)
++        g_object_set (settings, "gtk-font-name", font, NULL);
++
++      g_free (font);
++      g_key_file_free (defaults);
++    }
++  else if (shown)
++    {
++      gtk_settings_reset_property (settings, "gtk-font-name");
++    }
++
++  for (i = 0; i < G_N_ELEMENTS (sizes); i++)
++    {
++      GdkPixbuf *pixbuf;
++      GError    *error = NULL;
++      gchar     *size  = g_strdup_printf ("%dx%d", sizes[i], sizes[i]);
++      gchar     *path  = g_build_filename (gimp_installation_directory (),
++                                           "share", "icons", theme, size,
++                                           "apps", "gimp.png", NULL);
++
++      pixbuf = gdk_pixbuf_new_from_file (path, &error);
++      if (pixbuf)
++        icons = g_list_prepend (icons, pixbuf);
++      else
++        g_printerr ("Application icon missing: %s (%s)\n", path, error->message);
++
++      g_clear_error (&error);
++      g_free (path);
++      g_free (size);
++    }
++
++  gtk_window_set_default_icon_list (icons);
++  g_list_free_full (icons, g_object_unref);
++
++  g_free (shown);
++  shown = g_strdup (theme);
++}
++
+ void
+ gimp_widgets_init (GimpHelpFunc           standard_help_func,
+                    GimpGetColorFunc       get_foreground_func,
+@@ -242,12 +318,7 @@ gimp_widgets_init (GimpHelpFunc           standard_help_func,
+                    GimpEnsureModulesFunc  ensure_modules_func,
+                    const gchar           *test_base_dir)
+ {
+-  GList       *icons   = NULL;
+-  const gchar *cat_dir;
+-  gchar       *base_dir;
+-  gchar       *path;
+-  GdkPixbuf   *pixbuf;
+-  GError      *error = NULL;
++  GtkSettings *settings;
+ 
+   g_return_if_fail (standard_help_func != NULL);
+ 
+@@ -261,109 +332,25 @@ gimp_widgets_init (GimpHelpFunc           standard_help_func,
+ 
+   babl_init (); /* color selectors use babl */
+ 
+-  gimp_icons_init ();
++  settings = gtk_settings_get_default ();
++  g_object_get (settings, "gtk-icon-theme-name", &desktop_icon_theme, NULL);
+ 
+-  if (test_base_dir)
+-    {
+-      cat_dir  = "";
+-      base_dir = g_build_filename (test_base_dir, "desktop", NULL);
+-    }
+-  else
+-    {
+-      cat_dir  = "apps";
+-#ifdef ENABLE_RELOCATABLE_RESOURCES
+-      base_dir = g_build_filename (gimp_installation_directory (), "share", "icons", "hicolor", NULL);
+-#else
+-      base_dir = g_build_filename (DATAROOTDIR, "icons", "hicolor", NULL);
+-#endif
+-    }
++  gimp_icons_init ();
+ 
+-  /* Loading the application icons. Unfortunately GTK doesn't know how
+-   * to load any size from a single SVG, so we have to generate common
+-   * sizes ourselves.
+-   * To be fair, it could with gtk_window_set_default_icon_name() but
+-   * then the application icon is dependant to the theme and for now at
+-   * least, we want the installed icon.
++  /*  LikeOS: the application icon is the only thing that follows the theme of
++   *  the desktop.  GIMP has its own icon theme, so it does not come from
++   *  there.  One of these settings changes with the desktop's theme.
+    */
+-  path   = g_build_filename (base_dir, "16x16", cat_dir, "gimp.png", NULL);
+-  pixbuf = gdk_pixbuf_new_from_file (path, &error);
+-  if (pixbuf)
+-    icons = g_list_prepend (icons, pixbuf);
+-  else
+-    g_printerr ("Application icon missing: %s (%s)\n", path, error->message);
+-  g_clear_error (&error);
+-  g_free (path);
+-
+-  path   = g_build_filename (base_dir, "32x32", cat_dir, "gimp.png", NULL);
+-  pixbuf = gdk_pixbuf_new_from_file (path, &error);
+-  if (pixbuf)
+-    icons = g_list_prepend (icons, pixbuf);
+-  else
+-    g_printerr ("Application icon missing: %s (%s)\n", path, error->message);
+-  g_clear_error (&error);
+-  g_free (path);
+-
+-  path   = g_build_filename (base_dir, "48x48", cat_dir, "gimp.png", NULL);
+-  pixbuf = gdk_pixbuf_new_from_file (path, &error);
+-  if (pixbuf)
+-    icons = g_list_prepend (icons, pixbuf);
+-  else
+-    g_printerr ("Application icon missing: %s (%s)\n", path, error->message);
+-  g_clear_error (&error);
+-  g_free (path);
+-
+-  path   = g_build_filename (base_dir, "64x64", cat_dir, "gimp.png", NULL);
+-  pixbuf = gdk_pixbuf_new_from_file (path, &error);
+-  if (pixbuf)
+-    icons = g_list_prepend (icons, pixbuf);
+-  else
+-    g_printerr ("Application icon missing: %s (%s)\n", path, error->message);
+-  g_clear_error (&error);
+-  g_free (path);
+-
+-  path   = g_build_filename (base_dir, "scalable", cat_dir, "gimp.svg", NULL);
+-  pixbuf = gdk_pixbuf_new_from_file_at_size (path, 128, 128, &error);
+-  if (pixbuf)
+-    {
+-      /* Various common sizes from the same SVG. Why I go into such
+-       * exhaustive list of sizes is that nowadays desktops/OSes use
+-       * quite big icon sizes and in some cases, when they don't find
+-       * the right one, GTK may render quite ugly resized/skewed image.
+-       */
+-      icons = g_list_prepend (icons, pixbuf);
+-
+-      pixbuf = gdk_pixbuf_new_from_file_at_size (path, 144, 144, NULL);
+-      icons = g_list_prepend (icons, pixbuf);
+-
+-      pixbuf = gdk_pixbuf_new_from_file_at_size (path, 160, 160, NULL);
+-      icons = g_list_prepend (icons, pixbuf);
+-
+-      pixbuf = gdk_pixbuf_new_from_file_at_size (path, 176, 176, NULL);
+-      icons = g_list_prepend (icons, pixbuf);
+-
+-      pixbuf = gdk_pixbuf_new_from_file_at_size (path, 192, 192, NULL);
+-      icons = g_list_prepend (icons, pixbuf);
+-
+-      pixbuf = gdk_pixbuf_new_from_file_at_size (path, 224, 224, NULL);
+-      icons = g_list_prepend (icons, pixbuf);
+-    }
+-  else
+-    {
+-      g_printerr ("Application icon missing: %s (%s)\n", path, error->message);
+-      g_clear_error (&error);
+-    }
+-  g_free (path);
+-
+-  path   = g_build_filename (base_dir, "256x256", cat_dir, "gimp.png", NULL);
+-  pixbuf = gdk_pixbuf_new_from_file (path, &error);
+-  if (pixbuf)
+-    icons = g_list_prepend (icons, pixbuf);
+-  else
+-    g_printerr ("Application icon missing: %s\n", path);
+-  g_free (path);
+-
+-  gtk_window_set_default_icon_list (icons);
+-  g_list_free_full (icons, g_object_unref);
++  gimp_widgets_follow_desktop (settings);
++  g_signal_connect (settings, "notify::gtk-overlay-scrolling",
++                    G_CALLBACK (gimp_widgets_follow_desktop), NULL);
++  g_signal_connect (settings, "notify::gtk-cursor-theme-name",
++                    G_CALLBACK (gimp_widgets_follow_desktop), NULL);
++
++  /*  What GIMP's own themes do not paint has the look of LikeOS Classic, in
++   *  whichever theme the desktop is.
++   */
++  g_object_set (settings, "gtk-theme-name", "LikeOS", NULL);
+ 
+   gimp_widgets_init_foreign_enums ();
+ 
+@@ -399,7 +386,6 @@ gimp_widgets_init (GimpHelpFunc           standard_help_func,
+ #endif
+ 
+   gimp_widgets_initialized = TRUE;
+-  g_free (base_dir);
+ }
+ 
+ /**
+diff --git a/themes/Default/common.css b/themes/Default/common.css
+index 3c73ce0..6613339 100644
+--- a/themes/Default/common.css
++++ b/themes/Default/common.css
+@@ -1014,3 +1014,10 @@ headerbar button.titlebutton, headerbar > menubar {
+   padding-top: 0px;
+   padding-bottom: 0px;
+ }
++
++/* LikeOS: the corner between two scrollbars; the theme below has it white. */
++scrolledwindow junction {
++  background-image: none;
++  background-color: @scrollbar-trough-color;
++  border:           none;
++}
+diff --git a/themes/Default/gimp-light.css b/themes/Default/gimp-light.css
+index c091e5d..39a88b2 100644
+--- a/themes/Default/gimp-light.css
++++ b/themes/Default/gimp-light.css
+@@ -1,4 +1,5 @@
+ /* Light variant for the Default theme for GIMP 3.0 */
++/* LikeOS: in the colours of LikeOS Classic. */
+ 
+ /* Hint for debugging themes:
+  * first enable the GTK inspector with
+@@ -8,58 +9,58 @@
+  */
+ 
+ /* Basic foreground, background and border colors. */
+-@define-color fg-color               black;
+-@define-color bg-color               rgb(235,235,235);
+-@define-color border-color           rgb(220,220,220);
++@define-color fg-color               #141a24;
++@define-color bg-color               #f5f7fb;
++@define-color border-color           #e1e6ef;
+ 
+ /********* Variants for foreground colors *********/
+ 
+ /* In places where we want not as strongly contrasted text. */
+-@define-color dimmed-fg-color        rgb(100,100,100);
++@define-color dimmed-fg-color        #586174;
+ /* Disabled items, such as disabled actions in menus. */
+-@define-color disabled-fg-color      rgb(110,110,110);
++@define-color disabled-fg-color      #7d8698;
+ /* Disabled buttons are dimmed even more (text needs to still be
+  * readable, but buttons design are usually enough. */
+-@define-color disabled-button-color  rgb(200,200,200);
++@define-color disabled-button-color  #a3abb9;
+ 
+ /********* Variants for background colors *********/
+ 
+ /* Background color for hovered items to "stick out". */
+-@define-color hover-color            rgb(250,250,250);
++@define-color hover-color            #eaf0fd;
+ /* Background color when we want widgets-in-widgets to differentiate. It
+  * will usually be "less extreme", i.e. darker on a light theme, or
+  * lighter on a dark theme.
+  */
+-@define-color widget-bg-color        rgb(220,220,220);
++@define-color widget-bg-color        #fbfcfe;
+ /* Color for selected items, in particular when their usual background
+  * color is @widget-bg-color or @bg-color. It will usually be lighter on
+  * a light theme, or darker on a dark theme.
+  */
+-@define-color selected-color         rgb(250,250,250);
++@define-color selected-color         #dce7fd;
+ 
+ /* Background color more extreme in the theme tendency, i.e. darker on a
+  * dark theme, lighter on a light theme. */
+-@define-color extreme-bg-color       rgb(250,250,250);
++@define-color extreme-bg-color       #ffffff;
+ /* Color for a selected item to "stick out" when @extreme-bg-color is
+  * used. It will usually be darker than @bg-color on a light theme,
+  * lighter on a dark theme.
+  */
+-@define-color extreme-selected-color rgb(220,220,220);
++@define-color extreme-selected-color #dce7fd;
+ 
+ /********* Variants for border colors *********/
+ 
+-@define-color strong-border-color    rgb(200,200,200);
+-@define-color stronger-border-color  rgb(185,185,185);
++@define-color strong-border-color    #d3dae6;
++@define-color stronger-border-color  #c3ccdb;
+ /* Border color for the edge of certain widgets. This needs
+  * to be dark on light theme and very dark on dark themes */
+-@define-color edge-border-color      rgb(185,185,185);
++@define-color edge-border-color      #c3ccdb;
+ 
+ /********* Colors for special cases *********/
+ 
+-@define-color scrollbar-slider-color rgb(110,110,110);
+-@define-color scrollbar-trough-color rgb(250,250,250);
++@define-color scrollbar-slider-color #8a94a6;
++@define-color scrollbar-trough-color #f5f7fb;
+ 
+-@define-color ruler-color            rgba(220,220,220,0.3);
++@define-color ruler-color            rgba(225,230,239,0.3);
+ 
+ /*
+  * Paned separator handles
+@@ -74,3 +75,16 @@ paned.vertical > separator {
+ 
+ 
+ @import url("common-light.css");
++
++/* LikeOS: the tick of LikeOS Classic is white, in a blue box. */
++checkbutton check:checked, treeview.view check:checked,
++checkbutton check:indeterminate, treeview.view check:indeterminate {
++  background-color: #2a5bd7;
++  border-color:     #2a5bd7;
++}
++
++checkbutton check:checked:disabled, treeview.view check:checked:disabled,
++checkbutton check:indeterminate:disabled, treeview.view check:indeterminate:disabled {
++  background-color: #cdd4e0;
++  border-color:     #cdd4e0;
++}

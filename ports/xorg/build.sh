@@ -1915,6 +1915,18 @@ install_data() {
 			"$SYSROOT/usr/share/fonts/truetype/noto-cjk/LICENSE.txt" ||
 			return 1
 		;;
+	NotoColorEmoji)
+		# One face, drawn from vectors.  The project's other kind holds
+		# bitmaps in PNG format, which the system's FreeType does not
+		# read.  Digits and plain symbols in text keep the text faces,
+		# although this one has some of them too.
+		mkdir -p "$SYSROOT/usr/share/fonts/truetype/noto" &&
+			cp -f NotoColorEmoji.ttf \
+				"$SYSROOT/usr/share/fonts/truetype/noto/" &&
+			cp -f "$root/res/xorg/gtk3/fonts/NotoColorEmoji-OFL.txt" \
+				"$SYSROOT/usr/share/fonts/truetype/noto/" ||
+			return 1
+		;;
 	Noto*)
 		# One script's Noto family: the hinted Regular and Bold
 		# TrueType faces, for the reason given for Noto Sans above, and

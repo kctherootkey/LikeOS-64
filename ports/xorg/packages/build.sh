@@ -160,6 +160,15 @@ inputs_of() {
 				"$root/packages/vectorcraft/icons"/*/*/apps/*.png
 			grep ' fonts-vectorcraft ' "$list"
 		fi
+		if [ "$1" = librsvg ]; then
+			cat "$here/gimp/librsvg.sh" "$here/rust"/*.py
+		fi
+		if [ "$1" = gimp ]; then
+			cat "$here/gimp"/*.sh "$here/gimp"/*.c "$here/gimp"/*.py \
+				"$root/user/lib/libc/src/stdlib/strtod.c" \
+				"$here/gimp/gimp-splash.png" \
+				"$root/packages/gimp/icons"/*/*/apps/*.png
+		fi
 		cat "$here/wide-string.h" "$here/wide-string.cpp"
 	} | sha256sum | cut -d' ' -f1
 }
@@ -421,6 +430,17 @@ build_fonts_vectorcraft() {
 
 build_vectorcraft() {
 	sh "$here/vectorcraft/build.sh"
+}
+
+. "$here/gimp/common.sh"
+. "$here/gimp/libraries.sh"
+
+build_librsvg() {
+	. "$here/gimp/librsvg.sh"
+}
+
+build_gimp() {
+	. "$here/gimp/build.sh"
 }
 
 if [ "$dry" = 0 ] && ! build_wide_string; then

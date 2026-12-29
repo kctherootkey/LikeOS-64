@@ -374,10 +374,22 @@ double wcstod(const wchar_t *s, wchar_t **end)
 
 float wcstof(const wchar_t *s, wchar_t **end)
 {
-	return (float)wcstod(s, end);
+	char buf[WCSTO_BUF];
+	char *e;
+	size_t n = wcs_numeric_prefix(s, buf, sizeof(buf));
+	float v = strtof(buf, &e);
+	if (end)
+		*end = (wchar_t *)s + ((size_t)(e - buf) <= n ? (size_t)(e - buf) : n);
+	return v;
 }
 
 long double wcstold(const wchar_t *s, wchar_t **end)
 {
-	return (long double)wcstod(s, end);
+	char buf[WCSTO_BUF];
+	char *e;
+	size_t n = wcs_numeric_prefix(s, buf, sizeof(buf));
+	long double v = strtold(buf, &e);
+	if (end)
+		*end = (wchar_t *)s + ((size_t)(e - buf) <= n ? (size_t)(e - buf) : n);
+	return v;
 }

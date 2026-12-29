@@ -185,6 +185,10 @@
 -         NotoSansCanadianAboriginal v2.004 https://github.com/notofonts/canadian-aboriginal/releases/download/NotoSansCanadianAboriginal-%VERSION%/NotoSansCanadianAboriginal-%VERSION%.zip
 -         NotoSansSymbols2   v2.008   https://github.com/notofonts/symbols/releases/download/NotoSansSymbols2-%VERSION%/NotoSansSymbols2-%VERSION%.zip
 
+# Emoji, in colour: for the browser, mail, and every other program that shows
+# text.  The vector version (COLRv1), which Cairo and Chromium both draw.
+-         NotoColorEmoji     v2026-09-24-unicode18_0 https://github.com/googlefonts/noto-emoji/raw/%VERSION%/2D/fonts/Noto-COLRv1.ttf
+
 # Chinese (simplified and traditional), Japanese and Korean: one design in
 # five regional forms, because the same Unicode ideograph is drawn differently
 # in each region and a reader notices.  The OpenType collections carry all

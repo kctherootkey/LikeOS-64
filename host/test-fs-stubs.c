@@ -173,6 +173,7 @@ uint64_t test_kalloc_bytes, test_kalloc_peak;
 uint64_t test_kalloc_max = 64ULL << 20; /* one allocation */
 uint64_t test_kalloc_limit = 1024ULL << 20; /* everything live */
 uint64_t test_kalloc_fail_at; /* 0 off: fail the Nth kalloc from now */
+uint64_t test_kalloc_fail_n = 1; /* and that many in a row */
 uint64_t test_kalloc_count;
 
 void *kalloc(size_t size)
@@ -181,7 +182,8 @@ void *kalloc(size_t size)
 
 	BUG_ON(size == 0); /* the slab allocator BUGs on it too */
 	test_kalloc_count++;
-	if (test_kalloc_fail_at && test_kalloc_count == test_kalloc_fail_at)
+	if (test_kalloc_fail_at && test_kalloc_count >= test_kalloc_fail_at &&
+	    test_kalloc_count - test_kalloc_fail_at < test_kalloc_fail_n)
 		return NULL;
 	if (size > test_kalloc_max) {
 		h_fprintf_err("test-fs: kalloc(%lu) refused: larger than the "

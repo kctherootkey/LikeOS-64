@@ -5195,6 +5195,16 @@ static void test_locale_numbers(void)
 		    strtod_l("abc", &end, c) == 0.0 && strcmp(end, "abc") == 0);
 	test_result("strtod_l: a comma is not the radix",
 		    strtod_l("1,5", &end, c) == 1.0 && *end == ',');
+	test_result("strtod: the largest number, and back",
+		    strtod("1.7976931348623157e+308", &end) == __DBL_MAX__ &&
+			    *end == '\0');
+	test_result("strtod: 0.1 and 0.3 are the compiler's",
+		    strtod("0.1", NULL) == 0.1 && strtod("0.3", NULL) == 0.3 &&
+			    strtod("123.456e-7", NULL) == 123.456e-7);
+	test_result("strtod: an \"e\" without digits is not part of it",
+		    strtod("0.5em", &end) == 0.5 && strcmp(end, "em") == 0);
+	test_result("strtof, strtold: the nearest of their own type",
+		    strtof("0.1", NULL) == 0.1f && strtold("0.1", NULL) == 0.1L);
 	freelocale(c);
 	test_result("program_invocation_short_name (via <errno.h>) is a base name",
 		    program_invocation_short_name &&
@@ -23130,6 +23140,34 @@ static void test_disktool_libc_additions(void)
 				endmntent(m);
 		}
 		unlink(tmpl);
+	}
+
+	/* From where the stream is, not from where its buffer ends */
+	{
+		FILE *f = tmpfile();
+
+		test_result("tmpfile() for fseek", f != NULL);
+		if (f) {
+			fputs("0123456789abcdef", f);
+			rewind(f);
+			test_result("fseek(SEEK_CUR) back after a read",
+				    fread(buf, 1, 8, f) == 8 &&
+					    fseek(f, -8, SEEK_CUR) == 0 &&
+					    ftell(f) == 0 && fgetc(f) == '0');
+			test_result("fseek(SEEK_CUR) ahead after a read",
+				    fseek(f, 4, SEEK_CUR) == 0 &&
+					    ftell(f) == 5 && fgetc(f) == '5');
+			test_result("fseek(SEEK_CUR) after ungetc()",
+				    ungetc('5', f) == '5' &&
+					    fseek(f, 1, SEEK_CUR) == 0 &&
+					    fgetc(f) == '6');
+			errno = 0;
+			test_result("fseek before the start: EINVAL, stream unmoved",
+				    fseek(f, -100, SEEK_CUR) == -1 &&
+					    errno == EINVAL && !ferror(f) &&
+					    ftell(f) == 7 && fgetc(f) == '7');
+			fclose(f);
+		}
 	}
 
 	/* fmemopen */

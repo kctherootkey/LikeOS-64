@@ -50,7 +50,8 @@ extern long test_warnings, test_bugs, test_failures, test_io_errors;
 extern int test_quiet_klog, test_klog_prefix, test_have_task;
 extern long test_kalloc_live;
 extern uint64_t test_kalloc_bytes, test_kalloc_peak, test_kalloc_max,
-	test_kalloc_limit, test_kalloc_fail_at, test_kalloc_count;
+	test_kalloc_limit, test_kalloc_fail_at, test_kalloc_fail_n,
+	test_kalloc_count;
 extern uint64_t test_pages_live, test_pages_peak, test_pages_limit,
 	test_free_pages_override;
 extern uint64_t test_clock_ns, test_epoch_base, test_yields, test_yield_limit;
@@ -3067,8 +3068,26 @@ static long run_cmd(int argc, char **argv)
 		hbd_fault(k, num(a2));
 		return ST_OK;
 	}
-	if (streq(c, "kfault")) { /* fail the Nth kalloc from now */
+	if (streq(c, "inonr")) { /* ask about inode N by number, as the
+				  * permission check does after a stat */
 		NARGS(1);
+		uint8_t v[256];
+		uint32_t fl = 0;
+		int r = ST_UNSUPPORTED, r2 = ST_UNSUPPORTED;
+		if (test_mount_ptr->ops->getxattr_ino)
+			r = test_mount_ptr->ops->getxattr_ino(
+				test_mount_ptr, num(a1),
+				"system.posix_acl_access", v, sizeof(v));
+		if (test_mount_ptr->ops->inode_flags)
+			r2 = test_mount_ptr->ops->inode_flags(test_mount_ptr,
+							      num(a1), &fl);
+		OUT("inonr %s acl %d flags %d\n", a1, r, r2);
+		return r2;
+	}
+	if (streq(c, "kfault")) { /* fail the Nth kalloc from now (and the
+				   * ones after it: kfault N COUNT) */
+		NARGS(1);
+		test_kalloc_fail_n = a2 && a2[0] ? num(a2) : 1;
 		test_kalloc_fail_at = num(a1) ? test_kalloc_count + num(a1) : 0;
 		return ST_OK;
 	}

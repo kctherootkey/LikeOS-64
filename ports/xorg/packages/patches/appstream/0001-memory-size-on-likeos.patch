@@ -1,0 +1,15 @@
+LikeOS answers sysconf() for the size of the memory.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/src/as-system-info.c
++++ b/src/as-system-info.c
+@@ -528,7 +528,7 @@
+ 		return 0;
+ 	}
+ 	return hbi.memory_size / MB_IN_BYTES;
+-#elif defined(__sun)
++#elif defined(__sun) || defined(__LIKEOS__)
+ 	long physpages = sysconf (_SC_PHYS_PAGES);
+ 	long pagesize = sysconf (_SC_PAGESIZE);
+ 	if (physpages > 0 && pagesize > 0)

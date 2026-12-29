@@ -4,6 +4,8 @@
 
 #include <kernel/fs/ext4/ext4_int.h>
 
+static void ext4_release_inode_nr(ext4_fs_t *fs, unsigned long ino, int is_dir);
+
 /* bg_itable_unused: count of never-used inodes at the tail of the group's inode
  * table.  e2fsck honours it on metadata_csum / uninit_bg images (it skips that
  * tail during scanning), so allocating an inode past the tracked region must
@@ -139,6 +141,39 @@ unsigned long ext4_alloc_inode(ext4_fs_t *fs, unsigned long parent_ino,
 	return 0;
 }
 
+/* Is inode number `ino' in use?  For a number that does not come from this
+ * filesystem's directories but from a caller who had it from an earlier
+ * stat: the file may be gone by now.  An inode not in use must not be read
+ * at all -- its slot in the inode table may never have been written, and
+ * would be taken for a damaged one, which stops the filesystem.  ST_OK,
+ * ST_NOT_FOUND, or why it cannot be told.  Caller holds the metadata lock
+ * (shared is enough). */
+int ext4_inode_nr_used(ext4_fs_t *fs, unsigned long ino)
+{
+	if (ino == 0 || ino > fs->inodes_count)
+		return ST_NOT_FOUND;
+	/* In the parsed-inode cache: read and checked just now. */
+	if (ext4_inode_cache_has(fs, ino))
+		return ST_OK;
+	unsigned g = (ino - 1) / fs->inodes_per_group;
+	unsigned i = (ino - 1) % fs->inodes_per_group;
+	uint8_t *bm = (uint8_t *)ext4_bget(fs);
+	if (!bm)
+		return ST_NOMEM;
+	int uninit = 0;
+	ext4_bg_lock(fs, g);
+	int st = ext4_load_inode_bitmap(fs, g, bm, &uninit);
+	ext4_bg_unlock(fs, g);
+	if (st == ST_OK) {
+		if (!ext4_bm_test(bm, i))
+			st = ST_NOT_FOUND;
+	} else if (st == EXT4_BM_CORRUPT) {
+		st = ST_IO; /* reported */
+	}
+	ext4_bput(fs, bm);
+	return st;
+}
+
 void ext4_free_inode(ext4_fs_t *fs, unsigned long ino, int is_dir)
 {
 	if (ino == 0 || ino > fs->inodes_count)
@@ -151,9 +186,15 @@ void ext4_free_inode(ext4_fs_t *fs, unsigned long ino, int is_dir)
 		    in.i_file_acl_lo)
 			ext4_free_block(fs, in.i_file_acl_lo);
 	}
+	ext4_release_inode_nr(fs, ino, is_dir);
+}
+
+/* Give inode number `ino' back: its bit in the bitmap and the counts. */
+static void ext4_release_inode_nr(ext4_fs_t *fs, unsigned long ino, int is_dir)
+{
 	unsigned g = (ino - 1) / fs->inodes_per_group;
 	unsigned i = (ino - 1) % fs->inodes_per_group;
-	uint8_t *bm = (uint8_t *)kalloc(fs->block_size);
+	uint8_t *bm = (uint8_t *)ext4_bget(fs);
 	if (!bm)
 		return;
 	/* Group lock: serialises this group's bitmap read-modify-write. */
@@ -174,7 +215,7 @@ void ext4_free_inode(ext4_fs_t *fs, unsigned long ino, int is_dir)
 		}
 	}
 	ext4_bg_unlock(fs, g);
-	kfree(bm);
+	ext4_bput(fs, bm);
 }
 
 /* Decide a new inode's owner/group/mode (POSIX semantics):
@@ -231,12 +272,12 @@ int ext4_write_inode_new(ext4_fs_t *fs, unsigned long ino,
 	unsigned long byte = (unsigned long)index * fs->inode_size;
 	unsigned long blk = itbl + byte / fs->block_size;
 	unsigned off = byte % fs->block_size;
-	uint8_t *buf = (uint8_t *)kalloc(fs->block_size);
+	uint8_t *buf = (uint8_t *)ext4_bget(fs);
 	if (!buf)
 		return ST_NOMEM;
 	int st = ext4_read_block(fs, blk, buf);
 	if (st != ST_OK) {
-		kfree(buf);
+		ext4_bput(fs, buf);
 		return st;
 	}
 	mm_memset(buf + off, 0,
@@ -247,16 +288,18 @@ int ext4_write_inode_new(ext4_fs_t *fs, unsigned long ino,
 	mm_memcpy(buf + off, in, copy);
 	ext4_inode_csum_set(fs, ino, buf + off);
 	st = ext4_write_block(fs, blk, buf);
-	kfree(buf);
+	ext4_bput(fs, buf);
 	return st;
 }
 
 /* Undo an inode allocation whose creation failed part-way.  The slot may
  * never have been written (a never-zeroed inode table leaves stale bytes in
  * it, a zeroed one a slot whose checksum is wrong), so it is first stored as
- * a deleted inode -- zeroed, dtime set, checksummed -- and only then released
- * the normal way, which reads it back.  Blocks the caller already attached
- * must have been freed before. */
+ * a deleted inode -- zeroed, dtime set, checksummed.  That store can fail
+ * too (it may be the reason the creation did), so the number is released
+ * without reading the slot back: a slot never written would be taken for a
+ * damaged inode.  Blocks the caller already attached must have been freed
+ * before. */
 void ext4_abandon_new_inode(ext4_fs_t *fs, unsigned long ino, int is_dir)
 {
 	ext4_inode dead;
@@ -266,7 +309,7 @@ void ext4_abandon_new_inode(ext4_fs_t *fs, unsigned long ino, int is_dir)
 		dead.i_extra_isize = 32;
 	ext4_write_inode_new(fs, ino, &dead);
 	ext4_inode_cache_drop(fs, ino);
-	ext4_free_inode(fs, ino, is_dir);
+	ext4_release_inode_nr(fs, ino, is_dir);
 }
 
 int ext4_create_inode(ext4_fs_t *fs, unsigned long ino, unsigned mode,

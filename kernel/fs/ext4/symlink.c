@@ -66,12 +66,9 @@ int ext4_symlink(ext4_fs_t *fs, const char *target, const char *linkpath)
 	if (fs->inode_size > 128)
 		in.i_extra_isize = 32;
 
+	int st = ST_OK;
 	if (tlen < 60) { /* fast symlink — inline target  */
 		mm_memcpy(in.i_block, target, tlen);
-		ext4_inode_cache_flush(fs);
-		ext4_write_inode_new(
-			fs, nino,
-			&in); /* fresh inode: clear stale ibody xattrs */
 	} else { /* slow symlink — one data block  */
 		ext4_new_block_map(fs, &in);
 		if (ext4_alloc_blocks_for_file(fs, nino, &in, 0, 1) != 1) {
@@ -91,19 +88,27 @@ int ext4_symlink(ext4_fs_t *fs, const char *target, const char *linkpath)
 		}
 		mm_memset(blk, 0, fs->block_size);
 		mm_memcpy(blk, target, tlen);
+		st = ST_IO;
 		if (ext4_write_target_ok(fs, pbn, 1))
-			ext4_write_sectors(fs->bdev,
-					   fs->part_lba_offset +
-						   pbn * fs->sectors_per_block,
-					   fs->sectors_per_block, blk);
+			st = ext4_write_sectors(
+				fs->bdev,
+				fs->part_lba_offset +
+					pbn * fs->sectors_per_block,
+				fs->sectors_per_block, blk);
 		kfree(blk);
-		ext4_inode_cache_flush(fs);
-		ext4_write_inode_new(
+	}
+	ext4_inode_cache_flush(fs);
+	/* The name only once the inode is stored: it would lead to whatever
+	 * the slot held before. */
+	if (st == ST_OK)
+		st = ext4_write_inode_new(
 			fs, nino,
 			&in); /* fresh inode: clear stale ibody xattrs */
-	}
-	if (ext4_dir_add(fs, parent, name, nl, nino, EXT4_FT_SYMLINK) !=
-	    ST_OK) {
+	if (st == ST_OK)
+		st = ext4_dir_add(fs, parent, name, nl, nino, EXT4_FT_SYMLINK);
+	if (st != ST_OK) {
+		if (tlen >= 60)
+			ext4_free_blocks_from(fs, nino, &in, 0);
 		ext4_abandon_new_inode(fs, nino, 0);
 		ext4_flush_meta(fs);
 		ext4_io_unlock(fs);

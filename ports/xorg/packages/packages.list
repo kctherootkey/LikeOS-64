@@ -120,3 +120,48 @@
 # above; the translations are in VectorCraft itself.
 -         fonts-vectorcraft  16bbfc3d451fad51971ca3f2a28c1e69e279b67c  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
 -         vectorcraft        0.27.0     https://github.com/storytold/vectorcraft/archive/refs/tags/v%VERSION%.tar.gz
+
+# ---- GIMP ---------------------------------------------------------------
+# The image editor, and below it the libraries it needs that LikeOS does not
+# have.  They go into .sysroot/gimp and from there into the one package of GIMP,
+# not into packages of their own.  gimp/update.sh takes a new release of GIMP,
+# babl and GEGL; the others stay until somebody raises them here.
+#
+# Compression, and the archives GIMP's extensions come in.
+-         xz                 5.8.5      https://github.com/tukaani-project/xz/releases/download/v%VERSION%/xz-%VERSION%.tar.xz
+-         bzip2              1.0.8      https://sourceware.org/pub/bzip2/bzip2-%VERSION%.tar.gz
+-         libarchive         3.8.12     https://github.com/libarchive/libarchive/releases/download/v%VERSION%/libarchive-%VERSION%.tar.xz
+# Data: JSON, YAML and XML, the brushes of MyPaint, the descriptions of
+# extensions.
+-         json-c             0.19-20260627  https://github.com/json-c/json-c/archive/refs/tags/json-c-%VERSION%.tar.gz
+-         json-glib          1.10.8     https://download.gnome.org/sources/json-glib/1.10/json-glib-%VERSION%.tar.xz
+-         libfyaml           0.9.6      https://github.com/pantoniou/libfyaml/releases/download/v%VERSION%/libfyaml-%VERSION%.tar.gz
+-         libxmlb            0.3.30     https://github.com/hughsie/libxmlb/releases/download/%VERSION%/libxmlb-%VERSION%.tar.xz
+-         appstream          1.2.4      https://www.freedesktop.org/software/appstream/releases/AppStream-%VERSION%.tar.xz
+-         libmypaint         1.6.1      https://github.com/mypaint/libmypaint/releases/download/v%VERSION%/libmypaint-%VERSION%.tar.xz
+-         mypaint-brushes    2.0.2      https://github.com/mypaint/mypaint-brushes/releases/download/v%VERSION%/mypaint-brushes-%VERSION%.tar.xz
+# What a camera writes into a photo.  GIMP 3.2 takes gexiv2 0.14, not 0.16.
+-         exiv2              0.28.9     https://github.com/Exiv2/exiv2/archive/refs/tags/v%VERSION%.tar.gz
+-         gexiv2             0.14.7     https://download.gnome.org/sources/gexiv2/0.14/gexiv2-%VERSION%.tar.xz
+# Kinds of pictures: SVG, JPEG 2000, PDF, AVIF and HEIC, JPEG XL, OpenEXR,
+# PostScript.
+-         librsvg            2.63.5     https://download.gnome.org/sources/librsvg/2.63/librsvg-%VERSION%.tar.xz
+-         openjpeg           2.5.4      https://github.com/uclouvain/openjpeg/archive/refs/tags/v%VERSION%.tar.gz
+-         poppler            26.12.0    https://poppler.freedesktop.org/poppler-%VERSION%.tar.xz
+-         poppler-data       0.4.12     https://poppler.freedesktop.org/poppler-data-%VERSION%.tar.gz
+-         libaom             3.15.3     https://storage.googleapis.com/aom-releases/libaom-%VERSION%.tar.gz
+-         libde265           1.1.3      https://github.com/strukturag/libde265/releases/download/v%VERSION%/libde265-%VERSION%.tar.gz
+-         x265               4.2        https://bitbucket.org/multicoreware/x265_git/downloads/x265_%VERSION%.tar.gz
+-         libheif            1.23.7     https://github.com/strukturag/libheif/releases/download/v%VERSION%/libheif-%VERSION%.tar.gz
+-         highway            1.4.0      https://github.com/google/highway/releases/download/%VERSION%/highway-%VERSION%.tar.gz
+-         libjxl             0.13.0     https://github.com/libjxl/libjxl/archive/refs/tags/v%VERSION%.tar.gz
+-         imath              3.2.3      https://github.com/AcademySoftwareFoundation/Imath/releases/download/v%VERSION%/Imath-%VERSION%.tar.gz
+-         openexr            3.5.5      https://github.com/AcademySoftwareFoundation/openexr/releases/download/v%VERSION%/openexr-%VERSION%.tar.gz
+-         qoi                ffb2d2cb74a1de60819b21b939f7209aa53e91c1  https://github.com/phoboslab/qoi/archive/%VERSION%.tar.gz
+-         ghostscript        10.08.1    https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10081/ghostscript-%VERSION%.tar.xz
+# The names of languages, for the check of spelling and the language of the menus.
+-         iso-codes          4.20.1     https://salsa.debian.org/iso-codes-team/iso-codes/-/archive/v%VERSION%/iso-codes-v%VERSION%.tar.gz
+# GIMP's own: the formats of colours, the engine for pictures, the program.
+-         babl               0.1.128    https://download.gimp.org/babl/0.1/babl-%VERSION%.tar.xz
+-         gegl               0.4.72     https://download.gimp.org/gegl/0.4/gegl-%VERSION%.tar.xz
+-         gimp               3.2.8      https://download.gimp.org/gimp/v3.2/gimp-%VERSION%.tar.xz

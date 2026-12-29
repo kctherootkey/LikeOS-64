@@ -498,8 +498,8 @@ The LikeOS desktop look:
 - A LikeOS GTK 3 theme compiled from SCSS, the LikeOS icon theme (original
   artwork), compact message dialogs, and the LikeOS cursor theme generated at
   build time.
-- Fonts: Selawik as the interface font, plus Noto Sans, DejaVu, Liberation and
-  the X core fonts.
+- Fonts: Selawik as the interface font, plus Noto Sans, Noto Color Emoji, DejaVu,
+  Liberation and the X core fonts.
 - PCManFM draws the wallpaper and desktop icons; new accounts receive
   launchers in ~/Desktop.
 

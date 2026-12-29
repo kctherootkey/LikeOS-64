@@ -25,7 +25,7 @@ static ext4_rwsem_t s_xa_scratch = EXT4_RWSEM_INIT("ext4_xa");
  * (see ext4_rwsem_t). */
 int ext4_io_release_if_owner(ext4_fs_t *fs, uint64_t task_id)
 {
-	int released = 0, excl = 0;
+	int released = 0, excl = 0, dropped = 0;
 	uint64_t flags;
 
 	/* The metadata lock: an exclusive hold also owns the running
@@ -36,6 +36,7 @@ int ext4_io_release_if_owner(ext4_fs_t *fs, uint64_t task_id)
 	 * log) is durable and stays -- it is checkpointed/replayed normally. */
 	spin_lock_irqsave(&fs->st->meta.lock, &flags);
 	if (fs->st->meta.writer && fs->st->meta.owner == task_id) {
+		dropped = fs->st->txn.active && fs->st->txn.n;
 		fs->st->txn.active = 0;
 		fs->st->txn.n = 0;
 		if (fs->st->is_root) {
@@ -45,6 +46,13 @@ int ext4_io_release_if_owner(ext4_fs_t *fs, uint64_t task_id)
 		}
 	}
 	spin_unlock_irqrestore(&fs->st->meta.lock, flags);
+	/* What the caches learnt from the dropped blocks goes with them,
+	 * before anyone else gets the lock: a name would lead to an inode
+	 * that was never stored. */
+	if (dropped) {
+		ext4_inode_cache_flush(fs);
+		dcache_invalidate_owner(&fs->sb);
+	}
 	released |= ext4_rwsem_release_owner(&fs->st->meta, task_id, &excl);
 
 	for (int i = 0; i < EXT4_ILOCKS; i++)

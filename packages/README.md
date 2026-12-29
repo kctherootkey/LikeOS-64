@@ -191,6 +191,7 @@ icons are drawn by the `draw-icons.py` of each package.
     ports/xorg/packages/soundcraft/update.sh --build
     ports/xorg/packages/effectcraft/update.sh --build
     ports/xorg/packages/vectorcraft/update.sh --build
+    ports/xorg/packages/gimp/update.sh --build
 
 which finds the newest stable release, puts it into the port, compiles it and
 makes and signs the package.  Without `--build` it stops before compiling, with
@@ -241,6 +242,19 @@ the same way.
 
 VectorCraft opens its own drawings, SVG, .ai, EPS, EMF, DXF and DWG files, which
 nothing else does.  PDF files and pictures stay with the programs they have.
+
+GIMP is there too, with some thirty libraries LikeOS does not have otherwise.
+They are GIMP's alone: `gimp/libraries.sh` compiles them, and they are in the one
+package of GIMP, where its programs find them by a path relative to themselves.
+GIMP is written for that (`relocatable-bundle`), so the package works from
+wherever it is installed; only the list of picture modules and the tables for
+CJK documents in PDF files name `/Applications/org.gimp.gimp/current`.
+`gimp/libc.c` gives GIMP a correct `strtod()` and `fseek()` on LikeOS versions
+whose C library does not have them; it can go when none of those is in use.
+`update.sh` raises GIMP, babl and GEGL and takes the splash from upstream's
+AppImage; the versions of the other libraries are in `packages.list`.
+Its icon is GIMP's logo in the two looks of the desktop, by `draw-icons.py`.
+GIMP opens its own XCF files; pictures stay with the programs they have.
 
 fzssh is under the GNU Affero General Public License with additional terms
 (`lib-fzssh/NOTICE`): whoever passes on the package has to offer the source

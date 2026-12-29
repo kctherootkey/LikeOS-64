@@ -131,6 +131,10 @@ fetch_one() {
 		# cannot tell what it is holding.
 		[ -n "$ext" ] ||
 			ext=$(printf '%s' "$url" | sed -n 's|.*\(\.zip\)$|\1|p')
+		# And .ttf, for the emoji font, which its project publishes as a
+		# file of its own and in an archive of 800 MB.
+		[ -n "$ext" ] ||
+			ext=$(printf '%s' "$url" | sed -n 's|.*\(\.ttf\)$|\1|p')
 		[ -n "$ext" ] || ext=.tar.gz
 		file="$port/$name-$version$ext"
 		[ -f "$file" ] && { echo "  have $(basename "$file")"; return 0; }
@@ -270,7 +274,7 @@ done <"$list"
 # including the one the paragraph above depends on.
 verify_failed=0
 : >"$sums.new"
-for f in "$port"/*.tar.* "$port"/*.zip; do
+for f in "$port"/*.tar.* "$port"/*.zip "$port"/*.ttf; do
 	[ -f "$f" ] || continue # an unmatched glob is the literal pattern
 	base=${f##*/}
 	have=$(sha256sum "$f" | cut -d' ' -f1)

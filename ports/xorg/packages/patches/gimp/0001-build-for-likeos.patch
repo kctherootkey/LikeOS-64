@@ -1,0 +1,832 @@
+LikeOS: build without a GIMP, a GTK or a Python of the target at hand
+
+- The plug-ins in Python are left out: LikeOS has no Python.
+- Pictures made during the build come from a script instead of a native
+  program; the list of languages as well.
+- No introspection, and no manual page that only a finished GIMP can write.
+  Script-Fu takes the values of enums from a table made of the headers.
+- Script-Fu is built, which GIMP leaves out when built for another system.
+- What GIMP writes into photos about the system it ran on is "LikeOS".
+- The splash is taken as it is in the official release.
+
+Copyright (C) 2026 The LikeOS Project
+---
+diff --git a/app/widgets/meson.build b/app/widgets/meson.build
+index d51b375..ca62e77 100644
+--- a/app/widgets/meson.build
++++ b/app/widgets/meson.build
+@@ -20,9 +20,12 @@ stamp_widgets_enums = custom_target('stamp-widgets-enums.h',
+ gimp_language_store_data = []
+ if isocodes.found()
+   gimp_language_store_data = custom_target('gimplanguagestore-data.h',
+-                                           input: [ gen_languages ],
+-                                           output: 'gimplanguagestore-data.h',
+-                                           command: [ gen_languages ])
++    input: [
++      meson.project_source_root() / 'tools' / 'gen-languages.py',
++      meson.project_source_root() / 'po' / 'LINGUAS',
++    ],
++    output: 'gimplanguagestore-data.h',
++    command: [ python, '@INPUT0@', '@INPUT1@', isocodes_data, '@OUTPUT@' ])
+ endif
+ 
+ libappwidgets_sources = [
+diff --git a/docs/meson.build b/docs/meson.build
+index 70b57b5..39599e9 100644
+--- a/docs/meson.build
++++ b/docs/meson.build
+@@ -10,17 +10,6 @@ manconf.set('manpage_gimpdir', '$XDG_CONFIG_HOME/' + gimpdir / gimp_app_version)
+ manconf.set('gimpsysconfdir', prefix / gimpsysconfdir)
+ manconf.set('mypaint_brushes_dir', mypaint_brushes_dir)
+ 
+-gimprc_man = custom_target('gimprc-' + gimp_app_version + '.5',
+-                           output: 'gimprc-' + gimp_app_version + '.5',
+-                           depends: [ gimp_exe_depends ],
+-                           command: [ gimp_exe, '--no-interface',
+-                                      '--dump-gimprc-manpage' ],
+-                           capture: true,
+-                           build_by_default: true,
+-                           env: gimp_run_env,
+-                           install: true,
+-                           install_dir: get_option('mandir') / 'man5')
+-
+ gimptool_man = configure_file(input : 'gimptool.1.in',
+                               output: 'gimptool-' + gimp_app_version + '.1',
+                               configuration: manconf)
+@@ -48,13 +37,6 @@ if enable_default_bin and not platform_windows
+                   pointing_to: 'gimptool-' + gimp_app_version + '.1',
+                   install_dir: get_option('mandir') + '/man1')
+ 
+-  install_symlink('gimprc.5',
+-                  pointing_to: 'gimprc-' + gimp_app_version + '.5',
+-                  install_dir: get_option('mandir') + '/man5')
+-  install_symlink('gimprc-@0@.5'.format(api_version_major),
+-                  pointing_to: 'gimprc-' + gimp_app_version + '.5',
+-                  install_dir: get_option('mandir') + '/man5')
+-
+   if enable_console_bin
+     install_symlink('gimp-console.1',
+                     pointing_to: 'gimp-console-' + gimp_app_version + '.1',
+@@ -79,11 +61,6 @@ custom_target('Markdown GIMP man page',
+               output: 'gimp.md',
+               command: [ '../tools/man2md.py', '@INPUT@', '@OUTPUT@', prefix ],
+               build_by_default: false)
+-custom_target('Markdown gimprc man page',
+-              input: [ gimprc_man ],
+-              output: 'gimprc.md',
+-              command: [ '../tools/man2md.py', '@INPUT@', '@OUTPUT@', prefix ],
+-              build_by_default: false)
+ custom_target('Markdown gimptool man page',
+               input: [ gimptool_man ],
+               output: 'gimptool.md',
+diff --git a/extensions/goat-exercises/meson.build b/extensions/goat-exercises/meson.build
+index 92a3e9b..d20d1e7 100644
+--- a/extensions/goat-exercises/meson.build
++++ b/extensions/goat-exercises/meson.build
+@@ -67,11 +67,7 @@ endif
+ 
+ # Python 3 (pygobject) version.
+ 
+-install_data(
+-  'goat-exercise-py3.py',
+-  install_dir: gimpplugindir /  'extensions' / extension_name,
+-)
+-plug_ins = plug_ins + ':goat-exercise-py3.py'
++# LikeOS: no Python.
+ 
+ # Javascript (GJS) version.
+ 
+diff --git a/gimp-data/images/meson.build b/gimp-data/images/meson.build
+index 5b1ecb2..d415d99 100644
+--- a/gimp-data/images/meson.build
++++ b/gimp-data/images/meson.build
+@@ -7,21 +7,8 @@ data_env.append('GIMP_TESTING_PLUG_INS', 'common/file-png', separator: ':')
+ 
+ ## Splash Image and Welcome Dialog ##
+ 
+-splash = custom_target('gimp-splash.png',
+-                       input : [ 'export-splash.py' ],
+-                       output: [ 'gimp-splash.png', ],
+-                       depends: [ gimp_exe_depends ],
+-                       command: [ gimp_exe, '-nidfs',
+-                                  files('gimp-splash.xcf.xz'),
+-                                  '--batch-interpreter', 'python-fu-eval',
+-                                  '-b', '-', '--quit'],
+-                       feed: true,
+-                       console: true, #needed to not get disordered and lost on fast ninja output and
+-                                      #to spot very hard-to-debug stuckness (see #11385 and #16202)
+-                       build_by_default: true,
+-                       env: data_env,
+-                       install_dir: gimpdatadir / 'images',
+-                       install: true)
++# LikeOS: the one of the release, see ports/xorg/packages/gimp/update.sh.
++install_data('gimp-splash.png', install_dir: gimpdatadir / 'images')
+ 
+ ## Windows Installer's Splash Image and Intro Banner ##
+ 
+diff --git a/gimp-data/meson.build b/gimp-data/meson.build
+index c1f09d5..d76048f 100644
+--- a/gimp-data/meson.build
++++ b/gimp-data/meson.build
+@@ -1,8 +1,5 @@
+ ## Tools ##
+ 
+-native_glib_minver = '2.2.0'
+-native_glib = dependency('glib-2.0',    version: '>='+native_glib_minver, native: true)
+-native_rsvg = dependency('librsvg-2.0', version: '>='+rsvg_minver, native: true)
+ 
+ subdir('tools')
+ 
+diff --git a/gimp-data/tools/colorsvg2png.py b/gimp-data/tools/colorsvg2png.py
+new file mode 100755
+index 0000000..5d726e6
+--- /dev/null
++++ b/gimp-data/tools/colorsvg2png.py
+@@ -0,0 +1,27 @@
++#!/usr/bin/env python3
++# LikeOS: colorsvg2png.c for a build machine that has librsvg but not its
++# header files.
++#
++# Usage: colorsvg2png.py SVG-IMAGE PNG-OUTPUT SIZE
++#
++# Copyright (C) 2026 The LikeOS Project
++
++import sys
++import xml.etree.ElementTree as ElementTree
++
++import gi
++
++gi.require_version("Rsvg", "2.0")
++from gi.repository import Rsvg  # noqa: E402
++
++source, output, size = sys.argv[1:]
++_, width, height = Rsvg.Handle.new_from_file(source).get_intrinsic_size_in_pixels()
++# A square of that size with the picture in the middle: the size becomes the
++# drawing's own, and what it was the part of it to show.
++root = ElementTree.parse(source).getroot()
++root.set("viewBox", root.get("viewBox", f"0 0 {width} {height}"))
++root.set("width", size)
++root.set("height", size)
++picture = Rsvg.Handle.new_from_data(ElementTree.tostring(root)).get_pixbuf()
++if not picture or not picture.savev(output, "png", [], []):
++    sys.exit(f"cannot draw {source}")
+diff --git a/gimp-data/tools/meson.build b/gimp-data/tools/meson.build
+index 116deb1..cca5350 100644
+--- a/gimp-data/tools/meson.build
++++ b/gimp-data/tools/meson.build
+@@ -1,13 +1,3 @@
+-colorsvg2png = executable('colorsvg2png',
+-  'colorsvg2png.c',
+-  native: true,
+-  dependencies: [
+-    native_glib,
+-    native_rsvg
+-  ],
+-  # In case b_sanitize was set, we don't really care if the tool has issues (in
+-  # particular we experienced some memory leaks with b_sanitize=address, within
+-  # librsvg and we don't want this to break the build).
+-  override_options: [ 'b_sanitize=none' ],
+-  install: false,
+-)
++# LikeOS: a script, which takes the library of the computer GIMP is built on but
++# not the files to compile a program with it.
++colorsvg2png = find_program(files('colorsvg2png.py'))
+diff --git a/libgimp/gimpimagemetadata-save.c b/libgimp/gimpimagemetadata-save.c
+index 27837fc..6306199 100644
+--- a/libgimp/gimpimagemetadata-save.c
++++ b/libgimp/gimpimagemetadata-save.c
+@@ -894,7 +894,9 @@ gimp_image_metadata_save_filter (GimpImage            *image,
+ 
+           gexiv2_metadata_try_set_tag_string (GEXIV2_METADATA (metadata),
+                                               "Xmp.GIMP.Platform",
+-#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
++#if defined(__LIKEOS__)
++                                              "LikeOS",
++#elif defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
+                                               "Windows",
+ #elif defined(__linux__)
+                                               "Linux",
+diff --git a/libgimpbase/gimpmetadata.c b/libgimpbase/gimpmetadata.c
+index b8996b3..7119762 100644
+--- a/libgimpbase/gimpmetadata.c
++++ b/libgimpbase/gimpmetadata.c
+@@ -472,7 +472,9 @@ gimp_metadata_add_xmp_history (GimpMetadata *metadata,
+   gexiv2_metadata_try_set_tag_string (GEXIV2_METADATA (metadata),
+                                       tagstr,
+                                       PACKAGE_STRING " "
+-#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
++#if defined(__LIKEOS__)
++                                      "(LikeOS)",
++#elif defined(_WIN32) || defined(__CYGWIN__) || defined(__MINGW32__)
+                                       "(Windows)",
+ #elif defined(__linux__)
+                                       "(Linux)",
+diff --git a/meson.build b/meson.build
+index e21f5cd..b0f8408 100644
+--- a/meson.build
++++ b/meson.build
+@@ -490,7 +490,7 @@ add_project_arguments('-DGLIB_VERSION_MIN_REQUIRED=' + glib_min_macro, language:
+ # minimum requirement.
+ add_project_arguments('-DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_76', language: 'c')
+ 
+-gi                = dependency('gobject-introspection-1.0')
++gi                = no_dep # LikeOS: no descriptions for other languages
+ 
+ gobject           = dependency('gobject-2.0',        version: '>='+glib_minver)
+ gmodule           = dependency('gmodule-no-export-2.0')
+@@ -580,7 +580,7 @@ if not pango.found()
+   pangoft2     = dependency('pangoft2',    version: '>='+pango_minver)
+ endif
+ 
+-if cc.run('''
++if meson.can_run_host_binaries() and cc.run('''
+   #include <pango/pango.h>
+   #include <string.h>
+   #include <stdlib.h>
+@@ -1172,6 +1172,8 @@ if isocodes.found()
+   isocodes_location = isocodes_prefix / 'share' / 'xml' / 'iso-codes'
+   isocodes_localedir= isocodes_prefix / 'share' / 'locale'
+   conf.set_quoted('ISO_CODES_LOCATION',  isocodes_location)
++  # Where it is now, which is not where it is going to be.
++  isocodes_data = isocodes.get_variable(pkgconfig: 'pcfiledir') / '..' / '..'
+   conf.set_quoted('ISO_CODES_LOCALEDIR', isocodes_localedir)
+ endif
+ conf.set('HAVE_ISO_CODES', isocodes.found())
+@@ -1199,45 +1201,9 @@ foreach i : range(python3_minver.split('.')[-1].to_int(), 40)
+   py_candidates += ['python3.' + i.to_string()]
+ endforeach
+ 
+-python = disabler()
+-pygobject_found = ''
+-pygobject_gexiv2_found = false
+-foreach py : py_candidates
+-  #Check if PyGobject installation have pycairo (#13105)
+-  python_tmp = pythonmod.find_installation(py, modules: ['gi', 'cairo'], required: false)
+-  if python_tmp.found() and python_tmp.language_version().version_compare('>=' + python3_minver)
+-    python = python_tmp
+-    #Check if PyGObject installation have minimum version
+-    pygobject_found = run_command(python_tmp, '-c',
+-                                  '\n'.join([
+-                                  '''import gi''',
+-                                  '''print(".".join(map(str, gi.version_info)))''']),
+-                                  check: false)
+-    #Check if PyGObject installation have gexiv2 (#15179)
+-    #(This is specially important on MacPorts where gexiv2 have many python variants)
+-    pygobject_gexiv2_found = run_command(python_tmp, '-c',
+-                                        '\n'.join([
+-                                        '''import sys, gi''',
+-                                        '''try:''',
+-                                        '''    import gi.repository.GExiv2''',
+-                                        '''except (ImportError):''',
+-                                        '''    sys.exit(1)''']),
+-                                        check: false).returncode() == 0
+-    if pygobject_found.returncode() == 0 and pygobject_found.stdout().strip().version_compare('>=' + pygobject_minver) and pygobject_gexiv2_found
+-      break
+-    endif
+-  endif
+-endforeach
+-
+-if not python.found() or not python.language_version().version_compare('>=' + python3_minver)
+-  error('No suitable Python installation (with cairo and gi modules) found. Minimum supported version: @0@'.format(python3_minver))
+-endif
+-message('Found Python @0@'.format(python.language_version()))
+-
+-if pygobject_found.returncode() != 0 or not pygobject_found.stdout().strip().version_compare('>=' + pygobject_minver) or not pygobject_gexiv2_found
+-  error('No suitable PyGObject (with GExiv2 submodule) found. Minimum supported version: @0@'.format(pygobject_minver))
+-endif
+-message('Found PyGObject: @0@'.format(pygobject_found.stdout().strip()))
++# LikeOS: only a tool of this build.  The plug-ins in Python want an interpreter
++# and its bindings on the computer GIMP runs on, which LikeOS does not have.
++python = pythonmod.find_installation('python3')
+ 
+ ## Javascript
+ 
+@@ -1337,7 +1303,6 @@ appstreamcli = find_program('appstreamcli', version: '>=0.15.3', required: get_o
+ 
+ # Check for .typelib generation tools
+ 
+-g_ir_compiler = find_program('g-ir-compiler')
+ if platform_osx
+   make_typelib = find_program('tools'/'make-mac-typelib.py')
+ endif
+@@ -1363,7 +1328,7 @@ if have_vector_icons
+       warnings += vec_warning
+     endif
+   else
+-    shared_mime_info = dependency('shared-mime-info')
++    shared_mime_info = dependency('shared-mime-info', required: false)
+   endif
+ else
+   # The trick when disabling vector icons is that librsvg is still
+@@ -1582,27 +1547,8 @@ if shmem_choice == 'auto'
+ endif
+ 
+ if shmem_choice == 'sysv'
+-  check_ip_rmid_deferred_release = cc.run('''
+-  #include <sys/types.h>
+-  #include <sys/ipc.h>
+-  #include <sys/shm.h>
+-  int main() {
+-    int id = shmget(IPC_PRIVATE, 4, IPC_CREAT | 0600);
+-    if (id == -1)
+-      return 2;
+-
+-    char *shmaddr = shmat(id, 0, 0);
+-    shmctl(id, IPC_RMID, 0);
+-    if ((char*) shmat(id, 0, 0) == (char*) -1) {
+-      shmdt(shmaddr);
+-      return 1;
+-    }
+-    shmdt(shmaddr);
+-    shmdt(shmaddr);
+-    return 0;
+-  }
+-  ''',
+-  name: 'shmctl IPC_RMID allows subsequent attaches').returncode() == 0
++  # LikeOS attaches a segment that is marked for removal by its id.
++  check_ip_rmid_deferred_release = true
+   conf.set('IPC_RMID_DEFERRED_RELEASE', check_ip_rmid_deferred_release)
+   conf.set('USE_SYSV_SHM', true)
+ elif shmem_choice == 'posix'
+@@ -2102,14 +2048,8 @@ if meson.can_run_host_binaries() and have_gobject_introspection
+ else
+   # Cross-builds require an existing native GIMP installed, unless we
+   # can run target binaries.
+-  native_gimp_exe = find_program([gimpconsole_exe_name, gimpmain_exe_name],
+-                                 native: true, required: false)
+-
+-  if not native_gimp_exe.found()
+-    error('When cross-compiling, the build requires either an exe_wrapper or a native GIMP installed (@0@ or @1@).'.format(gimpconsole_exe_name, gimpmain_exe_name))
+-  endif
+-
+-  gimp_run_env.set('GIMP_SELF_IN_BUILD', native_gimp_exe.full_path())
++  # LikeOS: what GIMP itself makes in a build is taken from its release
++  # (ports/xorg/packages/gimp/build.sh).
+   # This native GIMP is not the one we just (cross-)built: it can't load
+   # plug-ins requested through $GIMP_TESTING_PLUG_INS (see in-build-gimp.py),
+   # so ignore that variable and let it use its own bundled plug-ins. See: #16758
+diff --git a/plug-ins/common/meson.build b/plug-ins/common/meson.build
+index 519b01b..bececde 100644
+--- a/plug-ins/common/meson.build
++++ b/plug-ins/common/meson.build
+@@ -167,7 +167,7 @@ if platform_windows
+   endif
+ endif
+ 
+-if platform_linux
++if platform_linux or host_os == 'likeos'
+   common_plugins_list += {
+     'name': 'file-desktop-link',
+   }
+diff --git a/plug-ins/meson.build b/plug-ins/meson.build
+index 3db6767..389654f 100644
+--- a/plug-ins/meson.build
++++ b/plug-ins/meson.build
+@@ -92,15 +92,6 @@ foreach plugin : complex_plugins_list
+ endforeach
+ 
+ 
+-subdir('python')
+-
+-foreach plugin : python_plugins
+-  if plugin.get('name').startswith('file-')
+-    all_plugins_sources += [ meson.current_source_dir() / 'python' / plugin.get('name') + '.py' ]
+-  endif
+-endforeach
+-
+-
+ #Dynamically created list of supported files with the plugins lists above
+ MIMEtypes_output = run_command(
+   python,
+diff --git a/plug-ins/script-fu/interpreter/meson.build b/plug-ins/script-fu/interpreter/meson.build
+index 4f49b6f..9569173 100644
+--- a/plug-ins/script-fu/interpreter/meson.build
++++ b/plug-ins/script-fu/interpreter/meson.build
+@@ -9,7 +9,7 @@ plugin_sourcecode = [
+ ]
+ plugin_sources = plugin_sourcecode
+ 
+-if not meson.is_cross_build()
++if not (meson.is_cross_build() and platform_windows)
+   if platform_windows
+     plugin_sources += windows.compile_resources(
+       plugin_rc,
+diff --git a/plug-ins/script-fu/libscriptfu/meson.build b/plug-ins/script-fu/libscriptfu/meson.build
+index 32bd94d..8af2ef2 100644
+--- a/plug-ins/script-fu/libscriptfu/meson.build
++++ b/plug-ins/script-fu/libscriptfu/meson.build
+@@ -28,6 +28,15 @@ libscriptfu_sources = [
+   'script-fu-progress.c',
+ ]
+ 
++# LikeOS: the values of enums under the names scripts use.
++libscriptfu_sources += custom_target('scheme-enums.h',
++  output: 'scheme-enums.h',
++  command: [ python,
++             meson.project_source_root() / 'tools' / 'gen-scheme-enums.py',
++             '@OUTPUT@', meson.project_source_root(),
++             gegl.get_variable(pkgconfig: 'includedir') / 'gegl-0.4' ],
++)
++
+ # !! just "library(...)" which means shared versus static depends on configuration of project.
+ # Meson defaults to shared, but you can reconfigure to static.
+ # This library is not generally useful except by core GIMP developers.
+diff --git a/plug-ins/script-fu/libscriptfu/scheme-wrapper.c b/plug-ins/script-fu/libscriptfu/scheme-wrapper.c
+index de99c61..72e3432 100644
+--- a/plug-ins/script-fu/libscriptfu/scheme-wrapper.c
++++ b/plug-ins/script-fu/libscriptfu/scheme-wrapper.c
+@@ -24,11 +24,15 @@
+ 
+ #include <glib/gstdio.h>
+ 
+-#include <girepository.h>
+-
+ #include <gtk/gtk.h>
+ 
++#include <gegl.h>
++#include <gegl-metadata.h>
++#include <gegl-buffer-backend.h>
++
+ #include "libgimp/gimp.h"
++#include "libgimp/gimpui.h"
++#include "libgimpmodule/gimpmodule.h"
+ 
+ #include "tinyscheme/scheme-private.h"
+ #if USE_DL
+@@ -53,11 +57,10 @@
+ 
+ #undef cons
+ 
+-static void     ts_init_constants                                 (scheme              *sc,
+-                                                                   GIRepository        *repo);
+-static void     ts_init_enums                                     (scheme              *sc,
+-                                                                   GIRepository        *repo,
+-                                                                   const char          *namespace);
++#include "scheme-enums.h"
++
++static void     ts_init_constants                                 (scheme              *sc);
++static void     ts_init_enums                                     (scheme              *sc);
+ static void     ts_define_procedure                               (scheme              *sc,
+                                                                    const gchar         *symbol_name,
+                                                                    TsWrapperFunc        func);
+@@ -229,10 +232,6 @@ void
+ tinyscheme_init (GList    *path,
+                  gboolean  register_scripts)
+ {
+-  GIRepository *repo;
+-  GITypelib    *typelib;
+-  GError       *error = NULL;
+-
+   /* init the interpreter */
+   if (! scheme_init (&sc))
+     {
+@@ -248,25 +247,8 @@ tinyscheme_init (GList    *path,
+   init_ftx (&sc);
+   script_fu_regex_init (&sc);
+ 
+-  /* Fetch the typelib */
+-  repo = g_irepository_get_default ();
+-  typelib = g_irepository_require (repo, "Gimp", NULL, 0, &error);
+-  if (!typelib)
+-    {
+-      g_warning ("%s", error->message);
+-      g_clear_error (&error);
+-      return;
+-    }
+-  typelib = g_irepository_require (repo, "GimpUi", NULL, 0, &error);
+-  if (!typelib)
+-    {
+-      g_warning ("%s", error->message);
+-      g_clear_error (&error);
+-      return;
+-    }
+-
+   /* register in the interpreter the gimp functions and types. */
+-  ts_init_constants (&sc, repo);
++  ts_init_constants (&sc);
+   ts_init_procedures (&sc, register_scripts);
+ 
+   ts_load_init_and_compatibility_scripts (path);
+@@ -400,8 +382,7 @@ ts_define_constant_string (scheme       *sc,
+ }
+ 
+ static void
+-ts_init_constants (scheme       *sc,
+-                   GIRepository *repo)
++ts_init_constants (scheme *sc)
+ {
+   ts_define_constant_string (sc, "gimp-directory",         gimp_directory ());
+   ts_define_constant_string (sc, "gimp-data-directory",    gimp_data_directory ());
+@@ -420,9 +401,7 @@ ts_init_constants (scheme       *sc,
+     g_free (path);
+   }
+ 
+-  ts_init_enums (sc, repo, "Gimp");
+-  ts_init_enums (sc, repo, "GimpUi");
+-  ts_init_enums (sc, repo, "Gegl");
++  ts_init_enums (sc);
+ 
+   /* Constants used in the register block of scripts e.g. SF-ADJUSTMENT */
+   for (int i = 0; script_constants[i].name != NULL; ++i)
+@@ -442,84 +421,21 @@ ts_init_constants (scheme       *sc,
+   ts_define_constant_string (sc, "SEARCHPATH-SEPARATOR", G_SEARCHPATH_SEPARATOR_S);
+ }
+ 
++/* LikeOS: the enums of GIMP and GEGL come from a table made of their headers,
++ * not from introspection data.
++ */
+ static void
+-ts_init_enum (scheme     *sc,
+-              GIEnumInfo *info,
+-              const char *namespace)
++ts_init_enums (scheme *sc)
+ {
+-  int n_values;
+-
+-  n_values = g_enum_info_get_n_values ((GIEnumInfo *) info);
+-  for (int j = 0; j < n_values; j++)
++  for (gsize i = 0; i < G_N_ELEMENTS (scheme_enums); i++)
+     {
+-      GIValueInfo *value_info;
+-      const char  *c_identifier;
+-      char        *scheme_name;
+-      int         int_value;
+-      pointer     symbol;
+-
+-      value_info = g_enum_info_get_value (info, j);
+-
+-      /* Get name & value. Normally, we would use the actual name of the
+-       * GIBaseInfo here, but that would break bw-compatibility */
+-      c_identifier = g_base_info_get_attribute ((GIBaseInfo *) value_info, "c:identifier");
+-      if (c_identifier == NULL)
+-        {
+-          g_warning ("Problem in the GIR file: enum value without \"c:identifier\"!");
+-          g_base_info_unref ((GIBaseInfo *) value_info);
+-          continue;
+-        }
+-
+-      /* Scheme-ify the name */
+-      if (g_strcmp0 (namespace, "Gimp") == 0 ||
+-          g_strcmp0 (namespace, "GimpUi") == 0)
+-        {
+-          /* Skip the GIMP prefix for GIMP enums */
+-          if (g_str_has_prefix (c_identifier, "GIMP_"))
+-            c_identifier += strlen ("GIMP_");
+-        }
+-      else
+-        {
+-          /* Other namespaces: skip non-prefixed symbols, to prevent clashes */
+-          if (g_ascii_strncasecmp (c_identifier, namespace, strlen (namespace)) != 0)
+-            {
+-              g_base_info_unref ((GIBaseInfo *) value_info);
+-              continue;
+-            }
+-        }
+-      scheme_name = g_strdelimit (g_strdup (c_identifier), "_", '-');
+-      int_value = g_value_info_get_value (value_info);
++      pointer symbol;
+ 
+-      /* Register the symbol */
+-      symbol = sc->vptr->mk_symbol (sc, scheme_name);
++      symbol = sc->vptr->mk_symbol (sc, scheme_enums[i].name);
+       sc->vptr->scheme_define (sc, sc->global_env, symbol,
+-                               sc->vptr->mk_integer (sc, int_value));
++                               sc->vptr->mk_integer (sc,
++                                                     scheme_enums[i].value));
+       sc->vptr->setimmutable (symbol);
+-
+-      g_free (scheme_name);
+-      g_base_info_unref ((GIBaseInfo *) value_info);
+-    }
+-}
+-
+-static void
+-ts_init_enums (scheme       *sc,
+-               GIRepository *repo,
+-               const char   *namespace)
+-{
+-  int i, n_infos;
+-
+-  n_infos = g_irepository_get_n_infos (repo, namespace);
+-  for (i = 0; i < n_infos; i++)
+-    {
+-      GIBaseInfo *info;
+-
+-      info = g_irepository_get_info (repo, namespace, i);
+-      if (GI_IS_ENUM_INFO (info))
+-        {
+-          ts_init_enum (sc, (GIEnumInfo *) info, namespace);
+-        }
+-
+-      g_base_info_unref (info);
+     }
+ }
+ 
+diff --git a/plug-ins/script-fu/meson.build b/plug-ins/script-fu/meson.build
+index 9008e43..a08ec01 100644
+--- a/plug-ins/script-fu/meson.build
++++ b/plug-ins/script-fu/meson.build
+@@ -32,7 +32,7 @@ plugin_sourcecode = [
+ ]
+ plugin_sources = plugin_sourcecode
+ 
+-if not meson.is_cross_build()
++if not (meson.is_cross_build() and platform_windows)
+   if platform_windows
+     plugin_sources += windows.compile_resources(
+       plugin_rc,
+diff --git a/plug-ins/script-fu/server/meson.build b/plug-ins/script-fu/server/meson.build
+index 5267920..53e57c8 100644
+--- a/plug-ins/script-fu/server/meson.build
++++ b/plug-ins/script-fu/server/meson.build
+@@ -9,7 +9,7 @@ plugin_sourcecode = [
+ ]
+ plugin_sources = plugin_sourcecode
+ 
+-if not meson.is_cross_build()
++if not (meson.is_cross_build() and platform_windows)
+   if platform_windows
+     plugin_sources += windows.compile_resources(
+       plugin_rc,
+diff --git a/tools/gen-languages.py b/tools/gen-languages.py
+new file mode 100644
+index 0000000..3032984
+--- /dev/null
++++ b/tools/gen-languages.py
+@@ -0,0 +1,82 @@
++#!/usr/bin/env python3
++# Writes app/widgets/gimplanguagestore-data.h: the languages GIMP is translated
++# into, each in its own language, and all languages by their English names.
++#
++# Usage: gen-languages.py LINGUAS ISO-CODES-PREFIX OUTPUT
++#
++# LikeOS: stands in for gen-languages.c, which would be a program for the machine
++# GIMP is built on and gives other results depending on the locales there.
++#
++# Copyright (C) 2024 Jehan
++# Copyright (C) 2026 The LikeOS Project
++# License: GPL-3.0-or-later
++import gettext
++import json
++import sys
++
++linguas, prefix, output = sys.argv[1:]
++
++
++def table(name):
++    path = f"{prefix}/share/iso-codes/json/iso_{name}.json"
++    with open(path, encoding="utf-8") as f:
++        return json.load(f)[name]
++
++
++part2 = {e["alpha_3"] for e in table("639-2")}
++with open(linguas, encoding="utf-8") as f:
++    translated = [s.strip() for s in f if s.strip() and s[0] != "#"]
++base = {code.split("_")[0].split("@")[0] for code in translated}
++
++names = {}
++for e in table("639-3"):
++    code = e.get("alpha_2", e["alpha_3"])
++    if "alpha_2" in e or e["alpha_3"] in part2 or code in base:
++        names[code] = e["name"]
++
++
++def own_name(code):
++    short = code.split("_")[0].split("@")[0]
++    english = names.get(short)
++    if english is None:
++        return "???"
++    for language in (code, short):
++        found = gettext.translation(
++            "iso_639_3", f"{prefix}/share/locale", [language], fallback=True)
++        if found.gettext(english) != english:
++            # There may be several names: the first one.
++            return found.gettext(english).split(";")[0]
++    return english.split(";")[0]
++
++
++own = {code: f"{own_name(code)} [{code}]" for code in translated}
++own["en_US"] = "English [en_US]"
++
++
++def entries(d):
++    return "".join('  { "%s", "%s" },\n' % (c, d[c].replace('"', '\\"'))
++                   for c in sorted(d))
++
++
++with open(output, "w", encoding="utf-8") as f:
++    f.write(f"""/* Written by tools/gen-languages.py. */
++
++#pragma once
++
++#define GIMP_L10N_LANGS_SIZE {len(own)}
++#define GIMP_ALL_LANGS_SIZE {len(names)}
++
++typedef struct
++{{
++  gchar *code;
++  gchar *name;
++}} GimpLanguageDef;
++
++static const GimpLanguageDef GimpL10nLanguages[GIMP_L10N_LANGS_SIZE] =
++{{
++{entries(own)}}};
++
++static const GimpLanguageDef GimpAllLanguages[GIMP_ALL_LANGS_SIZE] =
++{{
++{entries(names)}}};
++""")
+diff --git a/tools/gen-scheme-enums.py b/tools/gen-scheme-enums.py
+new file mode 100644
+index 0000000..bb6285b
+--- /dev/null
++++ b/tools/gen-scheme-enums.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python3
++# Writes scheme-enums.h: the values of all enums in the public headers of GIMP
++# and GEGL, under the names scripts in Script-Fu know them by.
++#
++# Usage: gen-scheme-enums.py OUTPUT GIMP-SOURCE GEGL-INCLUDES
++#
++# LikeOS: stands in for the introspection data, which only a finished GIMP can
++# write.  The names are made as scheme-wrapper.c made them from that.
++#
++# Copyright (C) 2026 The LikeOS Project
++# License: GPL-3.0-or-later
++import os
++import re
++import sys
++
++output, gimp, gegl = sys.argv[1:]
++seen = set()
++names = {}
++
++
++def read(path, tops):
++    """The enums of a header and of all it includes from the directories."""
++    if path in seen:
++        return
++    seen.add(path)
++    with open(path, encoding="utf-8") as f:
++        text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", f.read(), flags=re.S)
++    for name in re.findall(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', text, re.M):
++        for top in [os.path.dirname(path)] + tops:
++            if os.path.isfile(os.path.join(top, name)):
++                read(os.path.normpath(os.path.join(top, name)), tops)
++                break
++    for body in re.findall(r"\btypedef\s+enum\b[^{;]*\{(.*?)\}", text, re.S):
++        body = re.sub(r"^\s*#[^\n]*", "", body, flags=re.M)
++        # Commas inside of brackets do not end a value.
++        while re.search(r"\([^()]*\)", body):
++            body = re.sub(r"\([^()]*\)", "", body)
++        for item in body.split(","):
++            name = re.match(r"\s*(\w+)", item)
++            if not name:
++                continue
++            name = name[1]
++            if name.startswith("GIMP_"):
++                names[name] = name[5:].replace("_", "-")
++            elif name.startswith("GEGL"):
++                names[name] = name.replace("_", "-")
++
++
++for header in ("libgimp/gimp.h", "libgimp/gimpui.h",
++               "libgimpmodule/gimpmodule.h"):
++    read(os.path.join(gimp, header), [gimp])
++for header in ("gegl.h", "gegl-metadata.h", "gegl-buffer-backend.h"):
++    read(os.path.join(gegl, header), [gegl])
++if len(names) < 400:
++    sys.exit("gen-scheme-enums.py: only %d values found" % len(names))
++
++with open(output, "w", encoding="utf-8") as f:
++    f.write("/* Written by gen-scheme-enums.py. */\n\n"
++            "static const struct { const char *name; int value; }"
++            " scheme_enums[] =\n{\n")
++    for name, scheme in names.items():
++        f.write('  { "%s", %s },\n' % (scheme, name))
++    f.write("};\n")
+diff --git a/tools/meson.build b/tools/meson.build
+index 25a2ab9..b400f5b 100644
+--- a/tools/meson.build
++++ b/tools/meson.build
+@@ -32,20 +32,6 @@ gimp_test_clipboard = executable('gimp-test-clipboard' + exec_ver,
+   install: true,
+ )
+ 
+-if isocodes.found()
+-  native_gio    = dependency('gio-2.0', native: true)
+-  gen_languages = executable('gen-languages',
+-                             'gen-languages.c',
+-                             '../app/config/gimpxmlparser.c',
+-                             include_directories: [ rootInclude, appInclude ],
+-                             dependencies: [ native_gio ],
+-                             c_args: [
+-                               '-DSRCDIR="@0@"'.format(meson.project_source_root()),
+-                             ],
+-                             native: true,
+-                             install: false)
+-endif
+-
+ if enable_default_bin
+   if not platform_windows
+     install_symlink(fs.name(gimptool.full_path()).replace(exec_ver, ''),

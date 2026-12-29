@@ -1,0 +1,15 @@
+LikeOS has <endian.h> like the systems named here.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/include/libfyaml/libfyaml-endian.h
++++ b/include/libfyaml/libfyaml-endian.h
+@@ -42,7 +42,7 @@
+ extern "C" {
+ #endif
+ 
+-#if defined(__linux__) || defined(__CYGWIN__) || defined(__OpenBSD__) || defined(__GNU__) || defined(__EMSCRIPTEN__)
++#if defined(__linux__) || defined(__CYGWIN__) || defined(__OpenBSD__) || defined(__GNU__) || defined(__EMSCRIPTEN__) || defined(__LIKEOS__)
+ # include <endian.h>
+ #elif defined(__APPLE__)
+ # include <libkern/OSByteOrder.h>

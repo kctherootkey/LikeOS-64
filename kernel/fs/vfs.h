@@ -591,11 +591,6 @@ int vfs_fsetxattr(vfs_file_t *f, const char *name, const void *val,
 		  unsigned long size, int flags);
 int vfs_flistxattr(vfs_file_t *f, char *list, unsigned long size);
 int vfs_fremovexattr(vfs_file_t *f, const char *name);
-/* Fetch attribute `name` for the file at `path` using the already-known inode
- * number `ino` (from a prior stat), skipping the path resolution.  `path` only
- * selects the owning filesystem.  Returns the value size or a negative ST_. */
-int vfs_getxattr_ino(const char *path, unsigned long ino, const char *name,
-		     void *val, unsigned long size);
 /* ---- Permission enforcement (the canonical place for DAC) -------------------
  * The VFS is where Unix permission policy lives; the syscall layer only copies
  * arguments and dispatches, and the filesystem drivers only supply ownership /

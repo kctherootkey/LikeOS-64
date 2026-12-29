@@ -11,6 +11,8 @@ void ext4_txn_begin(ext4_fs_t *fs)
 {
 	if (!fs->j_enabled)
 		return;
+	if (!fs->st->txn.cap)
+		ext4_journal_prealloc(fs);
 	fs->st->txn.active = 1;
 	fs->st->txn.n = 0;
 }
@@ -78,7 +80,17 @@ int ext4_txn_capture(ext4_fs_t *fs, unsigned long pbn, const void *buf)
 	if (ext4_txn_reserve(fs, (unsigned long)fs->st->txn.n + 1) != ST_OK) {
 		if (fs->st->rs_window)
 			return ST_NOMEM;
-		WARN_ON_ONCE(1); /* OOM: degrade to direct */
+		WARN_ON_ONCE(1); /* OOM: degrade */
+		/* The batch may hold the block as an earlier operation left
+		 * it: that copy is what is read, and what is stored in the
+		 * end.  The new content goes there -- written to its place
+		 * instead, it would not be seen, and lost to the older one. */
+		for (unsigned i = 0; i < fs->st->ckpt.n; i++)
+			if (fs->st->ckpt.blk[i] == pbn) {
+				mm_memcpy(fs->st->ckpt.data[i], buf,
+					  fs->block_size);
+				return ST_OK;
+			}
 		return ext4_write_block_direct(fs, pbn, buf);
 	}
 	mm_memcpy(fs->st->txn.data[fs->st->txn.n], buf, fs->block_size);
@@ -180,11 +192,24 @@ int ext4_ckpt_reserve(ext4_fs_t *fs, unsigned long n)
 	return ST_OK;
 }
 
+/* The buffers ordinary operations need, taken by the first one rather than
+ * at the moment a block is to be stored: with no memory left by then, the
+ * block could only be written past the journal.  (They would be allocated
+ * bit by bit and kept, all the same.)  Less than all of it is not an
+ * error. */
+void ext4_journal_prealloc(ext4_fs_t *fs)
+{
+	ext4_txn_reserve(fs, EXT4_JOURNAL_BATCH);
+	ext4_ckpt_reserve(fs, 2 * EXT4_JOURNAL_BATCH);
+}
+
 /* Give back the block buffers of the running transaction and the batch
  * beyond what ordinary operations use (a resize reserved more for its own
  * transaction): the slots past both their fill and EXT4_JOURNAL_BATCH. */
 void ext4_journal_trim(ext4_fs_t *fs)
 {
+	/* (the batch has room for one operation on top of a full one: see
+	 * ext4_journal_prealloc) */
 	unsigned keep = fs->st->txn.n > EXT4_JOURNAL_BATCH ? fs->st->txn.n :
 							       EXT4_JOURNAL_BATCH;
 
@@ -193,8 +218,9 @@ void ext4_journal_trim(ext4_fs_t *fs)
 			kfree(fs->st->txn.data[i]);
 			fs->st->txn.data[i] = 0;
 		}
-	keep = fs->st->ckpt.n > EXT4_JOURNAL_BATCH ? fs->st->ckpt.n :
-						    EXT4_JOURNAL_BATCH;
+	keep = fs->st->ckpt.n > 2 * EXT4_JOURNAL_BATCH ?
+		       fs->st->ckpt.n :
+		       2 * EXT4_JOURNAL_BATCH;
 	for (unsigned i = keep; i < fs->st->ckpt.cap; i++)
 		if (fs->st->ckpt.data[i]) {
 			kfree(fs->st->ckpt.data[i]);
@@ -1758,6 +1784,21 @@ void ext4_txn_flush(ext4_fs_t *fs)
 {
 	if (!fs->st->txn.active)
 		return;
+
+	/* The batch is committed as one transaction, which must fit in the
+	 * log: if this operation's blocks could take it past that, the batch
+	 * so far is committed first, so no operation is ever split between
+	 * two transactions (only one larger than the whole log can be).
+	 *
+	 * With the operation's transaction still running: the commit reads
+	 * metadata -- it stores file data first, and looks up where that
+	 * goes -- and the blocks this operation changed are nowhere else yet.
+	 * Read from the disk instead they would be the old ones, and stay in
+	 * the caches as such. */
+	if (fs->j_enabled && fs->j_sb_buf && fs->st->txn.n && fs->st->ckpt.n &&
+	    (unsigned long)fs->st->ckpt.n + fs->st->txn.n > ext4_jtxn_max(fs))
+		ext4_journal_flush_mode(fs, 0);
+
 	fs->st->txn.active = 0;
 	unsigned n = fs->st->txn.n;
 	fs->st->txn.n = 0;
@@ -1771,14 +1812,6 @@ void ext4_txn_flush(ext4_fs_t *fs)
 						fs->st->txn.data[i]);
 		return;
 	}
-
-	/* The batch is committed as one transaction, which must fit in the
-	 * log: if this operation's blocks could take it past that, the batch
-	 * so far is committed first, so no operation is ever split between
-	 * two transactions (only one larger than the whole log can be). */
-	if (fs->st->ckpt.n &&
-	    (unsigned long)fs->st->ckpt.n + n > ext4_jtxn_max(fs))
-		ext4_journal_flush_mode(fs, 0);
 
 	for (unsigned i = 0; i < n;
 	     i++) /* accumulate into the batch (in memory) */

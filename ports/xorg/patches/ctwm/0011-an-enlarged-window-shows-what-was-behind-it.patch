@@ -1,0 +1,125 @@
+An enlarged window shows what was behind it until the application draws.
+
+Enlarging a window moves the frame first and the application's window
+after it, so the server filled the new area with the frame's background.
+An application that needs a moment to draw left a patch of that colour in
+its window, in the LikeOS CDE theme the palette's own, which fits no
+application that brings its own colours.  With ModernTitles it did not
+happen: there the frame's rounded shape grows only after both windows did,
+and the new area kept what was on the screen.
+
+Without ModernTitles the frame now has no background while it and the
+application's window grow, and gets it back right after, when only the
+border is left to fill.  The old border, which is inside the window then,
+is covered with the strip next to it: the CDE border is wide, and dragging
+an edge slowly would leave a row of them until the application draws.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/win_decorations.c
++++ b/win_decorations.c
+@@ -19,6 +19,7 @@
+ #include "occupation.h"
+ #include "r_area.h"
+ #include "r_layout.h"
++#include "util.h"
+ #include "win_utils.h"
+ #include "workspace_manager.h"
+ 
+@@ -74,6 +75,36 @@
+ 	SetupFrame(tmp_win, x, y, w, h, bw, false);
+ }
+ 
++/*
++ * After the frame grew without a background, and before the application's
++ * window does: the old right and bottom borders are still on the screen,
++ * inside the frame now.  Cover them with the strip next to them, which
++ * shows what is behind the window.
++ *
++ * The old frame is given in the coordinates of the new one, bw is the width
++ * of its border.
++ */
++static void
++CoverOldBorder(TwmWindow *tmp_win, int old_x, int old_y, int old_w, int old_h,
++               int bw)
++{
++	const int right = old_x + old_w;
++	const int bottom = old_y + old_h;
++	const int more_w = (int)tmp_win->frame_width - right;
++	const int more_h = (int)tmp_win->frame_height - bottom;
++
++	/* The new border comes over the end of the frame, so no more of the
++	 * old one than the frame grew by needs covering. */
++	if(more_w > 0) {
++		XCopyArea(dpy, tmp_win->frame, tmp_win->frame, Scr->NormalGC,
++		          right, old_y, MIN(more_w, bw), old_h, right - bw, old_y);
++	}
++	if(more_h > 0) {
++		XCopyArea(dpy, tmp_win->frame, tmp_win->frame, Scr->NormalGC,
++		          old_x, bottom, old_w, MIN(more_h, bw), old_x, bottom - bw);
++	}
++}
++
+ void
+ SetupFrame(TwmWindow *tmp_win, int x, int y, int w, int h, int bw,
+            bool sendEvent)        /* whether or not to force a send */
+@@ -310,6 +341,22 @@
+ 	{
+ 		XWindowChanges frame_wc;
+ 		unsigned int frame_mask;
++		const int old_x = tmp_win->frame_x;
++		const int old_y = tmp_win->frame_y;
++		const int old_w = tmp_win->frame_width;
++		const int old_h = tmp_win->frame_height;
++		const int old_bw3D = tmp_win->frame_bw3D;
++
++		/*
++		 * The frame grows before the application's window does, and the
++		 * server would fill the new area with the frame's background: a
++		 * patch of colour that stays until the application has drawn
++		 * there.  Without a background the area keeps what was on the
++		 * screen, and the application draws over that.  With
++		 * ModernTitles the frame's shape, which grows last, does it.
++		 */
++		const bool see_through = !Scr->ModernTitles
++		                         && (w > old_w || h > old_h);
+ 
+ 		frame_mask = 0;
+ 		if(bw != tmp_win->frame_bw) {
+@@ -332,9 +379,17 @@
+ 		frame_wc.width = tmp_win->frame_width = w;
+ 		frame_wc.height = tmp_win->frame_height = h;
+ 
++		if(see_through) {
++			XSetWindowBackgroundPixmap(dpy, tmp_win->frame, None);
++		}
++
+ 		/* Move/resize the frame */
+ 		frame_mask |= (CWX | CWY | CWWidth | CWHeight);
+ 		XConfigureWindow(dpy, tmp_win->frame, frame_mask, &frame_wc);
++		if(see_through) {
++			CoverOldBorder(tmp_win, old_x - x, old_y - y, old_w, old_h,
++			               old_bw3D);
++		}
+ 
+ 		/*
+ 		 * Move/resize the "real" window inside the frame.  Is it
+@@ -346,6 +401,18 @@
+ 		XMoveResizeWindow(dpy, tmp_win->w, tmp_win->frame_bw3D,
+ 		                  tmp_win->title_height + tmp_win->frame_bw3D,
+ 		                  tmp_win->attr.width, tmp_win->attr.height);
++
++		/*
++		 * Both have their new size.  Only what the application's window
++		 * and the title bar leave free, the border, is filled now.
++		 */
++		if(see_through) {
++			XSetWindowBackground(dpy, tmp_win->frame,
++			                     Scr->FrameBackgroundSet
++			                     ? Scr->FrameBackground
++			                     : tmp_win->border_tile.back);
++			XClearWindow(dpy, tmp_win->frame);
++		}
+ 	}
+ 
+ 

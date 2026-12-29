@@ -492,33 +492,64 @@ out:
 static unsigned long g_noacl_ino[VFS_NOACL_CACHE];
 static const void *g_noacl_mnt[VFS_NOACL_CACHE];
 static unsigned g_noacl_next;
+static unsigned long g_noacl_gen; /* one more at every flush */
 
-static int noacl_cached(const void *mnt, unsigned long ino)
+/* This cache and the directory-stat cache below are used by every CPU at
+ * once: an entry is several fields, and one written while another CPU reads
+ * it -- or writes the same one -- would give an answer about one file for
+ * another.  Held for a look or a store only, never over a driver call. */
+static spinlock_t g_permc_lock = SPINLOCK_INIT("vfs_permc");
+
+/* Is `ino' known to have no access ACL?  *gen, for noacl_remember(): taken
+ * before the filesystem is asked. */
+static int noacl_cached(const void *mnt, unsigned long ino, unsigned long *gen)
 {
-	if (ino == 0)
-		return 0;
-	for (unsigned i = 0; i < VFS_NOACL_CACHE; i++)
-		if (g_noacl_ino[i] == ino && g_noacl_mnt[i] == mnt)
-			return 1;
-	return 0;
+	uint64_t flags;
+	int hit = 0;
+
+	spin_lock_irqsave(&g_permc_lock, &flags);
+	*gen = g_noacl_gen;
+	for (unsigned i = 0; ino && i < VFS_NOACL_CACHE; i++)
+		if (g_noacl_ino[i] == ino && g_noacl_mnt[i] == mnt) {
+			hit = 1;
+			break;
+		}
+	spin_unlock_irqrestore(&g_permc_lock, flags);
+	return hit;
 }
 
-static void noacl_remember(const void *mnt, unsigned long ino)
+/* Not stored when an ACL was set since `gen': the answer may be older. */
+static void noacl_remember(const void *mnt, unsigned long ino,
+			   unsigned long gen)
 {
-	if (ino == 0 || noacl_cached(mnt, ino))
-		return;
-	g_noacl_ino[g_noacl_next] = ino;
-	g_noacl_mnt[g_noacl_next] = mnt;
-	g_noacl_next = (g_noacl_next + 1) % VFS_NOACL_CACHE;
+	uint64_t flags;
+	int known = (ino == 0);
+
+	spin_lock_irqsave(&g_permc_lock, &flags);
+	for (unsigned i = 0; !known && i < VFS_NOACL_CACHE; i++)
+		known = g_noacl_ino[i] == ino && g_noacl_mnt[i] == mnt;
+	if (!known && gen == g_noacl_gen) {
+		g_noacl_ino[g_noacl_next] = ino;
+		g_noacl_mnt[g_noacl_next] = mnt;
+		g_noacl_next = (g_noacl_next + 1) % VFS_NOACL_CACHE;
+	}
+	spin_unlock_irqrestore(&g_permc_lock, flags);
 }
 
+/* Called AFTER the operation that adds or removes an ACL: whatever was
+ * looked up before it was done is then dropped or not stored. */
 static void vfs_acl_cache_flush(void)
 {
+	uint64_t flags;
+
+	spin_lock_irqsave(&g_permc_lock, &flags);
 	for (unsigned i = 0; i < VFS_NOACL_CACHE; i++) {
 		g_noacl_ino[i] = 0;
 		g_noacl_mnt[i] = NULL;
 	}
 	g_noacl_next = 0;
+	g_noacl_gen++;
+	spin_unlock_irqrestore(&g_permc_lock, flags);
 }
 
 /* ---- directory-stat cache for the permission traverse ----
@@ -529,7 +560,11 @@ static void vfs_acl_cache_flush(void)
  * repeated ancestor lookups become cheap.  The cached metadata is
  * cred-independent (the per-caller permission decision is still computed fresh
  * from it), so the cache is shared across processes; a generation counter,
- * bumped by every metadata/namespace-changing VFS op, invalidates it. */
+ * bumped by every metadata/namespace-changing VFS op, invalidates it.
+ *
+ * Not for the filesystems made up in memory as they are looked at (/proc,
+ * /sys, /dev): what is behind a path there changes without any VFS op, and
+ * so do the inode numbers.  Under g_permc_lock. */
 #define VFS_STATC 128
 static struct {
 	char path[256];
@@ -540,10 +575,11 @@ static unsigned g_statc_next;
 static unsigned long g_meta_gen, g_statc_gen;
 
 /* Invalidate the directory-stat cache: called by every op that changes a
- * file's metadata or the directory namespace. */
+ * file's metadata or the directory namespace, once the op is done.  (Before
+ * it, another CPU could store what the op is about to change.) */
 static void vfs_meta_bump(void)
 {
-	g_meta_gen++;
+	__atomic_add_fetch(&g_meta_gen, 1, __ATOMIC_SEQ_CST);
 }
 
 /* A mount or an unmount puts a different filesystem under some paths. */
@@ -553,47 +589,78 @@ void vfs_meta_changed(void)
 	vfs_acl_cache_flush();
 }
 
-static int statc_get(const char *path, struct kstat *out)
+/* The stat stored for `path'.  *gen, for statc_put(): taken before the
+ * filesystem is asked. */
+static int statc_get(const char *path, struct kstat *out, unsigned long *gen)
 {
-	if (g_statc_gen != g_meta_gen) { /* stale: drop everything */
+	uint64_t flags;
+	int hit = 0;
+
+	spin_lock_irqsave(&g_permc_lock, &flags);
+	*gen = __atomic_load_n(&g_meta_gen, __ATOMIC_SEQ_CST);
+	if (g_statc_gen != *gen) { /* stale: drop everything */
 		for (unsigned i = 0; i < VFS_STATC; i++)
 			g_statc[i].valid = 0;
-		g_statc_gen = g_meta_gen;
-		return 0;
+		g_statc_gen = *gen;
 	}
 	for (unsigned i = 0; i < VFS_STATC; i++)
 		if (g_statc[i].valid && kstrcmp(g_statc[i].path, path) == 0) {
 			*out = g_statc[i].st;
-			return 1;
+			hit = 1;
+			break;
 		}
-	return 0;
+	spin_unlock_irqrestore(&g_permc_lock, flags);
+	return hit;
 }
 
-static void statc_put(const char *path, const struct kstat *st)
+/* Not stored when something changed since `gen': the stat may be older. */
+static void statc_put(const char *path, const struct kstat *st,
+		      unsigned long gen)
 {
+	uint64_t flags;
 	size_t n = 0;
 	while (path[n])
 		n++;
 	if (n >= sizeof(g_statc[0].path))
 		return;
-	unsigned idx = g_statc_next;
-	g_statc_next = (g_statc_next + 1) % VFS_STATC;
-	for (size_t i = 0; i <= n; i++)
-		g_statc[idx].path[i] = path[i];
-	g_statc[idx].st = *st;
-	g_statc[idx].valid = 1;
+	spin_lock_irqsave(&g_permc_lock, &flags);
+	if (g_statc_gen == gen &&
+	    __atomic_load_n(&g_meta_gen, __ATOMIC_SEQ_CST) == gen) {
+		unsigned idx = g_statc_next;
+		g_statc_next = (g_statc_next + 1) % VFS_STATC;
+		for (size_t i = 0; i <= n; i++)
+			g_statc[idx].path[i] = path[i];
+		g_statc[idx].st = *st;
+		g_statc[idx].valid = 1;
+	}
+	spin_unlock_irqrestore(&g_permc_lock, flags);
 }
+
+static int vfs_mnt_stat(vfs_mount_t *m, const char *rel, struct kstat *st);
 
 /* stat used by the traverse: cache-first, so re-resolving shared ancestor
  * prefixes across many opens is cheap. */
 static int traverse_stat(const char *path, struct kstat *st)
 {
-	if (statc_get(path, st))
+	unsigned long gen;
+	const char *rel;
+
+	if (statc_get(path, st, &gen))
 		return ST_OK;
-	int r = vfs_raw_stat(path, st);
-	if (r == ST_OK)
-		statc_put(path, st);
+	vfs_mount_t *m = vfs_mnt_get(path, &rel);
+	int r = vfs_mnt_stat(m, rel, st);
+	if (r == ST_OK && !m->full_paths)
+		statc_put(path, st, gen);
+	vfs_mnt_put(m);
 	return r;
+}
+
+/* Is `st' of a file on the filesystem mounted as `m'?  An inode number says
+ * nothing on another one: a driver asked about it would look at some other
+ * file, or at an inode that is not in use. */
+static int vfs_st_on(const vfs_mount_t *m, const struct kstat *st)
+{
+	return !m->dev || (uint64_t)st->st_dev == m->dev;
 }
 
 /* Access check for a file whose stat is `st`, honouring a POSIX access ACL
@@ -606,33 +673,41 @@ static int vfs_perm_access(const char *path, const struct kstat *st, int want,
 	if (!c)
 		return ST_OK; /* kernel context: privileged */
 	uint32_t cuid = use_real ? c->uid : c->euid;
-	const void *mkey = NULL;
-	if (cuid != 0) {
-		/* Only the identity is wanted, not a hold. */
-		vfs_mount_t *km = vfs_mnt_get(path, NULL);
-		mkey = km;
-		vfs_mnt_put(km);
-	}
-	if (cuid != 0 && !noacl_cached(mkey, (unsigned long)st->st_ino)) {
-		unsigned char acl[512];
-		int n = vfs_getxattr_ino(path, (unsigned long)st->st_ino,
-					 "system.posix_acl_access", acl,
-					 sizeof(acl));
-		if (n > 0) {
-			int r = cred_acl_access(c, acl, (unsigned)n,
-						(uint32_t)st->st_uid,
-						(uint32_t)st->st_gid, want,
-						use_real);
-			if (r <= 0)
-				return (r == 0) ? ST_OK :
-						  ST_ACCESS; /* ACL decided */
-			/* r == 1: no usable ACL -> fall through to mode bits */
-		} else if (n == ST_NODATA) {
-			/* Proven to have no access ACL: skip the lookup next
-			 * time.  (Other errors are not cached.) */
-			noacl_remember(mkey, (unsigned long)st->st_ino);
+	const char *rel;
+	vfs_mount_t *m = cuid != 0 ? vfs_mnt_get(path, &rel) : NULL;
+	struct kstat now;
+	if (m && m->ops->getxattr_ino) {
+		unsigned long gen;
+
+		if (!vfs_st_on(m, st) && vfs_mnt_stat(m, rel, &now) == ST_OK)
+			st = &now; /* what the path leads to by now */
+		if (vfs_st_on(m, st) &&
+		    !noacl_cached(m, (unsigned long)st->st_ino, &gen)) {
+			unsigned char acl[512];
+			int n = m->ops->getxattr_ino(
+				m, (unsigned long)st->st_ino,
+				"system.posix_acl_access", acl, sizeof(acl));
+			if (n > 0) {
+				int r = cred_acl_access(c, acl, (unsigned)n,
+							(uint32_t)st->st_uid,
+							(uint32_t)st->st_gid,
+							want, use_real);
+				if (r <= 0) { /* ACL decided */
+					vfs_mnt_put(m);
+					return (r == 0) ? ST_OK : ST_ACCESS;
+				}
+				/* r == 1: no usable ACL -> fall through to
+				 * mode bits */
+			} else if (n == ST_NODATA) {
+				/* Proven to have no access ACL: skip the
+				 * lookup next time.  (Other errors are not
+				 * cached.) */
+				noacl_remember(m, (unsigned long)st->st_ino,
+					       gen);
+			}
 		}
 	}
+	vfs_mnt_put(m);
 	int r = use_real ? cred_check_access_real(c, (uint32_t)st->st_mode,
 						  (uint32_t)st->st_uid,
 						  (uint32_t)st->st_gid, want) :
@@ -1086,12 +1161,13 @@ static int vfs_attr_allow_modify_ino(vfs_mount_t *m, unsigned long ino,
 
 static int vfs_attr_allow_modify(const char *path, int is_append_write)
 {
-	vfs_mount_t *m = vfs_mnt_get(path, NULL);
+	const char *rel;
+	vfs_mount_t *m = vfs_mnt_get(path, &rel);
 	int r = ST_OK;
 
 	if (m && m->ops->inode_flags) {
 		struct kstat st;
-		int sr = vfs_raw_stat(path, &st);
+		int sr = vfs_mnt_stat(m, rel, &st);
 		if (sr == ST_OK)
 			r = vfs_attr_allow_modify_ino(
 				m, (unsigned long)st.st_ino, is_append_write);
@@ -1291,9 +1367,15 @@ static int vfs_open_common(const char *path, int flags, unsigned int cmode,
 							1 :
 							0;
 				vfs_mount_t *im = vfs_mnt_get(path, NULL);
-				int r = vfs_attr_allow_modify_ino(
-					im, (unsigned long)est.st_ino,
-					append_ok);
+				int r = im && !vfs_st_on(im, &est) ?
+						/* mounted since the stat */
+						vfs_attr_allow_modify(
+							path, append_ok) :
+						vfs_attr_allow_modify_ino(
+							im,
+							(unsigned long)
+								est.st_ino,
+							append_ok);
 				vfs_mnt_put(im);
 				if (r != ST_OK)
 					return r;
@@ -1437,10 +1519,8 @@ int vfs_open(const char *path, int flags, vfs_file_t **out)
 
 /* Raw stat: dispatch to the owning filesystem with no permission check.  Used
  * by the permission layer (which would otherwise recurse through vfs_stat). */
-static int vfs_raw_stat(const char *path, struct kstat *st)
+static int vfs_mnt_stat(vfs_mount_t *m, const char *rel, struct kstat *st)
 {
-	const char *rel;
-	vfs_mount_t *m = vfs_mnt_get(path, &rel);
 	int r = ST_UNSUPPORTED;
 
 	if (m && m->ops->stat) {
@@ -1448,6 +1528,15 @@ static int vfs_raw_stat(const char *path, struct kstat *st)
 		if (r == ST_OK)
 			vfs_fix_dev(m, st);
 	}
+	return r;
+}
+
+static int vfs_raw_stat(const char *path, struct kstat *st)
+{
+	const char *rel;
+	vfs_mount_t *m = vfs_mnt_get(path, &rel);
+	int r = vfs_mnt_stat(m, rel, st);
+
 	vfs_mnt_put(m);
 	return r;
 }
@@ -1716,8 +1805,8 @@ static int vfs_symlink_at(const char *target, const char *linkpath)
 		r = vfs_rofs(m);
 	if (r != ST_OK)
 		goto out;
-	vfs_meta_bump();
 	r = m->ops->symlink(m, target, rel);
+	vfs_meta_bump();
 	if (r == ST_OK)
 		vfs_notify_created(linkpath, 0);
 out:
@@ -1813,8 +1902,8 @@ int vfs_link(const char *oldpath, const char *newpath, int follow)
 		r = vfs_rofs(m);
 	if (r != ST_OK)
 		goto out;
-	vfs_meta_bump();
 	r = m->ops->link(m, orel, nrel, follow);
+	vfs_meta_bump();
 	if (r == ST_OK) {
 		vfs_notify_created(newpath, 0);
 		vfs_notify_attrib(newpath, 0); /* the link count went up */
@@ -1867,8 +1956,8 @@ static int vfs_chmod_at(const char *path, unsigned int mode)
 		goto out;
 	if (!m->ops->chmod)
 		goto out; /* fs has no permission bits */
-	vfs_meta_bump();
 	r = m->ops->chmod(m, rel, mode);
+	vfs_meta_bump();
 	if (r == ST_OK)
 		vfs_notify_attrib(path, 1);
 out:
@@ -1933,8 +2022,8 @@ static int vfs_chown_at(const char *path, int uid, int gid, int nofollow)
 		goto out;
 	if (!m->ops->chown)
 		goto out; /* fs has no ownership */
-	vfs_meta_bump();
 	r = m->ops->chown(m, rel, uid, gid, nofollow);
+	vfs_meta_bump();
 	if (r == ST_OK)
 		vfs_notify_attrib(path, !nofollow);
 out:
@@ -1959,8 +2048,8 @@ int vfs_fchmod(vfs_file_t *f, unsigned int mode)
 		return ST_OK;
 	if (vfs_rofs(f->mnt) != ST_OK)
 		return ST_ROFS;
-	vfs_meta_bump();
 	int r = f->ops->fchmod(f, mode);
+	vfs_meta_bump();
 	if (r == ST_OK)
 		vfs_notify_file(f, IN_ATTRIB);
 	return r;
@@ -1974,8 +2063,8 @@ int vfs_fchown(vfs_file_t *f, int uid, int gid)
 		return ST_OK;
 	if (vfs_rofs(f->mnt) != ST_OK)
 		return ST_ROFS;
-	vfs_meta_bump();
 	int r = f->ops->fchown(f, uid, gid);
+	vfs_meta_bump();
 	if (r == ST_OK)
 		vfs_notify_file(f, IN_ATTRIB);
 	return r;
@@ -2231,8 +2320,8 @@ static int vfs_setxattr_at(const char *path, int nofollow, const char *name,
 		r = vfs_rofs(m);
 	if (r != ST_OK)
 		goto out;
-	vfs_acl_cache_flush(); /* an ACL may have been added/changed */
 	r = m->ops->setxattr(m, rel, nofollow, name, val, size, flags);
+	vfs_meta_changed(); /* an ACL may have been added/changed */
 	if (r == ST_OK)
 		vfs_notify_attrib(path, !nofollow);
 out:
@@ -2302,8 +2391,8 @@ static int vfs_removexattr_at(const char *path, int nofollow, const char *name)
 		r = vfs_rofs(m);
 	if (r != ST_OK)
 		goto out;
-	vfs_acl_cache_flush(); /* an ACL may have been removed */
 	r = m->ops->removexattr(m, rel, nofollow, name);
+	vfs_meta_changed(); /* an ACL may have been removed */
 	if (r == ST_OK)
 		vfs_notify_attrib(path, !nofollow);
 out:
@@ -2332,8 +2421,8 @@ int vfs_fsetxattr(vfs_file_t *f, const char *name, const void *val,
 		return ST_UNSUPPORTED;
 	if (vfs_rofs(f->mnt) != ST_OK)
 		return ST_ROFS;
-	vfs_acl_cache_flush(); /* an ACL may have been added/changed */
 	int r = f->ops->fsetxattr(f, name, val, size, flags);
+	vfs_meta_changed(); /* an ACL may have been added/changed */
 	if (r == ST_OK)
 		vfs_notify_file(f, IN_ATTRIB);
 	return r;
@@ -2350,26 +2439,10 @@ int vfs_fremovexattr(vfs_file_t *f, const char *name)
 		return ST_UNSUPPORTED;
 	if (vfs_rofs(f->mnt) != ST_OK)
 		return ST_ROFS;
-	vfs_acl_cache_flush(); /* an ACL may have been removed */
 	int r = f->ops->fremovexattr(f, name);
+	vfs_meta_changed(); /* an ACL may have been removed */
 	if (r == ST_OK)
 		vfs_notify_file(f, IN_ATTRIB);
-	return r;
-}
-int vfs_getxattr_ino(const char *path, unsigned long ino, const char *name,
-		     void *val, unsigned long size)
-{
-	char *cbuf;
-	path = vfs_canon_get(path, &cbuf);
-	if (!path)
-		return ST_NOMEM;
-	vfs_mount_t *m = vfs_mnt_get(path, NULL);
-	int r = ST_UNSUPPORTED;
-
-	if (m && m->ops->getxattr_ino)
-		r = m->ops->getxattr_ino(m, ino, name, val, size);
-	vfs_mnt_put(m);
-	pathbuf_put(cbuf);
 	return r;
 }
 
@@ -2597,8 +2670,8 @@ static int vfs_unlink_at(const char *path)
 		goto out;
 	struct fsnotify_ident id;
 	vfs_notify_path_ident(path, 0, &id);
-	vfs_meta_bump();
 	r = m->ops->unlink(m, rel);
+	vfs_meta_bump();
 	if (r == ST_OK)
 		vfs_notify_removed(path, &id, 0);
 out:
@@ -2672,7 +2745,6 @@ int vfs_rename(const char *oldpath, const char *newpath)
 	struct fsnotify_ident src, dst;
 	vfs_notify_path_ident(oldpath, 0, &src);
 	vfs_notify_path_ident(newpath, 0, &dst);
-	vfs_meta_bump();
 	/* A directory with mounts below it takes its mount points along:
 	 * their paths move with it, under the mount mutex. */
 	r = vfs_mnt_rename_begin(oldpath, newpath, &locked);
@@ -2680,6 +2752,7 @@ int vfs_rename(const char *oldpath, const char *newpath)
 		goto out;
 	r = m->ops->rename(m, orel, nrel);
 	vfs_mnt_rename_end(locked, oldpath, newpath, r == ST_OK);
+	vfs_meta_bump();
 	if (r == ST_OK && fsnotify_wants(~0u)) {
 		uint32_t cookie = fsnotify_cookie();
 
@@ -2727,8 +2800,8 @@ static int vfs_mknod_at(const char *path, unsigned int mode, uint64_t dev)
 		r = vfs_rofs(m);
 	if (r != ST_OK)
 		goto out;
-	vfs_meta_bump();
 	r = m->ops->mknod(m, rel, mode, dev);
+	vfs_meta_bump();
 	if (r == ST_OK)
 		vfs_notify_created(path, 0);
 out:
@@ -2760,8 +2833,8 @@ static int vfs_mkdir_at(const char *path, unsigned int mode)
 		r = vfs_rofs(m);
 	if (r != ST_OK)
 		goto out;
-	vfs_meta_bump();
 	r = m->ops->mkdir(m, rel, mode);
+	vfs_meta_bump();
 	if (r == ST_OK)
 		vfs_notify_created(path, 1);
 out:
@@ -2804,8 +2877,8 @@ static int vfs_rmdir_at(const char *path)
 		goto out;
 	struct fsnotify_ident id;
 	vfs_notify_path_ident(path, 0, &id);
-	vfs_meta_bump();
 	r = m->ops->rmdir(m, rel);
+	vfs_meta_bump();
 	if (r == ST_OK)
 		vfs_notify_removed(path, &id, 1);
 out:

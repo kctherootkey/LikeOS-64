@@ -87,6 +87,10 @@ image/x-icns=likeos-imageviewer.desktop
 image/x-quicktime=likeos-imageviewer.desktop
 image/qtif=likeos-imageviewer.desktop
 
+# GIMP's own files go to GIMP while its package is installed, else to whatever
+# else says it reads them.
+image/x-xcf=gimp.desktop;
+
 # PDF goes to PdfCraft while its package is installed, else to the browser:
 # Chromium is built with its PDF viewer (enable_pdf), renders a PDF handed to
 # it as a path or file:// URI, and nothing else on the image reads one.

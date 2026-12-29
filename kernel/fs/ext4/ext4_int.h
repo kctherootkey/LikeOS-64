@@ -642,6 +642,8 @@ void ext4_sb_geometry_copy(ext4_super_block *to,
 /* Room in the journal batch for `n' blocks (ST_OK or ST_NOMEM). */
 int ext4_ckpt_reserve(ext4_fs_t *fs, unsigned long n);
 /* Free the transaction and batch buffers beyond ordinary use. */
+void ext4_journal_prealloc(ext4_fs_t *fs);
+
 void ext4_journal_trim(ext4_fs_t *fs);
 /* Blocks the filesystem's device -- its partition when it was found in one
  * on a whole disk -- holds from the filesystem's start (0: unknown). */
@@ -753,6 +755,8 @@ void ext4_itable_unused_set(ext4_fs_t *fs, unsigned g, unsigned v);
 unsigned long ext4_alloc_inode(ext4_fs_t *fs, unsigned long parent_ino,
 				      int is_dir);
 
+int ext4_inode_nr_used(ext4_fs_t *fs, unsigned long ino);
+
 void ext4_free_inode(ext4_fs_t *fs, unsigned long ino, int is_dir);
 
 void ext4_init_owner(unsigned puid, unsigned pgid, unsigned pmode,
@@ -821,6 +825,8 @@ int ext4_read_inode_loc(ext4_fs_t *fs, unsigned long ino,
 			       unsigned *out_off);
 
 void ext4_inode_cache_flush(ext4_fs_t *fs);
+
+int ext4_inode_cache_has(ext4_fs_t *fs, unsigned long ino);
 
 int ext4_get_inode_cached(ext4_fs_t *fs, unsigned long ino,
 				 ext4_inode *out);

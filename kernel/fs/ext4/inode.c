@@ -377,6 +377,19 @@ void ext4_inode_cache_flush(ext4_fs_t *fs)
 	spin_unlock_irqrestore(&fs->st->ic_lock, flags);
 }
 
+/* Is inode `ino' in the cache? */
+int ext4_inode_cache_has(ext4_fs_t *fs, unsigned long ino)
+{
+	uint64_t flags;
+	int has = 0;
+
+	spin_lock_irqsave(&fs->st->ic_lock, &flags);
+	for (int i = 0; i < EXT4_IC_ENTRIES && !has; i++)
+		has = fs->st->ic[i].ino == ino;
+	spin_unlock_irqrestore(&fs->st->ic_lock, flags);
+	return has;
+}
+
 /* Fetch inode `ino` into caller-owned `out`.  Returns 1 on success, 0 on
  * failure. */
 int ext4_get_inode_cached(ext4_fs_t *fs, unsigned long ino,

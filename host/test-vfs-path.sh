@@ -2,7 +2,8 @@
 # Host unit tests of the VFS whole-path code (host/test-vfs-path.c: the
 # path-buffer allocator, canonicalisation and the walk's path handling at
 # 4095/4096/4097 bytes, the task's path strings) and of execve's argument
-# limits (host/test-exec-args.c), built with the filesystem harness's kernel services
+# limits (host/test-exec-args.c), and of the permission walk's caches used by
+# several threads at once (host/test-vfs-statc.c), built with the filesystem harness's kernel services
 # (host/test-fs.sh builds those first), AddressSanitizer and UBSan.
 #
 #   host/test-vfs-path.sh
@@ -42,4 +43,12 @@ gcc $KFLAGS -c host/test-exec-args.c -o "$O/test-exec-args.o" || exit 2
 gcc $SAN -o "$O/test-exec-args" "$O/test-exec-args.o" $objs \
 	-no-pie -Wl,--unresolved-symbols=ignore-all || exit 2
 timeout 300 "$O/test-exec-args" || rc=1
+# the permission walk's caches with several threads in them
+# (host/test-vfs-statc.c: brings the kernel services it needs itself)
+gcc ${KFLAGS//$SAN/} -O2 -Dvfs_meta_changed=tvs_vfs_meta_changed \
+	-c host/test-vfs-statc.c -o "$O/test-vfs-statc.o" || exit 2
+gcc -O1 -c host/test-fs-bdev.c -o "$O/bdev-plain.o" || exit 2
+gcc -pthread -no-pie -o "$O/test-vfs-statc" "$O/test-vfs-statc.o" \
+	"$O/bdev-plain.o" -Wl,--unresolved-symbols=ignore-all || exit 2
+timeout 60 "$O/test-vfs-statc" || rc=1
 exit $rc

@@ -1,0 +1,111 @@
+Toplevel windows tell the window manager their background colour.
+
+The window manager's frame is seen for a moment before a window is drawn and
+after it is gone.  A program can bring colours of its own, which the window
+manager cannot know from the theme, so the colour is set as a property on the
+window, _LIKEOS_WINDOW_BACKGROUND (CARDINAL, 0xRRGGBB), when the window is
+realized and whenever its style changes.  A change before the first frame
+also reaches the background the server fills the window with until then.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/gtk/gtkwindow.c
++++ b/gtk/gtkwindow.c
+@@ -71,6 +71,7 @@
+ 
+ #ifdef GDK_WINDOWING_X11
+ #include "x11/gdkx.h"
++#include <X11/Xatom.h>
+ #endif
+ 
+ #ifdef GDK_WINDOWING_WIN32
+@@ -260,6 +261,7 @@
+   guint    fullscreen                : 1;
+   guint    tiled                     : 1;
+   guint    initial_background        : 1; /* server fills it until the first frame */
++  guint    background_told           : 1; /* _LIKEOS_WINDOW_BACKGROUND is set */
+   guint    unlimited_guessed_size_x  : 1;
+   guint    unlimited_guessed_size_y  : 1;
+   guint    force_resize              : 1;
+@@ -7391,6 +7393,63 @@
+   update_border_windows (window);
+ }
+ 
++/* Tell the window manager the window's own background colour, as 0xRRGGBB in
++ * the property _LIKEOS_WINDOW_BACKGROUND: what it shows in the frame before
++ * the window is drawn and after it is gone.  A program can bring its own
++ * colours, so the window manager cannot know them from the theme.  Called
++ * when the window is realized and when its style changes. */
++static void
++gtk_window_tell_background (GtkWindow *window)
++{
++#ifdef GDK_WINDOWING_X11
++  GtkWidget *widget = GTK_WIDGET (window);
++  GtkWindowPrivate *priv = window->priv;
++  GdkWindow *gdk_window = _gtk_widget_get_window (widget);
++  GtkStyleContext *context;
++  GdkDisplay *display;
++  Atom atom;
++  GdkRGBA bg;
++
++  if (!gdk_window || !GDK_IS_X11_WINDOW (gdk_window) ||
++      priv->type != GTK_WINDOW_TOPLEVEL ||
++      gtk_widget_get_parent_window (widget))
++    return;
++
++  display = gtk_widget_get_display (widget);
++  atom = gdk_x11_get_xatom_by_name_for_display (display, "_LIKEOS_WINDOW_BACKGROUND");
++  context = gtk_widget_get_style_context (widget);
++G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++  gtk_style_context_get_background_color (context, gtk_widget_get_state_flags (widget), &bg);
++G_GNUC_END_IGNORE_DEPRECATIONS
++
++  if (bg.alpha >= 1.0 && priv->initial_background)
++    {
++      /* Not drawn yet: what the server fills it with follows as well. */
++G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++      gdk_window_set_background_rgba (gdk_window, &bg);
++G_GNUC_END_IGNORE_DEPRECATIONS
++      XClearWindow (GDK_DISPLAY_XDISPLAY (display), GDK_WINDOW_XID (gdk_window));
++    }
++
++  if (bg.alpha >= 1.0 ||
++      (gtk_style_context_lookup_color (context, "theme_bg_color", &bg) && bg.alpha >= 1.0))
++    {
++      gulong rgb = ((gulong) (CLAMP (bg.red, 0., 1.) * 255 + 0.5) << 16) |
++                   ((gulong) (CLAMP (bg.green, 0., 1.) * 255 + 0.5) << 8) |
++                   (gulong) (CLAMP (bg.blue, 0., 1.) * 255 + 0.5);
++
++      XChangeProperty (GDK_DISPLAY_XDISPLAY (display), GDK_WINDOW_XID (gdk_window),
++                       atom, XA_CARDINAL, 32, PropModeReplace, (guchar *) &rgb, 1);
++      priv->background_told = TRUE;
++    }
++  else if (priv->background_told)
++    {
++      XDeleteProperty (GDK_DISPLAY_XDISPLAY (display), GDK_WINDOW_XID (gdk_window), atom);
++      priv->background_told = FALSE;
++    }
++#endif
++}
++
+ static void
+ gtk_window_realize (GtkWidget *widget)
+ {
+@@ -7564,6 +7623,7 @@
+         }
+ G_GNUC_END_IGNORE_DEPRECATIONS
+     }
++  gtk_window_tell_background (window);
+ 
+   attributes.x = allocation.x;
+   attributes.y = allocation.y;
+@@ -9154,6 +9214,9 @@
+ 
+   if (change == NULL || gtk_css_style_change_changes_property (change, GTK_CSS_PROPERTY_ICON_THEME))
+     update_themed_icon (window);
++
++  if (change == NULL || gtk_css_style_change_changes_property (change, GTK_CSS_PROPERTY_BACKGROUND_COLOR))
++    gtk_window_tell_background (window);
+ }
+ 
+ /**
