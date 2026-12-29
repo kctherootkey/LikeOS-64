@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=VectorCraft
+GenericName=Vector Graphics Editor
+GenericName[de]=Vektorgrafik-Editor
+Comment=Draw illustrations, logos and diagrams, and edit SVG and PDF files
+Comment[de]=Illustrationen, Logos und Diagramme zeichnen, SVG- und PDF-Dateien bearbeiten
+Exec=vectorcraft %F
+TryExec=vectorcraft
+Icon=vectorcraft
+Terminal=false
+StartupNotify=true
+StartupWMClass=ai.storyteller.vectorcraft
+Categories=Graphics;2DGraphics;VectorGraphics;
+Keywords=vector;drawing;illustration;logo;svg;pdf;bezier;
+MimeType=application/x-vectorcraft;application/x-vectorcraft-template;image/svg+xml;image/svg+xml-compressed;application/illustrator;application/x-ai-template;image/x-eps;image/emf;image/wmf;image/vnd.dxf;image/vnd.dwg;image/x-dwg-standards;image/x-dwg-template;application/x-affinity;application/vnd.hp-hpgl;application/x-hpgl-plot;application/pdf;image/png;image/jpeg;image/gif;image/webp;image/tiff;image/bmp;

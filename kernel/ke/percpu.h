@@ -107,6 +107,12 @@ struct percpu {
 	// When this CPU's timer last charged CPU time (timer_get_precise_us);
 	// 0 until the first tick.  See timer_irq_handler().
 	uint64_t acct_last_us;
+	// The time this CPU spent since boot, in microseconds, as charged there:
+	// in user mode, in the kernel for a task, and with nothing to run.
+	// Written by this CPU alone; /proc/stat reads them.
+	uint64_t acct_user_us;
+	uint64_t acct_system_us;
+	uint64_t acct_idle_us;
 
 	// Need reschedule flag
 	volatile int need_resched;
@@ -172,7 +178,7 @@ struct percpu {
 	volatile uint64_t mmu_incoming_pml4; /* about to be loaded, or 0   */
 
 	// Padding to ensure page alignment and cache line separation
-	uint8_t padding[PERCPU_SIZE - 332]; // +64 sigreturn block, +16 mmu slots
+	uint8_t padding[PERCPU_SIZE - 356]; // +64 sigreturn block, +16 mmu slots, +24 CPU time
 } __attribute__((aligned(64)));
 
 typedef struct percpu percpu_t;

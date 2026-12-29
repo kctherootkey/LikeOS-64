@@ -402,6 +402,17 @@ def flip(at):
 step = max(1, len(data) // 400)
 for at in list(range(0, len(data), step)) + [len(data) - 1]:
     cases['flip-%d' % at] = flip(at)
+# And every bit of what describes a file: its two headers and the end.
+z = zipfile.ZipFile(src)
+first = z.infolist()[0]
+central = z.start_dir
+for at in list(range(first.header_offset, first.header_offset + 30)) + \
+        list(range(central, central + 46)) + \
+        list(range(len(data) - 22, len(data))):
+    for bit in range(8):
+        b = bytearray(data)
+        b[at] ^= 1 << bit
+        cases['bit-%d-%d' % (at, bit)] = bytes(b)
 for n in (0, 1, 21, 22, 100, len(data) // 2, len(data) - 1):
     cases['short-%d' % n] = data[:n]
 cases['tail'] = data + b'x'

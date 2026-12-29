@@ -177,19 +177,28 @@ int panel_text_width(cairo_t *cr, const char *text, const char *font);
 /* Samples in the load history, and so the points of the curve. */
 #define PANEL_LOAD_HISTORY 14
 
-/* Seconds between samples.  The load average is itself a decaying mean over a
- * minute, so sampling faster shows the same curve with more points. */
-#define PANEL_LOAD_SECS 2
+/* Seconds between samples, each of which is the mean of its interval: Task
+ * Viewer's step at its normal speed, so that both show the same. */
+#define PANEL_LOAD_SECS 1
 
 struct panel_load {
 	double load[PANEL_LOAD_HISTORY]; /* 0..1, share of the whole machine */
 	int nload;			 /* samples held, capped at HISTORY */
 	double mem;			 /* 0..1, share of RAM in use */
-	int ncpu;
+	/* The processors' time at the last sample, at work and in all. */
+	unsigned long long busy, all;
 };
 
-/* Set up the monitor: zero the history and read the processor count. */
+/* Set up the monitor: zero the history and note where the processors' time
+ * stands, which the first sample is measured from. */
 void panel_load_init(struct panel_load *m);
+
+/* The two steps of a sample's processor part, apart for the tests: read the
+ * text of /proc/stat (FALSE when it is none), and add what has passed. */
+gboolean panel_load_times(const char *stat, unsigned long long *busy,
+			  unsigned long long *all);
+void panel_load_add(struct panel_load *m, unsigned long long busy,
+		    unsigned long long all);
 
 /* Take one sample.  Call every PANEL_LOAD_SECS seconds. */
 void panel_load_sample(struct panel_load *m);

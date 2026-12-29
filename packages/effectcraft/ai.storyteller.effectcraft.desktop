@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=EffectCraft
+GenericName=Motion Graphics Editor
+GenericName[de]=Animation und Effekte
+Comment=Motion graphics and visual effects
+Comment[de]=Animierte Grafiken und visuelle Effekte
+Exec=effectcraft %F
+TryExec=effectcraft
+Icon=effectcraft
+Terminal=false
+StartupNotify=true
+StartupWMClass=ai.storyteller.effectcraft
+Categories=AudioVideo;Video;Graphics;2DGraphics;
+Keywords=motion;graphics;animation;compositor;effects;keyframe;vfx;titles;
+MimeType=application/x-effectcraft;application/x-effectcraft+xml;video/mp4;video/x-matroska;video/webm;image/png;image/jpeg;

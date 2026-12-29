@@ -1,0 +1,63 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "ai.storyteller.filmcraft",
+  "name": "FilmCraft",
+  "version": "0.21.1-3",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "filmcraft" },
+  "type": "application",
+  "category": "Multimedia",
+  "summary": "Cut films on a timeline, with color, sound, titles and effects",
+  "description": [
+    "FilmCraft is a video editor with a timeline of many tracks, source and program monitors, color grading, an audio mixer, titles, captions, effects and transitions, laid out like the best-known program of its kind.",
+    "It opens MP4, QuickTime, Matroska, WebM, AVI, MXF and more, with H.264, HEVC, ProRes, VP9 or AV1 video, and exports H.264 in MP4, ProRes and DNxHR, picture sequences, animated GIF and WAV.",
+    "Sound plays through the audio service of LikeOS, and a microphone records a voice-over into the timeline.",
+    "Videos still open in the Media Player; FilmCraft is in the \"Open With\" menu of MP4, Matroska and WebM files, and imports the others by itself.",
+    "It draws with the graphics card through OpenGL, and with the processor where there is none, which is slow for large videos.",
+    "FilmCraft is young and changes quickly: keep a copy of important projects.",
+    "It starts in the colours of LikeOS Classic; its own dark themes are in the settings."
+  ],
+  "homepage": "https://getartcraft.com/apps/filmcraft",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "overlay:usr/share/doc/filmcraft/LICENSE-MIT",
+    "overlay:usr/share/doc/filmcraft/LICENSE-APACHE",
+    "overlay:usr/share/doc/filmcraft/NOTICE"
+  ],
+  "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
+  "entrypoint": "bin/filmcraft",
+  "desktop_entry": "ai.storyteller.filmcraft.desktop",
+  "icon": "filmcraft",
+  "dependencies": [
+    { "name": "org.freedesktop.fontconfig", "version": ">=2.13",
+      "reason": "Loaded by the program while it runs, to find fonts." },
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.x.libx11", "version": ">=1.6",
+      "reason": "Loaded by the program while it runs, for its window." }
+  ],
+  "files": [
+    { "from": "overlay:usr/bin/filmcraft", "to": "bin/" },
+    { "from": "overlay:usr/bin/filmcraft-cli", "to": "bin/" },
+    { "from": "overlay:usr/bin/filmcraft-desktop", "to": "bin/",
+      "comment": "The desktop's file dialogs; the program looks for it beside itself." },
+    { "from": "overlay:usr/share/doc/filmcraft", "to": "share/doc/filmcraft/",
+      "comment": "The licences of the fonts and of the libraries inside the program." },
+    { "from": "ai.storyteller.filmcraft.desktop", "to": "share/applications/" },
+    { "from": "filmcraft.xml", "to": "share/mime/packages/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/filmcraft.desktop" },
+    { "from": "icons/hicolor", "to": "share/icons/hicolor/" },
+    { "from": "icons/hicolor", "to": "share/icons/LikeOS/" },
+    { "from": "icons/LikeOS-CDE", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/filmcraft", "source": "bin/filmcraft" },
+    { "kind": "link", "path": "/usr/bin/filmcraft-cli", "source": "bin/filmcraft-cli" },
+    { "kind": "copy", "path": "/usr/share/applications/ai.storyteller.filmcraft.desktop",
+      "source": "share/applications/ai.storyteller.filmcraft.desktop" },
+    { "kind": "copy", "path": "/usr/share/mime/packages/ai.storyteller.filmcraft.xml",
+      "source": "share/mime/packages/filmcraft.xml" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*.png" },
+    { "kind": "shortcut", "path": "filmcraft.desktop",
+      "source": "share/desktop/filmcraft.desktop" }
+  ]
+}

@@ -142,6 +142,24 @@ inputs_of() {
 				"$root/packages/photocraft/icons"/*/*/apps/*.png
 			grep -E ' (fonts|i18n)-photocraft ' "$list"
 		fi
+		if [ "$1" = filmcraft ]; then
+			cat $(sources_of filmcraft) "$here/rust"/*.py \
+				"$root/packages/filmcraft/icons"/*/*/apps/*.png
+			grep ' fonts-filmcraft ' "$list"
+		fi
+		if [ "$1" = soundcraft ]; then
+			cat $(sources_of soundcraft) "$here/rust"/*.py \
+				"$root/packages/soundcraft/icons"/*/*/apps/*.png
+		fi
+		if [ "$1" = effectcraft ]; then
+			cat $(sources_of effectcraft) "$here/rust"/*.py \
+				"$root/packages/effectcraft/icons"/*/*/apps/*.png
+		fi
+		if [ "$1" = vectorcraft ]; then
+			cat $(sources_of vectorcraft) "$here/rust"/*.py \
+				"$root/packages/vectorcraft/icons"/*/*/apps/*.png
+			grep ' fonts-vectorcraft ' "$list"
+		fi
 		cat "$here/wide-string.h" "$here/wide-string.cpp"
 	} | sha256sum | cut -d' ' -f1
 }
@@ -377,6 +395,32 @@ build_i18n_photocraft() {
 
 build_photocraft() {
 	sh "$here/photocraft/build.sh"
+}
+
+# And FilmCraft's.
+build_fonts_filmcraft() {
+	[ -d fonts ]
+}
+
+build_filmcraft() {
+	sh "$here/filmcraft/build.sh"
+}
+
+build_soundcraft() {
+	sh "$here/soundcraft/build.sh"
+}
+
+build_effectcraft() {
+	sh "$here/effectcraft/build.sh"
+}
+
+# And VectorCraft's.
+build_fonts_vectorcraft() {
+	[ -d fonts ]
+}
+
+build_vectorcraft() {
+	sh "$here/vectorcraft/build.sh"
 }
 
 if [ "$dry" = 0 ] && ! build_wide_string; then

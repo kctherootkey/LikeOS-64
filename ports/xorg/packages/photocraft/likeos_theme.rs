@@ -79,6 +79,8 @@ const STRIP: Rgb = rgb(0xeef2f9);
 const CANVAS: Rgb = rgb(0xd6d6d6);
 const HOVER: Rgb = rgb(0xe1e7f1);
 const LINE: Rgb = rgb(0xcdd4e0);
+/// A little lighter than a line: the second text colour stays readable on it.
+const PRESSED: Rgb = rgb(0xd7dde9);
 const EDGE: Rgb = rgb(0xabb5c7);
 const CONTROL_EDGE: Rgb = rgb(0x707a8e);
 const NEUTRAL: Rgb = rgb(0x8590a5);
@@ -102,7 +104,7 @@ fn classic(own: Tokens) -> Tokens {
         field: c(WHITE),
         field_border: c(EDGE),
         hover: c(HOVER),
-        pressed: c(LINE),
+        pressed: c(PRESSED),
         text: c(TEXT),
         text_dim: c(LABEL),
         text_faint: c(SECONDARY),
@@ -142,7 +144,7 @@ fn library_classic() -> Option<ThemeDef> {
         ("accent.text", LINK),
         ("accent.on_soft", LINK),
         ("state.hover", HOVER),
-        ("state.pressed", LINE),
+        ("state.pressed", PRESSED),
         ("state.selected", SELECTION),
         ("line.border", LINE),
         ("line.divider", LINE),

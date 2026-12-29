@@ -172,12 +172,12 @@ FileZilla into a directory of its own (`fetch.sh`, then `build.sh`), so that
 nothing of them gets into the image.  The icons of FileZilla are drawn by
 `filezilla/draw-icons.py`.
 
-WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft and PhotoCraft are there
-too, Rust programs by the same makers.  They are compiled with the Rust
-compiler of the Chromium port, which is only read: the crates and LikeOS's
-changes to them are these ports' own (`rust/adapt_crates.py`, and `adapt.py` in
-the directory of each port).  Their icons are drawn by the `draw-icons.py` of
-each package.
+WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft, PhotoCraft, FilmCraft,
+SoundCraft, EffectCraft and VectorCraft are there too, Rust programs by the same
+makers.  They are compiled with the Rust compiler of the Chromium port, which is
+only read: the crates and LikeOS's changes to them are these ports' own
+(`rust/adapt_crates.py`, and `adapt.py` in the directory of each port).  Their
+icons are drawn by the `draw-icons.py` of each package.
 
 **A new release** of one of them takes one command,
 
@@ -187,6 +187,10 @@ each package.
     ports/xorg/packages/deckcraft/update.sh --build
     ports/xorg/packages/lightcraft/update.sh --build
     ports/xorg/packages/photocraft/update.sh --build
+    ports/xorg/packages/filmcraft/update.sh --build
+    ports/xorg/packages/soundcraft/update.sh --build
+    ports/xorg/packages/effectcraft/update.sh --build
+    ports/xorg/packages/vectorcraft/update.sh --build
 
 which finds the newest stable release, puts it into the port, compiles it and
 makes and signs the package.  Without `--build` it stops before compiling, with
@@ -198,8 +202,10 @@ port as it was.  For a change of the package alone raise the revision in its
 
 They are linked with thin link-time optimisation, which takes a machine with
 12 GB of memory; `WORDCRAFT_LTO=false`, `GRIDCRAFT_LTO=false`,
-`PDFCRAFT_LTO=false`, `DECKCRAFT_LTO=false`, `LIGHTCRAFT_LTO=false` or
-`PHOTOCRAFT_LTO=false` before the command does without.
+`PDFCRAFT_LTO=false`, `DECKCRAFT_LTO=false`, `LIGHTCRAFT_LTO=false`,
+`PHOTOCRAFT_LTO=false`, `FILMCRAFT_LTO=false`, `SOUNDCRAFT_LTO=false`,
+`EFFECTCRAFT_LTO=false` or `VECTORCRAFT_LTO=false` before the command does
+without.
 After a build that was interrupted, `LIKEOS_KEEP_TREE=1 ./build.sh gridcraft`
 in `ports/xorg/packages` goes on with what is compiled already.
 
@@ -218,6 +224,23 @@ entry alone.  Other pictures stay with the Image Viewer.
 PhotoCraft opens in the same way what the Image Viewer cannot show: its own
 documents, those of Photoshop, GIMP, Krita and Paint.NET, OpenRaster and
 OpenEXR.
+
+FilmCraft opens its own projects and MXF files.  Videos stay with the Media
+Player: those in a format `mimeapps.list` gives to it have FilmCraft in "Open
+With", and the others are not in FilmCraft's desktop entry, which would take
+them away from it.
+
+SoundCraft opens its own sessions and MIDI files, which nothing else does.  Audio
+files stay with the Media Player in the same way.
+
+EffectCraft is not in the repository for now (`PACKAGES_FROM_PORTS` in
+`packages.mk` leaves it out); its port and recipe stay.  It opens its
+own projects.  Of the videos and pictures it can show it is in "Open With" for
+the most common kinds; they stay with the Media Player and the Image Viewer in
+the same way.
+
+VectorCraft opens its own drawings, SVG, .ai, EPS, EMF, DXF and DWG files, which
+nothing else does.  PDF files and pictures stay with the programs they have.
 
 fzssh is under the GNU Affero General Public License with additional terms
 (`lib-fzssh/NOTICE`): whoever passes on the package has to offer the source

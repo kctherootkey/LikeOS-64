@@ -427,6 +427,29 @@ else
 	bad "cursors, CDE"; ls "$OUT/cur/cde/cursors"; cat "$OUT/cur/cde/index.theme"
 fi
 
+# The hands of LikeOS's cursor theme: an open and a closed one of the same size
+# and hot spot (so the hand closes where it is), in black and white alone, each
+# under both of its names, and found from the CDE theme too.
+if python3 - "$OUT/cur/LikeOS/cursors" <<'PY'
+import struct, sys
+def image(name):
+    d = open(sys.argv[1] + "/" + name, "rb").read()
+    magic, _, _, count = struct.unpack_from("<4sIII", d)
+    assert magic == b"Xcur" and count == 1, name
+    _, _, at = struct.unpack_from("<3I", d, 16)
+    w, h, xhot, yhot, delay = struct.unpack_from("<5I", d, at + 16)
+    px = struct.unpack_from("<%dI" % (w * h), d, at + 36)
+    assert len(d) == at + 36 + 4 * w * h and delay == 0, name
+    assert set(px) == {0, 0xff000000, 0xffffffff}, name
+    assert px[yhot * w + xhot] == 0xffffffff, name + ": hot spot outside the palm"
+    return (w, h, xhot, yhot), px
+opened, closed = image("grab"), image("grabbing")
+assert opened == image("openhand") and closed == image("closedhand")
+assert opened[0] == closed[0] and opened[1] != closed[1]
+PY
+then ok "cursors: the open and the closed hand"
+else bad "cursors: the hands"; fi
+
 # The desktop's wallpaper follows the theme, live: likeos-themed and a real
 # PCManFM desktop (the port's, patched, built for this machine) on a
 # virtual X server.  Only when they are given, as

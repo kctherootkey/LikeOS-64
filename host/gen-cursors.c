@@ -5,7 +5,8 @@
  * white ring with a blue arc running round it, and the pointer with a small
  * ring beside it that means "starting, but you can still click".  And for the
  * RESIZE and LINK pointers, in the core font's own black-on-white style (see
- * build_bitmap).
+ * build_bitmap), and the two HANDS that say something can be moved by taking
+ * hold of it.
  *
  * Why this exists: with no cursor theme installed, libXcursor falls back to the
  * X core cursor font, whose "watch" is a 1-bit black-and-white wristwatch from
@@ -24,6 +25,11 @@
  * "hand2", which libX11 also looks up in the theme -- gets the core arrow
  * itself, so pointing at a link, a button or an attachment does not change
  * the pointer.  The core font's hand looked out of place over a web page.
+ *
+ * The hands ("grab", "grabbing") are for what is dragged about under the
+ * pointer: a picture larger than its window, a timeline, a map.  The core font
+ * has nothing for them, and programs that found nothing showed the four-way
+ * move cross or the plain arrow.
  *
  * Why GENERATED rather than committed as binaries: the artwork is geometry --
  * a ring and an arc at an angle that moves -- so it is shorter and far more
@@ -617,6 +623,53 @@ static const bitmap_cursor V_ARROW = { 9, 15, 4, 7, V_ARROW_ROWS };
 static const bitmap_cursor LINK_ARROW = { PTR_W, PTR_H, PTR_XHOT, PTR_YHOT,
 					  CORE_PTR_ROWS };
 
+/*
+ * The open hand over something that can be taken hold of, and the closed one
+ * while it is held.  White with a black line, unlike the arrow: a hand is told
+ * by the lines between its fingers, and as a black shape it is a blot.  Both
+ * stand on the same wrist and share one hot spot in the palm, so that the hand
+ * closes where it is instead of jumping.
+ */
+static const char *const OPEN_HAND_ROWS[] = {
+	"       ##       ",
+	"   ## #..###    ",
+	"  #..##..#..#   ",
+	"  #..##..#..# # ",
+	"   #..#..#..##.#",
+	"   #..#..#..#..#",
+	" ## #.......#..#",
+	"#..##..........#",
+	"#...#.........# ",
+	" #............# ",
+	"  #...........# ",
+	"  #..........#  ",
+	"   #.........#  ",
+	"    #.......#   ",
+	"     #......#   ",
+	"     ########   ",
+};
+static const bitmap_cursor OPEN_HAND = { 16, 16, 8, 9, OPEN_HAND_ROWS };
+
+static const char *const CLOSED_HAND_ROWS[] = {
+	"                ",
+	"                ",
+	"                ",
+	"                ",
+	"    ## ## ##    ",
+	"   #..#..#..##  ",
+	"   #..#..#..#.# ",
+	"    #.........# ",
+	"   ##.........# ",
+	"  #...........# ",
+	"  #...........# ",
+	"  #..........#  ",
+	"   #.........#  ",
+	"    #.......#   ",
+	"     #......#   ",
+	"     ########   ",
+};
+static const bitmap_cursor CLOSED_HAND = { 16, 16, 8, 9, CLOSED_HAND_ROWS };
+
 #define DIAG_N 15
 
 /* The diagonal double arrow from the top-left corner to the bottom-right one
@@ -802,6 +855,13 @@ int main(int argc, char **argv)
 	static const char *const link_names[] = {
 		"pointer", "pointing_hand", "hand", "hand1", "hand2", NULL
 	};
+	/* The hands: the CSS names, and the ones older programs use. */
+	static const char *const grab_names[] = {
+		"grab", "openhand", NULL
+	};
+	static const char *const grabbing_names[] = {
+		"grabbing", "closedhand", NULL
+	};
 	char diag_buf[DIAG_N][DIAG_N + 1];
 	const char *diag_rows[DIAG_N];
 	bitmap_cursor diag;
@@ -823,6 +883,12 @@ int main(int argc, char **argv)
 	build_bitmap(dir, link_names[0], &LINK_ARROW);
 	for (int i = 1; link_names[i]; i++)
 		copy_file(dir, link_names[0], link_names[i]);
+	build_bitmap(dir, grab_names[0], &OPEN_HAND);
+	for (int i = 1; grab_names[i]; i++)
+		copy_file(dir, grab_names[0], grab_names[i]);
+	build_bitmap(dir, grabbing_names[0], &CLOSED_HAND);
+	for (int i = 1; grabbing_names[i]; i++)
+		copy_file(dir, grabbing_names[0], grabbing_names[i]);
 
 	/* The directory is also the LikeOS icon theme (res/xorg/icons), whose
 	 * own index.theme lists its icon directories and inherits Adwaita too

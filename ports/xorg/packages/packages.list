@@ -92,3 +92,31 @@
 -         fonts-photocraft   cc9269cd8d8258785dac603fba3122e5d2556795  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
 -         i18n-photocraft    e56d26244bbac099bfd42e23fb12f78a4be418a7  https://github.com/storytold/craft-i18n/archive/%VERSION%.tar.gz
 -         photocraft         0.24.6     https://github.com/storytold/photocraft/archive/refs/tags/v%VERSION%.tar.gz
+
+# ---- FilmCraft ----------------------------------------------------------
+# The sister for films.  filmcraft/update.sh takes a new release: it changes the
+# two lines below and the package's version.  The fonts are the ones upstream's
+# release is built with, by commit, under a name of their own as above; the
+# translations are in FilmCraft itself.
+-         fonts-filmcraft    b076417b5880bd4154bd22f00695b1d28c6bea83  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
+-         filmcraft          0.21.1     https://github.com/storytold/filmcraft/archive/refs/tags/v%VERSION%.tar.gz
+
+# ---- SoundCraft ---------------------------------------------------------
+# The sister for sound.  soundcraft/update.sh takes a new release: it changes
+# the line below and the package's version.  Fonts are the system's, and the
+# translations are in SoundCraft itself.
+-         soundcraft         0.21.0     https://github.com/storytold/soundcraft/archive/refs/tags/v%VERSION%.tar.gz
+
+# ---- EffectCraft --------------------------------------------------------
+# The sister for moving pictures.  effectcraft/update.sh takes a new release: it
+# changes the line below and the package's version.  Fonts and translations are
+# in EffectCraft itself.
+-         effectcraft        0.27.0     https://github.com/storytold/effectcraft/archive/refs/tags/v%VERSION%.tar.gz
+
+# ---- VectorCraft --------------------------------------------------------
+# The sister for drawings.  vectorcraft/update.sh takes a new release: it changes
+# the two lines below and the package's version.  The fonts are the ones
+# upstream's release is built with, by commit, under a name of their own as
+# above; the translations are in VectorCraft itself.
+-         fonts-vectorcraft  16bbfc3d451fad51971ca3f2a28c1e69e279b67c  https://github.com/storytold/craft-fonts/archive/%VERSION%.tar.gz
+-         vectorcraft        0.27.0     https://github.com/storytold/vectorcraft/archive/refs/tags/v%VERSION%.tar.gz

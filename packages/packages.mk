@@ -28,9 +28,9 @@ PACKAGES_OUT = $(PACKAGES_DIR)/out/$(CODENAME)
 PACKAGES_WORK = $(PACKAGES_DIR)/.work
 PACKAGES_PUBKEY = res/etc/likeos/packages/keys/likeos.pub
 PACKAGES_TOOL = python3 host/lpkg-build.py
-# FileZilla, WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft, PhotoCraft
-# and what else only packages need: ports whose files never go into the image's
-# own sysroot.
+# FileZilla, WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft, PhotoCraft,
+# FilmCraft, SoundCraft, EffectCraft, VectorCraft and what else only packages
+# need: ports whose files never go into the image's own sysroot.
 PACKAGES_PORTS_DIR = ports/xorg/packages
 
 # On the image from the start.
@@ -39,10 +39,11 @@ PACKAGES_PREINSTALLED = chromium claws-mail hexchat mousepad galculator \
 # What those need: installed with them, by their dependencies.
 PACKAGES_PREINSTALLED_LIBS = lib-gtk2 lib-gtksourceview4 lib-mousepad lib-vte \
 	lib-xfce lib-startup-notification lib-etpan lib-nss
-# Only in the repository, built from PACKAGES_PORTS_DIR.
+# Only in the repository, built from PACKAGES_PORTS_DIR.  EffectCraft is not
+# offered for now: add effectcraft here to have it in the repository again.
 PACKAGES_FROM_PORTS = filezilla lib-filezilla lib-fzssh lib-wxwidgets-3.2 \
 	lib-argon2 wordcraft gridcraft pdfcraft deckcraft lightcraft \
-	photocraft
+	photocraft filmcraft soundcraft vectorcraft
 
 PACKAGES = $(PACKAGES_PREINSTALLED) $(PACKAGES_PREINSTALLED_LIBS) \
 	$(PACKAGES_FROM_PORTS)
@@ -84,8 +85,9 @@ $(call packages_files,$(filter openssh,$(PACKAGES_DUE))): \
 $(if $(filter $(PACKAGES_FROM_PORTS),$(PACKAGES_DUE)),$(call \
 	packages_files,$(PACKAGES_DUE)): | packages-ports)
 
-# WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft and PhotoCraft are
-# compiled with the Rust compiler that comes with Chromium's tree.
+# WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft, PhotoCraft, FilmCraft,
+# SoundCraft, EffectCraft and VectorCraft are compiled with the Rust compiler of
+# Chromium's tree.
 # Only a tree without one needs that port first: a Chromium that is merely
 # older than its sources has it, and is not compiled for their sake.
 packages-ports: | $(GTK3_SENTINEL) $(if $(wildcard \
@@ -135,6 +137,10 @@ packages_source_pdfcraft = $(PACKAGES_PORTS_DIR)/.stamps/pdfcraft
 packages_source_deckcraft = $(PACKAGES_PORTS_DIR)/.stamps/deckcraft
 packages_source_lightcraft = $(PACKAGES_PORTS_DIR)/.stamps/lightcraft
 packages_source_photocraft = $(PACKAGES_PORTS_DIR)/.stamps/photocraft
+packages_source_filmcraft = $(PACKAGES_PORTS_DIR)/.stamps/filmcraft
+packages_source_soundcraft = $(PACKAGES_PORTS_DIR)/.stamps/soundcraft
+packages_source_effectcraft = $(PACKAGES_PORTS_DIR)/.stamps/effectcraft
+packages_source_vectorcraft = $(PACKAGES_PORTS_DIR)/.stamps/vectorcraft
 packages-stale: | $(PACKAGES_OUT)/index.json.sig
 	@$(foreach p,$(PACKAGES),f=$(PACKAGES_OUT)/$(p).lpkg; \
 	if [ -f $$f ] && [ -n "$$(find $(PACKAGES_DIR)/$(p) \

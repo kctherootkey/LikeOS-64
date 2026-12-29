@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The sessions SoundCraft saves.
+     Copyright (C) 2026 The LikeOS Project -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-soundcraft-session">
+    <comment>SoundCraft session</comment>
+    <comment xml:lang="de">SoundCraft-Sitzung</comment>
+    <sub-class-of type="application/json"/>
+    <icon name="soundcraft"/>
+    <glob pattern="*.scraft"/>
+  </mime-type>
+</mime-info>

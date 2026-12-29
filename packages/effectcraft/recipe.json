@@ -1,0 +1,64 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "ai.storyteller.effectcraft",
+  "name": "EffectCraft",
+  "version": "0.27.0-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "effectcraft" },
+  "type": "application",
+  "category": "Multimedia",
+  "summary": "Motion graphics and visual effects, with layers and keyframes",
+  "description": [
+    "EffectCraft composes moving pictures: titles, animated graphics and visual effects, from layers with keyframes, laid out like the best-known program of its kind.",
+    "It has more than 300 effects, expressions, masks, shapes and text animation, 3D cameras and lights, puppet and rotoscoping tools, motion tracking, templates, tutorials and a demo project.",
+    "It imports videos, pictures, sounds, Lottie animations and After Effects projects, and exports H.264, HEVC, AV1, ProRes and WebM films, picture sequences, animated GIF, WAV and AIFF.",
+    "Sound plays through the audio service of LikeOS.",
+    "EffectCraft opens its own projects. Videos still open in the Media Player and pictures in the Image Viewer; EffectCraft is in the \"Open With\" menu of MP4, Matroska, WebM, PNG and JPEG files.",
+    "The window is drawn with OpenGL; the compositions themselves are computed by the processor, so large ones take their time.",
+    "EffectCraft is young and changes quickly: keep a copy of important projects.",
+    "It starts in the colours of LikeOS Classic; its own dark themes are in the settings."
+  ],
+  "homepage": "https://getartcraft.com/apps/effectcraft",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "overlay:usr/share/doc/effectcraft/LICENSE-MIT",
+    "overlay:usr/share/doc/effectcraft/LICENSE-APACHE",
+    "overlay:usr/share/doc/effectcraft/NOTICE"
+  ],
+  "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
+  "entrypoint": "bin/effectcraft",
+  "desktop_entry": "ai.storyteller.effectcraft.desktop",
+  "icon": "effectcraft",
+  "dependencies": [
+    { "name": "org.freedesktop.fontconfig", "version": ">=2.13",
+      "reason": "Loaded by the program while it runs, to find fonts." },
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.x.libx11", "version": ">=1.6",
+      "reason": "Loaded by the program while it runs, for its window." }
+  ],
+  "files": [
+    { "from": "overlay:usr/bin/effectcraft", "to": "bin/" },
+    { "from": "overlay:usr/bin/effectcraft-cli", "to": "bin/" },
+    { "from": "overlay:usr/bin/effectcraft-desktop", "to": "bin/",
+      "comment": "The desktop's file dialogs; the program looks for it beside itself." },
+    { "from": "overlay:usr/share/doc/effectcraft", "to": "share/doc/effectcraft/",
+      "comment": "The licences of the fonts and of the libraries inside the program." },
+    { "from": "ai.storyteller.effectcraft.desktop", "to": "share/applications/" },
+    { "from": "effectcraft.xml", "to": "share/mime/packages/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/effectcraft.desktop" },
+    { "from": "icons/hicolor", "to": "share/icons/hicolor/" },
+    { "from": "icons/hicolor", "to": "share/icons/LikeOS/" },
+    { "from": "icons/LikeOS-CDE", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/effectcraft", "source": "bin/effectcraft" },
+    { "kind": "link", "path": "/usr/bin/effectcraft-cli", "source": "bin/effectcraft-cli" },
+    { "kind": "copy", "path": "/usr/share/applications/ai.storyteller.effectcraft.desktop",
+      "source": "share/applications/ai.storyteller.effectcraft.desktop" },
+    { "kind": "copy", "path": "/usr/share/mime/packages/ai.storyteller.effectcraft.xml",
+      "source": "share/mime/packages/effectcraft.xml" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*.png" },
+    { "kind": "shortcut", "path": "effectcraft.desktop",
+      "source": "share/desktop/effectcraft.desktop" }
+  ]
+}

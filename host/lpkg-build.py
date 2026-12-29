@@ -1728,7 +1728,7 @@ class ZipReader:
         if nlen > MAX_NAME or not path_ok('files/' + name if nlen < 1000
                                           else name):
             raise Fail('a forbidden entry name: %r' % name)
-        if made >> 8 != 3 or need > 20 or flags & ~0x800 or \
+        if made != (3 << 8 | 20) or need > 20 or flags & ~0x800 or \
                 method not in (0, 8) or xlen or clen or disk or iattr or \
                 xattr & 0xffff or size == MAX_FILE or csize == MAX_FILE:
             raise Fail('%s: something the format does not allow' % name)

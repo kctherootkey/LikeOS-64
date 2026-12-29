@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=SoundCraft
+GenericName=Digital Audio Workstation
+GenericName[de]=Tonstudio
+Comment=Record, edit and mix audio and MIDI
+Comment[de]=Audio und MIDI aufnehmen, bearbeiten und mischen
+Exec=soundcraft %F
+TryExec=soundcraft
+Icon=soundcraft
+Terminal=false
+StartupNotify=true
+StartupWMClass=ai.storyteller.soundcraft
+Categories=AudioVideo;Audio;Midi;Mixer;Sequencer;Recorder;
+Keywords=daw;audio;mixer;recording;multitrack;midi;editor;music;
+MimeType=application/x-soundcraft-session;audio/midi;audio/x-wav;audio/flac;audio/mpeg;

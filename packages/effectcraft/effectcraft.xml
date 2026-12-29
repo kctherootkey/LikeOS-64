@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The projects EffectCraft saves.
+     Copyright (C) 2026 The LikeOS Project -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-effectcraft">
+    <comment>EffectCraft project</comment>
+    <comment xml:lang="de">EffectCraft-Projekt</comment>
+    <sub-class-of type="application/json"/>
+    <icon name="effectcraft"/>
+    <glob pattern="*.ecproj"/>
+  </mime-type>
+  <mime-type type="application/x-effectcraft+xml">
+    <comment>EffectCraft project (XML)</comment>
+    <comment xml:lang="de">EffectCraft-Projekt (XML)</comment>
+    <sub-class-of type="application/xml"/>
+    <icon name="effectcraft"/>
+    <glob pattern="*.ecprojx"/>
+  </mime-type>
+</mime-info>

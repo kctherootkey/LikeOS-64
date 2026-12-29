@@ -1349,6 +1349,62 @@ static long show_cpuinfo(struct pfs_node *n, char *buf, long cap)
 	return p;
 }
 
+/* One line of /proc/stat: user, nice, system and idle time in 100ths of a
+ * second, then what is not told apart here (iowait, irq, softirq, steal,
+ * guest, guest_nice). */
+static long stat_cpu_line(char *buf, long cap, long p, const char *name,
+			  uint64_t user, uint64_t system, uint64_t idle)
+{
+	return pfs_printf(buf, cap, p, "%s %llu 0 %llu %llu 0 0 0 0 0 0\n", name,
+			  (unsigned long long)timer_us_to_user_hz(user),
+			  (unsigned long long)timer_us_to_user_hz(system),
+			  (unsigned long long)timer_us_to_user_hz(idle));
+}
+
+/* /proc/stat: what the processors have spent their time on since boot, all
+ * together and each.  A reader takes the difference of two readings; the
+ * times are those the tasks are charged, so both agree. */
+static long show_cpu_times(struct pfs_node *n, char *buf, long cap)
+{
+	uint64_t user = 0, system = 0, idle = 0, switches = 0;
+	uint32_t ncpu = smp_get_cpu_count();
+	long p = 0;
+	(void)n;
+
+	/* The sum is the first line, so the totals are read twice.  They may
+	 * have moved on in between, which no reader compares. */
+	for (uint32_t i = 0; i < ncpu; i++) {
+		percpu_t *cpu = percpu_get(i);
+
+		if (!cpu)
+			continue;
+		user += __atomic_load_n(&cpu->acct_user_us, __ATOMIC_RELAXED);
+		system += __atomic_load_n(&cpu->acct_system_us,
+					  __ATOMIC_RELAXED);
+		idle += __atomic_load_n(&cpu->acct_idle_us, __ATOMIC_RELAXED);
+		switches += __atomic_load_n(&cpu->context_switches,
+					    __ATOMIC_RELAXED);
+	}
+	p = stat_cpu_line(buf, cap, p, "cpu ", user, system, idle);
+	for (uint32_t i = 0; i < ncpu; i++) {
+		percpu_t *cpu = percpu_get(i);
+		char name[16];
+
+		if (!cpu)
+			continue;
+		ksnprintf(name, sizeof(name), "cpu%u", i);
+		p = stat_cpu_line(
+			buf, cap, p, name,
+			__atomic_load_n(&cpu->acct_user_us, __ATOMIC_RELAXED),
+			__atomic_load_n(&cpu->acct_system_us, __ATOMIC_RELAXED),
+			__atomic_load_n(&cpu->acct_idle_us, __ATOMIC_RELAXED));
+	}
+	p = pfs_printf(buf, cap, p, "ctxt %llu\n",
+		       (unsigned long long)switches);
+	return pfs_printf(buf, cap, p, "btime %llu\n",
+			  (unsigned long long)timer_get_boot_epoch());
+}
+
 /* 1 once the late boot work (firmware loads, device bring-up) is done:
  * getty holds the first login prompt back until then. */
 static long show_boot_settled(struct pfs_node *n, char *buf, long cap)
@@ -1408,6 +1464,7 @@ void procfs_init(void)
 		     show_sys_limit, NULL, INOTIFY_MAX_QUEUED);
 	pfs_add_file(&g_procfs, "meminfo", show_meminfo, NULL, 0);
 	pfs_add_file(&g_procfs, "cpuinfo", show_cpuinfo, NULL, 0);
+	pfs_add_file(&g_procfs, "stat", show_cpu_times, NULL, 0);
 	pfs_add_file(&g_procfs, "mounts", show_mounts, NULL, 0);
 	pfs_add_file(&g_procfs, "cmdline", show_boot_cmdline, NULL, 0);
 	pfs_add_file(&g_procfs, "boot_settled", show_boot_settled, NULL, 0);

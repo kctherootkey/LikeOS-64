@@ -2,7 +2,7 @@
   "comment": "Copyright (C) 2026 The LikeOS Project",
   "id": "ai.storyteller.photocraft",
   "name": "PhotoCraft",
-  "version": "0.24.6-1",
+  "version": "0.24.6-2",
   "upstream": { "list": "ports/xorg/packages/packages.list", "package": "photocraft" },
   "type": "application",
   "category": "Graphics",

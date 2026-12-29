@@ -20615,6 +20615,36 @@ static void test_sysfs_procfs(void)
 	if (n > 0)
 		buf[n] = 0;
 	test_result("/proc/meminfo has MemTotal", n > 0 && strstr(buf, "MemTotal") != NULL);
+	/* Busy for half a second: the processors' time went on by about what
+	 * passed on each, and at least that half second of it was work. */
+	unsigned long long cpu_t[2][4] = { { 0 } };
+	int cpu_ok = 1;
+	for (int i = 0; i < 2; i++) {
+		fd = open("/proc/stat", O_RDONLY);
+		n = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+		if (fd >= 0)
+			close(fd);
+		buf[n > 0 ? n : 0] = 0;
+		if (sscanf(buf, "cpu %llu %llu %llu %llu", &cpu_t[i][0],
+			   &cpu_t[i][1], &cpu_t[i][2], &cpu_t[i][3]) != 4)
+			cpu_ok = 0;
+		if (i == 0) {
+			struct timespec t0, t1;
+			clock_gettime(CLOCK_MONOTONIC, &t0);
+			do {
+				clock_gettime(CLOCK_MONOTONIC, &t1);
+			} while ((t1.tv_sec - t0.tv_sec) * 1000 +
+				 (t1.tv_nsec - t0.tv_nsec) / 1000000 < 500);
+		}
+	}
+	long long cpu_busy = (long long)(cpu_t[1][0] + cpu_t[1][2]) -
+			     (long long)(cpu_t[0][0] + cpu_t[0][2]);
+	long long cpu_all = cpu_busy + (long long)cpu_t[1][3] -
+			    (long long)cpu_t[0][3];
+	long cpu_n = sysconf(_SC_NPROCESSORS_ONLN);
+	test_result("/proc/stat counts the processors' time",
+		    cpu_ok && cpu_busy >= 40 && cpu_all >= cpu_busy &&
+			    cpu_all >= 40 * cpu_n);
 	d = opendir("/proc");
 	int found_self = 0, found_pid = 0;
 	if (d) {

@@ -1,0 +1,64 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "ai.storyteller.soundcraft",
+  "name": "SoundCraft",
+  "version": "0.21.0-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "soundcraft" },
+  "type": "application",
+  "category": "Multimedia",
+  "summary": "Record, edit and mix audio and MIDI on many tracks",
+  "description": [
+    "SoundCraft is a digital audio workstation: it records, edits and mixes audio and MIDI on many tracks, with an Edit and a Mix window laid out like the best-known program of its kind.",
+    "It comes with equalizers, compressors, reverbs and other effects, with instruments and a sampler, automation, buses and sends, a MIDI and a score editor, and a demo song.",
+    "It imports WAV, AIFF, FLAC, MP3, AAC, Ogg Vorbis and MIDI files and AAF sessions, and writes a mix as WAV, AIFF or FLAC.",
+    "Sound plays through the audio service of LikeOS, and a microphone records onto the tracks.",
+    "Audio files still open in the Media Player; SoundCraft is in the \"Open With\" menu of WAV, FLAC and MP3 files, and opens MIDI files and its own sessions.",
+    "MIDI keyboards are not supported, as LikeOS has no driver for them, and plugins made for other systems do not load.",
+    "SoundCraft is young and changes quickly: keep a copy of important sessions.",
+    "It starts in the colours of LikeOS Classic; its own dark appearance is in the settings."
+  ],
+  "homepage": "https://getartcraft.com/apps/soundcraft",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "overlay:usr/share/doc/soundcraft/LICENSE-MIT",
+    "overlay:usr/share/doc/soundcraft/LICENSE-APACHE",
+    "overlay:usr/share/doc/soundcraft/NOTICE"
+  ],
+  "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
+  "entrypoint": "bin/soundcraft",
+  "desktop_entry": "ai.storyteller.soundcraft.desktop",
+  "icon": "soundcraft",
+  "dependencies": [
+    { "name": "org.freedesktop.fontconfig", "version": ">=2.13",
+      "reason": "Loaded by the program while it runs, to find fonts." },
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.x.libx11", "version": ">=1.6",
+      "reason": "Loaded by the program while it runs, for its window." }
+  ],
+  "files": [
+    { "from": "overlay:usr/bin/soundcraft", "to": "bin/" },
+    { "from": "overlay:usr/bin/soundcraft-cli", "to": "bin/" },
+    { "from": "overlay:usr/bin/soundcraft-desktop", "to": "bin/",
+      "comment": "The desktop's file dialogs; the program looks for it beside itself." },
+    { "from": "overlay:usr/share/doc/soundcraft", "to": "share/doc/soundcraft/",
+      "comment": "The licences of the fonts and of the libraries inside the program." },
+    { "from": "ai.storyteller.soundcraft.desktop", "to": "share/applications/" },
+    { "from": "soundcraft.xml", "to": "share/mime/packages/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/soundcraft.desktop" },
+    { "from": "icons/hicolor", "to": "share/icons/hicolor/" },
+    { "from": "icons/hicolor", "to": "share/icons/LikeOS/" },
+    { "from": "icons/LikeOS-CDE", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/soundcraft", "source": "bin/soundcraft" },
+    { "kind": "link", "path": "/usr/bin/soundcraft-cli", "source": "bin/soundcraft-cli" },
+    { "kind": "copy", "path": "/usr/share/applications/ai.storyteller.soundcraft.desktop",
+      "source": "share/applications/ai.storyteller.soundcraft.desktop" },
+    { "kind": "copy", "path": "/usr/share/mime/packages/ai.storyteller.soundcraft.xml",
+      "source": "share/mime/packages/soundcraft.xml" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*.png" },
+    { "kind": "shortcut", "path": "soundcraft.desktop",
+      "source": "share/desktop/soundcraft.desktop" }
+  ]
+}

@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=FilmCraft
+GenericName=Video Editor
+GenericName[de]=Videobearbeitung
+Comment=Cut films, with color, sound, titles and effects
+Comment[de]=Filme schneiden, mit Farbe, Ton, Titeln und Effekten
+Exec=filmcraft %F
+TryExec=filmcraft
+Icon=filmcraft
+Terminal=false
+StartupNotify=true
+StartupWMClass=ai.storyteller.filmcraft
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=video;film;movie;editor;cut;timeline;color;grading;nle;
+MimeType=application/x-filmcraft;application/mxf;video/mp4;video/x-matroska;video/webm;

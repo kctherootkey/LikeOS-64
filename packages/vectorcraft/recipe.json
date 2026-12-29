@@ -1,0 +1,63 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "ai.storyteller.vectorcraft",
+  "name": "VectorCraft",
+  "version": "0.27.0-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "vectorcraft" },
+  "type": "application",
+  "category": "Graphics",
+  "summary": "Draw illustrations, logos and diagrams from curves and shapes",
+  "description": [
+    "VectorCraft is an editor for vector graphics: pens, shapes, brushes, gradients, text on paths, layers, artboards, effects, tracing of pictures and more, laid out like the best-known program of its kind.",
+    "It opens and saves its own drawings and SVG, PDF, EPS and .ai files, reads DXF and DWG plans and drawings of other programs, and exports PNG, JPEG, WebP and TIFF pictures.",
+    "SVG files open in it from the desktop while it is installed. PDF files and photos still open where they did; VectorCraft is in their \"Open With\" menu.",
+    "It calculates drawings with the processor, as on every system, and shows its window through OpenGL.",
+    "It sends cut jobs to cutting machines on the network and to files; those on USB or a serial cable are not reached from LikeOS.",
+    "VectorCraft is young and changes quickly: keep a copy of important drawings.",
+    "It starts in the colours of LikeOS Classic; its own darker ones are in the settings."
+  ],
+  "homepage": "https://getartcraft.com/apps/vectorcraft",
+  "license": "MIT OR Apache-2.0",
+  "license_files": [
+    "overlay:usr/share/doc/vectorcraft/LICENSE-MIT",
+    "overlay:usr/share/doc/vectorcraft/LICENSE-APACHE",
+    "overlay:usr/share/doc/vectorcraft/NOTICE"
+  ],
+  "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
+  "entrypoint": "bin/vectorcraft",
+  "desktop_entry": "ai.storyteller.vectorcraft.desktop",
+  "icon": "vectorcraft",
+  "dependencies": [
+    { "name": "org.freedesktop.fontconfig", "version": ">=2.13",
+      "reason": "Loaded by the program while it runs, to find fonts." },
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "org.x.libx11", "version": ">=1.6",
+      "reason": "Loaded by the program while it runs, for its window." }
+  ],
+  "files": [
+    { "from": "overlay:usr/bin/vectorcraft", "to": "bin/" },
+    { "from": "overlay:usr/bin/vectorcraft-cli", "to": "bin/" },
+    { "from": "overlay:usr/bin/vectorcraft-desktop", "to": "bin/",
+      "comment": "The desktop's file dialogs; the program looks for it beside itself." },
+    { "from": "overlay:usr/share/doc/vectorcraft", "to": "share/doc/vectorcraft/",
+      "comment": "The licences of the fonts and of the libraries inside the program." },
+    { "from": "ai.storyteller.vectorcraft.desktop", "to": "share/applications/" },
+    { "from": "vectorcraft.xml", "to": "share/mime/packages/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/vectorcraft.desktop" },
+    { "from": "icons/hicolor", "to": "share/icons/hicolor/" },
+    { "from": "icons/hicolor", "to": "share/icons/LikeOS/" },
+    { "from": "icons/LikeOS-CDE", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/vectorcraft", "source": "bin/vectorcraft" },
+    { "kind": "link", "path": "/usr/bin/vectorcraft-cli", "source": "bin/vectorcraft-cli" },
+    { "kind": "copy", "path": "/usr/share/applications/ai.storyteller.vectorcraft.desktop",
+      "source": "share/applications/ai.storyteller.vectorcraft.desktop" },
+    { "kind": "copy", "path": "/usr/share/mime/packages/ai.storyteller.vectorcraft.xml",
+      "source": "share/mime/packages/vectorcraft.xml" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*.png" },
+    { "kind": "shortcut", "path": "vectorcraft.desktop",
+      "source": "share/desktop/vectorcraft.desktop" }
+  ]
+}

@@ -188,10 +188,15 @@
 !/ports/xorg/packages/deckcraft/
 !/ports/xorg/packages/lightcraft/
 !/ports/xorg/packages/photocraft/
-#     The archives of WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft
-#     and PhotoCraft, unlike the others, are not tracked: 70 MB for every new
-#     release, and there are many.  fetch.sh gets them; the crates they are
-#     made of come over the network in any case (.cargo/).
+!/ports/xorg/packages/filmcraft/
+!/ports/xorg/packages/soundcraft/
+!/ports/xorg/packages/effectcraft/
+!/ports/xorg/packages/vectorcraft/
+#     The archives of WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft,
+#     PhotoCraft, FilmCraft, SoundCraft, EffectCraft and VectorCraft, unlike the
+#     others, are not tracked: up to 70 MB for every new release, and there are many.
+#     fetch.sh gets them; the crates they are made of come over the network in
+#     any case (.cargo/).
 /ports/xorg/packages/wordcraft-*.tar.gz
 /ports/xorg/packages/craft-*.tar.gz
 /ports/xorg/packages/gridcraft-*.tar.gz
@@ -206,6 +211,12 @@
 /ports/xorg/packages/photocraft-*.tar.gz
 /ports/xorg/packages/fonts-photocraft-*.tar.gz
 /ports/xorg/packages/i18n-photocraft-*.tar.gz
+/ports/xorg/packages/filmcraft-*.tar.gz
+/ports/xorg/packages/fonts-filmcraft-*.tar.gz
+/ports/xorg/packages/soundcraft-*.tar.gz
+/ports/xorg/packages/effectcraft-*.tar.gz
+/ports/xorg/packages/vectorcraft-*.tar.gz
+/ports/xorg/packages/fonts-vectorcraft-*.tar.gz
 /ports/xorg/packages/.cargo/
 #     Not listed, therefore tracked, and all required to build from a clone:
 #     packages.list (the manifest), fetch/unpack/build/stage/clean.sh, and

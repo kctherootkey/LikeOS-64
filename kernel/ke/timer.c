@@ -1730,6 +1730,18 @@ void timer_irq_handler(int from_user)
 		 * a wait -- and that is its system time. */
 		if (!skip && sched_is_smp() && cur->on_cpu != this_cpu_id())
 			skip = 1;
+		/* The same interval in this CPU's own totals. */
+		if (sched_is_smp()) {
+			percpu_t *cpu = this_cpu();
+			uint64_t *total =
+				skip ? &cpu->acct_idle_us :
+				cur->privilege == TASK_USER && from_user ?
+				       &cpu->acct_user_us :
+				       &cpu->acct_system_us;
+
+			__atomic_store_n(total, *total + delta_us,
+					 __ATOMIC_RELAXED);
+		}
 		if (!skip && delta_us) {
 			/* What the interrupt landed in is on the interrupt
 			 * frame the caller read for us.  The task's

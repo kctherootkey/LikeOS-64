@@ -421,39 +421,58 @@ int panel_text(cairo_t *cr, double x, double cy, double w, const char *text,
 /* Load and memory                                                           */
 /* ------------------------------------------------------------------------ */
 
-void panel_load_init(struct panel_load *m)
+/* What the processors have spent since boot, in 100ths of a second: at work,
+ * and in all.  The first line of /proc/stat holds the sums; of its fields the
+ * fourth is the idle time and the fifth the time idle with a disk to wait for,
+ * and the two last are part of the first two already. */
+gboolean panel_load_times(const char *stat, unsigned long long *busy,
+			  unsigned long long *all)
 {
-	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	unsigned long long v[8] = { 0 };
+	int n = sscanf(stat, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+		       &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
 
-	memset(m, 0, sizeof(*m));
-	m->ncpu = (n > 0) ? (int)n : 1;
+	if (n < 4)
+		return FALSE;
+	*all = 0;
+	for (int i = 0; i < 8; i++)
+		*all += v[i];
+	*busy = *all - v[3] - v[4];
+	return TRUE;
 }
 
-/* Read one sample.
- *
- * loads[0] is the 1-minute average in 16.16 fixed point, which is exactly what
- * top(1) divides by 65536.0 to print; dividing again by the processor count
- * turns "runnable tasks" into "share of the machine".  Full height therefore
- * means every core busy, not one -- on a four-core machine the latter reads
- * alarmingly, filling most of the graph while the CPUs are nearly idle.
- *
- * Memory in use is total minus available rather than total minus free: free
- * counts only untouched pages, so a system with a warm page cache reports
- * itself nearly full when almost all of that is reclaimable.  `available' is
- * the kernel's own estimate of what a new allocation could get, and is the
- * number top's used figure is built from. */
-void panel_load_sample(struct panel_load *m)
+static gboolean read_times(unsigned long long *busy, unsigned long long *all)
 {
-	struct sysinfo si;
+	char buf[256];
+	size_t n;
+	FILE *f = fopen("/proc/stat", "re");
 
-	if (sysinfo(&si) != 0)
+	if (!f)
+		return FALSE;
+	n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+	return panel_load_times(buf, busy, all);
+}
+
+void panel_load_init(struct panel_load *m)
+{
+	memset(m, 0, sizeof(*m));
+	if (!read_times(&m->busy, &m->all))
+		m->busy = m->all = 0;
+}
+
+void panel_load_add(struct panel_load *m, unsigned long long busy,
+		    unsigned long long all)
+{
+	double frac;
+
+	/* Nothing has passed yet: right after panel_load_init(). */
+	if (all <= m->all || busy < m->busy)
 		return;
-
-	double la = (double)si.loads[0] / 65536.0;
-	double frac = la / (double)m->ncpu;
-
-	if (frac < 0.0)
-		frac = 0.0;
+	frac = (double)(busy - m->busy) / (double)(all - m->all);
+	m->busy = busy;
+	m->all = all;
 	if (frac > 1.0)
 		frac = 1.0;
 
@@ -464,6 +483,29 @@ void panel_load_sample(struct panel_load *m)
 			sizeof(m->load[0]) * (PANEL_LOAD_HISTORY - 1));
 		m->load[PANEL_LOAD_HISTORY - 1] = frac;
 	}
+}
+
+/* Read one sample.
+ *
+ * The processor's is the share of the time since the last sample that all
+ * processors together were at work.  Full height therefore means every core
+ * busy, not one.  It is not the load average: that is a mean over the last
+ * minute, which still shows a job minutes after it is done.
+ *
+ * Memory in use is total minus available rather than total minus free: free
+ * counts only untouched pages, so a system with a warm page cache reports
+ * itself nearly full when almost all of that is reclaimable.  `available' is
+ * the kernel's own estimate of what a new allocation could get, and is the
+ * number top's used figure is built from. */
+void panel_load_sample(struct panel_load *m)
+{
+	unsigned long long busy, all;
+	struct sysinfo si;
+
+	if (read_times(&busy, &all))
+		panel_load_add(m, busy, all);
+	if (sysinfo(&si) != 0)
+		return;
 
 	if (si.totalram > 0) {
 		unsigned long avail = si.available ? si.available : si.freeram;

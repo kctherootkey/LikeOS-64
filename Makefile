@@ -4795,7 +4795,8 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# Without a theme installed libXcursor falls back to the X core cursor
 	# font, whose "watch" is a 1-bit wristwatch; this replaces the busy
 	# cursors with an animated busy ring, adds the resize and link pointers
-	# GTK asks for by names the core font does not have, and leaves every
+	# GTK asks for by names the core font does not have and the hands for
+	# what is dragged about under the pointer, and leaves every
 	# other cursor to the fallback, which is why the theme is under a
 	# megabyte.
 	mkdir -p $(BUILD_DIR)/hosttools
