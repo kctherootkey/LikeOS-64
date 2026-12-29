@@ -4,6 +4,7 @@
 
 #include <efi.h>
 #include <efilib.h>
+#include <efipciio.h>
 
 #include "bootcommon.h"
 
@@ -2655,6 +2656,56 @@ static BOOLEAN under_hypervisor(void) {
     return (c >> 31) & 1;
 }
 
+/* A display adapter only a virtual machine has.  The processor does not
+ * always say that it is a virtual one: VirtualBox sets the hypervisor bit
+ * only for a guest it runs with a paravirtualization interface.  The adapter
+ * the display is on cannot be mistaken, though: these vendors make no
+ * physical ones. */
+static BOOLEAN virtual_display_adapter(void) {
+    static const UINT16 vendors[] = {
+        0x15AD, /* VMware SVGA II, also VirtualBox's VMSVGA and VBoxSVGA */
+        0x80EE, /* VirtualBox VBoxVGA */
+        0x1234, /* QEMU/Bochs standard VGA */
+        0x1AF4, /* virtio */
+        0x1B36, /* QXL */
+        0x1414, /* Hyper-V */
+        0x1AB8, /* Parallels */
+    };
+    EFI_GUID pci_guid = EFI_PCI_IO_PROTOCOL_GUID;
+    EFI_HANDLE *handles = NULL;
+    UINTN nhandles = 0;
+    BOOLEAN found = FALSE;
+
+    if (EFI_ERROR(uefi_call_wrapper(BS->LocateHandleBuffer, 5, ByProtocol,
+                                    &pci_guid, NULL, &nhandles, &handles)) || !handles)
+        return FALSE;
+    for (UINTN h = 0; h < nhandles && !found; h++) {
+        EFI_PCI_IO_PROTOCOL *pci = NULL;
+        UINT32 id = 0, class_rev = 0;
+
+        if (EFI_ERROR(uefi_call_wrapper(BS->HandleProtocol, 3, handles[h],
+                                        &pci_guid, (VOID **)&pci)) || !pci)
+            continue;
+        if (EFI_ERROR(uefi_call_wrapper(pci->Pci.Read, 5, pci, EfiPciIoWidthUint32,
+                                        0x00, 1, &id)) ||
+            EFI_ERROR(uefi_call_wrapper(pci->Pci.Read, 5, pci, EfiPciIoWidthUint32,
+                                        0x08, 1, &class_rev)))
+            continue;
+        if ((class_rev >> 24) != 0x03) /* display controller */
+            continue;
+        for (UINTN i = 0; i < sizeof(vendors) / sizeof(vendors[0]); i++) {
+            if ((id & 0xFFFF) != vendors[i])
+                continue;
+            serial_puts("GOP: virtual display adapter "); serial_puthex(id);
+            serial_putc('\n');
+            found = TRUE;
+            break;
+        }
+    }
+    uefi_call_wrapper(BS->FreePool, 1, handles);
+    return found;
+}
+
 /* Parse decimal digits at *p (before end); 0 digits gives FALSE. */
 static BOOLEAN parse_dec(const char **p, const char *end, UINT32 *out) {
     UINT32 v = 0;
@@ -2797,7 +2848,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     } else {
         UINT32 saved_w = 0, saved_h = 0;
         BOOLEAN have_saved = read_saved_resolution(&saved_w, &saved_h);
-        BOOLEAN vm = under_hypervisor();
+        BOOLEAN hypervisor = under_hypervisor();
+        BOOLEAN vm = hypervisor || virtual_display_adapter();
         UINT32 selected_mode = gop->Mode->Mode;  // Default to current mode
         INT32 pick = -1;
 
@@ -2852,15 +2904,15 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         }
 
         if (pick < 0 && vm) {
-            // Under a hypervisor nothing tells the guest how large the
+            // In a virtual machine nothing tells the guest how large the
             // display in front of the user is, and the firmware offers
             // whatever its device can scan out -- up to 7680x4320 on some.
             // So a fixed size the window is expected to hold, the one a
             // virtual machine's display driver comes up in as well
             // (kernel/dev/video/vmsvga2.c, gpu/vmwgfx/vmw_drv.c).
             pick = gop_find_mode(gop, SCREEN_VM_WIDTH, SCREEN_VM_HEIGHT);
-            serial_puts(pick >= 0 ? "GOP: hypervisor, fixed size\n"
-                                  : "GOP: hypervisor, fixed size not offered\n");
+            serial_puts(pick >= 0 ? "GOP: virtual machine, fixed size\n"
+                                  : "GOP: virtual machine, fixed size not offered\n");
         } else if (pick < 0) {
             // Real hardware: a preference table, largest first.  The large
             // build tries every standard size above 1920x1200 first, so a
@@ -2920,7 +2972,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         g_boot_info.display_magic = BOOT_DISPLAY_MAGIC;
         g_boot_info.display_saved_width = have_saved ? saved_w : 0;
         g_boot_info.display_saved_height = have_saved ? saved_h : 0;
-        g_boot_info.hypervisor = vm ? 1 : 0;
+        g_boot_info.hypervisor = hypervisor ? 1 : 0;
         
         // Set the selected mode if different from current
         if (selected_mode != gop->Mode->Mode) {

@@ -339,6 +339,17 @@ static void vt_apply_sgr(struct vt_state *vt)
  * Cell buffer helpers
  * ======================================================================== */
 
+/* Columns of a row the cell buffer holds.  The screen can be wider than that
+ * (more than VT_MAX_COLS characters fit on one above some 2050 pixels); what
+ * lies beyond is only on the screen, and copying it here would run into the
+ * next row and, on the last ones, past the end of the buffer. */
+static int vt_cell_cols(const struct vt_state *vt)
+{
+	int cols = vt->cols > 0 ? vt->cols : 80;
+
+	return cols > VT_MAX_COLS ? VT_MAX_COLS : cols;
+}
+
 /* Fill cells in row, columns [col_start..col_end] with a blank cell
  * using the current resolved background color.                          */
 static void vt_cells_fill_row_range(struct vt_state *vt, int row, int col_start,
@@ -364,7 +375,7 @@ static void vt_cells_scroll_up(struct vt_state *vt, int n, int top, int bot)
 {
 	if (n <= 0)
 		return;
-	int cols = vt->cols > 0 ? vt->cols : 80;
+	int cols = vt_cell_cols(vt);
 	int move = bot - top - n + 1;
 	if (move > 0) {
 		for (int r = top; r < top + move && r < VT_MAX_ROWS; r++) {
@@ -386,7 +397,7 @@ static void vt_cells_scroll_down(struct vt_state *vt, int n, int top, int bot)
 {
 	if (n <= 0)
 		return;
-	int cols = vt->cols > 0 ? vt->cols : 80;
+	int cols = vt_cell_cols(vt);
 	int move = bot - top - n + 1;
 	if (move > 0) {
 		for (int r = bot; r >= top + n && r >= 0; r--) {
@@ -422,7 +433,7 @@ static void vt_cells_delete_lines(struct vt_state *vt, int n,
 static void vt_cells_insert_chars(struct vt_state *vt, int n)
 {
 	int row = vt->cur_row;
-	int cols = vt->cols > 0 ? vt->cols : 80;
+	int cols = vt_cell_cols(vt);
 	if (row < 0 || row >= VT_MAX_ROWS)
 		return;
 	int start = vt->cur_col;
@@ -440,10 +451,14 @@ static void vt_cells_insert_chars(struct vt_state *vt, int n)
 static void vt_cells_delete_chars(struct vt_state *vt, int n)
 {
 	int row = vt->cur_row;
-	int cols = vt->cols > 0 ? vt->cols : 80;
+	int cols = vt_cell_cols(vt);
 	if (row < 0 || row >= VT_MAX_ROWS)
 		return;
 	int start = vt->cur_col;
+	if (start >= cols)
+		return; /* right of what the buffer holds */
+	if (n > cols - start)
+		n = cols - start;
 	int move = cols - start - n;
 	if (move > 0) {
 		vt_memmove(&vt->cells[row * VT_MAX_COLS + start],
