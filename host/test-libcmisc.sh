@@ -6,8 +6,10 @@
 # flags) and strtof(), strtod() and strtold() (src/stdlib/strtod.c), strtol(),
 # wcstol(), wcstod() and their families (src/stdlib/strtol.c,
 # src/locale/wcsto.c) and the scanf family for bytes and wide characters
-# (src/stdio/vfscanf.c) and wprintf() and its family (src/stdio/wprintf.c), with AddressSanitizer and UndefinedBehaviorSanitizer; the
-# control-message functions of <sys/socket.h>; the C++ meaning of __THROW in
+# (src/stdio/vfscanf.c) and wprintf() and its family (src/stdio/wprintf.c) and
+# ether_ntoa() and ether_aton() (src/net/ether.c) and regexec() with
+# REG_STARTEND (src/regex/regex.c), alone and in sed (user/bin/sed.c), with
+# AddressSanitizer and UndefinedBehaviorSanitizer; the control-message functions of <sys/socket.h>; the C++ meaning of __THROW in
 # <sys/cdefs.h> (noexcept, throw() before C++11); and the headers as
 # Chromium's C++ sees them (host/libcmisc/headers.cc: NULL, the allocator
 # family's __THROW, no upper-case SYS_* names, the sandbox's kernel-interface
@@ -37,6 +39,39 @@ $CC $SAN -Wall -Wextra -Werror -Wno-nonnull-compare \
 	host/libcmisc/test_catalog.c user/lib/libc/src/misc/nl_catalog.c \
 	-o "$OUT/test_catalog"
 TMPDIR="$OUT" "$OUT/test_catalog"
+
+# Ethernet addresses as text.
+$CC $SAN -Wall -Wextra -Werror \
+	-Dether_ntoa=lk_ether_ntoa -Dether_ntoa_r=lk_ether_ntoa_r \
+	-Dether_aton=lk_ether_aton -Dether_aton_r=lk_ether_aton_r \
+	host/libcmisc/test_ether.c user/lib/libc/src/net/ether.c \
+	-o "$OUT/test_ether"
+"$OUT/test_ether"
+
+# Searching a part of a text, and sed, which goes through a line with it.
+RE="-Dregcomp=lk_regcomp -Dregexec=lk_regexec -Dregfree=lk_regfree -Dregerror=lk_regerror"
+$CC $SAN $RE -c user/lib/libc/src/regex/regex.c -o "$OUT/regex.o"
+$CC $SAN -Wall -Wextra -Werror host/libcmisc/test_regex.c "$OUT/regex.o" \
+	-o "$OUT/test_regex"
+"$OUT/test_regex"
+$CC $SAN $RE user/bin/sed.c "$OUT/regex.o" -o "$OUT/sed"
+sed_is() { # expected, text, arguments
+	want=$1 text=$2
+	shift 2
+	got=$(printf '%s\n' "$text" | ASAN_OPTIONS=detect_leaks=0 "$OUT/sed" "$@")
+	[ "$got" = "$want" ] || {
+		echo "FAIL sed $*: \"$got\", expected \"$want\""
+		exit 1
+	}
+}
+sed_is 'bb b bb' 'a b a' 's/a/bb/g'
+sed_is 'a%20b%2C%20c%25' 'a b, c%' -e 's/%/%25/g' -e 's/ /%20/g' -e 's/,/%2C/g'
+sed_is 'a b X' 'a b a' 's/a/X/2'
+sed_is '-a-b-' 'ab' 's/x*/-/g'
+sed_is 'Xaa' 'aaa' 's/^a/X/g'
+sed_is '[a][b]' 'ab' 's/\(.\)/[\1]/g'
+sed_is '' 'aaa' 's/a//g'
+echo "sed: passed"
 
 # __THROW: the header alone, as C++ sees it.
 for std in c++17:1 c++03:0; do

@@ -392,18 +392,15 @@ int64_t sys_arch_prctl(uint64_t code, uint64_t addr)
 
 	case ARCH_SET_GS: {
 		/* Reject kernel addresses (top bit set) — same rationale as
-             * ARCH_SET_FS above.  Even though task_load_tls today does
-             * not push gs_base into MSR_GS_BASE (the kernel manages %gs
-             * exclusively for per-CPU data), the field is exposed by
-             * ARCH_GET_GS and could be picked up by future code; refuse
-             * the bad value at the API boundary. */
+             * ARCH_SET_FS above. */
 		if (addr != 0 && (addr >> 47) != 0)
 			return -EINVAL;
-		cur->gs_base = addr;
+		task_user_gs_set(cur, addr);
 		return 0;
 	}
 
 	case ARCH_GET_GS:
+		task_user_gs_sync(cur);
 		/* copy_to_user(): no write into a PROT_NONE page. */
 		if (copy_to_user((void *)addr, &cur->gs_base,
 				 sizeof(uint64_t)) != 0)

@@ -603,22 +603,9 @@ static smp_nmi_capture_t g_nmi_capture[MAX_CPUS];
 
 int smp_nmi_capture_record(uint64_t *regs)
 {
-	/* CRITICAL: this runs on the IST2 stack from the NMI vector, BEFORE
-     * isr_common_stub does any swapgs (it doesn't).  If the NMI
-     * interrupted user mode, GS_BASE is still the user task's TLS base
-     * and any %gs: access — including this_cpu_id() and this_cpu() —
-     * would dereference user memory.  In musl/glibc, gs_base is often 0
-     * or unmapped near 0, so the %gs:104 read used by the stack
-     * protector or the %gs:128 read used by this_cpu_id() would #PF.
-     * That nested fault is then routed by exception_handler's INT 14
-     * path as a user-mode SIGSEGV, silently killing whichever user task
-     * was running on the NMI target — observed as "one tmux pane stops
-     * printing while the other keeps going."
-     *
-     * Defensive policy: if CS in the iret frame is user (CPL=3), do not
-     * touch per-CPU state at all and just absorb the NMI.  We can't
-     * usefully capture a stuck-CPU diagnostic from a CPU that was
-     * actively running user code anyway.
+	/* If CS in the iret frame is user (CPL=3), just absorb the NMI: a
+     * CPU that was running user code is not stuck in the kernel, and there
+     * is nothing to capture.
      *
      * Similarly: even in kernel mode, if armed != 1 (no probe pending
      * for this CPU, or already captured by a previous NMI), absorb
@@ -628,12 +615,12 @@ int smp_nmi_capture_record(uint64_t *regs)
 
 	uint64_t cs = regs[SMP_REGS_CS];
 	if ((cs & 3) == 3) {
-		/* NMI interrupted user mode — refuse to touch %gs: and absorb. */
+		/* NMI interrupted user mode: absorb. */
 		return 1;
 	}
 
-	/* Kernel mode: safe to use the kernel GS base.  Use the per-CPU
-     * armed flag as the "this NMI is mine" signal. */
+	/* Kernel mode.  Use the per-CPU armed flag as the "this NMI is mine"
+     * signal. */
 	uint32_t cpu = this_cpu_id();
 	if (cpu >= MAX_CPUS)
 		return 1; /* absorb rather than oops on garbage */

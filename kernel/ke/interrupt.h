@@ -186,6 +186,10 @@ extern void isr31(void);
 
 // TSS management for user mode
 void tss_set_kernel_stack(uint64_t stack_top);
+
+/* Where this CPU's NMI, double fault and machine check find its per-CPU data
+ * (isr_ist_stub in interrupt.asm). */
+void ist_set_percpu(uint32_t cpu_id, void *percpu);
 uint64_t tss_get_kernel_stack(void);
 
 // Per-CPU TSS initialization for Application Processors

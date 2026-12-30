@@ -283,6 +283,32 @@ int dn_comp(const char *src, unsigned char *dst, int dstsiz,
 	return (int)(out - dst);
 }
 
+unsigned int ns_get16(const unsigned char *src)
+{
+	unsigned int s;
+
+	NS_GET16(s, src);
+	return s;
+}
+
+unsigned long ns_get32(const unsigned char *src)
+{
+	unsigned long l;
+
+	NS_GET32(l, src);
+	return l;
+}
+
+void ns_put16(unsigned int s, unsigned char *dst)
+{
+	NS_PUT16(s, dst);
+}
+
+void ns_put32(unsigned long l, unsigned char *dst)
+{
+	NS_PUT32(l, dst);
+}
+
 int dn_skipname(const unsigned char *ptr, const unsigned char *eom)
 {
 	const unsigned char *p = ptr;

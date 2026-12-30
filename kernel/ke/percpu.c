@@ -5,6 +5,7 @@
 
 #include <kernel/ke/vdso.h>
 #include <kernel/ke/percpu.h>
+#include <kernel/ke/interrupt.h>
 #include <kernel/io/console.h>
 #include <kernel/mm/memory.h>
 #include <kernel/hal/acpi.h>
@@ -42,6 +43,8 @@ __no_stack_protector void percpu_init(void)
 	// then activate GS so stack-protected callees can read gs:104.
 	g_bsp_percpu.stack_canary = generate_stack_canary();
 	write_gs_base((uint64_t)&g_bsp_percpu);
+	write_kernel_gs_base(0);
+	ist_set_percpu(0, &g_bsp_percpu);
 	g_bsp_percpu.cpu_id = 0;
 	g_bsp_percpu.apic_id = 0; // Will be updated from LAPIC
 	g_bsp_percpu.current_task = NULL;
@@ -96,6 +99,8 @@ __no_stack_protector void percpu_init_cpu(uint32_t cpu_id, uint32_t apic_id)
 	// Seed a unique CSPRNG-backed canary (GS→BSP percpu is valid here).
 	percpu->stack_canary = generate_stack_canary();
 	write_gs_base((uint64_t)percpu);
+	write_kernel_gs_base(0);
+	ist_set_percpu(cpu_id, percpu);
 	percpu->cpu_id = cpu_id;
 	percpu->apic_id = apic_id;
 	/* The processor number the vDSO's getcpu() reads. */

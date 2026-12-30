@@ -63,6 +63,40 @@ static inline int __atomic_xchg(volatile int *ptr, int new_val)
 	return __sync_lock_test_and_set(ptr, new_val);
 }
 
+/* Does the mutex know its owner?  A normal one does not ask who locks and who
+ * unlocks it, and an adaptive one is a normal one that spins. */
+static inline int __knows_owner(const pthread_mutex_t *mutex)
+{
+	return mutex->type == PTHREAD_MUTEX_RECURSIVE ||
+	       mutex->type == PTHREAD_MUTEX_ERRORCHECK;
+}
+
+/* How often an adaptive mutex looks again before it sleeps: a few hundred
+ * nanoseconds, less than going to sleep and being woken costs. */
+#define ADAPTIVE_SPINS 100
+
+/* The lock word is taken: watch it for a moment.  Returns MUTEX_UNLOCKED with
+ * the mutex locked, or what the word was at the end. */
+static int __adaptive_spin(pthread_mutex_t *mutex)
+{
+	int old = MUTEX_LOCKED;
+
+	for (int i = 0; i < ADAPTIVE_SPINS; i++) {
+		__builtin_ia32_pause();
+		old = __atomic_load_n(&mutex->state, __ATOMIC_RELAXED);
+		/* Others sleep already: get in line behind them. */
+		if (old == MUTEX_CONTENDED)
+			return old;
+		if (old == MUTEX_UNLOCKED) {
+			old = __atomic_cas(&mutex->state, MUTEX_UNLOCKED,
+					   MUTEX_LOCKED);
+			if (old != MUTEX_LOCKED)
+				return old;
+		}
+	}
+	return old;
+}
+
 // Get current thread ID (cached in the TCB; see __pthread_tid)
 static inline pid_t __gettid(void)
 {
@@ -289,7 +323,8 @@ int pthread_mutexattr_settype(pthread_mutexattr_t *attr, int type)
 	if (!attr)
 		return EINVAL;
 	if (type != PTHREAD_MUTEX_NORMAL && type != PTHREAD_MUTEX_RECURSIVE &&
-	    type != PTHREAD_MUTEX_ERRORCHECK) {
+	    type != PTHREAD_MUTEX_ERRORCHECK &&
+	    type != PTHREAD_MUTEX_ADAPTIVE_NP) {
 		return EINVAL;
 	}
 	attr->type = type;
@@ -440,7 +475,7 @@ int pthread_mutex_lock(pthread_mutex_t *mutex)
 	pid_t tid = __gettid();
 
 	// Handle recursive and error-checking mutexes
-	if (mutex->type != PTHREAD_MUTEX_NORMAL) {
+	if (__knows_owner(mutex)) {
 		// Check if we already own it
 		if (mutex->owner_tid == tid) {
 			if (mutex->type == PTHREAD_MUTEX_RECURSIVE) {
@@ -462,6 +497,9 @@ int pthread_mutex_lock(pthread_mutex_t *mutex)
 
 		return 0;
 	}
+
+	if (mutex->type == PTHREAD_MUTEX_ADAPTIVE_NP && old == MUTEX_LOCKED)
+		old = __adaptive_spin(mutex);
 
 	// Slow path: need to wait
 	// First, mark mutex as contended
@@ -589,7 +627,7 @@ int pthread_mutex_unlock(pthread_mutex_t *mutex)
 	pid_t tid = __gettid();
 
 	// Ownership check for error-checking and recursive mutexes
-	if (mutex->type != PTHREAD_MUTEX_NORMAL) {
+	if (__knows_owner(mutex)) {
 		if (mutex->owner_tid != tid) {
 			return EPERM;
 		}

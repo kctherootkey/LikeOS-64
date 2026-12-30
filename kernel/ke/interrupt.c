@@ -142,6 +142,9 @@ static struct tss_entry tss; // BSP TSS
 // 4 KiB PTE.  4096 + 8192 = 12288 = 3·PAGE_SIZE — OK.
 #define IST_USABLE_SIZE 8192
 #define IST_TOTAL_SIZE (PAGE_SIZE + IST_USABLE_SIZE)
+/* The stack begins below one 16-byte slot, whose first half holds the CPU's
+ * per-CPU pointer: see ist_set_percpu(). */
+#define IST_TOP (IST_TOTAL_SIZE - 16)
 _Static_assert((IST_TOTAL_SIZE & (PAGE_SIZE - 1)) == 0,
 	       "IST_TOTAL_SIZE must be a multiple of PAGE_SIZE so per-AP "
 	       "stack rows are page-aligned and guard pages do not "
@@ -2742,6 +2745,23 @@ void interrupts_init()
 	kprintf("Interrupt system initialized\n");
 }
 
+/* These three events can strike while the program's GS base is loaded in
+ * kernel mode, and then nothing in a register names the CPU -- but the stack
+ * they run on belongs to exactly one.  Called with the per-CPU data of a CPU
+ * as soon as it exists. */
+void ist_set_percpu(uint32_t cpu_id, void *percpu)
+{
+	uint8_t *stacks[3];
+
+	if (cpu_id >= MAX_CPUS_TSS)
+		return;
+	stacks[0] = cpu_id ? ap_ist1_stacks[cpu_id] : bsp_ist1_stack;
+	stacks[1] = cpu_id ? ap_ist2_stacks[cpu_id] : bsp_ist2_stack;
+	stacks[2] = cpu_id ? ap_ist3_stacks[cpu_id] : bsp_ist3_stack;
+	for (int i = 0; i < 3; i++)
+		*(void *volatile *)(stacks[i] + IST_TOP) = percpu;
+}
+
 void tss_init()
 {
 	BUILD_BUG_ON(IST_TOTAL_SIZE < PAGE_SIZE + 512);
@@ -2750,11 +2770,11 @@ void tss_init()
 
 	// Configure IST entries for critical exceptions
 	// IST1: Double Fault - MUST have separate stack to avoid triple fault
-	tss.ist1 = (uint64_t)(bsp_ist1_stack + IST_TOTAL_SIZE);
+	tss.ist1 = (uint64_t)(bsp_ist1_stack + IST_TOP);
 	// IST2: NMI - can interrupt at any time, needs guaranteed stack
-	tss.ist2 = (uint64_t)(bsp_ist2_stack + IST_TOTAL_SIZE);
+	tss.ist2 = (uint64_t)(bsp_ist2_stack + IST_TOP);
 	// IST3: Machine Check - similar to NMI
-	tss.ist3 = (uint64_t)(bsp_ist3_stack + IST_TOTAL_SIZE);
+	tss.ist3 = (uint64_t)(bsp_ist3_stack + IST_TOP);
 
 	tss.iopb_offset = sizeof(tss);
 
@@ -2826,11 +2846,11 @@ void tss_init_ap(uint32_t cpu_id)
 	// Configure IST entries for this AP - each AP MUST have its own IST stacks
 	// to avoid stack corruption when handling critical exceptions on different CPUs
 	ap_tss[cpu_id].ist1 = (uint64_t)(ap_ist1_stacks[cpu_id] +
-					 IST_TOTAL_SIZE); // Double Fault
+					 IST_TOP); // Double Fault
 	ap_tss[cpu_id].ist2 =
-		(uint64_t)(ap_ist2_stacks[cpu_id] + IST_TOTAL_SIZE); // NMI
+		(uint64_t)(ap_ist2_stacks[cpu_id] + IST_TOP); // NMI
 	ap_tss[cpu_id].ist3 = (uint64_t)(ap_ist3_stacks[cpu_id] +
-					 IST_TOTAL_SIZE); // Machine Check
+					 IST_TOP); // Machine Check
 
 	ap_tss[cpu_id].iopb_offset = sizeof(struct tss_entry);
 

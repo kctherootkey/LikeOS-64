@@ -62,6 +62,9 @@
 #include <netinet/udp.h>
 #include <linux/errqueue.h>
 #include <arpa/inet.h>
+#include <inttypes.h>
+#include <netinet/ether.h>
+#include <regex.h>
 #include <ifaddrs.h>
 #include <poll.h>
 #include <sys/fb.h>
@@ -1239,6 +1242,22 @@ static void *increment_thread_fn(void *arg)
 		pthread_mutex_lock(&g_contention_mutex);
 		g_shared_counter++;
 		pthread_mutex_unlock(&g_contention_mutex);
+	}
+	return NULL;
+}
+
+static pthread_mutex_t g_adaptive_mutex = PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP;
+
+static void *adaptive_thread_fn(void *arg)
+{
+	int count = (int)(long)arg;
+	for (int i = 0; i < count; i++) {
+		pthread_mutex_lock(&g_adaptive_mutex);
+		g_shared_counter++;
+		/* Now and then longer than the others look before they sleep. */
+		if (i % 256 == 0)
+			usleep(100);
+		pthread_mutex_unlock(&g_adaptive_mutex);
 	}
 	return NULL;
 }
@@ -8275,6 +8294,150 @@ static volatile unsigned long g_ptrace_probe = 0xC0FFEEUL;
  * back out of PTRACE_GETREGS. */
 #define PTRACE_GSBASE_MAGIC 0x7EAD0000UL
 
+/* The GS base belongs to the program: every thread has its own, and it stays
+ * what the program made it, whatever the kernel does in between. */
+static inline unsigned long gs_word(void)
+{
+	unsigned long v;
+
+	__asm__ volatile("mov %%gs:0, %0" : "=r"(v));
+	return v;
+}
+
+static inline void gs_write_direct(unsigned long base)
+{
+	__asm__ volatile("wrgsbase %0" : : "r"(base));
+}
+
+static inline unsigned long gs_read_direct(void)
+{
+	unsigned long v;
+
+	__asm__ volatile("rdgsbase %0" : "=r"(v));
+	return v;
+}
+
+/* Long enough for several timer interrupts, without a system call. */
+static void gs_spin(void)
+{
+	for (volatile unsigned long i = 0; i < 60000000UL; i++)
+		;
+}
+
+static void *gs_thread(void *arg)
+{
+	unsigned long area[2] = { (unsigned long)arg, 0 };
+	unsigned long bad = 0;
+
+	if (arch_prctl(ARCH_SET_GS, (unsigned long)area) != 0)
+		return (void *)1;
+	for (int i = 0; i < 3000; i++) {
+		if (gs_word() != (unsigned long)arg)
+			bad++;
+		if (i % 16 == 0)
+			usleep(100);
+		else
+			sched_yield();
+	}
+	arch_prctl(ARCH_SET_GS, 0);
+	return (void *)bad;
+}
+
+static void test_user_gs_base(void)
+{
+	static unsigned long area[2] = { 0x5EC0DE01UL, 0 };
+	static unsigned long other[2] = { 0x5EC0DE02UL, 0 };
+	int direct = (getauxval(AT_HWCAP2) & 2) != 0;
+	unsigned long orig = 0, got = 0, bad = 0;
+	pthread_t th[6];
+	int st = 0, n = 0;
+	pid_t pid;
+
+	printf("\n[TEST] GS base of a program\n");
+
+	arch_prctl(ARCH_GET_GS, (unsigned long)&orig);
+	int set = arch_prctl(ARCH_SET_GS, (unsigned long)area) == 0;
+	test_result("arch_prctl(ARCH_SET_GS) succeeds", set);
+	if (!set)
+		return; /* the reads below would end the program */
+	test_result("%gs addresses what ARCH_SET_GS named",
+		    gs_word() == 0x5EC0DE01UL);
+	test_result("ARCH_GET_GS returns it",
+		    arch_prctl(ARCH_GET_GS, (unsigned long)&got) == 0 &&
+			    got == (unsigned long)area);
+	usleep(20000);
+	gs_spin();
+	test_result("GS base kept across sleep and interrupts",
+		    gs_word() == 0x5EC0DE01UL);
+	test_result("ARCH_SET_GS refuses a kernel address",
+		    arch_prctl(ARCH_SET_GS, 0xFFFF880000000000UL) != 0 &&
+			    gs_word() == 0x5EC0DE01UL);
+
+	for (long i = 0; i < 6; i++)
+		if (pthread_create(&th[n], NULL, gs_thread,
+				   (void *)(0x1000 + i)) == 0)
+			n++;
+	for (int i = 0; i < n; i++) {
+		void *res = (void *)1;
+
+		pthread_join(th[i], &res);
+		bad += (unsigned long)res;
+	}
+	test_result("every thread keeps a GS base of its own",
+		    n == 6 && bad == 0 && gs_word() == 0x5EC0DE01UL);
+
+	pid = fork();
+	if (pid == 0) {
+		int ok = gs_word() == 0x5EC0DE01UL;
+
+		arch_prctl(ARCH_SET_GS, (unsigned long)other);
+		usleep(5000);
+		_exit(ok && gs_word() == 0x5EC0DE02UL ? 0 : 1);
+	}
+	test_result("fork hands the GS base on, each its own after that",
+		    pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+			    WEXITSTATUS(st) == 0 && gs_word() == 0x5EC0DE01UL);
+
+	if (direct) {
+		gs_write_direct((unsigned long)other);
+		got = 0;
+		arch_prctl(ARCH_GET_GS, (unsigned long)&got);
+		usleep(20000);
+		gs_spin();
+		test_result("a GS base set by WRGSBASE is kept and reported",
+			    got == (unsigned long)other &&
+				    gs_word() == 0x5EC0DE02UL);
+
+		pid = fork();
+		if (pid == 0)
+			_exit(gs_word() == 0x5EC0DE02UL ? 0 : 1);
+		test_result("fork hands on a GS base set by WRGSBASE",
+			    pid > 0 && waitpid(pid, &st, 0) == pid &&
+				    WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+		/* The kernel must not care which value it is. */
+		gs_write_direct(0xFFFF880000000000UL);
+		getpid();
+		usleep(20000);
+		gs_spin();
+		test_result("any GS base survives, one like the kernel's too",
+			    gs_read_direct() == 0xFFFF880000000000UL);
+	}
+	arch_prctl(ARCH_SET_GS, orig);
+
+	/* A return to an address no program can run at is the program's own
+	 * fault, not the kernel's. */
+	pid = fork();
+	if (pid == 0) {
+		signal(SIGUSR1, (void (*)(int))0x8000123456789000UL);
+		raise(SIGUSR1);
+		_exit(0);
+	}
+	test_result("a signal handler at an impossible address: SIGSEGV",
+		    pid > 0 && waitpid(pid, &st, 0) == pid &&
+			    WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+}
+
 static void test_ptrace_regs_and_mem(void)
 {
 	printf("\n[TEST] ptrace registers and memory\n");
@@ -8298,11 +8461,7 @@ static void test_ptrace_regs_and_mem(void)
 	if (pid == 0) {
 		close(pfd[0]);
 		/* Ask for a GS base, so the tracer's GETREGS has something to
-		 * report that only this process could have chosen.  The kernel
-		 * keeps %gs for its own per-CPU data and never installs this,
-		 * but it records it -- and used to leave it out of GETREGS
-		 * entirely, which read as "every task has a zero GS base"
-		 * rather than as a missing field. */
+		 * report that only this process could have chosen. */
 		arch_prctl(ARCH_SET_GS, PTRACE_GSBASE_MAGIC);
 		/* Spin until the value changes underneath us, then report what
 		 * we saw.  Bounded so a failure is a failed test, not a hang. */
@@ -37563,6 +37722,8 @@ int main(int argc, char **argv)
 		}
 	}
 
+	test_user_gs_base();
+
 	printf("\n[TEST] Fork thread group isolation\n");
 	{
 		// fork() should create a new process with different PID
@@ -37765,6 +37926,89 @@ int main(int argc, char **argv)
 		       g_shared_counter);
 
 		pthread_mutex_destroy(&g_contention_mutex);
+	}
+
+	// Test the division of intmax_t and Ethernet addresses as text
+	printf("\n[TEST] regexec with REG_STARTEND\n");
+	{
+		regex_t re;
+		regmatch_t m[1] = { { 2, 6 } };
+		int ok = regcomp(&re, "a", 0) == 0;
+
+		test_result("regexec starts where it is told",
+			    ok && regexec(&re, "abcada", 1, m,
+					  REG_STARTEND) == 0 &&
+				    m[0].rm_so == 3 && m[0].rm_eo == 4);
+		m[0].rm_so = 1;
+		m[0].rm_eo = 3;
+		test_result("regexec ends where it is told",
+			    ok && regexec(&re, "abcada", 1, m,
+					  REG_STARTEND) == REG_NOMATCH);
+		if (ok)
+			regfree(&re);
+	}
+
+	printf("\n[TEST] ns_get16, ns_get32, ns_put16, ns_put32\n");
+	{
+		unsigned char m[8] = { 0 };
+
+		ns_put16(0xfedc, m + 1);
+		ns_put32(0x89abcdefUL, m + 3);
+		test_result("ns_put16 writes the high byte first",
+			    m[0] == 0 && m[1] == 0xfe && m[2] == 0xdc);
+		test_result("ns_get16 reads it", ns_get16(m + 1) == 0xfedc);
+		test_result("ns_get32 reads without a sign",
+			    ns_get32(m + 3) == 0x89abcdefUL && m[7] == 0);
+	}
+
+	printf("\n[TEST] imaxdiv, ether_aton, ether_ntoa\n");
+	{
+		imaxdiv_t d = imaxdiv(-7, 2);
+		struct ether_addr ea;
+		char text[18];
+
+		test_result("imaxdiv rounds toward zero",
+			    d.quot == -3 && d.rem == -1);
+		test_result("ether_aton_r and ether_ntoa_r",
+			    ether_aton_r("00:1b:21:0A:ff:7", &ea) == &ea &&
+				    !strcmp(ether_ntoa_r(&ea, text),
+					    "0:1b:21:a:ff:7"));
+		test_result("ether_aton refuses what is not an address",
+			    ether_aton("1:2:3:4:5") == NULL);
+	}
+
+	// Test the mutex that spins before it sleeps
+	printf("\n[TEST] pthread_mutex adaptive\n");
+	{
+		pthread_mutexattr_t attr;
+		pthread_mutex_t m;
+		pthread_t t[4];
+		int type = -1, increments = 5000, made = 0;
+
+		pthread_mutexattr_init(&attr);
+		test_result("pthread_mutexattr_settype(ADAPTIVE_NP) succeeds",
+			    pthread_mutexattr_settype(
+				    &attr, PTHREAD_MUTEX_ADAPTIVE_NP) == 0);
+		test_result("pthread_mutexattr_gettype gives it back",
+			    pthread_mutexattr_gettype(&attr, &type) == 0 &&
+				    type == PTHREAD_MUTEX_ADAPTIVE_NP);
+		pthread_mutex_init(&m, &attr);
+		test_result("adaptive mutex: lock, trylock, unlock",
+			    pthread_mutex_lock(&m) == 0 &&
+				    pthread_mutex_trylock(&m) == EBUSY &&
+				    pthread_mutex_unlock(&m) == 0 &&
+				    pthread_mutex_trylock(&m) == 0 &&
+				    pthread_mutex_unlock(&m) == 0);
+		pthread_mutex_destroy(&m);
+
+		g_shared_counter = 0;
+		for (int i = 0; i < 4; i++)
+			made += pthread_create(&t[i], NULL, adaptive_thread_fn,
+					       (void *)(long)increments) == 0;
+		for (int i = 0; i < made; i++)
+			pthread_join(t[i], NULL);
+		test_result("adaptive mutex protects counter with 4 threads",
+			    made == 4 && g_shared_counter == 4 * increments);
 	}
 
 	// Test recursive mutex

@@ -38,6 +38,24 @@ isr%1:
     jmp isr_common_stub
 %endmacro
 
+; The vectors with a stack of their own (IST): see isr_ist_stub
+%macro ISR_IST_NOERRCODE 1
+global isr%1
+isr%1:
+    cli
+    push 0
+    push %1
+    jmp isr_ist_stub
+%endmacro
+
+%macro ISR_IST_ERRCODE 1
+global isr%1
+isr%1:
+    cli
+    push %1
+    jmp isr_ist_stub
+%endmacro
+
 %macro IRQ 2
 global irq%1
 irq%1:
@@ -49,6 +67,36 @@ irq%1:
 
 extern exception_handler
 extern irq_handler
+
+; ----------------------------------------------------------------------------
+; Which GS base is loaded
+;
+; In kernel mode %gs addresses the per-CPU data, in user mode it belongs to
+; the program, which may give it any value (arch_prctl, or the wrgsbase
+; instruction, of which the kernel hears nothing).  SWAPGS exchanges the two:
+; exactly once on every way in from user mode, exactly once on every way back
+; out.  The only thing that says which of the two is loaded is the privilege
+; level that was interrupted -- never the value itself.
+;
+; Interrupts are off wherever the program's base is loaded in kernel mode, so
+; an interrupt can rely on that rule.  Three events come regardless of it and
+; have stubs of their own below (isr_ist_stub); a fault of the final IRETQ is
+; told by its address (isr_common_stub).
+; ----------------------------------------------------------------------------
+%define FRAME_RIP       136         ; past 15 registers, vector, error code
+%define FRAME_CS        144
+%define FRAME_RSP       160
+%define FRAME_PERCPU    176         ; isr_ist_stub: see ist_set_percpu()
+%define MSR_GS_BASE     0xC0000101
+
+; The way out to user mode: RSP points to the IRETQ frame, and every other
+; register already holds the user's value.
+global return_to_user
+return_to_user:
+    cli
+    swapgs
+user_iretq:
+    iretq
 
 ; Common ISR stub for exceptions
 isr_common_stub:
@@ -86,10 +134,12 @@ isr_common_stub:
     ; Stack layout after 15 GPR pushes + 2 macro pushes:
     ;   [rsp+0]=r15 ... [rsp+112]=rax [rsp+120]=int# [rsp+128]=err [rsp+136]=RIP [rsp+144]=CS
     xor r15, r15
-    mov rax, [rsp + 144]
+    mov rax, [rsp + FRAME_CS]
     test rax, 3
-    jz .isr_call            ; CPL=0 → kernel mode, skip XMM save
+    jz .isr_from_kernel     ; CPL=0 → kernel mode, skip XMM save
+    swapgs
 
+.isr_from_user:
     ; User mode: save XMM0-15 on kernel stack (256 bytes, movdqu = no alignment needed)
     sub rsp, 256
     movdqu [rsp +   0], xmm0
@@ -109,6 +159,28 @@ isr_common_stub:
     movdqu [rsp + 224], xmm14
     movdqu [rsp + 240], xmm15
     mov r15, 1              ; flag: XMM state saved
+
+    jmp .isr_call
+
+.isr_from_kernel:
+    ; The IRETQ of return_to_user can fault: the address it is to return to
+    ; may be one no program can run at (a signal handler set to nonsense, a
+    ; register written by a debugger).  The processor reports that in kernel
+    ; mode although the program's GS base is loaded already.  It is the
+    ; program's fault, so make it look like one: the frame that could not be
+    ; loaded replaces the one of the IRETQ itself.
+    lea rax, [rel user_iretq]
+    cmp [rsp + FRAME_RIP], rax
+    jne .isr_call
+    swapgs
+    mov rax, [rsp + FRAME_RSP]      ; where IRETQ read its frame
+%assign i 0
+%rep 5
+    mov rcx, [rax + i]
+    mov [rsp + FRAME_RIP + i], rcx
+%assign i i+8
+%endrep
+    jmp .isr_from_user
 
 .isr_call:
     ; rdi still points to GPR frame (set before XMM save)
@@ -162,6 +234,105 @@ isr_common_stub:
     ; that had them enabled.  Do NOT use 'sti' here — it opens a window
     ; where a timer IRQ can fire between sti and iretq, potentially
     ; causing a context switch that corrupts the IRET frame.
+    test byte [rsp + 8], 3
+    jnz return_to_user
+    iretq
+
+; NMI, double fault and machine check: they strike at any instruction,
+; including those between a SWAPGS and the change of privilege it belongs to,
+; where the interrupted privilege level does not tell which GS base is loaded.
+; Each runs on a stack of its own CPU, and the per-CPU pointer lies at the top
+; of that stack: from kernel mode it is loaded whatever was there before, and
+; what was there comes back afterwards.
+isr_ist_stub:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rdi, rsp
+    cld
+
+    xor r15, r15                    ; flag: XMM state saved
+    xor r14, r14                    ; flag: GS base to be put back (r12)
+    test qword [rsp + FRAME_CS], 3
+    jnz .ist_from_user
+
+    mov ecx, MSR_GS_BASE
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    mov r12, rax
+    mov rdx, [rsp + FRAME_PERCPU]
+    test rdx, rdx                   ; before the per-CPU data exists
+    jz .ist_call
+    cmp rdx, rax
+    je .ist_call
+    mov rax, rdx
+    shr rdx, 32
+    wrmsr
+    mov r14, 1
+    jmp .ist_call
+
+.ist_from_user:
+    swapgs
+    sub rsp, 256
+%assign i 0
+%rep 16
+    movdqu [rsp + i*16], xmm%+i
+%assign i i+1
+%endrep
+    mov r15, 1
+
+.ist_call:
+    call exception_handler
+
+    test r15, r15
+    jz .ist_no_xmm
+%assign i 0
+%rep 16
+    movdqu xmm%+i, [rsp + i*16]
+%assign i i+1
+%endrep
+    add rsp, 256
+.ist_no_xmm:
+    test r14, r14
+    jz .ist_gs_done
+    mov ecx, MSR_GS_BASE
+    mov rax, r12
+    mov rdx, r12
+    shr rdx, 32
+    wrmsr
+.ist_gs_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    test byte [rsp + 8], 3
+    jnz return_to_user
     iretq
 
 ; Common IRQ stub
@@ -189,9 +360,10 @@ irq_common_stub:
 
     ; Check if we came from user mode: CS is at [rsp + 144]
     xor r15, r15
-    mov rax, [rsp + 144]
+    mov rax, [rsp + FRAME_CS]
     test rax, 3
     jz .irq_call            ; CPL=0 → kernel mode, skip XMM save
+    swapgs
 
     ; User mode: save XMM0-15 on kernel stack (256 bytes, movdqu = no alignment needed)
     sub rsp, 256
@@ -260,18 +432,20 @@ irq_common_stub:
     add rsp, 16
 
     ; Return from interrupt (interrupts automatically re-enabled)
+    test byte [rsp + 8], 3
+    jnz return_to_user
     iretq
 
 ; CPU Exception handlers
 ISR_NOERRCODE 0         ; Division by zero
 ISR_NOERRCODE 1         ; Debug exception
-ISR_NOERRCODE 2         ; Non-maskable interrupt
+ISR_IST_NOERRCODE 2         ; Non-maskable interrupt
 ISR_NOERRCODE 3         ; Breakpoint exception
 ISR_NOERRCODE 4         ; Into detected overflow
 ISR_NOERRCODE 5         ; Out of bounds exception
 ISR_NOERRCODE 6         ; Invalid opcode exception
 ISR_NOERRCODE 7         ; No coprocessor exception
-ISR_ERRCODE   8         ; Double fault
+ISR_IST_ERRCODE 8         ; Double fault
 ISR_NOERRCODE 9         ; Coprocessor segment overrun
 ISR_ERRCODE   10        ; Bad TSS
 ISR_ERRCODE   11        ; Segment not present
@@ -281,7 +455,7 @@ ISR_ERRCODE   14        ; Page fault
 ISR_NOERRCODE 15        ; Unknown interrupt exception
 ISR_NOERRCODE 16        ; Coprocessor fault
 ISR_ERRCODE   17        ; Alignment check exception
-ISR_NOERRCODE 18        ; Machine check exception
+ISR_IST_NOERRCODE 18        ; Machine check exception
 ISR_NOERRCODE 19        ; Reserved
 ISR_NOERRCODE 20        ; Reserved
 ISR_NOERRCODE 21        ; Reserved
@@ -405,9 +579,10 @@ ipi_common_stub:
     ; Stack layout after 15 GPR pushes + 2 macro pushes (vector, dummy):
     ;   [rsp+0]=r15 ... [rsp+112]=rax [rsp+120]=vec [rsp+128]=dummy [rsp+136]=RIP [rsp+144]=CS
     xor r15, r15
-    mov rax, [rsp + 144]
+    mov rax, [rsp + FRAME_CS]
     test rax, 3
     jz .ipi_call            ; CPL=0 → kernel mode, skip XMM save
+    swapgs
 
     ; User mode: save XMM0-15 on kernel stack (256 bytes, movdqu = no alignment needed)
     sub rsp, 256
@@ -472,6 +647,8 @@ ipi_common_stub:
     pop rax
 
     add rsp, 16                ; Clean up vector number + dummy error code
+    test byte [rsp + 8], 3
+    jnz return_to_user
     iretq
 
 ; Macro for IPI vector stubs (no error code, push vector number)

@@ -1,0 +1,29 @@
+The question whether Thunderbird shall be the program for mail uses the desktop
+entry of the installed package.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/comm/mail/components/shell/nsGNOMEShellService.cpp
++++ b/comm/mail/components/shell/nsGNOMEShellService.cpp
+@@ -319,8 +319,19 @@
+     NS_ConvertUTF16toUTF8 id(brandShortName);
+ 
+     nsCOMPtr<nsIGIOMimeApp> app;
+-    rv = giovfs->CreateAppFromCommand(mAppPath, id, getter_AddRefs(app));
+-    NS_ENSURE_SUCCESS(rv, rv);
++#ifdef __LIKEOS__
++    // The package's own entry: it has the name and the icon of the desktop's
++    // theme, and says how the program takes attachments.  It knows what .ics
++    // is, too.
++    if (NS_SUCCEEDED(
++            giovfs->FindAppFromCommand(mAppPath, getter_AddRefs(app)))) {
++      aExtensions = nullptr;
++    }
++#endif
++    if (!app) {
++      rv = giovfs->CreateAppFromCommand(mAppPath, id, getter_AddRefs(app));
++      NS_ENSURE_SUCCESS(rv, rv);
++    }
+ 
+     for (unsigned int i = 0; i < aProtocolsLength; ++i) {
+       rv = app->SetAsDefaultForURIScheme(nsDependentCString(aProtocols[i]));

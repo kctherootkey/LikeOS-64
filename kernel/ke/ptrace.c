@@ -419,11 +419,9 @@ static void ptrace_read_regs(const task_t *t, ptrace_regs_t *out)
 
 	/* The segment BASES, which unlike the selectors are real per-task
 	 * state: FS's is where a thread's TLS block lives, and without it a
-	 * debugger cannot find a thread-local variable at all.  GS's is only
-	 * ever what the program asked for through arch_prctl -- the kernel
-	 * keeps %gs for its own per-CPU data and never installs it -- but that
-	 * is what a debugger wants to be told, and it used to be reported as
-	 * zero for every task because this line was missing. */
+	 * debugger cannot find a thread-local variable at all.  GS's is
+	 * whatever the program set, by arch_prctl or by itself; the task switch
+	 * that parked the tracee saved it. */
 	out->fs_base = t->fs_base;
 	out->gs_base = t->gs_base;
 
@@ -535,8 +533,8 @@ static int64_t ptrace_write_regs(task_t *t, const ptrace_regs_t *in)
 	}
 
 	/* The segment bases are task state rather than frame state, so they are
-	 * written the same way whichever frame the tracee stopped with.  FS's
-	 * is applied by the context switch when the tracee runs again.
+	 * written the same way whichever frame the tracee stopped with.  Both
+	 * are applied by the context switch when the tracee runs again.
 	 *
 	 * Refused above the user half for the reason ARCH_SET_FS refuses it:
 	 * an FS base in the kernel half turns every `mov %fs:0x28, %rax' in

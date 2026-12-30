@@ -6,6 +6,7 @@ BITS 64
 SECTION .text
 
 extern syscall_handler
+extern return_to_user
 global syscall_entry
 
 ; Per-CPU offsets into percpu_t (must match struct percpu in percpu.h)
@@ -91,6 +92,9 @@ syscall_signal_pending:
 SECTION .text
 
 syscall_entry:
+    ; The program's GS base out, the per-CPU data in; undone right before each
+    ; return to user mode (the rule is explained in interrupt.asm).
+    swapgs
     mov [gs:PERCPU_SYSCALL_URSP], rsp
     ; Use per-CPU kernel stack (set by context switch on this CPU)
     mov rsp, [gs:PERCPU_SYSCALL_KRSP]
@@ -226,6 +230,7 @@ syscall_entry:
     pop r11
     pop rsp
 
+    swapgs
     o64 sysret
 
 .return_via_iret:
@@ -254,7 +259,7 @@ syscall_entry:
     push qword USER_CS_SEL
     mov rcx, [rsp + 4*8]       ; user RIP, four pushes higher now
     push rcx
-    iretq
+    jmp return_to_user
 
 .signal_return:
     ; Signal handler or sigreturn path
@@ -307,6 +312,7 @@ syscall_entry:
     xor r9, r9
     xor r10, r10
 
+    swapgs
     o64 sysret
 
 .signal_return_iret:
@@ -333,7 +339,7 @@ syscall_entry:
     xor r10, r10
     xor r11, r11
     xor rcx, rcx
-    iretq
+    jmp return_to_user
 
 .sigreturn_restore:
     ; Sigreturn: restore the COMPLETE user context, via IRETQ.
@@ -378,12 +384,12 @@ syscall_entry:
     mov r15, [gs:PERCPU_SAVED_USER_R15]
     mov rax, [gs:PERCPU_SAVED_USER_RAX]
 
-    iretq
+    jmp return_to_user
 
 ; IRET trampoline for user mode entry
 global user_mode_iret_trampoline
 user_mode_iret_trampoline:
-    iretq
+    jmp return_to_user
 
 ; Fork child return trampoline
 ; Stack layout when we get here (from RSP upward):
@@ -428,7 +434,7 @@ fork_child_return:
     xor r10d, r10d
     xor r11d, r11d
 
-    iretq          ; Return to userspace
+    jmp return_to_user
 
 ; Context switch between tasks
 ;

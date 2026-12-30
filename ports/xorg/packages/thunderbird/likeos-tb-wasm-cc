@@ -1,0 +1,29 @@
+#!/bin/sh
+# The C and, as likeos-tb-wasm-c++, the C++ compiler for the libraries of
+# Thunderbird that are turned into WebAssembly and back, so that a fault in
+# them cannot reach the rest of the program.
+#
+# Environment: LIKEOS_CHROMIUM_SRC, TB_TOOLS
+#
+# Copyright (C) 2026 The LikeOS Project
+
+llvm=$LIKEOS_CHROMIUM_SRC/third_party/llvm-build/Release+Asserts
+wasi=$(ls -d "$TB_TOOLS"/wasi-*/ | tail -1)
+case $0 in
+*c++) driver=clang++ ;;
+*) driver=clang ;;
+esac
+for a in "$@"; do
+	case $a in
+	-c | -E | -S) exec "$llvm/bin/$driver" --target=wasm32-wasip1 \
+		--sysroot="${wasi}sysroot" "$@" ;;
+	esac
+done
+# The compiler's helpers and the C++ library, the one for programs without
+# exceptions, are not where this clang looks.
+cxxlib=
+[ $driver = clang ] || cxxlib="-L${wasi}sysroot/lib/wasm32-wasip1/noeh -lc++ -lc++abi"
+# shellcheck disable=SC2086 # a list
+exec "$llvm/bin/$driver" --target=wasm32-wasip1 --sysroot="${wasi}sysroot" \
+	-nodefaultlibs "$@" $cxxlib -lc \
+	"${wasi}wasm32-unknown-wasip1/libclang_rt.builtins.a"

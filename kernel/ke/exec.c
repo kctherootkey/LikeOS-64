@@ -444,6 +444,8 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 			 * in them -- a rounding mode, flushed denormals, an
 			 * unmasked exception, dirty AVX upper halves. */
 			task_fpu_reset_current();
+			/* And for the GS base: it pointed into the old image. */
+			task_user_gs_set(cur, 0);
 			cur->syscall_rip = entry_point;
 			cur->syscall_rsp = new_stack_ptr;
 			cur->syscall_rflags = new_rflags;
@@ -584,7 +586,7 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 		"xor %%r13, %%r13\n\t"
 		"xor %%r14, %%r14\n\t"
 		"xor %%r15, %%r15\n\t"
-		"iretq\n\t"
+		"jmp return_to_user\n\t" // interrupt.asm
 		:
 		: "r"(new_stack_ptr), "r"(entry_point), "r"(new_rflags)
 		: "memory");

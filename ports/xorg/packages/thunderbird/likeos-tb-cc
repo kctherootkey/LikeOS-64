@@ -1,0 +1,84 @@
+#!/bin/sh
+# The C and, as likeos-tb-c++, the C++ compiler Thunderbird is built with: the
+# clang and lld of the Chromium port, set up for LikeOS as that port sets them
+# up, but with the C++ library of the system.
+#
+# __linux__ stays defined: Thunderbird knows no LikeOS, and what it does for
+# that system is what fits.  __LIKEOS__ marks the places that differ.
+#
+# Environment: LIKEOS_CHROMIUM_SRC, LIKEOS_SYSROOT, LIKEOS_OVERLAY_SYSROOT
+#
+# Copyright (C) 2026 The LikeOS Project
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../../.." && pwd)
+src=${LIKEOS_CHROMIUM_SRC:-$(ls -d "$root"/ports/xorg/chromium/chromium-*/ | head -1)}
+llvm=$src/third_party/llvm-build/Release+Asserts
+sysroot=${LIKEOS_SYSROOT:-$root/build/xorg-sysroot}
+libc=$root/user/lib/libc
+rtld=$root/user/lib/rtld
+
+case $0 in
+*c++) driver=clang++ ;;
+*) driver=clang ;;
+esac
+
+# Rust's crates name the target as Rust does, which clang does not know.
+for a in "$@"; do
+	shift
+	[ "$a" = --target=x86_64-unknown-linux-likeos ] || set -- "$@" "$a"
+done
+
+# The compile flags.  No default include directories but the ones named here:
+# the C++ library, the ports' sysroot, the C library, the compiler.
+set -- --target=x86_64-unknown-linux --sysroot="$sysroot" -nostdlibinc \
+	-D__LIKEOS__ "$@"
+if [ $driver = clang++ ]; then
+	for cxx in "$sysroot"/usr/include/c++/*/; do
+		cxx=${cxx%/}
+		set -- "$@" -isystem "$cxx"
+		for config in "$cxx"/*/bits/c++config.h; do
+			set -- "$@" -isystem "${config%/bits/c++config.h}"
+		done
+		set -- "$@" -isystem "$cxx/backward"
+	done
+fi
+set -- "$@" -isystem "$sysroot/usr/include" -isystem "$libc/include"
+
+# Compile, link a library or link a program?
+kind=program
+for a in "$@"; do
+	case $a in
+	-c | -E | -S | -M | -MM | -fsyntax-only) kind=compile; break ;;
+	-shared) kind=library ;;
+	-print-* | --print-* | --version | -v) kind=compile ;;
+	esac
+done
+[ $kind != compile ] || exec "$llvm/bin/$driver" "$@"
+
+# No start files and libraries of the build machine.  The unwinder and the
+# compiler's helpers are GCC's static ones: LikeOS has no libgcc_s.
+rt=$(echo "$llvm"/lib/clang/*/lib/x86_64-unknown-linux-gnu)
+gcclib=$(dirname "$(gcc -print-libgcc-file-name)")
+begin="$libc/crti.o $rt/clang_rt.crtbegin.o"
+if [ $kind = program ]; then
+	begin="$libc/crt1.o $begin"
+	# The program layout exports the list of constructors for the C library.
+	# One read-only segment, for the layout does not start the code on a
+	# page of its own.
+	set -- -pie -Wl,-T,"$root/user/bin/user_dyn.lds" -Wl,--no-rosegment \
+		-Wl,--dynamic-linker=/lib/ld-likeos.so "$@"
+fi
+# Each finds Thunderbird's own libraries next to itself, whatever other
+# packages have brought of the same names.
+# shellcheck disable=SC2016 # for the loader
+set -- "$@" -Wl,--enable-new-dtags -Wl,-rpath,'$ORIGIN'
+cxxlib=
+[ $driver = clang ] || cxxlib=-lstdc++
+# shellcheck disable=SC2086 # lists
+exec "$llvm/bin/$driver" -fuse-ld=lld -nostdlib \
+	-Wno-unused-command-line-argument -Wl,--hash-style=gnu \
+	-Wl,--eh-frame-hdr $begin "$@" \
+	-L"$libc" -L"$rtld" -L"$sysroot/usr/lib" -L"$gcclib" \
+	$cxxlib -lc -l:ld-likeos.so -lgcc_eh -lgcc \
+	"$rt/clang_rt.crtend.o" "$libc/crtn.o"

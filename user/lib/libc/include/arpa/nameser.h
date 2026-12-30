@@ -12,7 +12,7 @@
  * modern (ns_*) spellings; <arpa/nameser_compat.h>, included at the end,
  * supplies the traditional uppercase aliases.
  *
- * Layouts and constants only.  The message-walking helpers of libresolv
+ * Layouts, constants and the reading of integers.  The message-walking helpers of libresolv
  * (ns_initparse, ns_parserr) are deliberately NOT declared, because they are
  * not implemented: a program that wants them should fail to compile here
  * rather than fail to link much later.  <resolv.h> declares what IS
@@ -195,8 +195,14 @@ typedef enum __ns_type {
  * is however long it is, and the integers after it land wherever they land.
  *
  * Each advances the pointer past what it read or wrote, which is how the
- * traditional parsing loops are written.
+ * traditional parsing loops are written.  The functions of the same names, for
+ * programs that cannot use a macro, leave the pointer alone.
  */
+unsigned int ns_get16(const unsigned char *src);
+unsigned long ns_get32(const unsigned char *src);
+void ns_put16(unsigned int s, unsigned char *dst);
+void ns_put32(unsigned long l, unsigned char *dst);
+
 #define NS_GET16(s, cp)                                                  \
 	do {                                                             \
 		const unsigned char *t_cp = (const unsigned char *)(cp); \

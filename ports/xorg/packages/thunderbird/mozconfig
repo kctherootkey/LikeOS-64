@@ -1,0 +1,39 @@
+# How Thunderbird is built for LikeOS.  build.sh sets the variables.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+ac_add_options --enable-project=comm/mail
+ac_add_options --target=x86_64-unknown-linux
+ac_add_options --host=x86_64-pc-linux-gnu
+mk_add_options MOZ_OBJDIR=$TB_OBJ
+mk_add_options AUTOCLOBBER=1
+
+# The release, with its name and pictures.
+ac_add_options --enable-release
+ac_add_options --enable-optimize
+ac_add_options --enable-official-branding
+ac_add_options --enable-update-channel=release
+ac_add_options --with-distribution-id=org.likeos
+ac_add_options --disable-debug
+ac_add_options --disable-debug-symbols
+ac_add_options --disable-tests
+ac_add_options --disable-bootstrap
+export MOZILLA_OFFICIAL=1
+# No reports about the user to anybody.
+export MOZ_TELEMETRY_REPORTING=
+export MOZ_DATA_REPORTING=
+
+# LikeOS Packages updates this program.
+ac_add_options --disable-updater
+# Works only where the kernel lets a program look into another.
+ac_add_options --disable-crashreporter
+
+ac_add_options --enable-default-toolkit=cairo-gtk3-x11-only
+ac_add_options --enable-audio-backends=likeos
+ac_add_options --disable-midi-devices
+# No filter for system calls in LikeOS's kernel.
+ac_add_options --disable-sandbox
+ac_add_options --disable-synth-speechd
+ac_add_options --disable-elf-hack
+ac_add_options --with-libclang-path=$TB_LIBCLANG
+ac_add_options --with-wasi-sysroot=$TB_TOOLS/wasi-34/sysroot

@@ -193,6 +193,7 @@ icons are drawn by the `draw-icons.py` of each package.
     ports/xorg/packages/vectorcraft/update.sh --build
     ports/xorg/packages/gimp/update.sh --build
     ports/xorg/packages/libreoffice/update.sh --build
+    ports/xorg/packages/thunderbird/update.sh --build
 
 which finds the newest stable release, puts it into the port, compiles it and
 makes and signs the package.  Without `--build` it stops before compiling, with
@@ -270,6 +271,23 @@ installed, otherwise in LibreOffice: `mimeapps.list` and `mailcap` name both, in
 this order.  An image from before that has no such lines in `mimeapps.list`; the
 order is the same there, because `mimeinfo.cache` has the desktop entries of a
 type by their names, and those of the Craft programs come first.
+
+Thunderbird is there as well.  `thunderbird/build.sh` compiles it with the
+compilers of the Chromium port; `thunderbird/tools.sh` makes what else that needs
+(cbindgen, Rust's standard library for LikeOS, a C library for WebAssembly) in
+`.sysroot/thunderbird-tools`.  `thunderbird/libotr.sh` compiles the library for
+encrypted chats there, too.  It takes a machine with 12 GB of memory and 15 GB
+of free disk space.  `update.sh` takes the newest stable release, never a beta
+and not the "ESR".  The program keeps the look of LikeOS Classic on both
+desktops; its icon has two looks, by `draw-icons.py` from Thunderbird's logo.
+Its own updater is left out, for LikeOS Packages does that.  It runs its
+processes without a filter for system calls, which LikeOS's kernel does not have.
+
+Mail opens in Claws Mail while that is installed, else in Thunderbird, which asks
+when it is started whether it shall be the program for mail.  Dates (`.ics`) and
+contacts (`.vcf`) open in Thunderbird, else in the editor.  "Share" in the
+Explorer and the Image Viewer attaches files through `thunderbird --attach`, by
+the line `X-LikeOS-Attach` of its desktop entry.
 
 fzssh is under the GNU Affero General Public License with additional terms
 (`lib-fzssh/NOTICE`): whoever passes on the package has to offer the source

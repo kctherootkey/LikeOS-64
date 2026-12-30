@@ -1,0 +1,34 @@
+#!/bin/sh
+# Starts Thunderbird.
+#
+#   thunderbird [OPTION | FILE | ADDRESS]...
+#   thunderbird --attach FILE...    write a message with these files attached:
+#                                   what "Share" in the desktop's programs does
+#
+# Copyright (C) 2026 The LikeOS Project
+
+self=$(readlink -f "$0")
+
+# What Thunderbird names when it becomes the default program for mail: the name
+# that stays when a new version is installed.
+MOZ_APP_LAUNCHER=/usr/bin/thunderbird
+export MOZ_APP_LAUNCHER
+
+if [ "$1" = --attach ]; then
+	shift
+	files=
+	for file; do
+		case $file in
+		/*) ;;
+		*) file=$PWD/$file ;;
+		esac
+		# The signs that mean something in an address or in the list.
+		file=$(printf '%s' "$file" | sed -e "s/%/%25/g" -e "s/ /%20/g" \
+			-e "s/,/%2C/g" -e "s/'/%27/g" -e 's/"/%22/g' \
+			-e "s/#/%23/g" -e "s/?/%3F/g" -e "s/;/%3B/g")
+		files="$files${files:+,}file://$file"
+	done
+	set -- -compose "attachment='$files'"
+fi
+
+exec "${self%/bin/*}/thunderbird/thunderbird" "$@"

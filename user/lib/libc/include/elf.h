@@ -1,14 +1,13 @@
 /*
- * LikeOS elf.h - ELF64 object file format
+ * LikeOS elf.h - ELF object file format
  *
  * The declarations a program needs to read the format it is itself loaded
  * from.  <link.h> uses the program-header pieces; anything examining a binary
  * -- a symbol lookup, a crash handler resolving an address, a tool reading its
  * own build id -- uses the rest.
  *
- * ELF64 only, which is the only class this system runs.  A 32-bit binary is
- * not something the kernel loads, so declaring Elf32_* here would describe a
- * file nothing can execute.
+ * ELF64 is the only class this system runs.  ELF32 is here for programs that
+ * read files of either class: they are written once for both.
  *
  * Copyright (C) 2026 The LikeOS Project
  */
@@ -32,6 +31,16 @@ typedef uint64_t Elf64_Addr;
 typedef uint64_t Elf64_Off;
 typedef uint16_t Elf64_Section;
 typedef Elf64_Half Elf64_Versym;
+
+typedef uint16_t Elf32_Half;
+typedef uint32_t Elf32_Word;
+typedef int32_t  Elf32_Sword;
+typedef uint64_t Elf32_Xword;
+typedef int64_t  Elf32_Sxword;
+typedef uint32_t Elf32_Addr;
+typedef uint32_t Elf32_Off;
+typedef uint16_t Elf32_Section;
+typedef Elf32_Half Elf32_Versym;
 
 #define EI_NIDENT 16
 
@@ -72,8 +81,26 @@ typedef Elf64_Half Elf64_Versym;
 #define ET_DYN  3
 #define ET_CORE 4
 
-/* e_machine (the one that matters here) */
-#define EM_X86_64 62
+/* e_machine: this system runs on EM_X86_64; the others are for tools that read
+ * files of other systems. */
+#define EM_NONE      0
+#define EM_SPARC     2
+#define EM_386       3
+#define EM_68K       4
+#define EM_MIPS      8
+#define EM_PARISC    15
+#define EM_PPC       20
+#define EM_PPC64     21
+#define EM_S390      22
+#define EM_ARM       40
+#define EM_SH        42
+#define EM_SPARCV9   43
+#define EM_IA_64     50
+#define EM_X86_64    62
+#define EM_AARCH64   183
+#define EM_RISCV     243
+#define EM_BPF       247
+#define EM_LOONGARCH 258
 
 typedef struct {
     unsigned char e_ident[EI_NIDENT];
@@ -91,6 +118,23 @@ typedef struct {
     Elf64_Half    e_shnum;
     Elf64_Half    e_shstrndx;
 } Elf64_Ehdr;
+
+typedef struct {
+    unsigned char e_ident[EI_NIDENT];
+    Elf32_Half    e_type;
+    Elf32_Half    e_machine;
+    Elf32_Word    e_version;
+    Elf32_Addr    e_entry;
+    Elf32_Off     e_phoff;
+    Elf32_Off     e_shoff;
+    Elf32_Word    e_flags;
+    Elf32_Half    e_ehsize;
+    Elf32_Half    e_phentsize;
+    Elf32_Half    e_phnum;
+    Elf32_Half    e_shentsize;
+    Elf32_Half    e_shnum;
+    Elf32_Half    e_shstrndx;
+} Elf32_Ehdr;
 
 /* Program header types.  PT_GNU_EH_FRAME is how the C++ unwinder finds an
  * object's exception tables; PT_TLS describes its thread-local image. */
@@ -122,6 +166,18 @@ typedef struct {
     Elf64_Xword p_memsz;
     Elf64_Xword p_align;
 } Elf64_Phdr;
+
+/* The flags are in another place than in ELF64's. */
+typedef struct {
+    Elf32_Word p_type;
+    Elf32_Off  p_offset;
+    Elf32_Addr p_vaddr;
+    Elf32_Addr p_paddr;
+    Elf32_Word p_filesz;
+    Elf32_Word p_memsz;
+    Elf32_Word p_flags;
+    Elf32_Word p_align;
+} Elf32_Phdr;
 
 /* Section header types */
 #define SHT_NULL     0
@@ -170,6 +226,19 @@ typedef struct {
 } Elf64_Shdr;
 
 typedef struct {
+    Elf32_Word sh_name;
+    Elf32_Word sh_type;
+    Elf32_Word sh_flags;
+    Elf32_Addr sh_addr;
+    Elf32_Off  sh_offset;
+    Elf32_Word sh_size;
+    Elf32_Word sh_link;
+    Elf32_Word sh_info;
+    Elf32_Word sh_addralign;
+    Elf32_Word sh_entsize;
+} Elf32_Shdr;
+
+typedef struct {
     Elf64_Word    st_name;
     unsigned char st_info;
     unsigned char st_other;
@@ -177,6 +246,21 @@ typedef struct {
     Elf64_Addr    st_value;
     Elf64_Xword   st_size;
 } Elf64_Sym;
+
+typedef struct {
+    Elf32_Word    st_name;
+    Elf32_Addr    st_value;
+    Elf32_Word    st_size;
+    unsigned char st_info;
+    unsigned char st_other;
+    Elf32_Section st_shndx;
+} Elf32_Sym;
+
+/* The same in both classes. */
+#define ELF32_ST_BIND(i)    ELF64_ST_BIND(i)
+#define ELF32_ST_TYPE(i)    ELF64_ST_TYPE(i)
+#define ELF32_ST_INFO(b, t) ELF64_ST_INFO(b, t)
+#define ELF32_ST_VISIBILITY(o) ELF64_ST_VISIBILITY(o)
 
 #define ELF64_ST_BIND(i)    ((i) >> 4)
 #define ELF64_ST_TYPE(i)    ((i) & 0xf)
@@ -212,9 +296,24 @@ typedef struct {
     Elf64_Sxword r_addend;
 } Elf64_Rela;
 
+typedef struct {
+    Elf32_Addr r_offset;
+    Elf32_Word r_info;
+} Elf32_Rel;
+
+typedef struct {
+    Elf32_Addr  r_offset;
+    Elf32_Word  r_info;
+    Elf32_Sword r_addend;
+} Elf32_Rela;
+
 #define ELF64_R_SYM(i)     ((i) >> 32)
 #define ELF64_R_TYPE(i)    ((i) & 0xffffffff)
 #define ELF64_R_INFO(s, t) ((((Elf64_Xword)(s)) << 32) + (t))
+
+#define ELF32_R_SYM(i)     ((i) >> 8)
+#define ELF32_R_TYPE(i)    ((i) & 0xff)
+#define ELF32_R_INFO(s, t) (((s) << 8) + ((t) & 0xff))
 
 /* x86-64 relocation types the loader here understands. */
 #define R_X86_64_NONE      0
@@ -235,6 +334,14 @@ typedef struct {
         Elf64_Addr  d_ptr;
     } d_un;
 } Elf64_Dyn;
+
+typedef struct {
+    Elf32_Sword d_tag;
+    union {
+        Elf32_Word d_val;
+        Elf32_Addr d_ptr;
+    } d_un;
+} Elf32_Dyn;
 
 /* Dynamic section tags */
 #define DT_NULL            0
@@ -350,6 +457,12 @@ typedef struct {
     Elf64_Word n_descsz;
     Elf64_Word n_type;
 } Elf64_Nhdr;
+
+typedef struct {
+    Elf32_Word n_namesz;
+    Elf32_Word n_descsz;
+    Elf32_Word n_type;
+} Elf32_Nhdr;
 
 /* Note types for the SHT_NOTE/PT_NOTE sections a GNU toolchain emits.  The
  * build id is the one readers care about: a hash of the object stamped at

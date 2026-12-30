@@ -1,0 +1,312 @@
+Build with LikeOS's C library and headers.
+
+System call numbers come from the C library's header instead of a list of
+another system's, and what LikeOS does not have is left out: the processor's
+power meter, input and output priorities of threads, the NIS domain name.
+LikeOS has a compiler of its own for Rust, named by LIKEOS_RUST_TARGET.
+How long nobody has typed or moved the mouse is asked from the X server; there
+is no GNOME service for it.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/comm/mailnews/base/src/nsUserInfoUnix.cpp
++++ b/comm/mailnews/base/src/nsUserInfoUnix.cpp
+@@ -78,7 +78,7 @@
+     return NS_OK;
+   }
+ 
+-#if defined(__linux__)
++#if defined(__linux__) && !defined(__LIKEOS__)
+   domainname = buf.domainname;
+ #endif
+ 
+--- a/widget/gtk/nsUserIdleServiceGTK.h
++++ b/widget/gtk/nsUserIdleServiceGTK.h
+@@ -63,7 +63,7 @@
+   ~nsUserIdleServiceGTK() = default;
+ 
+   mozilla::UniquePtr<UserIdleServiceImpl> mIdleService;
+-#ifdef MOZ_ENABLE_DBUS
++#if defined(MOZ_ENABLE_DBUS) && !defined(__LIKEOS__)
+   int mIdleServiceType = IDLE_SERVICE_MUTTER;
+ #else
+   int mIdleServiceType = IDLE_SERVICE_XSCREENSAVER;
+--- a/dom/webauthn/authenticator/src/transport/linux/monitor.rs
++++ b/dom/webauthn/authenticator/src/transport/linux/monitor.rs
+@@ -3,7 +3,7 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ use crate::transport::device_selector::DeviceSelectorEvent;
+-use libc::{c_int, c_short, c_ulong};
++use libc::{c_int, c_short, nfds_t};
+ use libudev::EventType;
+ use runloop::RunLoop;
+ use std::collections::HashMap;
+@@ -18,7 +18,7 @@
+ const POLL_TIMEOUT: c_int = 100;
+ 
+ fn poll(fds: &mut [::libc::pollfd]) -> io::Result<()> {
+-    let nfds = fds.len() as c_ulong;
++    let nfds = fds.len() as nfds_t;
+ 
+     let rv = unsafe { ::libc::poll((fds[..]).as_mut_ptr(), nfds, POLL_TIMEOUT) };
+ 
+--- a/dom/webserial/PosixSerialPlatformService.cpp
++++ b/dom/webserial/PosixSerialPlatformService.cpp
+@@ -53,6 +53,12 @@
+ #  include <linux/serial.h>
+ #endif
+ 
++#ifdef __LIKEOS__
++// The names of the modem lines.  After the test for TCGETS2, which it defines
++// without the structure to go with it.
++#  include <asm-generic/ioctls.h>
++#endif
++
+ namespace mozilla::dom {
+ 
+ constexpr int kPollTimeoutMs = 100;
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -357,10 +357,16 @@
+ 
+ # midir-based Web MIDI support
+ # ==============================================================
+-@depends(target)
+-def midir_linux_support(target):
++option("--disable-midi-devices", help="Do not look for MIDI devices with ALSA")
++
++
++@depends(target, "--enable-midi-devices")
++def midir_linux_support(target, midi_devices):
+     return (
+-        target.kernel == "Linux" and target.os != "Android" and target.cpu != "riscv64"
++        midi_devices
++        and target.kernel == "Linux"
++        and target.os != "Android"
++        and target.cpu != "riscv64"
+     )
+ 
+ 
+@@ -406,6 +412,7 @@
+         "alsa",
+         "audiounit",
+         "jack",
++        "likeos",
+         "opensl",
+         "oss",
+         "pulseaudio",
+@@ -448,6 +455,11 @@
+     return any("jack" in value for value in values) or None
+ 
+ 
++@depends("--enable-audio-backends")
++def enable_likeos_audio(values):
++    return any("likeos" in value for value in values) or None
++
++
+ @depends("--enable-audio-backends", target)
+ def imply_opensl(values, target):
+     if any("opensl" in value for value in values) and target.os != "Android":
+@@ -567,6 +579,15 @@
+ 
+ set_config("MOZ_JACK", depends_if(jack)(lambda _: True))
+ 
++# LikeOS cubeb backend (libaudio, the client library of the audio service)
++# ==============================================================
++likeos_audio = pkg_check_modules(
++    "MOZ_LIKEOS_AUDIO", "libaudio", when=enable_likeos_audio
++)
++
++set_config("MOZ_LIKEOS_AUDIO", depends_if(likeos_audio)(lambda _: True))
++set_define("MOZ_LIKEOS_AUDIO", depends_if(likeos_audio)(lambda _: True))
++
+ # PulseAudio cubeb backend
+ # ==============================================================
+ option(
+--- a/toolkit/crashreporter/google-breakpad/src/third_party/lss/linux_syscall_support.h
++++ b/toolkit/crashreporter/google-breakpad/src/third_party/lss/linux_syscall_support.h
+@@ -81,6 +81,22 @@
+ #ifndef SYS_LINUX_SYSCALL_SUPPORT_H
+ #define SYS_LINUX_SYSCALL_SUPPORT_H
+ 
++#if defined(__LIKEOS__)
++/* The numbers of the system calls below are not LikeOS's.  What is needed
++ * goes through its C library.
++ */
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#define kernel_stat stat
++#define sys_open open
++#define sys_close close
++#define sys_fstat fstat
++#define sys_mmap mmap
++#define sys_munmap munmap
++#endif
++
+ /* We currently only support x86-32, x86-64, ARM, MIPS, PPC, s390 and s390x
+  * on Linux.
+  * Porting to other related platforms should not be difficult.
+@@ -89,7 +105,7 @@
+      defined(__mips__) || defined(__PPC__) || defined(__ARM_EABI__) || \
+      defined(__aarch64__) || defined(__s390__) || defined(__e2k__) ||  \
+      (defined(__riscv) && __riscv_xlen == 64) || defined(__loongarch_lp64))  \
+-  && (defined(__linux) || defined(__ANDROID__))
++  && (defined(__linux) || defined(__ANDROID__)) && !defined(__LIKEOS__)
+ 
+ #ifndef SYS_CPLUSPLUS
+ #ifdef __cplusplus
+--- a/ipc/chromium/src/base/linux_memfd_defs.h
++++ b/ipc/chromium/src/base/linux_memfd_defs.h
+@@ -11,7 +11,9 @@
+ // build system is old enough then it won't have the syscall number
+ // and various related constants either.
+ 
+-#if defined(__x86_64__)
++#if defined(__LIKEOS__)
++#  define MEMFD_CREATE_NR SYS_memfd_create
++#elif defined(__x86_64__)
+ #  define MEMFD_CREATE_NR 319
+ #elif defined(__i386__)
+ #  define MEMFD_CREATE_NR 356
+--- a/tools/profiler/core/PowerCounters-linux.cpp
++++ b/tools/profiler/core/PowerCounters-linux.cpp
+@@ -7,6 +7,13 @@
+ #include "mozilla/Maybe.h"
+ #include "mozilla/Logging.h"
+ 
++#ifdef __LIKEOS__
++
++// LikeOS has no interface to the energy meters of the processor.
++PowerCounters::PowerCounters() {}
++
++#else
++
+ #include <sys/syscall.h>
+ #include <sys/ioctl.h>
+ #include <unistd.h>
+@@ -275,3 +282,5 @@
+     }
+   }
+ }
++
++#endif  // __LIKEOS__
+--- a/tools/power/moz.build
++++ b/tools/power/moz.build
+@@ -7,12 +7,8 @@
+ if CONFIG["OS_ARCH"] == "Darwin" and CONFIG["TARGET_CPU"] == "x86_64":
+     do_rapl = True
+ 
+-if (
+-    CONFIG["OS_ARCH"] == "Linux"
+-    and CONFIG["OS_TARGET"] != "Android"
+-    and CONFIG["TARGET_CPU"] in ("x86", "x86_64")
+-):
+-    do_rapl = True
++# LikeOS has no interface to the energy meters of the processor, which this
++# program for developers shows.
+ 
+ if do_rapl:
+     SimplePrograms([
+--- a/mfbt/RandomNum.cpp
++++ b/mfbt/RandomNum.cpp
+@@ -26,7 +26,9 @@
+ 
+ // Older glibc versions don't define SYS_getrandom, so we define it here if
+ // it's not available. See bug 995069.
+-#  if defined(__x86_64__)
++#  if defined(__LIKEOS__)
++// LikeOS counts its system calls in its own way.
++#  elif defined(__x86_64__)
+ #    define GETRANDOM_NR 318
+ #  elif defined(__i386__)
+ #    define GETRANDOM_NR 355
+--- a/build/moz.configure/rust.configure
++++ b/build/moz.configure/rust.configure
+@@ -1,6 +1,8 @@
+ # This Source Code Form is subject to the terms of the Mozilla Public
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, You can obtain one at http://mozilla.org/MPL/2.0/.
++#
++# Copyright (C) 2026 The LikeOS Project
+ 
+ 
+ # Rust is required by `rust_compiler` below. We allow_missing here
+@@ -575,10 +577,30 @@
+     return rustc_target
+ 
+ 
+-@depends(rustc, target, rust_supported_targets, arm_target, when=rust_compiler)
++# LikeOS is a target of its own only for Rust; for everything else here it is
++# the system its programs are made like.
++option(
++    env="LIKEOS_RUST_TARGET",
++    nargs=1,
++    help="Name of the rust target, when configure cannot know it",
++    when=rust_compiler,
++)
++
++
++@depends(
++    rustc,
++    target,
++    rust_supported_targets,
++    arm_target,
++    "LIKEOS_RUST_TARGET",
++    when=rust_compiler,
++)
+ @checking("for rust target triplet")
+-def rust_target_triple(rustc, target, rust_supported_targets, arm_target):
+-    rustc_target = detect_rustc_target(target, arm_target, rust_supported_targets)
++def rust_target_triple(rustc, target, rust_supported_targets, arm_target, likeos):
++    if likeos:
++        rustc_target = likeos[0]
++    else:
++        rustc_target = detect_rustc_target(target, arm_target, rust_supported_targets)
+     assert_rust_compile(target, rustc_target, rustc)
+     return rustc_target
+ 
+--- a/xpcom/threads/nsThreadUtils.cpp
++++ b/xpcom/threads/nsThreadUtils.cpp
+@@ -25,7 +25,7 @@
+ #  include <windows.h>
+ #elif defined(XP_MACOSX)
+ #  include <sys/resource.h>
+-#elif defined(XP_LINUX) && !defined(ANDROID)
++#elif defined(XP_LINUX) && !defined(ANDROID) && !defined(__LIKEOS__)
+ #  include <sys/syscall.h>
+ // <linux/ioprio.h> has no glibc wrapper and is absent from some sysroots, so
+ // define the constants directly from the stable kernel ABI.
+@@ -522,7 +522,7 @@
+   lowIOPrioritySet =
+       oldPriority != -1 &&
+       setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE) != -1;
+-#elif defined(XP_LINUX) && !defined(ANDROID)
++#elif defined(XP_LINUX) && !defined(ANDROID) && !defined(__LIKEOS__)
+   // IOPRIO_CLASS_BE with priority 7 is the lowest best-effort I/O class,
+   // matching the throttled (not starved) semantics of macOS and Windows.
+   oldPriority =
+@@ -545,7 +545,7 @@
+   if (MOZ_LIKELY(lowIOPrioritySet)) {
+     setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, oldPriority);
+   }
+-#elif defined(XP_LINUX) && !defined(ANDROID)
++#elif defined(XP_LINUX) && !defined(ANDROID) && !defined(__LIKEOS__)
+   if (MOZ_LIKELY(lowIOPrioritySet)) {
+     syscall(__NR_ioprio_set, IOPRIO_WHO_THREAD, 0, oldPriority);
+   }
+--- a/python/mozbuild/mozbuild/rust_commands.py
++++ b/python/mozbuild/mozbuild/rust_commands.py
+@@ -449,7 +449,9 @@
+         flags += substs.get("MOZ_RUST_LIBRARY_RUSTCFLAGS")
+ 
+     if applies_library_lto(cmd.kind, cmd.lto, substs):
+-        flags.append("-Clto")
++        # All crates as one piece take more memory than a machine that builds
++        # LikeOS needs to have.
++        flags.append("-Clto=thin")
+ 
+     flags += invocation.cargo_rustcflags
+ 

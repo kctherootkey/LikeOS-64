@@ -1,0 +1,1780 @@
+Sound goes to LikeOS's sound server through libaudio: a backend for cubeb, and
+the sounds of events.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- /dev/null
++++ b/media/libcubeb/src/cubeb_likeos.c
+@@ -0,0 +1,1570 @@
++/*
++ * This program is made available under an ISC-style license.  See the
++ * accompanying file LICENSE for details.
++ *
++ * The backend for LikeOS: playback and recording through libaudio, the
++ * client library of the system's audio service.
++ *
++ * Every running stream has a thread of its own, which is the only one that
++ * talks to the service while the stream runs.  It hands over blocks of 10 to
++ * 20 ms while the service has room for one, and otherwise sleeps in poll()
++ * on the stream's connections and a pipe that stream_stop() writes to.
++ *
++ * Position.  The service tells how many frames of a connection were heard,
++ * and when it looked.  From that the position is carried forward by the
++ * clock for a short while, never past what the data callback has filled and
++ * never backwards.
++ *
++ * When the service goes away while a stream runs (a restart, a crash, a
++ * hang), the stream goes on by the clock without being heard, so that a
++ * video does not freeze, and connects again: after 1 s, then after twice as
++ * long each time, up to 30 s.
++ *
++ * End of a stream.  Asking the service to drain blocks until everything was
++ * heard, and stream_stop() would have to wait that long.  Silence is sent
++ * after the last frame instead, until the position has reached the end.
++ *
++ * Recording and playing in one stream.  The recorded blocks set the pace.
++ * At the start, and after the output ran dry, blocks with silent input fill
++ * the output's buffer first; the same happens when no input arrives.
++ *
++ * Locking.  `mtx' protects what the getters and the volume need.  It is
++ * never held while a callback runs or the service is asked something, so
++ * that no caller waits for either.  start, stop and destroy of one stream
++ * are not called at the same time from different threads (as for every
++ * backend); from inside a callback of the stream they only leave a note for
++ * the stream's thread, which cannot wait for itself.
++ *
++ * Copyright (C) 2026 The LikeOS Project
++ */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include "cubeb-internal.h"
++#include "cubeb/cubeb.h"
++#include "cubeb_tracing.h"
++#include <assert.h>
++#include <audio/audio.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <math.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#define NS_PER_SEC 1000000000ull
++#define NS_PER_MS 1000000ull
++
++/* What the service converts. */
++#define RATE_MIN 4000
++#define RATE_MAX 384000
++#define CHANNELS_MAX 8
++
++#define BUFFER_MS_MIN 20
++#define BUFFER_MS_MAX 2000
++/* The service's device takes up to two of its periods (25 ms each) at once;
++ * recorded data comes in steps too.  Less than this runs dry now and then. */
++#define DUPLEX_BUFFER_MS_MIN 75
++/* Two periods, if the service does not tell its own. */
++#define LATENCY_MS_DEFAULT 50
++
++/* Blocks handled before the thread looks at its other duties again. */
++#define BLOCKS_PER_TURN 8
++#define TURN_WAIT_MS 100
++
++/* How often the service is asked for the position: while it moves, and while
++ * waiting for it to begin moving or to reach the end. */
++#define REFRESH_NS (40 * NS_PER_MS)
++#define REFRESH_SOON_NS (10 * NS_PER_MS)
++/* The longest the clock alone carries the position forward. */
++#define CARRY_MAX_NS (100 * NS_PER_MS)
++
++/* A service that takes nothing for this long hangs. */
++#define STALL_NS (4000 * NS_PER_MS)
++#define BACKOFF_MIN_NS (1000 * NS_PER_MS)
++#define BACKOFF_MAX_NS (30000 * NS_PER_MS)
++/* A connection that held this long was a good one: start over with waiting. */
++#define STABLE_NS (10000 * NS_PER_MS)
++/* Behind the clock by more than this without the service: skip ahead. */
++#define CLOCK_LAG_MAX_NS (1000 * NS_PER_MS)
++
++/* No recorded data for this long: silence takes its place. */
++#define INPUT_GAP_NS (500 * NS_PER_MS)
++#define DUPLEX_INPUT_GAP_NS (100 * NS_PER_MS)
++/* Recorded data waiting beyond one block, in a stream that also plays: more
++ * would only be delay, so the oldest is dropped. */
++#define DUPLEX_BACKLOG_MS 100
++
++/* The data callback runs the program's own code on this stack. */
++#define THREAD_STACK_BYTES (1024 * 1024)
++
++static struct cubeb_ops const likeos_ops;
++
++/* The two devices there are; their addresses are the device ids. */
++static char const output_device_id[] = "likeos-output";
++static char const input_device_id[] = "likeos-input";
++
++struct cubeb {
++  struct cubeb_ops const * ops;
++  char name[AUDIOD_NAME_MAX];
++};
++
++/* When to connect again. */
++struct retry {
++  uint64_t wait_ns;
++  uint64_t next_ns;
++  uint64_t connected_ns;
++};
++
++struct cubeb_stream {
++  /* Note: Must match cubeb_stream layout in cubeb.c. */
++  cubeb * context;
++  void * user_ptr;
++  /**/
++  cubeb_data_callback data_cb;
++  cubeb_state_callback state_cb;
++  char name[AUDIOD_NAME_MAX];
++  uint32_t format; /* AUD_FMT_*, the same for both directions */
++  uint32_t rate;
++  uint32_t block; /* frames per data callback */
++  uint32_t buffer_ms;
++  bool has_out;
++  bool has_in;
++
++  /* The thread; th_valid belongs to the callers of start and stop. */
++  pthread_t th;
++  bool th_valid;
++  int wake_rd, wake_wr;
++  atomic_bool stop_req;
++  atomic_bool finished; /* the thread runs no more callbacks */
++  atomic_bool quiet;    /* being destroyed: no state callbacks */
++  bool exiting;         /* the thread's own: past its loop */
++  bool free_self;       /* the thread's own: destroyed from a callback */
++
++  /* Everything below down to the mutex belongs to the thread while it runs,
++   * else to the callers of start, stop and destroy. */
++  la_stream * out;
++  uint32_t out_channels;
++  uint32_t out_frame_bytes;
++  uint8_t * out_buf;
++  uint32_t pend_off, pend_len; /* bytes of out_buf not handed over yet */
++  float gain;                  /* reached so far; follows `volume' */
++  struct retry out_retry;
++  uint64_t out_clock_ns; /* without the service: when the next block is due */
++  uint64_t refresh_ns;
++  uint64_t out_ok_ns; /* the service last had room, or took something */
++  uint32_t underruns;
++  bool filling;  /* duplex: fill the output with silent input */
++  bool draining; /* the data callback has ended the stream */
++
++  la_capture * in;
++  uint32_t in_channels;
++  uint32_t in_frame_bytes;
++  uint8_t * in_buf;
++  uint8_t * silence;   /* a block of silent input or output */
++  uint32_t in_frames;  /* recorded frames in in_buf */
++  uint64_t in_time_ns; /* when the first of them was recorded */
++  uint64_t in_last_ns; /* when data last arrived */
++  bool in_silent;
++  uint64_t in_clock_ns; /* while silent: when the next block is due */
++  struct retry in_retry;
++
++  pthread_mutex_t mtx;
++  float volume;
++  uint64_t frames;    /* filled (or, only recording, taken) by the callback */
++  uint64_t base;      /* position at frame 0 of the connection */
++  uint64_t heard;     /* frames of the connection heard ... */
++  uint64_t heard_ns;  /* ... at this time */
++  bool moving;        /* carry the position forward from there */
++  bool by_clock;      /* the service is gone: carry it on without limit */
++  uint64_t position;  /* as last reported */
++  uint32_t in_latency;
++};
++
++/* The stream whose callbacks this thread runs. */
++static __thread cubeb_stream * own_stream;
++
++/* ---- helpers ------------------------------------------------------------- */
++
++static uint64_t
++now_ns(void)
++{
++  struct timespec ts;
++
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return (uint64_t)ts.tv_sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
++}
++
++static uint64_t
++frames_to_ns(uint64_t frames, uint32_t rate)
++{
++  return frames / rate * NS_PER_SEC + frames % rate * NS_PER_SEC / rate;
++}
++
++static uint64_t
++ns_to_frames(uint64_t ns, uint32_t rate)
++{
++  return ns / NS_PER_SEC * rate + ns % NS_PER_SEC * rate / NS_PER_SEC;
++}
++
++static void
++copy_name(char * dst, char const * src)
++{
++  size_t n = src ? strlen(src) : 0;
++
++  if (n >= AUDIOD_NAME_MAX) {
++    n = AUDIOD_NAME_MAX - 1;
++  }
++  if (n) {
++    memcpy(dst, src, n);
++  }
++  dst[n] = '\0';
++}
++
++static char const *
++name_or_null(char const * name)
++{
++  return name[0] ? name : NULL;
++}
++
++/* Errors that mean "nothing right now" rather than "the connection is
++ * gone". */
++static bool
++is_retry(ssize_t r)
++{
++  return r == -EAGAIN || r == -EINTR;
++}
++
++static void
++retry_failed(struct retry * r, uint64_t now)
++{
++  r->next_ns = now + r->wait_ns;
++  r->wait_ns *= 2;
++  if (r->wait_ns > BACKOFF_MAX_NS) {
++    r->wait_ns = BACKOFF_MAX_NS;
++  }
++}
++
++static void
++retry_check_stable(struct retry * r, uint64_t now)
++{
++  if (r->wait_ns != BACKOFF_MIN_NS && now - r->connected_ns >= STABLE_NS) {
++    r->wait_ns = BACKOFF_MIN_NS;
++  }
++}
++
++/* Shorten a wait so that it ends at `when'. */
++static void
++wait_until(int * timeout_ms, uint64_t when, uint64_t now)
++{
++  uint64_t ms = when > now ? (when - now + NS_PER_MS - 1) / NS_PER_MS : 0;
++
++  if (ms < (uint64_t)*timeout_ms) {
++    *timeout_ms = (int)ms;
++  }
++}
++
++/* What the service says about itself; both halves are optional.  An older
++ * service without recording ends the connection when asked about it, so that
++ * question comes last. */
++static int
++query_service(char const * name, struct aud_server_info * server,
++              struct aud_capture_info * capture)
++{
++  int err = 0;
++  la_ctl * ctl = la_ctl_open(name_or_null(name), &err);
++
++  if (!ctl) {
++    return err ? err : -EIO;
++  }
++  if (server) {
++    err = la_get_server_info(ctl, server);
++  }
++  if (err >= 0 && capture) {
++    err = la_get_capture_info(ctl, capture);
++    if (err == -ENOTSUP) {
++      memset(capture, 0, sizeof(*capture));
++      err = 0;
++    }
++  }
++  la_ctl_close(ctl);
++  return err < 0 ? err : 0;
++}
++
++/* ---- the position -------------------------------------------------------- */
++
++static uint64_t
++position_locked(cubeb_stream * s, uint64_t now)
++{
++  uint64_t pos = s->base + s->heard;
++
++  if (s->moving && now > s->heard_ns) {
++    uint64_t ns = now - s->heard_ns;
++
++    if (!s->by_clock && ns > CARRY_MAX_NS) {
++      ns = CARRY_MAX_NS;
++    }
++    pos += ns_to_frames(ns, s->rate);
++  }
++  if (pos > s->frames) {
++    pos = s->frames;
++  }
++  if (pos > s->position) {
++    s->position = pos;
++  }
++  return s->position;
++}
++
++/* A new connection: its first frame follows everything filled so far. */
++static void
++position_new_connection(cubeb_stream * s)
++{
++  pthread_mutex_lock(&s->mtx);
++  s->base = s->frames;
++  s->heard = 0;
++  s->moving = false;
++  s->by_clock = false;
++  pthread_mutex_unlock(&s->mtx);
++}
++
++/* From now on by the clock alone (moving), or not at all. */
++static void
++position_detach(cubeb_stream * s, uint64_t now, bool moving)
++{
++  pthread_mutex_lock(&s->mtx);
++  s->base = position_locked(s, now);
++  s->heard = 0;
++  s->heard_ns = now;
++  s->moving = moving;
++  s->by_clock = true;
++  pthread_mutex_unlock(&s->mtx);
++}
++
++/* ---- playback ------------------------------------------------------------ */
++
++static int
++out_connect(cubeb_stream * s)
++{
++  la_format fmt = {s->format, s->rate, s->out_channels};
++  la_stream_options opt;
++  int err = 0;
++
++  memset(&opt, 0, sizeof(opt));
++  opt.role = AUD_ROLE_WEB;
++  opt.buffer_ms = s->buffer_ms;
++  opt.flags = LA_OPT_NONBLOCK | AUD_STREAM_START_PAUSED;
++  opt.app_name = name_or_null(s->context->name);
++  opt.stream_name = name_or_null(s->name);
++  s->out = la_open(&fmt, &opt, &err);
++  if (!s->out) {
++    return err ? err : -EIO;
++  }
++  s->pend_len = 0;
++  s->underruns = 0;
++  s->out_retry.connected_ns = now_ns();
++  position_new_connection(s);
++  return 0;
++}
++
++static void
++out_close(cubeb_stream * s)
++{
++  if (s->out) {
++    la_close(s->out);
++    s->out = NULL;
++  }
++  s->pend_len = 0;
++}
++
++static void
++out_lose(cubeb_stream * s, int err, char const * doing, uint64_t now)
++{
++  LOG("likeos stream %p: output lost (%s): %s", (void *)s, doing,
++      la_strerror(err));
++  out_close(s);
++  position_detach(s, now, true);
++  s->out_clock_ns = now;
++  s->filling = false;
++  retry_failed(&s->out_retry, now);
++}
++
++/* Set the connection to play.  Without one, or with a dead one, the stream
++ * begins by the clock and connects later. */
++static void
++out_start(cubeb_stream * s)
++{
++  uint64_t now;
++  int r = s->out ? la_resume(s->out) : -ENOTCONN;
++
++  if (r < 0) {
++    /* The service may have been restarted while the stream was stopped. */
++    out_close(s);
++    r = out_connect(s);
++    if (r == 0) {
++      r = la_resume(s->out);
++    }
++  }
++  now = now_ns();
++  s->refresh_ns = now;
++  s->out_ok_ns = now;
++  s->filling = s->has_in;
++  if (r < 0) {
++    out_lose(s, r, "start", now);
++  }
++}
++
++static void
++out_refresh(cubeb_stream * s, uint64_t now)
++{
++  uint64_t heard = 0, when = 0;
++  uint32_t underruns = 0;
++  bool moving;
++  int r = la_latency_ts(s->out, NULL, &heard, &when, &underruns);
++
++  s->refresh_ns = now + REFRESH_SOON_NS;
++  if (r < 0) {
++    if (!is_retry(r)) {
++      out_lose(s, r, "position", now);
++    }
++    return;
++  }
++  now = now_ns();
++  if (when == 0 || when > now) {
++    when = now;
++  }
++  pthread_mutex_lock(&s->mtx);
++  /* Not before it is seen moving: a stream that only begins to play, or ran
++   * dry, stands still although the clock goes on. */
++  moving = heard > s->heard;
++  s->heard = heard;
++  s->heard_ns = when;
++  s->moving = moving;
++  pthread_mutex_unlock(&s->mtx);
++  if (moving && !s->draining) {
++    s->refresh_ns = now + REFRESH_NS;
++  }
++  if (underruns != s->underruns) {
++    s->underruns = underruns;
++    s->filling = s->has_in;
++  }
++}
++
++static void
++out_try_reconnect(cubeb_stream * s, uint64_t now)
++{
++  int r;
++
++  if (now < s->out_retry.next_ns) {
++    return;
++  }
++  /* out_connect() moves the position to the end of what was filled, so it is
++   * only kept when the connection also plays. */
++  r = out_connect(s);
++  if (r == 0) {
++    r = la_resume(s->out);
++  }
++  now = now_ns();
++  if (r < 0) {
++    if (s->out) {
++      out_close(s);
++      position_detach(s, now, true);
++    }
++    retry_failed(&s->out_retry, now);
++    return;
++  }
++  LOG("likeos stream %p: output back", (void *)s);
++  s->refresh_ns = now;
++  s->out_ok_ns = now;
++  s->filling = s->has_in;
++}
++
++/* Hand over what is left of the block.  True when all of it went. */
++static bool
++out_push(cubeb_stream * s, uint64_t now)
++{
++  while (s->pend_len) {
++    ssize_t n = la_write(s->out, s->out_buf + s->pend_off, s->pend_len);
++
++    if (n < 0 && !is_retry(n)) {
++      out_lose(s, (int)n, "write", now);
++      return false;
++    }
++    if (n <= 0) {
++      return false;
++    }
++    s->pend_off += (uint32_t)n;
++    s->pend_len -= (uint32_t)n;
++    s->out_ok_ns = now;
++  }
++  return true;
++}
++
++/* Is there room for a block?  Without the service: is one due? */
++static bool
++out_due(cubeb_stream * s, uint64_t now)
++{
++  ssize_t room;
++
++  if (!s->out) {
++    if (now > s->out_clock_ns + CLOCK_LAG_MAX_NS) {
++      s->out_clock_ns = now;
++    }
++    return s->out_clock_ns <= now;
++  }
++  room = la_writable(s->out);
++  if (room < 0) {
++    if (!is_retry(room)) {
++      out_lose(s, (int)room, "room", now);
++    }
++    return false;
++  }
++  if ((uint64_t)room < (uint64_t)s->block * s->out_frame_bytes) {
++    s->filling = false;
++    return false;
++  }
++  s->out_ok_ns = now;
++  return true;
++}
++
++/* A volume change is spread over one block, so that it does not click. */
++static void
++out_apply_volume(cubeb_stream * s, uint32_t frames)
++{
++  float gain = s->gain, target, step;
++
++  pthread_mutex_lock(&s->mtx);
++  target = s->volume;
++  pthread_mutex_unlock(&s->mtx);
++  if (frames == 0 || (gain == 1.0f && target == 1.0f)) {
++    return;
++  }
++  step = (target - gain) / (float)frames;
++  for (uint32_t f = 0; f < frames; f++) {
++    size_t at = (size_t)f * s->out_channels;
++
++    gain += step;
++    for (uint32_t c = 0; c < s->out_channels; c++) {
++      if (s->format == AUD_FMT_F32_LE) {
++        ((float *)(void *)s->out_buf)[at + c] *= gain;
++      } else {
++        int16_t * v = (int16_t *)(void *)s->out_buf + at + c;
++        long x = lrintf((float)*v * gain);
++
++        *v = (int16_t)(x > INT16_MAX ? INT16_MAX : x < INT16_MIN ? INT16_MIN : x);
++      }
++    }
++  }
++  s->gain = target;
++}
++
++/* ---- recording ----------------------------------------------------------- */
++
++static void
++in_close(cubeb_stream * s)
++{
++  if (s->in) {
++    la_capture_close(s->in);
++    s->in = NULL;
++  }
++}
++
++static int
++in_connect(cubeb_stream * s)
++{
++  la_format fmt = {s->format, s->rate, s->in_channels};
++  la_capture_options opt;
++  int err = 0;
++
++  memset(&opt, 0, sizeof(opt));
++  opt.flags = LA_OPT_NONBLOCK;
++  opt.app_name = name_or_null(s->context->name);
++  opt.stream_name = name_or_null(s->name);
++  s->in = la_capture_open(&fmt, &opt, &err);
++  if (!s->in) {
++    return err ? err : -EIO;
++  }
++  s->in_retry.connected_ns = now_ns();
++  return 0;
++}
++
++static int
++in_start(cubeb_stream * s)
++{
++  int r = s->in ? la_capture_start(s->in) : -ENOTCONN;
++
++  if (r < 0 && r != -ENODEV) {
++    /* The service may have been restarted while the stream was stopped. */
++    in_close(s);
++    r = in_connect(s);
++    if (r == 0) {
++      r = la_capture_start(s->in);
++    }
++  }
++  s->in_frames = 0;
++  s->in_last_ns = now_ns();
++  s->in_silent = false;
++  return r;
++}
++
++static void
++in_lose(cubeb_stream * s, int err, uint64_t now)
++{
++  LOG("likeos stream %p: input lost: %s", (void *)s, la_strerror(err));
++  in_close(s);
++  retry_failed(&s->in_retry, now);
++}
++
++static void
++in_try_reconnect(cubeb_stream * s, uint64_t now)
++{
++  int r;
++
++  if (now < s->in_retry.next_ns) {
++    return;
++  }
++  r = in_connect(s);
++  if (r == 0) {
++    r = la_capture_start(s->in);
++  }
++  if (r < 0) {
++    in_close(s);
++    retry_failed(&s->in_retry, now_ns());
++    return;
++  }
++  LOG("likeos stream %p: input back", (void *)s);
++}
++
++/* Take what was recorded, up to one block.  True when there is a whole one.
++ * Reads until the block is full or nothing is left, so that the descriptor
++ * is only waited for when more data really has to come. */
++static bool
++in_fill(cubeb_stream * s, uint64_t now)
++{
++  while (s->in && s->in_frames < s->block) {
++    uint64_t when = 0;
++    ssize_t n = la_capture_read(
++        s->in, s->in_buf + (size_t)s->in_frames * s->in_frame_bytes,
++        (size_t)(s->block - s->in_frames) * s->in_frame_bytes, &when);
++
++    if (n < 0 && !is_retry(n)) {
++      in_lose(s, (int)n, now);
++    }
++    if (n <= 0) {
++      break;
++    }
++    if (s->in_frames == 0) {
++      s->in_time_ns = when ? when : now;
++    }
++    s->in_frames += (uint32_t)((size_t)n / s->in_frame_bytes);
++    s->in_last_ns = now;
++    s->in_silent = false;
++  }
++  return s->in_frames == s->block;
++}
++
++/* What waits beyond the block at hand is delay in a stream that also plays. */
++static void
++in_trim(cubeb_stream * s, uint64_t now)
++{
++  uint64_t limit = (uint64_t)s->rate * DUPLEX_BACKLOG_MS / 1000;
++  ssize_t have;
++
++  if (!s->in) {
++    return;
++  }
++  have = la_capture_available(s->in);
++  if (have < 0 || (uint64_t)have / s->in_frame_bytes <= limit) {
++    return;
++  }
++  while (have >= (ssize_t)((size_t)s->block * s->in_frame_bytes)) {
++    s->in_frames = 0;
++    if (!in_fill(s, now)) {
++      break;
++    }
++    have -= (ssize_t)((size_t)s->block * s->in_frame_bytes);
++  }
++}
++
++/* The input for the next block: recorded data, silence in its place, or NULL
++ * when it is better to wait. */
++static uint8_t *
++in_next(cubeb_stream * s, uint64_t now)
++{
++  bool full = in_fill(s, now);
++
++  if (s->has_out) {
++    if (s->filling) {
++      return s->silence;
++    }
++    if (full) {
++      in_trim(s, now);
++      return s->in_frames == s->block ? s->in_buf : s->silence;
++    }
++    /* Without the service the block is due by the clock and cannot wait. */
++    if (!s->out || now - s->in_last_ns >= DUPLEX_INPUT_GAP_NS) {
++      return s->silence;
++    }
++    return NULL;
++  }
++  if (full) {
++    return s->in_buf;
++  }
++  if (now - s->in_last_ns < INPUT_GAP_NS) {
++    return NULL;
++  }
++  if (!s->in_silent || now > s->in_clock_ns + CLOCK_LAG_MAX_NS) {
++    s->in_silent = true;
++    s->in_clock_ns = now;
++  }
++  if (now < s->in_clock_ns) {
++    return NULL;
++  }
++  s->in_clock_ns += frames_to_ns(s->block, s->rate);
++  return s->silence;
++}
++
++/* ---- the stream's thread ------------------------------------------------- */
++
++enum turn {
++  TURN_WAIT,    /* nothing can be done now */
++  TURN_AGAIN,   /* one block was handled */
++  TURN_DRAINED, /* everything was heard */
++  TURN_ERROR,   /* the data callback failed */
++};
++
++/* The end was reached: play what is left. */
++static void
++begin_drain(cubeb_stream * s)
++{
++  s->draining = true;
++  s->refresh_ns = 0;
++  if (s->in) {
++    la_capture_stop(s->in);
++  }
++}
++
++static enum turn
++drain_turn(cubeb_stream * s, uint64_t now)
++{
++  bool done;
++
++  pthread_mutex_lock(&s->mtx);
++  if (s->by_clock) {
++    done = position_locked(s, now) >= s->frames;
++  } else {
++    /* Only what the service said counts: it must really have been heard. */
++    done = s->base + s->heard >= s->frames;
++  }
++  pthread_mutex_unlock(&s->mtx);
++  if (done) {
++    return TURN_DRAINED;
++  }
++  if (!s->out || !out_due(s, now)) {
++    return TURN_WAIT;
++  }
++  memset(s->out_buf, 0, (size_t)s->block * s->out_frame_bytes);
++  s->pend_off = 0;
++  s->pend_len = s->block * s->out_frame_bytes;
++  return out_push(s, now) ? TURN_AGAIN : TURN_WAIT;
++}
++
++static enum turn
++block_turn(cubeb_stream * s, uint64_t now)
++{
++  uint8_t * input = NULL;
++  uint32_t got;
++  long n;
++
++  if (s->out && !out_push(s, now)) {
++    return TURN_WAIT;
++  }
++  if (s->draining) {
++    return drain_turn(s, now);
++  }
++  if (s->has_out && !out_due(s, now)) {
++    return TURN_WAIT;
++  }
++  if (s->has_in) {
++    input = in_next(s, now);
++    if (!input) {
++      return TURN_WAIT;
++    }
++    pthread_mutex_lock(&s->mtx);
++    s->in_latency =
++        input == s->in_buf && now > s->in_time_ns
++            ? (uint32_t)ns_to_frames(now - s->in_time_ns, s->rate)
++            : 0;
++    pthread_mutex_unlock(&s->mtx);
++  }
++
++  n = s->data_cb(s, s->user_ptr, input, s->has_out ? s->out_buf : NULL,
++                 (long)s->block);
++  if (input == s->in_buf) {
++    s->in_frames = 0;
++  }
++  if (n < 0) {
++    return TURN_ERROR;
++  }
++  got = n > (long)s->block ? s->block : (uint32_t)n;
++  if (s->has_out) {
++    out_apply_volume(s, got);
++  }
++  pthread_mutex_lock(&s->mtx);
++  s->frames += got;
++  pthread_mutex_unlock(&s->mtx);
++
++  if (s->has_out) {
++    if (s->out) {
++      s->pend_off = 0;
++      s->pend_len = got * s->out_frame_bytes;
++      /* The callback may have taken long; that is not the service's fault. */
++      s->out_ok_ns = now_ns();
++    } else {
++      s->out_clock_ns += frames_to_ns(s->block, s->rate);
++    }
++  }
++  if (got < s->block) {
++    if (!s->has_out) {
++      return TURN_DRAINED;
++    }
++    begin_drain(s);
++  }
++  if (s->out && !out_push(s, now)) {
++    return TURN_WAIT;
++  }
++  return TURN_AGAIN;
++}
++
++/* Sleep until there is something to do. */
++static void
++stream_wait(cubeb_stream * s, int timeout_ms)
++{
++  struct pollfd p[3];
++  nfds_t n = 1;
++  int out_at = -1;
++
++  p[0].fd = s->wake_rd;
++  if (s->out) {
++    out_at = (int)n;
++    p[n++].fd = la_fd(s->out);
++  }
++  /* With a whole block at hand nothing is read, and a descriptor that stays
++   * readable would keep this thread awake. */
++  if (s->in && !s->draining && s->in_frames < s->block) {
++    p[n++].fd = la_capture_fd(s->in);
++  }
++  for (nfds_t i = 0; i < n; i++) {
++    p[i].events = POLLIN;
++    p[i].revents = 0;
++  }
++  if (poll(p, n, timeout_ms) <= 0) {
++    return;
++  }
++  if (p[0].revents) {
++    char b[16];
++
++    while (read(s->wake_rd, b, sizeof(b)) > 0) {
++    }
++  }
++  if (out_at >= 0 && p[out_at].revents) {
++    int r = la_process(s->out);
++
++    if (r < 0 && !is_retry(r)) {
++      out_lose(s, r, "connection", now_ns());
++    }
++  }
++}
++
++static cubeb_state
++stream_loop(cubeb_stream * s)
++{
++  while (!atomic_load(&s->stop_req)) {
++    uint64_t now = now_ns();
++    int timeout_ms = TURN_WAIT_MS;
++    enum turn t = TURN_AGAIN;
++
++    if (s->has_out) {
++      if (!s->out && !s->draining) {
++        out_try_reconnect(s, now);
++      }
++      if (s->out) {
++        retry_check_stable(&s->out_retry, now);
++        if (now >= s->refresh_ns) {
++          out_refresh(s, now);
++        }
++      }
++    }
++    if (s->has_in && !s->draining) {
++      if (!s->in) {
++        in_try_reconnect(s, now);
++      } else {
++        retry_check_stable(&s->in_retry, now);
++      }
++      in_fill(s, now);
++    }
++
++    for (int i = 0; i < BLOCKS_PER_TURN && t == TURN_AGAIN; i++) {
++      now = now_ns();
++      t = block_turn(s, now);
++      if (atomic_load(&s->stop_req)) {
++        break;
++      }
++    }
++    if (t == TURN_DRAINED) {
++      return CUBEB_STATE_DRAINED;
++    }
++    if (t == TURN_ERROR) {
++      return CUBEB_STATE_ERROR;
++    }
++    if (t == TURN_AGAIN) {
++      continue;
++    }
++
++    now = now_ns();
++    if (s->out && now > s->out_ok_ns && now - s->out_ok_ns >= STALL_NS) {
++      out_lose(s, -ETIMEDOUT, "no progress", now);
++    }
++    if (s->out) {
++      wait_until(&timeout_ms, s->refresh_ns, now);
++      if (s->pend_len) {
++        wait_until(&timeout_ms, now + 5 * NS_PER_MS, now);
++      }
++    } else if (s->has_out && !s->draining) {
++      wait_until(&timeout_ms, s->out_clock_ns, now);
++      wait_until(&timeout_ms, s->out_retry.next_ns, now);
++    }
++    if (s->draining) {
++      wait_until(&timeout_ms, now + REFRESH_SOON_NS, now);
++    } else if (s->has_in) {
++      if (!s->in) {
++        wait_until(&timeout_ms, s->in_retry.next_ns, now);
++      }
++      if (s->has_out) {
++        /* Room for output may be there already, waiting for input. */
++        wait_until(&timeout_ms, now + 20 * NS_PER_MS, now);
++      } else {
++        wait_until(&timeout_ms,
++                   s->in_silent ? s->in_clock_ns
++                                : s->in_last_ns + INPUT_GAP_NS,
++                   now);
++      }
++    }
++    stream_wait(s, timeout_ms);
++  }
++  return CUBEB_STATE_STOPPED;
++}
++
++/* What the service still holds stays there and is heard after the next
++ * start; only recording drops what nobody took. */
++static void
++stream_pause(cubeb_stream * s)
++{
++  uint64_t now = now_ns();
++  int r;
++
++  if (s->in) {
++    r = la_capture_stop(s->in);
++    if (r < 0) {
++      in_lose(s, r, now);
++    }
++    s->in_frames = 0;
++  }
++  if (s->out) {
++    r = la_pause(s->out);
++    if (r < 0) {
++      out_lose(s, r, "stop", now);
++    }
++  }
++  if (s->out) {
++    pthread_mutex_lock(&s->mtx);
++    position_locked(s, now);
++    s->moving = false;
++    pthread_mutex_unlock(&s->mtx);
++  } else {
++    position_detach(s, now, false);
++  }
++}
++
++static void
++stream_free(cubeb_stream * s)
++{
++  out_close(s);
++  in_close(s);
++  if (s->wake_rd >= 0) {
++    close(s->wake_rd);
++    close(s->wake_wr);
++  }
++  free(s->out_buf);
++  free(s->in_buf);
++  free(s->silence);
++  pthread_mutex_destroy(&s->mtx);
++  free(s);
++}
++
++static void *
++stream_thread(void * arg)
++{
++  cubeb_stream * s = arg;
++  cubeb_state state;
++
++  CUBEB_REGISTER_THREAD("cubeb rendering thread");
++  own_stream = s;
++
++  if (!atomic_load(&s->quiet)) {
++    s->state_cb(s, s->user_ptr, CUBEB_STATE_STARTED);
++  }
++  state = stream_loop(s);
++  s->exiting = true;
++
++  if (state == CUBEB_STATE_STOPPED) {
++    stream_pause(s);
++  } else {
++    /* Ended: another start begins with a new connection. */
++    out_close(s);
++    in_close(s);
++    s->draining = false;
++    pthread_mutex_lock(&s->mtx);
++    if (state == CUBEB_STATE_DRAINED) {
++      s->position = s->frames;
++    }
++    pthread_mutex_unlock(&s->mtx);
++    position_detach(s, now_ns(), false);
++  }
++  LOG("likeos stream %p: thread ends, state %d", (void *)s, (int)state);
++  if (!atomic_load(&s->quiet)) {
++    s->state_cb(s, s->user_ptr, state);
++  }
++
++  own_stream = NULL;
++  CUBEB_UNREGISTER_THREAD();
++  if (s->free_self) {
++    stream_free(s);
++  } else {
++    atomic_store(&s->finished, true);
++  }
++  return NULL;
++}
++
++static void
++stream_join(cubeb_stream * s)
++{
++  if (s->th_valid) {
++    pthread_join(s->th, NULL);
++    s->th_valid = false;
++  }
++}
++
++/* ---- the interface: streams ---------------------------------------------- */
++
++static int
++likeos_stream_init(cubeb * context, cubeb_stream ** stream,
++                   char const * stream_name, cubeb_devid input_device,
++                   cubeb_stream_params * input_stream_params,
++                   cubeb_devid output_device,
++                   cubeb_stream_params * output_stream_params,
++                   unsigned int latency_frames,
++                   cubeb_data_callback data_callback,
++                   cubeb_state_callback state_callback, void * user_ptr)
++{
++  cubeb_stream_params const * params[2] = {input_stream_params,
++                                           output_stream_params};
++  cubeb_stream_params const * any =
++      output_stream_params ? output_stream_params : input_stream_params;
++  struct aud_capture_info capture;
++  uint32_t sample_bytes, frame_bytes;
++  cubeb_stream * s;
++  uint64_t ms;
++  int fds[2];
++
++  assert(context && stream);
++  *stream = NULL;
++  if (!any) {
++    return CUBEB_ERROR_INVALID_PARAMETER;
++  }
++  for (int i = 0; i < 2; i++) {
++    if (!params[i]) {
++      continue;
++    }
++    if (params[i]->prefs & CUBEB_STREAM_PREF_LOOPBACK) {
++      return CUBEB_ERROR_NOT_SUPPORTED;
++    }
++    if ((params[i]->format != CUBEB_SAMPLE_S16LE &&
++         params[i]->format != CUBEB_SAMPLE_FLOAT32LE) ||
++        params[i]->format != any->format || params[i]->rate != any->rate ||
++        params[i]->rate < RATE_MIN || params[i]->rate > RATE_MAX ||
++        params[i]->channels < 1 || params[i]->channels > CHANNELS_MAX) {
++      return CUBEB_ERROR_INVALID_FORMAT;
++    }
++  }
++  if ((input_stream_params && input_device &&
++       input_device != input_device_id) ||
++      (output_stream_params && output_device &&
++       output_device != output_device_id)) {
++    return CUBEB_ERROR_DEVICE_UNAVAILABLE;
++  }
++  if (input_stream_params) {
++    /* Opening a recording stream works without a microphone, starting it
++     * does not; say so now, while there is another way to go on. */
++    memset(&capture, 0, sizeof(capture));
++    if (query_service(context->name, NULL, &capture) < 0) {
++      return CUBEB_ERROR;
++    }
++    if (!capture.present) {
++      return CUBEB_ERROR_DEVICE_UNAVAILABLE;
++    }
++  }
++
++  s = calloc(1, sizeof(*s));
++  if (!s) {
++    return CUBEB_ERROR;
++  }
++  s->context = context;
++  s->user_ptr = user_ptr;
++  s->data_cb = data_callback;
++  s->state_cb = state_callback;
++  copy_name(s->name, stream_name);
++  s->wake_rd = s->wake_wr = -1;
++  atomic_init(&s->stop_req, false);
++  atomic_init(&s->finished, false);
++  atomic_init(&s->quiet, false);
++  pthread_mutex_init(&s->mtx, NULL);
++  s->volume = s->gain = 1.0f;
++  s->out_retry.wait_ns = s->in_retry.wait_ns = BACKOFF_MIN_NS;
++
++  s->rate = any->rate;
++  if (any->format == CUBEB_SAMPLE_FLOAT32LE) {
++    s->format = AUD_FMT_F32_LE;
++    sample_bytes = sizeof(float);
++  } else {
++    s->format = AUD_FMT_S16_LE;
++    sample_bytes = sizeof(int16_t);
++  }
++  s->has_in = input_stream_params != NULL;
++  s->has_out = output_stream_params != NULL;
++  if (s->has_in) {
++    s->in_channels = input_stream_params->channels;
++    s->in_frame_bytes = sample_bytes * s->in_channels;
++  }
++  if (s->has_out) {
++    s->out_channels = output_stream_params->channels;
++    s->out_frame_bytes = sample_bytes * s->out_channels;
++  }
++
++  /* A quarter of the buffer, but 10 to 20 ms. */
++  s->block = latency_frames / 4;
++  if (s->block < s->rate / 100) {
++    s->block = s->rate / 100;
++  }
++  if (s->block > s->rate / 50) {
++    s->block = s->rate / 50;
++  }
++  ms = (uint64_t)latency_frames * 1000 / s->rate;
++  if (s->has_in && s->has_out && ms < DUPLEX_BUFFER_MS_MIN) {
++    ms = DUPLEX_BUFFER_MS_MIN;
++  }
++  if (ms < BUFFER_MS_MIN) {
++    ms = BUFFER_MS_MIN;
++  }
++  /* Only whole blocks go into the buffer: room for one more keeps it filled
++   * to at least the latency asked for. */
++  ms += ((uint64_t)s->block * 1000 + s->rate - 1) / s->rate;
++  if (ms > BUFFER_MS_MAX) {
++    ms = BUFFER_MS_MAX;
++  }
++  s->buffer_ms = (uint32_t)ms;
++
++  frame_bytes = s->in_frame_bytes > s->out_frame_bytes ? s->in_frame_bytes
++                                                       : s->out_frame_bytes;
++  s->silence = calloc(s->block, frame_bytes);
++  s->in_buf = s->has_in ? calloc(s->block, s->in_frame_bytes) : NULL;
++  s->out_buf = s->has_out ? calloc(s->block, s->out_frame_bytes) : NULL;
++  if (!s->silence || (s->has_in && !s->in_buf) ||
++      (s->has_out && !s->out_buf)) {
++    goto err;
++  }
++  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) < 0) {
++    goto err;
++  }
++  s->wake_rd = fds[0];
++  s->wake_wr = fds[1];
++
++  if (s->has_out) {
++    int e = out_connect(s);
++
++    if (e < 0) {
++      LOG("likeos: cannot open an output stream: %s", la_strerror(e));
++      goto err;
++    }
++  }
++  if (s->has_in) {
++    int e = in_connect(s);
++
++    if (e < 0) {
++      LOG("likeos: cannot open an input stream: %s", la_strerror(e));
++      goto err;
++    }
++  }
++  LOG("likeos stream %p: %u Hz, %u in, %u out, block %u, buffer %u ms",
++      (void *)s, s->rate, s->in_channels, s->out_channels, s->block,
++      s->buffer_ms);
++  *stream = s;
++  return CUBEB_OK;
++
++err:
++  stream_free(s);
++  return CUBEB_ERROR;
++}
++
++static int
++likeos_stream_start(cubeb_stream * s)
++{
++  pthread_attr_t attr;
++  int r;
++
++  if (own_stream == s) {
++    /* From a callback: takes back a stop from the same callback. */
++    if (s->exiting) {
++      return CUBEB_ERROR;
++    }
++    atomic_store(&s->stop_req, false);
++    return CUBEB_OK;
++  }
++  if (s->th_valid) {
++    if (!atomic_load(&s->stop_req) && !atomic_load(&s->finished)) {
++      return CUBEB_OK;
++    }
++    stream_join(s);
++  }
++
++  if (s->has_in) {
++    r = in_start(s);
++    if (r < 0) {
++      LOG("likeos stream %p: cannot record: %s", (void *)s, la_strerror(r));
++      return r == -ENODEV ? CUBEB_ERROR_DEVICE_UNAVAILABLE : CUBEB_ERROR;
++    }
++  }
++  if (s->has_out) {
++    out_start(s);
++  }
++
++  s->exiting = false;
++  atomic_store(&s->finished, false);
++  atomic_store(&s->stop_req, false);
++  pthread_attr_init(&attr);
++  pthread_attr_setstacksize(&attr, THREAD_STACK_BYTES);
++  r = pthread_create(&s->th, &attr, stream_thread, s);
++  pthread_attr_destroy(&attr);
++  if (r) {
++    LOG("likeos stream %p: no thread: %s", (void *)s, strerror(r));
++    stream_pause(s);
++    return CUBEB_ERROR;
++  }
++  s->th_valid = true;
++  return CUBEB_OK;
++}
++
++static int
++likeos_stream_stop(cubeb_stream * s)
++{
++  char b = 1;
++
++  atomic_store(&s->stop_req, true);
++  if (own_stream == s) {
++    return CUBEB_OK;
++  }
++  if (s->th_valid) {
++    /* A full pipe wakes the thread just as well. */
++    while (write(s->wake_wr, &b, 1) < 0 && errno == EINTR) {
++    }
++    stream_join(s);
++  }
++  return CUBEB_OK;
++}
++
++static void
++likeos_stream_destroy(cubeb_stream * s)
++{
++  atomic_store(&s->quiet, true);
++  likeos_stream_stop(s);
++  if (own_stream == s) {
++    /* From a callback: the thread frees the stream when it is done. */
++    pthread_detach(pthread_self());
++    s->free_self = true;
++    return;
++  }
++  stream_free(s);
++}
++
++static int
++likeos_stream_get_position(cubeb_stream * s, uint64_t * position)
++{
++  pthread_mutex_lock(&s->mtx);
++  *position = s->has_out ? position_locked(s, now_ns()) : s->frames;
++  pthread_mutex_unlock(&s->mtx);
++  return CUBEB_OK;
++}
++
++static int
++likeos_stream_get_latency(cubeb_stream * s, uint32_t * latency)
++{
++  pthread_mutex_lock(&s->mtx);
++  *latency = s->has_out ? (uint32_t)(s->frames - position_locked(s, now_ns()))
++                        : 0;
++  pthread_mutex_unlock(&s->mtx);
++  return CUBEB_OK;
++}
++
++static int
++likeos_stream_get_input_latency(cubeb_stream * s, uint32_t * latency)
++{
++  if (!s->has_in) {
++    return CUBEB_ERROR;
++  }
++  pthread_mutex_lock(&s->mtx);
++  *latency = s->in_latency;
++  pthread_mutex_unlock(&s->mtx);
++  return CUBEB_OK;
++}
++
++static int
++likeos_stream_set_volume(cubeb_stream * s, float volume)
++{
++  pthread_mutex_lock(&s->mtx);
++  s->volume = volume;
++  pthread_mutex_unlock(&s->mtx);
++  return CUBEB_OK;
++}
++
++/* ---- the interface: the service ------------------------------------------ */
++
++/*static*/ int
++likeos_init(cubeb ** context, char const * context_name)
++{
++  cubeb * ctx;
++  int r;
++
++  assert(context);
++  *context = NULL;
++  ctx = calloc(1, sizeof(*ctx));
++  if (!ctx) {
++    return CUBEB_ERROR;
++  }
++  ctx->ops = &likeos_ops;
++  copy_name(ctx->name, context_name);
++
++  /* Is the service there?  If not, the program tries again later. */
++  r = query_service(ctx->name, NULL, NULL);
++  if (r < 0) {
++    LOG("likeos: no audio service: %s", la_strerror(r));
++    free(ctx);
++    return CUBEB_ERROR;
++  }
++  *context = ctx;
++  return CUBEB_OK;
++}
++
++static char const *
++likeos_get_backend_id(cubeb * context)
++{
++  (void)context;
++  return "likeos";
++}
++
++static void
++likeos_destroy(cubeb * context)
++{
++  free(context);
++}
++
++/* The service plays up to 8 channels, but on fewer speakers it has to mix
++ * them; the program does that better, knowing what the channels are. */
++static int
++likeos_get_max_channel_count(cubeb * context, uint32_t * max_channels)
++{
++  struct aud_server_info info;
++
++  memset(&info, 0, sizeof(info));
++  if (query_service(context->name, &info, NULL) < 0) {
++    return CUBEB_ERROR;
++  }
++  *max_channels =
++      info.channels >= 1 && info.channels <= CHANNELS_MAX ? info.channels : 2;
++  return CUBEB_OK;
++}
++
++static uint32_t
++service_rate(struct aud_server_info const * info)
++{
++  return info->rate >= RATE_MIN && info->rate <= RATE_MAX ? info->rate : 48000;
++}
++
++static int
++likeos_get_preferred_sample_rate(cubeb * context, uint32_t * rate)
++{
++  struct aud_server_info info;
++
++  memset(&info, 0, sizeof(info));
++  if (query_service(context->name, &info, NULL) < 0) {
++    return CUBEB_ERROR;
++  }
++  *rate = service_rate(&info);
++  return CUBEB_OK;
++}
++
++/* Two periods of the device, which takes that much at once. */
++static uint32_t
++service_latency(struct aud_server_info const * info, uint32_t rate)
++{
++  uint64_t frames = 0;
++
++  if (info->rate) {
++    frames = 2 * (uint64_t)info->period_frames * rate / info->rate;
++  }
++  if (frames == 0 || frames > rate) {
++    frames = (uint64_t)rate * LATENCY_MS_DEFAULT / 1000;
++  }
++  if (frames < (uint64_t)rate * BUFFER_MS_MIN / 1000) {
++    frames = (uint64_t)rate * BUFFER_MS_MIN / 1000;
++  }
++  return frames ? (uint32_t)frames : 1;
++}
++
++static int
++likeos_get_min_latency(cubeb * context, cubeb_stream_params params,
++                       uint32_t * latency_frames)
++{
++  struct aud_server_info info;
++
++  memset(&info, 0, sizeof(info));
++  if (query_service(context->name, &info, NULL) < 0) {
++    return CUBEB_ERROR;
++  }
++  *latency_frames = service_latency(&info, params.rate);
++  return CUBEB_OK;
++}
++
++static bool
++fill_device(cubeb_device_info * d, cubeb_device_type type, char const * card,
++            uint32_t channels, uint32_t rate, uint32_t latency)
++{
++  char const * id =
++      type == CUBEB_DEVICE_TYPE_INPUT ? input_device_id : output_device_id;
++  char * name = strdup(card[0] ? card : "LikeOS Audio");
++  char * group = strdup(card[0] ? card : "LikeOS Audio");
++
++  memset(d, 0, sizeof(*d));
++  d->devid = id;
++  d->device_id = id;
++  d->friendly_name = name;
++  d->group_id = group;
++  d->vendor_name = NULL;
++  d->type = type;
++  d->state = CUBEB_DEVICE_STATE_ENABLED;
++  d->preferred = CUBEB_DEVICE_PREF_ALL;
++  d->format = CUBEB_DEVICE_FMT_S16LE | CUBEB_DEVICE_FMT_F32LE;
++  d->default_format = CUBEB_DEVICE_FMT_F32LE;
++  d->max_channels = channels >= 1 && channels <= CHANNELS_MAX ? channels : 2;
++  d->default_rate = rate;
++  d->min_rate = RATE_MIN;
++  d->max_rate = RATE_MAX;
++  d->latency_lo = latency;
++  d->latency_hi = rate / 1000 * BUFFER_MS_MAX;
++  return name && group;
++}
++
++static int
++likeos_device_collection_destroy(cubeb * context,
++                                 cubeb_device_collection * collection)
++{
++  (void)context;
++  for (size_t i = 0; i < collection->count; i++) {
++    free((char *)collection->device[i].friendly_name);
++    free((char *)collection->device[i].group_id);
++  }
++  free(collection->device);
++  return CUBEB_OK;
++}
++
++static int
++likeos_enumerate_devices(cubeb * context, cubeb_device_type type,
++                         cubeb_device_collection * collection)
++{
++  struct aud_server_info server;
++  struct aud_capture_info capture;
++  uint32_t rate, latency;
++  bool ok = true;
++
++  collection->device = NULL;
++  collection->count = 0;
++  memset(&server, 0, sizeof(server));
++  memset(&capture, 0, sizeof(capture));
++  if (query_service(context->name, &server,
++                    type & CUBEB_DEVICE_TYPE_INPUT ? &capture : NULL) < 0) {
++    return CUBEB_ERROR;
++  }
++  server.card_name[sizeof(server.card_name) - 1] = '\0';
++  capture.card_name[sizeof(capture.card_name) - 1] = '\0';
++  rate = service_rate(&server);
++  latency = service_latency(&server, rate);
++
++  collection->device = calloc(2, sizeof(*collection->device));
++  if (!collection->device) {
++    return CUBEB_ERROR;
++  }
++  if (type & CUBEB_DEVICE_TYPE_OUTPUT) {
++    ok = fill_device(&collection->device[collection->count++],
++                     CUBEB_DEVICE_TYPE_OUTPUT, server.card_name,
++                     server.channels, rate, latency);
++  }
++  if ((type & CUBEB_DEVICE_TYPE_INPUT) && capture.present) {
++    uint32_t in_rate = capture.rate >= RATE_MIN && capture.rate <= RATE_MAX
++                           ? capture.rate
++                           : rate;
++
++    ok = fill_device(&collection->device[collection->count++],
++                     CUBEB_DEVICE_TYPE_INPUT, capture.card_name,
++                     capture.channels, in_rate,
++                     service_latency(&server, in_rate)) &&
++         ok;
++  }
++  if (!ok) {
++    likeos_device_collection_destroy(context, collection);
++    collection->device = NULL;
++    collection->count = 0;
++    return CUBEB_ERROR;
++  }
++  return CUBEB_OK;
++}
++
++static struct cubeb_ops const likeos_ops = {
++    .init = likeos_init,
++    .get_backend_id = likeos_get_backend_id,
++    .get_max_channel_count = likeos_get_max_channel_count,
++    .get_min_latency = likeos_get_min_latency,
++    .get_preferred_sample_rate = likeos_get_preferred_sample_rate,
++    .get_supported_input_processing_params = NULL,
++    .enumerate_devices = likeos_enumerate_devices,
++    .device_collection_destroy = likeos_device_collection_destroy,
++    .destroy = likeos_destroy,
++    .stream_init = likeos_stream_init,
++    .stream_destroy = likeos_stream_destroy,
++    .stream_start = likeos_stream_start,
++    .stream_stop = likeos_stream_stop,
++    .stream_get_position = likeos_stream_get_position,
++    .stream_get_latency = likeos_stream_get_latency,
++    .stream_get_input_latency = likeos_stream_get_input_latency,
++    .stream_set_volume = likeos_stream_set_volume,
++    .stream_set_name = NULL,
++    .stream_get_current_device = NULL,
++    .stream_set_input_mute = NULL,
++    .stream_set_input_processing_params = NULL,
++    .stream_device_destroy = NULL,
++    .stream_register_device_changed_callback = NULL,
++    .register_device_collection_changed = NULL};
+--- a/media/libcubeb/src/cubeb.c
++++ b/media/libcubeb/src/cubeb.c
+@@ -88,6 +88,10 @@
+ int
+ kai_init(cubeb ** context, char const * context_name);
+ #endif
++#if defined(USE_LIKEOS)
++int
++likeos_init(cubeb ** context, char const * context_name);
++#endif
+ 
+ static int
+ validate_stream_params(cubeb_stream_params * input_stream_params,
+@@ -215,6 +219,10 @@
+ #if defined(USE_KAI)
+       init_oneshot = kai_init;
+ #endif
++    } else if (!strcmp(backend_name, "likeos")) {
++#if defined(USE_LIKEOS)
++      init_oneshot = likeos_init;
++#endif
+     } else {
+       /* Already set */
+     }
+@@ -271,6 +279,9 @@
+ #if defined(USE_KAI)
+       kai_init,
+ #endif
++#if defined(USE_LIKEOS)
++      likeos_init,
++#endif
+   };
+   int i;
+ 
+@@ -354,6 +365,9 @@
+ #if defined(USE_KAI)
+       "kai",
+ #endif
++#if defined(USE_LIKEOS)
++      "likeos",
++#endif
+   };
+ 
+   return (cubeb_backend_names){
+--- a/media/libcubeb/src/moz.build
++++ b/media/libcubeb/src/moz.build
+@@ -64,6 +64,13 @@
+     if CONFIG['OS_ARCH'] == 'OpenBSD':
+         DEFINES['DISABLE_LIBSNDIO_DLOPEN'] = True
+ 
++if CONFIG['MOZ_LIKEOS_AUDIO']:
++    SOURCES += [
++        'cubeb_likeos.c',
++    ]
++    DEFINES['USE_LIKEOS'] = True
++    CFLAGS += CONFIG['MOZ_LIKEOS_AUDIO_CFLAGS']
++
+ if CONFIG['MOZ_AUDIOUNIT_RUST']:
+     SOURCES += [
+         'cubeb_audiounit.cpp',
+--- a/toolkit/library/moz.build
++++ b/toolkit/library/moz.build
+@@ -317,6 +317,9 @@
+         "sndio",
+     ]
+ 
++if CONFIG["MOZ_LIKEOS_AUDIO"]:
++    OS_LIBS += CONFIG["MOZ_LIKEOS_AUDIO_LIBS"]
++
+ if CONFIG["MOZ_ENABLE_DBUS"]:
+     OS_LIBS += CONFIG["MOZ_DBUS_LIBS"]
+ 
+--- a/config/system-headers.mozbuild
++++ b/config/system-headers.mozbuild
+@@ -1396,6 +1396,11 @@
+ if CONFIG["MOZ_APP_SYSTEM_HEADERS"]:
+     include("../" + CONFIG["MOZ_BUILD_APP"] + "/app-system-headers.mozbuild")
+ 
++if CONFIG["MOZ_LIKEOS_AUDIO"]:
++    system_headers += [
++        "audio/audio.h",
++    ]
++
+ if CONFIG["MOZ_PERFETTO"] or CONFIG["MOZ_ENABLE_VULKAN_VIDEO"]:
+     system_headers += [
+         "sys/timerfd.h",
+--- a/widget/gtk/nsSound.cpp
++++ b/widget/gtk/nsSound.cpp
+@@ -18,6 +18,13 @@
+ #include "nsString.h"
+ #include "nscore.h"
+ #include "prlink.h"
++
++#ifdef MOZ_LIKEOS_AUDIO
++#  include <audio/audio.h>
++#  include "nsThreadUtils.h"
++#endif
++
++#ifndef MOZ_LIKEOS_AUDIO
+ static PRLibrary* libcanberra = nullptr;
+ 
+ /* used to play sounds with libcanberra. */
+@@ -119,6 +126,34 @@
+ 
+   return ctx;
+ }
++#else   // MOZ_LIKEOS_AUDIO
++// Play one of the sounds in /usr/share/sounds/likeos by its name.  The audio
++// service plays it; without the service there is no sound.  Connecting to a
++// service that is just starting, or hangs, takes a while, so this never
++// happens on the main thread.
++static void PlayLikeOSSound(const char* aName) {
++  NS_DispatchBackgroundTask(
++      NS_NewRunnableFunction(
++          "PlayLikeOSSound",
++          [aName] { (void)la_play_event_simple(aName, /* wait */ 0); }),
++      NS_DISPATCH_EVENT_MAY_BLOCK);
++}
++
++// The sound of an event, or null for the events that make none: menus are
++// used far too often for a sound each time.
++static const char* LikeOSSoundForEvent(uint32_t aEventId) {
++  switch (aEventId) {
++    case nsISound::EVENT_NEW_MAIL_RECEIVED:
++      return "message";
++    case nsISound::EVENT_ALERT_DIALOG_OPEN:
++      return "error";
++    case nsISound::EVENT_CONFIRM_DIALOG_OPEN:
++      return "notify";
++    default:
++      return nullptr;
++  }
++}
++#endif  // MOZ_LIKEOS_AUDIO
+ 
+ NS_IMPL_ISUPPORTS(nsSound, nsISound)
+ 
+@@ -135,6 +170,8 @@
+ 
+   mInited = true;
+ 
++  // On LikeOS the audio service plays the sounds; nothing has to be loaded.
++#ifndef MOZ_LIKEOS_AUDIO
+   if (!libcanberra) {
+     libcanberra = PR_LoadLibrary("libcanberra.so.0");
+     if (libcanberra) {
+@@ -167,13 +204,14 @@
+       }
+     }
+   }
++#endif
+ 
+   return NS_OK;
+ }
+ 
+ /* static */
+ void nsSound::Shutdown() {
+-#ifndef MOZ_TSAN
++#if !defined(MOZ_TSAN) && !defined(MOZ_LIKEOS_AUDIO)
+   if (libcanberra) {
+     PR_UnloadLibrary(libcanberra);
+     libcanberra = nullptr;
+@@ -204,14 +242,20 @@
+ }
+ 
+ NS_IMETHODIMP nsSound::Beep() {
++#ifdef MOZ_LIKEOS_AUDIO
++  PlayLikeOSSound("error");
++#else
+   ::gdk_beep();
++#endif
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP nsSound::PlayEventSound(uint32_t aEventId) {
+   if (!mInited) Init();
+ 
++#ifndef MOZ_LIKEOS_AUDIO
+   if (!libcanberra) return NS_OK;
++#endif
+ 
+   // Do we even want alert sounds?
+   GtkSettings* settings = gtk_settings_get_default();
+@@ -226,6 +270,11 @@
+     }
+   }
+ 
++#ifdef MOZ_LIKEOS_AUDIO
++  if (const char* name = LikeOSSoundForEvent(aEventId)) {
++    PlayLikeOSSound(name);
++  }
++#else
+   ca_context* ctx = ca_context_get_default();
+   if (!ctx) {
+     return NS_ERROR_OUT_OF_MEMORY;
+@@ -248,5 +297,6 @@
+       ca_context_play(ctx, 0, "event.id", "menu-popup", nullptr);
+       break;
+   }
++#endif
+   return NS_OK;
+ }

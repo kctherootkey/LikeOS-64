@@ -1,0 +1,138 @@
+Thunderbird keeps the look of LikeOS Classic on both desktops; only the icon of
+its windows is the one of the desktop's icon theme.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/widget/gtk/WidgetUtilsGtk.h
++++ b/widget/gtk/WidgetUtilsGtk.h
+@@ -16,6 +16,7 @@
+ typedef struct _GError GError;
+ typedef union _GdkEvent GdkEvent;
+ typedef struct _GdkSeat GdkSeat;
++typedef struct _GtkWindow GtkWindow;
+ class nsWindow;
+ 
+ namespace mozilla::widget {
+@@ -28,6 +29,13 @@
+ 
+ bool IsMainWindowTransparent();
+ 
++#ifdef __LIKEOS__
++// Take the look of LikeOS Classic whatever the desktop's theme is.
++void KeepLookOfClassic();
++// Give a window the program's icon out of the desktop's theme.
++bool SetIconOfDesktop(GtkWindow* aWindow, const char* aIconName);
++#endif
++
+ bool GdkIsWaylandDisplay(GdkDisplay* display);
+ bool GdkIsX11Display(GdkDisplay* display);
+ 
+--- a/widget/gtk/WidgetUtilsGtk.cpp
++++ b/widget/gtk/WidgetUtilsGtk.cpp
+@@ -714,4 +714,62 @@
+ }
+ #endif
+ 
++#ifdef __LIKEOS__
++void KeepLookOfClassic() {
++  GtkSettings* settings = gtk_settings_get_default();
++  if (!settings) {
++    return;
++  }
++  // A setting made by the program goes before the one the desktop announces;
++  // the font is the one of GTK's own files, the user's before the system's.
++  g_object_set(settings, "gtk-theme-name", "LikeOS", "gtk-icon-theme-name",
++               "LikeOS", "gtk-overlay-scrolling", TRUE, nullptr);
++
++  gchar* userFile = g_build_filename(g_get_user_config_dir(), "gtk-3.0",
++                                     "settings.ini", nullptr);
++  const char* files[] = {"/etc/gtk-3.0/settings.ini", userFile};
++  for (const char* file : files) {
++    GKeyFile* keys = g_key_file_new();
++    if (g_key_file_load_from_file(keys, file, G_KEY_FILE_NONE, nullptr)) {
++      if (gchar* font = g_key_file_get_string(keys, "Settings",
++                                              "gtk-font-name", nullptr)) {
++        g_object_set(settings, "gtk-font-name", font, nullptr);
++        g_free(font);
++      }
++    }
++    g_key_file_free(keys);
++  }
++  g_free(userFile);
++}
++
++bool SetIconOfDesktop(GtkWindow* aWindow, const char* aIconName) {
++  // Asked of the screen, not of GtkSettings, where the look of the program's
++  // own windows is.
++  GValue name = G_VALUE_INIT;
++  g_value_init(&name, G_TYPE_STRING);
++  GList* icons = nullptr;
++  if (gdk_screen_get_setting(gtk_window_get_screen(aWindow),
++                             "gtk-icon-theme-name", &name) &&
++      g_value_get_string(&name)) {
++    GtkIconTheme* theme = gtk_icon_theme_new();
++    gtk_icon_theme_set_custom_theme(theme, g_value_get_string(&name));
++    for (int size : {16, 24, 32, 48, 64, 128}) {
++      if (GdkPixbuf* icon =
++              gtk_icon_theme_load_icon(theme, aIconName, size,
++                                       GTK_ICON_LOOKUP_FORCE_SIZE, nullptr)) {
++        icons = g_list_prepend(icons, icon);
++      }
++    }
++    g_object_unref(theme);
++  }
++  g_value_unset(&name);
++  if (!icons) {
++    return false;
++  }
++  gtk_window_set_icon_list(aWindow, icons);
++  g_list_free_full(icons, g_object_unref);
++  return true;
++}
++#endif
++
+ }  // namespace mozilla::widget
+--- a/widget/gtk/nsLookAndFeel.cpp
++++ b/widget/gtk/nsLookAndFeel.cpp
+@@ -360,6 +360,10 @@
+     return;
+   }
+ 
++#ifdef __LIKEOS__
++  KeepLookOfClassic();
++#endif
++
+   for (const auto& setting : kObservedSettings) {
+     g_signal_connect_after(settings, setting.get(),
+                            G_CALLBACK(settings_changed_cb), nullptr);
+@@ -1404,7 +1408,13 @@
+           RTLD_DEFAULT, "gtk_settings_reset_property");
+ 
+   GtkSettings* settings = gtk_settings_get_default();
+-  if (sGtkSettingsResetProperty) {
++#ifdef __LIKEOS__
++  // Not back to the desktop's theme: it need not be the program's.
++  const bool reset = false;
++#else
++  const bool reset = true;
++#endif
++  if (reset && sGtkSettingsResetProperty) {
+     sGtkSettingsResetProperty(settings, "gtk-theme-name");
+     sGtkSettingsResetProperty(settings, "gtk-application-prefer-dark-theme");
+   } else {
+--- a/widget/gtk/nsWindow.cpp
++++ b/widget/gtk/nsWindow.cpp
+@@ -1965,6 +1965,13 @@
+     AppendUTF16toUTF8(aIconSpec, iconName);
+   }
+ 
++#ifdef __LIKEOS__
++  // Every window has the program's icon, as the desktop's theme draws it.
++  if (SetIconOfDesktop(GTK_WINDOW(mShell), MOZ_APP_NAME)) {
++    return;
++  }
++#endif
++
+   {
+     gint* iconSizes = gtk_icon_theme_get_icon_sizes(
+         gtk_icon_theme_get_default(), iconName.get());

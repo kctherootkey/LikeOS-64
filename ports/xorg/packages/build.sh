@@ -173,6 +173,10 @@ inputs_of() {
 			cat $(sources_of libreoffice)
 			grep ' libreoffice-' "$list"
 		fi
+		if [ "$1" = thunderbird ]; then
+			cat $(sources_of thunderbird) "$here/rust"/*.py \
+				"$root/ports/xorg/chromium/rust"/*
+		fi
 		cat "$here/wide-string.h" "$here/wide-string.cpp"
 	} | sha256sum | cut -d' ' -f1
 }
@@ -449,6 +453,11 @@ build_gimp() {
 
 build_libreoffice() {
 	LIKEOS_PACKAGES_JOBS="$jobs" sh "$here/libreoffice/build.sh"
+}
+
+build_thunderbird() {
+	LIKEOS_PACKAGES_JOBS="${LIKEOS_PACKAGES_JOBS:-}" \
+		sh "$here/thunderbird/build.sh"
 }
 
 if [ "$dry" = 0 ] && ! build_wide_string; then

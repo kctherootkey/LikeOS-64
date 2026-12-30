@@ -850,6 +850,7 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 		((uint64_t)(k_stack_mem + KERNEL_STACK_SIZE)) & ~0xFUL;
 
 	// Initialize child from parent
+	task_user_gs_sync(cur);
 	mm_memcpy(child, cur, sizeof(task_t));
 	sched_wc_reset(child);
 	/* The creator's descriptor chunks are the creator's: a child with a

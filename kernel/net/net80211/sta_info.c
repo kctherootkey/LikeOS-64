@@ -548,6 +548,13 @@ static int __sta_info_destroy_part1(struct sta_info *sta)
 	if (!test_sta_flag(sta, WLAN_STA_INSERTED) || sta->removed)
 		return -ENOENT;
 
+	/* The aggregation sessions end while the driver and the receive
+	 * path still know the station: frames that wait in a driver's
+	 * reorder buffer are handed on now.  No new session may start
+	 * behind the tear-down. */
+	set_sta_flag(sta, WLAN_STA_BLOCK_BA);
+	ieee80211_sta_tear_down_BA_sessions(sta, AGG_STOP_DESTROY_STA);
+
 	/* Before removing the station, take it out of the port: no more
 	 * frames are transmitted to it from here on (fast path cleared). */
 	if (sta->sta_state == IEEE80211_STA_AUTHORIZED) {
@@ -569,9 +576,6 @@ static int __sta_info_destroy_part1(struct sta_info *sta)
 	list_del_rcu(&sta->list);
 	local->num_sta--;
 	local->sta_generation++;
-	/* no new aggregation session may start behind the tear-down */
-	set_sta_flag(sta, WLAN_STA_BLOCK_BA);
-	ieee80211_sta_tear_down_BA_sessions(sta, AGG_STOP_DESTROY_STA);
 	return 0;
 }
 

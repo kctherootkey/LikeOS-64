@@ -4,6 +4,7 @@
 
 #include <elf.h>
 #include <stdlib.h>
+#include <inttypes.h>
 #include <unistd.h>
 #include <ctype.h>
 #include <string.h>
@@ -532,6 +533,15 @@ ldiv_t ldiv(long num, long den)
 lldiv_t lldiv(long long num, long long den)
 {
 	lldiv_t r;
+
+	r.quot = num / den;
+	r.rem = num % den;
+	return r;
+}
+
+imaxdiv_t imaxdiv(intmax_t num, intmax_t den)
+{
+	imaxdiv_t r;
 
 	r.quot = num / den;
 	r.rem = num % den;

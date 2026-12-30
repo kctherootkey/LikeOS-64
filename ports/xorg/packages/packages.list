@@ -177,3 +177,10 @@
 -         libreoffice-dictionaries  26.8.4.1  https://download.documentfoundation.org/libreoffice/src/26.8.4/libreoffice-dictionaries-%VERSION%.tar.xz
 -         libreoffice-translations  26.8.4.1  https://download.documentfoundation.org/libreoffice/src/26.8.4/libreoffice-translations-%VERSION%.tar.xz
 -         libreoffice        26.8.4.1   https://download.documentfoundation.org/libreoffice/src/26.8.4/libreoffice-%VERSION%.tar.xz
+
+# ---- Thunderbird --------------------------------------------------------
+# The mail program, with calendar and address book.  thunderbird/update.sh
+# takes a new release: it changes the line below and the package's version.
+# Everything it is made of is in the archive; three tools for compiling it come
+# from elsewhere (thunderbird/tools.sh).
+-         thunderbird        162.0      https://archive.mozilla.org/pub/thunderbird/releases/%VERSION%/source/thunderbird-%VERSION%.source.tar.xz

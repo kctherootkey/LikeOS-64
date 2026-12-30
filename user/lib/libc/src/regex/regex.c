@@ -840,14 +840,26 @@ int regexec(const regex_t *_Restrict_ preg, const char *_Restrict_ string,
 
 	mctx m;
 	m.str = string;
-	m.len = strlen(string);
+	/* With REG_STARTEND the caller says where to start and where the text
+	 * ends, which may hold zero bytes; what is found is still counted from
+	 * the beginning of the string. */
+	size_t first = 0;
+	if (eflags & REG_STARTEND) {
+		if (!pmatch || pmatch[0].rm_so < 0 ||
+		    pmatch[0].rm_eo < pmatch[0].rm_so)
+			return REG_NOMATCH;
+		first = (size_t)pmatch[0].rm_so;
+		m.len = (size_t)pmatch[0].rm_eo;
+	} else {
+		m.len = strlen(string);
+	}
 	m.icase = (prog->cflags & REG_ICASE) ? 1 : 0;
 	m.newline = (prog->cflags & REG_NEWLINE) ? 1 : 0;
 	m.notbol = (eflags & REG_NOTBOL) ? 1 : 0;
 	m.noteol = (eflags & REG_NOTEOL) ? 1 : 0;
 	m.ngroups = prog->ngroups;
 
-	for (size_t start = 0;; start++) {
+	for (size_t start = first;; start++) {
 		m.steps = RE_STEPS;
 		m.best = -1;
 		for (int i = 0; i < RE_MAXGROUP; i++) {

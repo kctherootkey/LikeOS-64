@@ -21,7 +21,8 @@
  *                  stop by the driver, inactivity timeout, firmware
  *                  restart and station removal during a session, the
  *                  minstrel_ht trigger, BlockAck request after a missed
- *                  BlockAck, ADDBA response fuzzing
+ *                  BlockAck, ADDBA response fuzzing; the end of a
+ *                  receive session with its station
  *   n80211-nl      the receive tests with every frame in pieces (a
  *                  linear head cut anywhere, page fragments, a
  *                  frag_list): CCMP/GCMP/TKIP/WEP software decryption,
@@ -368,6 +369,13 @@ struct fsm {
 	int agg_act[8]; /* ampdu_action calls per action */
 	u16 agg_start_ssn, agg_oper_buf;
 	bool agg_oper_amsdu;
+	/* receive sessions: the driver finds the station by its own pointer
+	 * (which .sta_pre_rcu_remove clears, as in iwlwifi) and hands on
+	 * the frame it still holds when the session ends */
+	bool rx_agg; /* RX_START accepted */
+	struct ieee80211_sta *drv_sta; /* the station the driver can find */
+	struct sk_buff *held;
+	int rx_released, agg_late; /* sessions ended after the station */
 	/* QoS data frames the driver got: with/without the A-MPDU flag */
 	int qos_tx, qos_ampdu_tx;
 	u16 qos_last_sn;
@@ -543,11 +551,21 @@ static int fsm_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 {
 	(void)hw;
 	(void)vif;
-	(void)sta;
-	(void)old_state;
 	if (new_state <= IEEE80211_STA_AUTHORIZED)
 		g_fsm.sta_states[new_state]++;
+	if (old_state == IEEE80211_STA_NOTEXIST)
+		g_fsm.drv_sta = sta;
 	return 0;
+}
+
+static void fsm_sta_pre_rcu_remove(struct ieee80211_hw *hw,
+				   struct ieee80211_vif *vif,
+				   struct ieee80211_sta *sta)
+{
+	(void)hw;
+	(void)vif;
+	if (g_fsm.drv_sta == sta)
+		g_fsm.drv_sta = NULL;
 }
 
 static int fsm_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
@@ -582,7 +600,24 @@ static int fsm_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	(void)hw;
 	if (params->action < ARRAY_SIZE(g_fsm.agg_act))
 		g_fsm.agg_act[params->action]++;
+	if (params->action != IEEE80211_AMPDU_RX_START &&
+	    params->action != IEEE80211_AMPDU_TX_START &&
+	    g_fsm.drv_sta != params->sta)
+		g_fsm.agg_late++;
 	switch (params->action) {
+	case IEEE80211_AMPDU_RX_START:
+		return g_fsm.rx_agg ? 0 : -EOPNOTSUPP;
+	case IEEE80211_AMPDU_RX_STOP:
+		if (!g_fsm.held)
+			return 0;
+		if (g_fsm.drv_sta == params->sta) {
+			ieee80211_rx_napi(hw, params->sta, g_fsm.held, NULL);
+			g_fsm.rx_released++;
+		} else {
+			skb_free(g_fsm.held);
+		}
+		g_fsm.held = NULL;
+		return 0;
 	case IEEE80211_AMPDU_TX_START:
 		if (!g_fsm.agg)
 			return -EOPNOTSUPP;
@@ -602,7 +637,7 @@ static int fsm_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
 		return 0;
 	default:
-		return -EOPNOTSUPP; /* no receive sessions here */
+		return -EOPNOTSUPP;
 	}
 }
 
@@ -624,6 +659,7 @@ static const struct ieee80211_ops fsm_ops = {
 	.configure_filter = fsm_configure_filter,
 	.bss_info_changed = fsm_bss_info_changed,
 	.sta_state = fsm_sta_state,
+	.sta_pre_rcu_remove = fsm_sta_pre_rcu_remove,
 	.set_key = fsm_set_key,
 	.flush = fsm_flush,
 	.ampdu_action = fsm_ampdu_action,
@@ -913,7 +949,7 @@ static sk_buff_t *rx_skb_of(const u8 *frame, int len)
 	return skb;
 }
 
-static void sta_rx_raw(const u8 *frame, int len, int freq, u32 flags)
+static sk_buff_t *sta_rx_skb(const u8 *frame, int len, int freq, u32 flags)
 {
 	sk_buff_t *skb = rx_skb_of(frame, len);
 	struct ieee80211_rx_status *st;
@@ -926,7 +962,13 @@ static void sta_rx_raw(const u8 *frame, int len, int freq, u32 flags)
 	st->encoding = RX_ENC_LEGACY;
 	st->rate_idx = freq > 5000 ? 0 : 4;
 	st->flag = flags;
-	ieee80211_rx_napi(g_fsm.hw, NULL, skb, NULL);
+	return skb;
+}
+
+static void sta_rx_raw(const u8 *frame, int len, int freq, u32 flags)
+{
+	ieee80211_rx_napi(g_fsm.hw, NULL, sta_rx_skb(frame, len, freq, flags),
+			  NULL);
 }
 
 static void ap_send_mgmt(u16 stype, const u8 *da, const u8 *body, int blen)
@@ -4158,6 +4200,44 @@ static void t_agg_sta_gone(void)
 	T_ASSERT(!agg_sta());
 }
 
+/* The connection ends with sessions in both directions: the driver hears
+ * of their end while it still knows the station, so the frame it holds
+ * for the reordering reaches the network layer. */
+static void t_agg_rx_sta_gone(void)
+{
+	u8 body[9], f[700], pl[600];
+	int n;
+
+	agg_reset(IEEE80211_AMPDU_TX_START_IMMEDIATE);
+	agg_connect();
+	agg_up();
+	g_fsm.rx_agg = true;
+	body[0] = WLAN_CATEGORY_BACK;
+	body[1] = WLAN_ACTION_ADDBA_REQ;
+	body[2] = 7; /* token */
+	put_unaligned_le16(1 << 1 | 0 << 2 | 64 << 6, body + 3);
+	put_unaligned_le16(0, body + 5);
+	put_unaligned_le16(700 << 4, body + 7);
+	ap_send_mgmt(IEEE80211_STYPE_ACTION, g_dev->dev_addr, body, 9);
+	run_ms(20);
+	T_EQ(g_fsm.agg_act[IEEE80211_AMPDU_RX_START], 1);
+	T_ASSERT(test_bit(0, agg_sta()->ampdu_mlme.agg_session_valid));
+	netif_flush();
+	g_fsm.agg_late = g_fsm.rx_released = 0;
+	n = ap_build_data(f, g_dev->dev_addr, pl, mk_ip_payload(pl, 308, 5),
+			  true, 701, 0, false, false, 0, false, NULL, false);
+	g_fsm.held = sta_rx_skb(f, n, AP_FREQ, 0);
+	t_deauth_by_us();
+	T_EQ(g_fsm.agg_act[IEEE80211_AMPDU_RX_STOP], 1);
+	T_EQ(g_fsm.agg_act[IEEE80211_AMPDU_TX_STOP_FLUSH], 1);
+	T_EQ(g_fsm.agg_late, 0);
+	T_EQ(g_fsm.rx_released, 1);
+	check_rx_ip(300, 5);
+	T_ASSERT(!g_fsm.drv_sta);
+	T_ASSERT(!agg_sta());
+	g_fsm.rx_agg = false;
+}
+
 static void t_agg_minstrel(void)
 {
 	agg_reset(IEEE80211_AMPDU_TX_START_IMMEDIATE);
@@ -4374,6 +4454,7 @@ int main(int argc, char **argv)
 		test_case("agg_bar", t_agg_bar);
 		test_case("agg_restart", t_agg_restart);
 		test_case("agg_sta_gone", t_agg_sta_gone);
+		test_case("agg_rx_sta_gone", t_agg_rx_sta_gone);
 		test_case("agg_minstrel", t_agg_minstrel);
 		test_case("agg_fw_session", t_agg_fw_session);
 		test_case("agg_fuzz", t_agg_fuzz);

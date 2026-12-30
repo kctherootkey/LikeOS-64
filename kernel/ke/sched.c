@@ -1040,6 +1040,8 @@ static void dead_thread_reap(void)
 // ADDRESS SPACE SWITCHING
 // ============================================================================
 
+static void task_user_gs_switch(task_t *prev, task_t *next);
+
 static inline void switch_address_space(task_t *prev, task_t *next)
 {
 	BUG_ON(next == NULL);
@@ -1047,7 +1049,6 @@ static inline void switch_address_space(task_t *prev, task_t *next)
 		next->privilege == TASK_USER &&
 		next->kernel_stack_top ==
 			0); /* user task has no kernel stack: syscall/interrupt would overwrite user stack */
-	(void)prev; // Not used — we check actual hardware CR3 below
 	uint64_t *next_pml4 = next->pml4 ? next->pml4 : g_kernel_pml4;
 
 	if (next->privilege == TASK_USER && next->kernel_stack_top != 0) {
@@ -1094,6 +1095,7 @@ static inline void switch_address_space(task_t *prev, task_t *next)
 	if (next->privilege == TASK_USER) {
 		task_load_tls(next);
 	}
+	task_user_gs_switch(prev, next);
 }
 
 /* ============================================================================
@@ -4456,6 +4458,7 @@ task_t *sched_fork_current(void)
 		((uint64_t)(k_stack_mem + KERNEL_STACK_SIZE)) & ~0xFUL;
 
 	// Copy parent
+	task_user_gs_sync(cur);
 	mm_memcpy(child, cur, sizeof(task_t));
 	sched_wc_reset(child);
 	/* The creator's descriptor chunks are the creator's: a child with a
@@ -10623,6 +10626,77 @@ void task_load_tls(task_t *task)
 	} else {
 		// Fall back to MSR write
 		wrmsr(MSR_FS_BASE, task->fs_base);
+	}
+}
+
+/* The program's GS base, seen from the kernel: SWAPGS put it aside on the way
+ * in (interrupt.asm), and it is read or written there.  With the FSGSBASE
+ * instructions the two are swapped back for the length of one instruction,
+ * which costs a fraction of an MSR access.  Interrupts must be off: %gs is
+ * the program's in between. */
+static inline uint64_t user_gs_read(void)
+{
+	uint64_t base;
+
+	__asm__ volatile("swapgs\n\t"
+			 "rdgsbase %0\n\t"
+			 "swapgs"
+			 : "=r"(base)
+			 :
+			 : "memory");
+	return base;
+}
+
+static inline void user_gs_write(uint64_t base)
+{
+	if (cpu_has_fsgsbase())
+		__asm__ volatile("swapgs\n\t"
+				 "wrgsbase %0\n\t"
+				 "swapgs"
+				 :
+				 : "r"(base)
+				 : "memory");
+	else
+		write_kernel_gs_base(base);
+}
+
+void task_user_gs_sync(task_t *cur)
+{
+	uint64_t flags;
+
+	/* Without the instructions a program can only ask for a base through
+	 * arch_prctl, and gs_base is what it asked for. */
+	if (!cpu_has_fsgsbase())
+		return;
+	flags = local_irq_save();
+	cur->gs_base = user_gs_read();
+	local_irq_restore(flags);
+}
+
+void task_user_gs_set(task_t *cur, uint64_t base)
+{
+	uint64_t flags = local_irq_save();
+
+	cur->gs_base = base;
+	user_gs_write(base);
+	local_irq_restore(flags);
+}
+
+/* Hand the register over at a task switch, interrupts off.  Kernel threads
+ * take part with a base of 0.  Hardly any program uses it, so the usual case
+ * is one read and one comparison. */
+static void task_user_gs_switch(task_t *prev, task_t *next)
+{
+	if (cpu_has_fsgsbase()) {
+		uint64_t live = user_gs_read();
+
+		prev->gs_base = live;
+		if (live != next->gs_base)
+			user_gs_write(next->gs_base);
+	} else if (prev->gs_base || next->gs_base) {
+		/* Not compared with each other: loading the selector sets the
+		 * base to 0 behind the kernel's back. */
+		user_gs_write(next->gs_base);
 	}
 }
 

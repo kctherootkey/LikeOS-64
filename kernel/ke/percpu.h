@@ -388,7 +388,7 @@ static inline uint64_t read_gs_base_msr(void)
 	return ((uint64_t)high << 32) | low;
 }
 
-// Write kernel GS base (for SWAPGS)
+// Write the GS base SWAPGS exchanges with: in kernel mode, the program's
 static inline void write_kernel_gs_base(uint64_t base)
 {
 	uint32_t low = base & 0xFFFFFFFF;

@@ -50,6 +50,9 @@ typedef struct {
 #define PTHREAD_MUTEX_RECURSIVE  1
 #define PTHREAD_MUTEX_ERRORCHECK 2
 #define PTHREAD_MUTEX_DEFAULT    PTHREAD_MUTEX_NORMAL
+// As NORMAL, but looks for a moment whether the owner is about to let go
+// before it sleeps: for locks that are held very briefly.
+#define PTHREAD_MUTEX_ADAPTIVE_NP 3
 
 // Mutex protocol (for priority inheritance)
 #define PTHREAD_PRIO_NONE    0
@@ -81,7 +84,7 @@ typedef struct {
     volatile int    state;          // Futex word: 0=unlocked, 1=locked, 2=contended
     volatile int    owner_tid;      // Owner thread ID (for recursive/errorcheck)
     volatile int    count;          // Recursion count
-    int             type;           // PTHREAD_MUTEX_NORMAL/RECURSIVE/ERRORCHECK
+    int             type;           // PTHREAD_MUTEX_NORMAL/RECURSIVE/ERRORCHECK/ADAPTIVE_NP
     int             robust;         // PTHREAD_MUTEX_STALLED/ROBUST
     int             pshared;        // PTHREAD_PROCESS_PRIVATE/SHARED
     struct robust_list robust_node; // Node in robust list (for automatic cleanup)

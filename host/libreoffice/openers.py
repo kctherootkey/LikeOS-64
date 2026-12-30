@@ -112,6 +112,10 @@ class System:
         self.bin = os.path.join(top, "bin")
         for d in self.apps, self.bin, top + "/home":
             os.makedirs(d, exist_ok=True)
+        # The MIME database alone: beside it are the desktop entries and the
+        # defaults of the image that was built last.
+        os.makedirs(top + "/database")
+        os.symlink(mime_dir() + "/mime", top + "/database/mime")
         with open(os.path.join(ROOT, "res/xorg/applications/mimeapps.list"),
                   encoding="utf-8") as f:
             text = f.read()
@@ -167,7 +171,7 @@ class System:
                    HOME=self.top + "/home", XDG_CONFIG_HOME=self.top + "/home",
                    XDG_DATA_HOME=self.top + "/home", LC_ALL="C.UTF-8",
                    XDG_CONFIG_DIRS="/nonexistent", XDG_CURRENT_DESKTOP="",
-                   XDG_DATA_DIRS=self.top + "/share:" + mime_dir())
+                   XDG_DATA_DIRS=self.top + "/share:" + self.top + "/database")
         out = subprocess.run([sys.executable, __file__, "--ask"], env=env,
                              input="\n".join(types), text=True, check=True,
                              stdout=subprocess.PIPE).stdout

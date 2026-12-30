@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Name=Thunderbird
+GenericName=Mail Client
+GenericName[de]=E-Mail-Programm
+Comment=Read and write mail, with calendar and address book
+Comment[de]=E-Mails lesen und schreiben, mit Kalender und Adressbuch
+Exec=thunderbird %u
+TryExec=thunderbird
+Icon=thunderbird
+Terminal=false
+StartupNotify=true
+StartupWMClass=thunderbird
+Categories=Network;Email;
+Keywords=mail;e-mail;imap;pop;smtp;calendar;contacts;address book;news;rss;openpgp;
+MimeType=message/rfc822;x-scheme-handler/mailto;x-scheme-handler/mid;x-scheme-handler/net.thunderbird;text/calendar;text/vcard;text/x-vcard;x-scheme-handler/webcal;x-scheme-handler/webcals;x-scheme-handler/news;x-scheme-handler/snews;x-scheme-handler/nntp;
+Actions=ComposeMessage;OpenAddressBook;
+X-LikeOS-Attach=thunderbird --attach %F
+
+[Desktop Action ComposeMessage]
+Name=Write New Message
+Name[de]=Neue Nachricht verfassen
+Exec=thunderbird -compose
+
+[Desktop Action OpenAddressBook]
+Name=Open the Address Book
+Name[de]=Adressbuch öffnen
+Exec=thunderbird -addressbook

@@ -317,6 +317,12 @@ struct fw_key {
 	u32 sta_mask, key_id, flags;
 };
 
+#define FW_N_BAID 16
+struct fw_baid {
+	bool used;
+	u32 sta_mask, tid;
+};
+
 /* One command as the log keeps it (what the order checks look at). */
 enum {
 	R_MAC = 1, R_LINK, R_PHY, R_STA, R_STA_RM, R_AUX_STA, R_PROT, R_KEY,
@@ -338,6 +344,7 @@ static struct {
 	struct fw_phy phy[FW_N_PHY];
 	struct fw_sta sta[FW_N_STA];
 	struct fw_key key[FW_N_KEY];
+	struct fw_baid baid[FW_N_BAID]; /* block ack sessions received */
 	u32 txq_sta[FW_N_TXQ]; /* station mask of an allocated queue */
 	bool txq_used[FW_N_TXQ];
 	int asserts;
@@ -805,6 +812,9 @@ static void fw_sta_remove(const void *data, u16 len)
 	}
 	g_fw.sta[id].used = false;
 	g2_sta_removed((int)id);
+	for (int k = 0; k < FW_N_BAID; k++)
+		if (g_fw.baid[k].used && (g_fw.baid[k].sta_mask & BIT(id)))
+			fw_assert("STA_REMOVE: station %u still has the block ack session %d", id, k);
 	for (int k = 0; k < FW_N_KEY; k++)
 		if (g_fw.key[k].used && g_fw.key[k].sta_mask == BIT(id))
 			g_fw.key[k].used = false;
@@ -1130,6 +1140,71 @@ static void fw_scan_done(void)
 
 /* The firmware's handling of one host command: validation, state, the
  * response payload (returned length, -1: none) and notifications. */
+/* RX_BAID_ALLOCATION_CONFIG: the block ack sessions the AP opens; the
+ * response is the session's number */
+static int fw_baid_cmd(const void *data, u16 len, u8 *rsp)
+{
+	const struct iwl_rx_baid_cfg_cmd *c = data;
+	int baid = -1;
+
+	if (len < sizeof(*c)) {
+		fw_assert("RX_BAID: short command");
+		return 4;
+	}
+	if (le32_to_cpu(c->action) == IWL_RX_BAID_ACTION_ADD) {
+		u32 mask = le32_to_cpu(c->alloc.sta_id_mask);
+		int sta = ffs((int)mask) - 1;
+
+		if (sta < 0 || sta >= FW_N_STA || !g_fw.sta[sta].used)
+			fw_assert("RX_BAID add: no station in 0x%x", mask);
+		for (int k = 0; k < FW_N_BAID && baid < 0; k++)
+			if (!g_fw.baid[k].used)
+				baid = k;
+		T_ASSERT(baid >= 0);
+		g_fw.baid[baid].used = true;
+		g_fw.baid[baid].sta_mask = mask;
+		g_fw.baid[baid].tid = c->alloc.tid;
+	} else {
+		bool v1 = iwl_fw_lookup_cmd_ver(g_fwimg,
+				WIDE_ID(DATA_PATH_GROUP,
+					RX_BAID_ALLOCATION_CONFIG_CMD), 1) == 1;
+
+		for (int k = 0; k < FW_N_BAID; k++)
+			if (g_fw.baid[k].used &&
+			    (v1 ? k == (int)le32_to_cpu(c->remove_v1.baid) :
+				  g_fw.baid[k].sta_mask ==
+						  le32_to_cpu(c->remove.sta_id_mask) &&
+				  g_fw.baid[k].tid == le32_to_cpu(c->remove.tid)))
+				baid = k;
+		if (baid < 0) {
+			fw_assert("RX_BAID remove: no such session");
+			return 4;
+		}
+		g_fw.baid[baid].used = false;
+	}
+	put_unaligned_le32((u32)baid, rsp);
+	return 4;
+}
+
+/* TRIGGER_RX_QUEUES_NOTIF: the payload comes back through the receive
+ * queues, behind the frames they hold */
+static void fw_rxq_sync(const void *data, u16 len)
+{
+	const struct iwl_rxq_sync_cmd *c = data;
+	u8 buf[256];
+	u32 n = le32_to_cpu(c->count);
+
+	if (len < sizeof(*c) || n > sizeof(buf) - 4 || len < sizeof(*c) + n ||
+	    c->rxq_mask != cpu_to_le32(1)) {
+		fw_assert("TRIGGER_RX_QUEUES_NOTIF: %u bytes, count %u, queues 0x%x",
+			  len, n, le32_to_cpu(c->rxq_mask));
+		return;
+	}
+	put_unaligned_le32(n, buf);
+	memcpy(buf + 4, c->payload, n);
+	fw_queue_notif(DATA_PATH_GROUP, RX_QUEUES_NOTIFICATION, buf, (int)n + 4);
+}
+
 static int fw_handle(u32 id, const void *data, u16 len, u8 *rsp)
 {
 	u8 grp = iwl_cmd_groupid(id), op = iwl_cmd_opcode(id);
@@ -1162,6 +1237,15 @@ static int fw_handle(u32 id, const void *data, u16 len, u8 *rsp)
 	case DATA_PATH_GROUP:
 		if (op == SEC_KEY_CMD) {
 			fw_key_cmd(data, len);
+			return -1;
+		}
+		if (op == RX_BAID_ALLOCATION_CONFIG_CMD) {
+			fw_log(R_OTHER, id, 0, 0, 0, 0);
+			return fw_baid_cmd(data, len, rsp);
+		}
+		if (op == TRIGGER_RX_QUEUES_NOTIF_CMD) {
+			fw_log(R_OTHER, id, 0, 0, 0, 0);
+			fw_rxq_sync(data, len);
 			return -1;
 		}
 		break;
@@ -1435,6 +1519,7 @@ static void fw_reset_state(void)
 	memset(g_fw.phy, 0, sizeof(g_fw.phy));
 	memset(g_fw.sta, 0, sizeof(g_fw.sta));
 	memset(g_fw.key, 0, sizeof(g_fw.key));
+	memset(g_fw.baid, 0, sizeof(g_fw.baid));
 	memset(g_fw.txq_used, 0, sizeof(g_fw.txq_used));
 	g_fw.scanning = false;
 	g_fw.init_done = false;
@@ -2087,6 +2172,104 @@ static struct ieee80211_vif *g_vif_of_hw(void)
 	return vif;
 }
 
+/* A frame of the AP as the driver hands it to the stack. */
+static sk_buff_t *ap_skb(const void *frame, int len, u32 flags)
+{
+	sk_buff_t *skb = dev_alloc_skb((unsigned int)len + 64);
+	struct ieee80211_rx_status *st;
+
+	T_ASSERT(skb);
+	skb_put_data(skb, frame, (unsigned int)len);
+	st = IEEE80211_SKB_RXCB(skb);
+	memset(st, 0, sizeof(*st));
+	st->freq = g_cs_ap->freq;
+	st->band = g_cs_ap->five_ghz ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ;
+	st->signal = -40;
+	st->flag = flags;
+	return skb;
+}
+
+/* The AP opens a block ack session towards the station, and one of its
+ * frames waits in the driver's reorder buffer for the one before it:
+ * the connection ends like that. */
+static bool g_rx_ba;
+static int g_rx_ba_netif; /* frames the network layer had by then */
+
+static void rx_ba_open(void)
+{
+	static const u8 host[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x77, 0x01 };
+	struct iwl_mvm_baid_data *bd = NULL;
+	struct iwl_mvm_reorder_buffer *rb;
+	struct ieee80211_hdr *h;
+	u8 f[160];
+	u64 t0;
+	int n = 24;
+
+	memset(f, 0, sizeof(f));
+	h = (void *)f;
+	h->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
+				       IEEE80211_STYPE_ACTION);
+	memcpy(h->addr1, cs_sta_addr(), ETH_ALEN);
+	memcpy(h->addr2, g_cs_ap->addr, ETH_ALEN);
+	memcpy(h->addr3, g_cs_ap->addr, ETH_ALEN);
+	h->seq_ctrl = cpu_to_le16(3000 << 4);
+	f[n] = WLAN_CATEGORY_BACK;
+	f[n + 1] = WLAN_ACTION_ADDBA_REQ;
+	f[n + 2] = 9; /* token */
+	put_unaligned_le16(1 << 1 | 5 << 2 | 64 << 6, f + n + 3); /* TID 5 */
+	put_unaligned_le16(0, f + n + 5);
+	put_unaligned_le16(200 << 4, f + n + 7);
+	local_bh_disable();
+	ieee80211_rx_napi(g_hw, NULL, ap_skb(f, n + 9, 0), NULL);
+	local_bh_enable();
+	/* On the real clock: the stack's worker may wait for its turn on a
+	 * busy machine while the simulated one runs ahead. */
+	t0 = hrtimer_now_ns();
+	while (!bd && hrtimer_now_ns() - t0 < 10000000000ull) {
+		cs_run_ms(5);
+		for (int k = 0; k < FW_N_BAID && !bd; k++)
+			if (g_fw.baid[k].used)
+				bd = rcu_access_pointer(fw_mvm()->baid_map[k]);
+	}
+	t0 = hrtimer_now_ns() - t0;
+	kprintf("  AX201: block ack session of the AP opened after %llu ms\n",
+		(unsigned long long)(t0 / 1000000));
+	T_ASSERT(bd);
+	T_EQ(bd->tid, 5);
+	T_EQ(bd->buf_size, 64);
+
+	memset(f, 0, sizeof(f));
+	h->frame_control = cpu_to_le16(IEEE80211_FTYPE_DATA |
+				       IEEE80211_STYPE_QOS_DATA |
+				       IEEE80211_FCTL_FROMDS |
+				       IEEE80211_FCTL_PROTECTED);
+	memcpy(h->addr1, cs_sta_addr(), ETH_ALEN);
+	memcpy(h->addr2, g_cs_ap->addr, ETH_ALEN);
+	memcpy(h->addr3, host, ETH_ALEN);
+	h->seq_ctrl = cpu_to_le16(201 << 4); /* (200 never came) */
+	f[n] = 5;
+	n += 2;
+	f[n] = f[n + 1] = 0xaa;
+	f[n + 2] = 0x03;
+	f[n + 6] = 0x08;
+	n += 8;
+	f[n] = 0x45;
+	put_unaligned_be16(64, f + n + 2);
+	f[n + 8] = 64;
+	f[n + 9] = 17;
+	n += 64;
+	cs_run_ms(20);
+	g_rx_ba_netif = netif_count();
+	rb = &bd->reorder_buf[0];
+	spin_lock_bh(&rb->lock);
+	T_EQ(rb->head_sn, 200);
+	__skb_queue_tail(&bd->entries[201 % bd->buf_size].frames,
+			 ap_skb(f, n, RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED |
+				RX_FLAG_MIC_STRIPPED | RX_FLAG_PN_VALIDATED));
+	rb->num_stored++;
+	spin_unlock_bh(&rb->lock);
+}
+
 static void mvm_connected(void *ctx)
 {
 	int a0 = g2.aggrs, f0 = g2.frames, b0 = g2.bas, s0 = g2.singles;
@@ -2146,6 +2329,8 @@ static void mvm_connected(void *ctx)
 	kprintf("  AX201: A-MPDU: %d aggregates, %d subframes, %d BA notifications (totals: %d lost, %d retried, %d given up, %d BARs)\n",
 		g2.aggrs - a0, g2.frames - f0, g2.bas - b0, g2.lost, g2.retried,
 		g2.failed, g2.bars);
+	if (g_rx_ba)
+		rx_ba_open();
 	if (g2.pass_up) {
 		/* the AP's answer went up too: the stack has no session of
 		 * its own and sent nothing; the AP's DELBA ends the
@@ -2270,6 +2455,26 @@ static void t_connect_noba(void)
 	}
 	g_mode = CS_ADDBA_ACCEPT;
 	cs_set_addba(CS_ADDBA_ACCEPT);
+}
+
+/* The connection ends while the AP's block ack session is open: the
+ * driver closes it before the station is gone (any WARN of the driver
+ * fails the test) and the frame it held reaches the network layer. */
+static void t_connect_rx_ba(void)
+{
+	struct cs_ap *aps[] = { &cs_ap24, &cs_ap5 };
+
+	if (g_skip)
+		return;
+	for (unsigned int i = 0; i < ARRAY_SIZE(aps); i++) {
+		g_rx_ba = true;
+		connection(aps[i]);
+		g_rx_ba = false;
+		for (int k = 0; k < FW_N_BAID; k++)
+			T_ASSERT(!g_fw.baid[k].used);
+		T_EQ(netif_count(), g_rx_ba_netif + 1);
+		kprintf("  AX201: block ack session of the AP ended with the connection, the held frame arrived\n");
+	}
 }
 
 static void t_connect_5(void)
@@ -2432,6 +2637,8 @@ int main(int argc, char **argv)
 		test_case("mvm_connect_noba", t_connect_noba);
 	if (want("mvm_connect_passup"))
 		test_case("mvm_connect_passup", t_connect_passup);
+	if (want("mvm_connect_rx_ba"))
+		test_case("mvm_connect_rx_ba", t_connect_rx_ba);
 	if (want("mvm_reconnect"))
 		test_case("mvm_reconnect", t_reconnect);
 	cs_detach();

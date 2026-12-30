@@ -1,0 +1,71 @@
+{
+  "comment": "Copyright (C) 2026 The LikeOS Project",
+  "id": "net.thunderbird.thunderbird",
+  "name": "Thunderbird",
+  "version": "162.0-1",
+  "upstream": { "list": "ports/xorg/packages/packages.list", "package": "thunderbird" },
+  "type": "application",
+  "category": "Office",
+  "summary": "Mail, calendar, contacts, news and chat in one program",
+  "description": [
+    "Thunderbird is Mozilla's mail program.  It finds the settings of most mail providers by itself, works with any number of accounts over IMAP and POP3, and shows them together or apart.  A search finds messages in all of them, filters sort incoming mail, and unwanted mail is learned and moved aside.",
+    "Messages can be encrypted and signed with OpenPGP and with S/MIME; both are built in.  The keys are made or imported under Account Settings, End-To-End Encryption.",
+    "The calendar holds events and tasks, also those on CalDAV servers and in files, and answers invitations.  The address book reads and writes vCard and CardDAV.  News feeds, newsgroups and chat (Matrix, IRC, XMPP) are there too.",
+    "It starts in English; other languages, themes and extensions are under Settings and in the menu under Add-ons and Themes.  Claws Mail stays the program for mail while it is installed, unless Thunderbird is chosen when it asks.  LikeOS Packages brings new versions."
+  ],
+  "homepage": "https://www.thunderbird.net/",
+  "license": "MPL-2.0",
+  "license_files": [ "overlay:thunderbird-package/LICENSE" ],
+  "metadata": { "icon": "icon.png", "icon_cde": "icon-cde.png" },
+  "entrypoint": "bin/thunderbird",
+  "desktop_entry": "thunderbird.desktop",
+  "icon": "thunderbird",
+  "dependencies": [
+    { "name": "org.cairographics.cairo", "version": ">=1.14" },
+    { "name": "org.freedesktop.dbus", "version": ">=1.12" },
+    { "name": "org.freedesktop.fontconfig", "version": ">=2.13" },
+    { "name": "org.freetype.freetype", "version": ">=2.10" },
+    { "name": "org.gnome.atk", "version": ">=2.10" },
+    { "name": "org.gnome.gdk-pixbuf", "version": ">=2.36" },
+    { "name": "org.gnome.glib", "version": ">=2.66" },
+    { "name": "org.gtk.gtk3", "version": ">=3.24" },
+    { "name": "io.github.harfbuzz", "version": ">=2.6" },
+    { "name": "org.gnu.libintl", "version": ">=0.19" },
+    { "name": "org.gnu.libstdcxx", "version": ">=13.3.0-2" },
+    { "name": "org.x.libx11", "version": ">=1.6" },
+    { "name": "org.gnome.pango", "version": ">=1.50" }
+  ],
+  "files": [
+    { "from": "overlay:thunderbird-package/bin", "to": "bin/" },
+    { "from": "overlay:thunderbird-package/thunderbird", "to": "thunderbird/", "links": "keep" },
+    { "from": "overlay:thunderbird-package/LICENSE", "to": "LICENSE" },
+    { "from": "thunderbird.desktop", "to": "share/applications/" },
+    { "from": "shortcut.desktop", "to": "share/desktop/thunderbird.desktop" },
+    { "from": "icons/hicolor", "to": "share/icons/hicolor/" },
+    { "from": "icons/hicolor", "to": "share/icons/LikeOS/" },
+    { "from": "icons/LikeOS-CDE", "to": "share/icons/LikeOS-CDE/" }
+  ],
+  "install": [
+    { "kind": "link", "path": "/usr/bin/thunderbird", "source": "bin/thunderbird" },
+    { "kind": "copy", "path": "/usr/share/applications/thunderbird.desktop",
+      "source": "share/applications/thunderbird.desktop" },
+    { "kind": "link", "path": "/usr/share/icons/", "source": "share/icons/*/*/apps/*.png" },
+    { "kind": "shortcut", "path": "thunderbird.desktop", "source": "share/desktop/thunderbird.desktop" }
+  ],
+  "sources": [
+    "ports/xorg/packages/thunderbird-[0-9]*.tar.?z",
+    "ports/xorg/packages/patches/thunderbird",
+    "ports/xorg/packages/thunderbird",
+    "ports/xorg/packages/rust",
+    "ports/xorg/chromium/rust",
+    "ports/xorg/packages/packages.list",
+    "ports/xorg/packages/checksums.sha256",
+    "ports/xorg/packages/fetch.sh",
+    "ports/xorg/packages/unpack.sh",
+    "ports/xorg/packages/build.sh",
+    "ports/xorg/fetch.sh",
+    "ports/xorg/unpack.sh",
+    "ports/xorg/toolchain",
+    "host/lpkg-build.py"
+  ]
+}

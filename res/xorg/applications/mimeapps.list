@@ -255,9 +255,19 @@ x-scheme-handler/vnd.sun.star.webdav=libreoffice-startcenter.desktop;
 x-scheme-handler/vnd.sun.star.webdavs=libreoffice-startcenter.desktop;
 
 # Mail: a mailbox file, and the mailto: links every other program produces.
+# Claws Mail, and where that is not installed Thunderbird, which asks when it is
+# started whether it shall be the one: a user's own choice goes before this file.
 application/mbox=claws-mail.desktop
-message/rfc822=claws-mail.desktop
-x-scheme-handler/mailto=claws-mail.desktop
+message/rfc822=claws-mail.desktop;thunderbird.desktop;
+x-scheme-handler/mailto=claws-mail.desktop;thunderbird.desktop;
+
+# Dates and contacts go to Thunderbird while its package is installed, else to
+# the editor: they are text.
+text/calendar=thunderbird.desktop;org.xfce.mousepad.desktop;
+text/vcard=thunderbird.desktop;org.xfce.mousepad.desktop;
+text/x-vcard=thunderbird.desktop;org.xfce.mousepad.desktop;
+x-scheme-handler/webcal=thunderbird.desktop;
+x-scheme-handler/webcals=thunderbird.desktop;
 
 # A .desktop file is a launcher, and editing one is what lxshortcut does.
 application/x-desktop=lxshortcut.desktop

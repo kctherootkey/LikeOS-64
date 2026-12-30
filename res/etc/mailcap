@@ -223,3 +223,9 @@ application/vnd.stardivision.math; lomath '%s'; test=test -x /usr/bin/lomath
 application/vnd.sun.xml.math; lomath '%s'; test=test -x /usr/bin/lomath
 application/x-starmath; lomath '%s'; test=test -x /usr/bin/lomath
 application/vnd.openofficeorg.extension; libreoffice '%s'; test=test -x /usr/bin/libreoffice
+
+# A date or a contact somebody sent goes into Thunderbird's calendar or address
+# book while its package is installed.
+text/calendar; thunderbird '%s'; test=test -x /usr/bin/thunderbird
+text/vcard; thunderbird '%s'; test=test -x /usr/bin/thunderbird
+text/x-vcard; thunderbird '%s'; test=test -x /usr/bin/thunderbird

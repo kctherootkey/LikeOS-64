@@ -1,0 +1,55 @@
+Find the C library, and show notices without a service for them.
+
+LikeOS's C library is libc.so, without a version in the name, and has what
+other systems keep in libresolv.  Encrypted chat and the search for a mail
+provider's settings with DNS need it.  LikeOS has no service that shows the
+notifications of programs: new mail and the calendar's reminders come in
+windows of Thunderbird.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/comm/chat/modules/CLib.sys.mjs
++++ b/comm/chat/modules/CLib.sys.mjs
+@@ -39,7 +39,8 @@
+     break;
+   case "linux":
+     libcAbi = ctypes.default_abi;
+-    libcPath = "libc.so.6";
++    // LikeOS's; it has no version in its name.
++    libcPath = ctypes.libraryName("c");
+     break;
+   default:
+     throw new Error("Unknown OS");
+--- a/comm/mail/modules/DNS.worker.mjs
++++ b/comm/mail/modules/DNS.worker.mjs
+@@ -43,6 +43,8 @@
+         candidates = [{ name: "c", suffix: "" }];
+       } else {
+         candidates = [
++          // LikeOS has these functions in its C library.
++          { name: "c", suffix: "" },
+           { name: "resolv.9", suffix: "" },
+           { name: "resolv", suffix: ".2" },
+           { name: "resolv", suffix: "" },
+--- a/comm/mailnews/mailnews.js
++++ b/comm/mailnews/mailnews.js
+@@ -820,8 +820,9 @@
+ 
+ // Use native OS notifications for Linux and Windows by default.
+ // macOS only uses native notifications and it can't be changed.
++// LikeOS has none; Thunderbird shows a window of its own.
+ #ifndef XP_MACOSX
+-pref("mail.biff.use_system_alert", true);
++pref("mail.biff.use_system_alert", false);
+ #endif
+ 
+ // add jitter to biff interval
+--- a/comm/mail/app/profile/all-thunderbird.js
++++ b/comm/mail/app/profile/all-thunderbird.js
+@@ -1640,3 +1640,6 @@
+ 
+ // The color used to style primary buttons and elements.
+ pref("mail.appearance.accentColor", "accent-color");
++
++// LikeOS shows no notifications for programs; use windows of Thunderbird.
++pref("alerts.useSystemBackend", false);

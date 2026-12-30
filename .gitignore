@@ -194,11 +194,12 @@
 !/ports/xorg/packages/vectorcraft/
 !/ports/xorg/packages/gimp/
 !/ports/xorg/packages/libreoffice/
+!/ports/xorg/packages/thunderbird/
 #     The archives of WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft,
 #     PhotoCraft, FilmCraft, SoundCraft, EffectCraft, VectorCraft, GIMP (with
-#     the libraries only GIMP uses, by name below) and LibreOffice, unlike the
-#     others, are not tracked: up to 300 MB for every new release, and there
-#     are many.
+#     the libraries only GIMP uses, by name below), LibreOffice and
+#     Thunderbird, unlike the others, are not tracked: up to 900 MB for every
+#     new release, and there are many.
 #     fetch.sh gets them; the crates they are made of come over the network in
 #     any case (.cargo/).
 /ports/xorg/packages/wordcraft-*.tar.gz
@@ -251,6 +252,7 @@
 /ports/xorg/packages/gegl-*.tar.?z
 /ports/xorg/packages/gimp-*.tar.?z
 /ports/xorg/packages/libreoffice-*.tar.?z
+/ports/xorg/packages/thunderbird-*.tar.?z
 /ports/xorg/packages/.cargo/
 #     Not listed, therefore tracked, and all required to build from a clone:
 #     packages.list (the manifest), fetch/unpack/build/stage/clean.sh, and

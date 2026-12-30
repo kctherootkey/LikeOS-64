@@ -1368,7 +1368,7 @@ typedef struct task {
 
 	// TLS (Thread Local Storage) support
 	uint64_t fs_base; // FS segment base for user TLS
-	uint64_t gs_base; // GS segment base (usually not used by user)
+	uint64_t gs_base; // GS segment base; see task_user_gs_sync()
 
 	/* The user's DATA-SEGMENT SELECTORS, as they were on the last entry
 	 * into the kernel from user mode.  A debugger asks for these; nothing
@@ -2213,6 +2213,15 @@ uint64_t task_get_fs_base(task_t *task);
 
 // Apply FS base on context switch (called by scheduler)
 void task_load_tls(task_t *task);
+
+/* The program's GS base.  The processor holds it while the task is current,
+ * task->gs_base while it is switched out.
+ *
+ * task_user_gs_sync(): bring the current task's gs_base up to date -- the
+ * program may have changed the register without a system call.
+ * task_user_gs_set(): give the current task a new one. */
+void task_user_gs_sync(task_t *cur);
+void task_user_gs_set(task_t *cur, uint64_t base);
 
 // Check if FSGSBASE instructions are supported
 bool cpu_has_fsgsbase(void);
