@@ -1042,7 +1042,8 @@ def provided_by_system(likeos_version):
     out = []
     for item in table['provides']:
         where = '%s: %s' % (path, item.get('name'))
-        take(item, where, ('name', 'version'), ('libs', 'comment'))
+        take(item, where, ('name', 'version'),
+             ('libs', 'comment', 'revision'))
         if not id_valid(item['name']):
             raise Fail(where + ': bad name')
         v = item['version']
@@ -1062,6 +1063,9 @@ def provided_by_system(likeos_version):
             if not m:
                 raise Fail('%s: no version in %s' % (where, v['file']))
             version = '.'.join(m.groups())
+        # What LikeOS changed in a library itself, for packages that need it.
+        if 'revision' in item:
+            version += '-%d' % item['revision']
         if not version_valid(version):
             raise Fail('%s: "%s" is not a version' % (where, version))
         out.append({'name': item['name'], 'version': version,

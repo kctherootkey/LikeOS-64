@@ -1,0 +1,18 @@
+#!/bin/sh
+# The pkg-config LibreOffice is built with.
+#
+# LibreOffice's makefiles name the directories of the libraries it has compiled
+# itself in PKG_CONFIG_PATH or PKG_CONFIG_LIBDIR.  What is asked for is looked
+# for there first; everything else is LikeOS's, and the toolchain's pkg-config
+# knows it.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+here=$(cd "$(dirname "$0")" && pwd)
+own=${PKG_CONFIG_PATH:-}:${PKG_CONFIG_LIBDIR:-}
+if [ "$own" != : ] && answer=$(PKG_CONFIG_LIBDIR=$own PKG_CONFIG_PATH= \
+	pkg-config "$@" 2>/dev/null); then
+	[ -z "$answer" ] || printf '%s\n' "$answer"
+	exit 0
+fi
+exec "$here/../../toolchain/likeos-pkg-config" "$@"

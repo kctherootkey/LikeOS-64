@@ -29,8 +29,9 @@ PACKAGES_WORK = $(PACKAGES_DIR)/.work
 PACKAGES_PUBKEY = res/etc/likeos/packages/keys/likeos.pub
 PACKAGES_TOOL = python3 host/lpkg-build.py
 # FileZilla, WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft, PhotoCraft,
-# FilmCraft, SoundCraft, EffectCraft, VectorCraft, GIMP and what else only
-# packages need: ports whose files never go into the image's own sysroot.
+# FilmCraft, SoundCraft, EffectCraft, VectorCraft, GIMP, LibreOffice and what
+# else only packages need: ports whose files never go into the image's own
+# sysroot.
 PACKAGES_PORTS_DIR = ports/xorg/packages
 
 # On the image from the start.
@@ -43,7 +44,7 @@ PACKAGES_PREINSTALLED_LIBS = lib-gtk2 lib-gtksourceview4 lib-mousepad lib-vte \
 # offered for now: add effectcraft here to have it in the repository again.
 PACKAGES_FROM_PORTS = filezilla lib-filezilla lib-fzssh lib-wxwidgets-3.2 \
 	lib-argon2 wordcraft gridcraft pdfcraft deckcraft lightcraft \
-	photocraft filmcraft soundcraft vectorcraft gimp
+	photocraft filmcraft soundcraft vectorcraft gimp libreoffice
 
 PACKAGES = $(PACKAGES_PREINSTALLED) $(PACKAGES_PREINSTALLED_LIBS) \
 	$(PACKAGES_FROM_PORTS)
@@ -142,6 +143,7 @@ packages_source_soundcraft = $(PACKAGES_PORTS_DIR)/.stamps/soundcraft
 packages_source_effectcraft = $(PACKAGES_PORTS_DIR)/.stamps/effectcraft
 packages_source_vectorcraft = $(PACKAGES_PORTS_DIR)/.stamps/vectorcraft
 packages_source_gimp = $(PACKAGES_PORTS_DIR)/.stamps/gimp
+packages_source_libreoffice = $(PACKAGES_PORTS_DIR)/.stamps/libreoffice
 packages-stale: | $(PACKAGES_OUT)/index.json.sig
 	@$(foreach p,$(PACKAGES),f=$(PACKAGES_OUT)/$(p).lpkg; \
 	if [ -f $$f ] && [ -n "$$(find $(PACKAGES_DIR)/$(p) \

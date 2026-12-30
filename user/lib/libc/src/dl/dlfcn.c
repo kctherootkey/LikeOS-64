@@ -35,6 +35,7 @@ extern int _rtld_iterate_phdr(int (*cb)(struct dl_phdr_info *, size_t, void *),
 			      void *data);
 extern int _rtld_dladdr(const void *addr, const char **fname, void **fbase,
 			const char **sname, void **saddr);
+extern int _rtld_dlinfo(void *handle, int request, void *arg);
 extern void _rtld_lock(void);
 extern void _rtld_unlock(void);
 
@@ -143,6 +144,15 @@ int dladdr(const void *addr, Dl_info *info)
 	 * assertion.  dlerror() is deliberately left alone. */
 	return _rtld_dladdr(addr, &info->dli_fname, &info->dli_fbase,
 			    &info->dli_sname, &info->dli_saddr);
+}
+
+int dlinfo(void *handle, int request, void *arg)
+{
+	_rtld_lock();
+	int r = _rtld_dlinfo(handle, request, arg);
+	dl_capture_error();
+	_rtld_unlock();
+	return r;
 }
 
 int dl_iterate_phdr(int (*callback)(struct dl_phdr_info *info, size_t size,

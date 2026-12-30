@@ -54,12 +54,15 @@ extern "C" {
 #define IN_CLASSA(a)      ((((uint32_t)(a)) & 0x80000000U) == 0)
 #define IN_CLASSA_NET     0xff000000U
 #define IN_CLASSA_NSHIFT  24
+#define IN_CLASSA_HOST    (0xffffffffU & ~IN_CLASSA_NET)
 #define IN_CLASSB(a)      ((((uint32_t)(a)) & 0xc0000000U) == 0x80000000U)
 #define IN_CLASSB_NET     0xffff0000U
 #define IN_CLASSB_NSHIFT  16
+#define IN_CLASSB_HOST    (0xffffffffU & ~IN_CLASSB_NET)
 #define IN_CLASSC(a)      ((((uint32_t)(a)) & 0xe0000000U) == 0xc0000000U)
 #define IN_CLASSC_NET     0xffffff00U
 #define IN_CLASSC_NSHIFT  8
+#define IN_CLASSC_HOST    (0xffffffffU & ~IN_CLASSC_NET)
 #define IN_CLASSD(a)      ((((uint32_t)(a)) & 0xf0000000U) == 0xe0000000U)
 #define IN_EXPERIMENTAL(a) ((((uint32_t)(a)) & 0xe0000000U) == 0xe0000000U)
 #define IN_LOOPBACKNET    127

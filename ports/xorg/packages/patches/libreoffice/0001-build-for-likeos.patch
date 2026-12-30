@@ -1,0 +1,200 @@
+LikeOS is built like the other systems with X11, without the Xinerama
+library: the monitors come from RandR. Firebird may be cross compiled.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/configure.ac
++++ b/configure.ac
+@@ -11342,7 +11342,7 @@
+         AC_DEFINE([ENABLE_FIREBIRD_SDBC],1)
+     elif test "$enable_database_connectivity" = no; then
+         AC_MSG_RESULT([none])
+-    elif test "$cross_compiling" = "yes"; then
++    elif test "$cross_compiling" = "yes" -a "$_os" != "Linux"; then
+         AC_MSG_RESULT([none])
+     else
+         dnl Embedded Firebird has version 3.0
+@@ -14896,7 +14896,8 @@
+         AC_CHECK_LIB([Xinerama], [XineramaIsActive], [:],
+             [AC_MSG_ERROR(Xinerama not functional?)], [$XINERAMA_EXTRA_LIBS])
+     else
+-        AC_MSG_ERROR([libXinerama not found or wrong architecture.])
++        dnl The extension RandR says where the monitors are, too.
++        AC_MSG_RESULT([no])
+     fi
+ else
+     USE_XINERAMA=
+--- a/vcl/Library_vclplug_gen.mk
++++ b/vcl/Library_vclplug_gen.mk
+@@ -133,6 +133,10 @@
+ 
+ ## handle Xinerama
+ ifneq ($(USING_X11),)
++ifneq ($(XINERAMA_LINK),none)
++$(eval $(call gb_Library_add_defs,vclplug_gen,\
++    -DUSE_XINERAMA \
++))
+ ifeq ($(XINERAMA_LINK),dynamic)
+ $(eval $(call gb_Library_add_libs,vclplug_gen,\
+     -lXinerama \
+@@ -142,6 +146,7 @@
+     -Wl$(COMMA)-Bstatic -lXinerama -Wl$(COMMA)-Bdynamic \
+ ))
+ endif
++endif
+ endif # USING_X11
+ 
+ ifeq ($(OS),LINUX)
+--- a/vcl/unx/generic/app/saldisp.cxx
++++ b/vcl/unx/generic/app/saldisp.cxx
+@@ -39,7 +39,9 @@
+ #endif
+ #include <X11/keysym.h>
+ #include <X11/Xatom.h>
++#ifdef USE_XINERAMA
+ #include <X11/extensions/Xinerama.h>
++#endif
+ 
+ #include <i18nlangtag/languagetag.hxx>
+ #include <tools/debug.hxx>
+@@ -2204,6 +2206,7 @@
+         m_bXinerama = false;
+         return; // multiple screens mean no xinerama
+     }
++#ifdef USE_XINERAMA
+     if( !XineramaIsActive( pDisp_ ) )
+         return;
+ 
+@@ -2226,6 +2229,7 @@
+         m_bXinerama = m_aXineramaScreens.size() > 1;
+     }
+     XFree( pScreens );
++#endif
+ #if OSL_DEBUG_LEVEL > 1
+     if( m_bXinerama )
+     {
+--- a/sal/osl/unx/process_impl.cxx
++++ b/sal/osl/unx/process_impl.cxx
+@@ -109,7 +109,7 @@
+      * any */
+     void * addr = dlsym (RTLD_DEFAULT, "JNI_OnLoad");
+ #else
+-#if defined __linux
++#if defined __linux || defined __LIKEOS__
+     // The below code looking for "main" with dlsym() will typically
+     // fail, as there is little reason for "main" to be exported, in
+     // the dlsym() sense, from an executable. But Linux has
+--- a/include/LibreOfficeKit/LibreOfficeKitInit.h
++++ b/include/LibreOfficeKit/LibreOfficeKitInit.h
+@@ -18,7 +18,7 @@
+ #  define LOK_TOLERATE_UNUSED
+ #endif
+ 
+-#if defined(__linux__) || defined (__FreeBSD__) ||\
++#if defined(__linux__) || defined(__LIKEOS__) || defined (__FreeBSD__) ||\
+     defined(_WIN32) || defined(__APPLE__) || defined (__NetBSD__) ||\
+     defined (__sun) || defined(__OpenBSD__) || defined(__EMSCRIPTEN__)
+ 
+--- a/desktop/unx/source/splashx.c
++++ b/desktop/unx/source/splashx.c
+@@ -16,7 +16,11 @@
+ #include <X11/Xatom.h>
+ #include <X11/Xutil.h>
+ 
++#ifdef USE_XINERAMA
+ #include <X11/extensions/Xinerama.h>
++#else
++#include <X11/extensions/Xrandr.h>
++#endif
+ 
+ #include <osl/endian.h>
+ #include <stdint.h>
+@@ -401,8 +405,14 @@
+ {
+     char *display_name = NULL;
+     int i;
++#ifdef USE_XINERAMA
+     int n_xinerama_screens = 1;
+     XineramaScreenInfo* p_screens = NULL;
++#else
++    int n_monitors = 0;
++    XRRMonitorInfo* p_monitors = NULL;
++    int event_base, error_base, major = 0, minor = 0;
++#endif
+ 
+     for ( i = 0; i < argc; i++ )
+     {
+@@ -435,6 +445,7 @@
+     splash->display_x_pos = 0;
+     splash->display_y_pos = 0;
+ 
++#ifdef USE_XINERAMA
+     p_screens = XineramaQueryScreens( splash->display, &n_xinerama_screens );
+     if( p_screens )
+     {
+@@ -451,6 +462,32 @@
+         }
+         XFree( p_screens );
+     }
++#else
++    // the extension RandR knows the monitors since version 1.5
++    if ( XRRQueryExtension( splash->display, &event_base, &error_base )
++         && XRRQueryVersion( splash->display, &major, &minor )
++         && ( major > 1 || ( major == 1 && minor >= 5 ) ) )
++        p_monitors = XRRGetMonitors( splash->display,
++                                     RootWindow( splash->display, splash->screen ),
++                                     True, &n_monitors );
++    if ( p_monitors )
++    {
++        int n_use = 0;
++        for ( i = 0; i < n_monitors; i++ )
++        {
++            if ( p_monitors[i].primary )
++                n_use = i;
++        }
++        if ( n_monitors > 0 )
++        {
++            splash->display_width = p_monitors[n_use].width;
++            splash->display_height = p_monitors[n_use].height;
++            splash->display_x_pos = p_monitors[n_use].x;
++            splash->display_y_pos = p_monitors[n_use].y;
++        }
++        XRRFreeMonitors( p_monitors );
++    }
++#endif
+     return 1;
+ }
+ 
+@@ -490,6 +527,11 @@
+     splash->gc = XCreateGC( splash->display, splash->win, 0/*value_mask*/, &values );
+ 
+     size_hints.flags = PPosition | PSize | PMinSize | PMaxSize;
++#ifdef __LIKEOS__
++    // the window manager finds a place of its own for a window that only
++    // proposes one: this one is to be in the middle
++    size_hints.flags |= USPosition;
++#endif
+     size_hints.x = splash->display_x_pos;
+     size_hints.y = splash->display_y_pos;
+     size_hints.width = splash->width;
+--- a/desktop/Executable_oosplash.mk
++++ b/desktop/Executable_oosplash.mk
+@@ -24,9 +24,18 @@
+ ))
+ 
+ ifneq ($(USING_X11),)
++ifeq ($(XINERAMA_LINK),none)
++$(eval $(call gb_Executable_add_libs,oosplash,\
++    -lXrandr \
++))
++else
+ $(eval $(call gb_Executable_add_libs,oosplash,\
+     -lXinerama \
+ ))
++$(eval $(call gb_Executable_add_defs,oosplash,\
++    -DUSE_XINERAMA \
++))
++endif
+ endif
+ 
+ ifneq ($(DISABLE_GUI),TRUE)

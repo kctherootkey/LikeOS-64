@@ -961,19 +961,42 @@ void futex_cleanup_task(task_t *task)
 // ROBUST FUTEX HANDLING
 // ============================================================================
 
-/* Can the dying thread set FUTEX_OWNER_DIED in the word at `addr' without
- * a fault (see mm_user_write_ready())?  Called with user access open; it is
- * closed around the check, which may resolve the page and sleep doing so. */
-static bool robust_futex_writable(uint64_t addr)
+/* A robust mutex the ending thread names, its word at `addr'.  Held by the
+ * thread, it is marked as left by a dead owner -- the id goes, the waiters'
+ * mark stays -- and one waiter is woken to take it over.
+ *
+ * In one atomic step: a thread that decides to wait at this moment sets its
+ * mark in the same word, and either that is seen here, or its attempt fails
+ * and it looks again.  Two plain accesses lost the mark, and the wait that
+ * went with it.
+ *
+ * `pending': the thread was in the middle of taking or releasing it.  If the
+ * word reads free it may have stored that zero and not come to the wake it
+ * owed, or have been given a wake and not come to take the mutex, so the wake
+ * is done here.
+ *
+ * Nothing is touched unless the write cannot fault (see
+ * mm_user_write_ready(), which may resolve the page and sleep doing so). */
+static void robust_futex_exit(uint64_t addr, task_t *task, bool pending)
 {
-	bool ok;
+	volatile uint32_t *word = (volatile uint32_t *)addr;
+	uint32_t old;
+	bool died = false;
 
-	if (!validate_user_ptr(addr, sizeof(uint32_t)))
-		return false;
-	smap_enable();
-	ok = mm_user_write_ready(addr, sizeof(uint32_t));
+	if ((addr & 3) || !validate_user_ptr(addr, sizeof(uint32_t)) ||
+	    !mm_user_write_ready(addr, sizeof(uint32_t)))
+		return;
+
 	smap_disable();
-	return ok;
+	old = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+	while (!died && (old & FUTEX_TID_MASK) == (uint32_t)task->id)
+		died = __atomic_compare_exchange_n(
+			word, &old, (old & FUTEX_WAITERS) | FUTEX_OWNER_DIED,
+			false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	smap_enable();
+
+	if ((died && (old & FUTEX_WAITERS)) || (pending && old == 0))
+		futex_wake_for_task(addr, 1, task);
 }
 
 void exit_robust_list(task_t *task)
@@ -992,9 +1015,8 @@ void exit_robust_list(task_t *task)
 	//   - Pointer to next entry
 	//   - Futex word at futex_offset from entry start
 	//
-	// On thread death, we walk the list and for each futex we own:
-	//   1. Set FUTEX_OWNER_DIED bit (bit 30)
-	//   2. Wake one waiter
+	// On thread death, each futex on the list and the pending one is
+	// handed to robust_futex_exit().
 
 	// Verify the head itself is present in the current page tables before
 	// touching any of its fields.  The process may have been killed while
@@ -1006,58 +1028,39 @@ void exit_robust_list(task_t *task)
 		return;
 	}
 
+	struct robust_list *head = (struct robust_list *)task->robust_list;
+	struct robust_list *entry, *next, *pending;
+	uint64_t offset;
+
 	smap_disable();
-	struct robust_list_head *head = task->robust_list;
+	entry = task->robust_list->list;
+	offset = (uint64_t)task->robust_list->futex_offset;
+	pending = task->robust_list->list_op_pending;
+	smap_enable();
 
 	// Limit iterations to prevent infinite loops from corrupted lists
 	int count = 0;
 	const int max_entries = 1024;
 
 	// Process pending futex first (thread died while acquiring)
-	if (head->list_op_pending &&
-	    head->list_op_pending != (struct robust_list *)head) {
-		uint64_t futex_addr =
-			(uint64_t)head->list_op_pending + head->futex_offset;
-		if (robust_futex_writable(futex_addr)) {
-			uint32_t *futex = (uint32_t *)futex_addr;
-			// Only mark if we're the owner
-			if ((*futex & FUTEX_TID_MASK) == (uint32_t)task->id) {
-				*futex |= FUTEX_OWNER_DIED;
-				smap_enable();
-				futex_wake_for_task(futex_addr, 1, task);
-				smap_disable();
-			}
-		}
-	}
+	if (pending && pending != head)
+		robust_futex_exit((uint64_t)pending + offset, task, true);
 
 	// Walk the circular list
-	struct robust_list *entry = (struct robust_list *)head->list;
-	while (entry && entry != (struct robust_list *)head &&
-	       count < max_entries) {
-		// The futex is at offset futex_offset from the list entry
-		uint64_t futex_addr = (uint64_t)entry + head->futex_offset;
-
-		if (robust_futex_writable(futex_addr)) {
-			uint32_t *futex = (uint32_t *)futex_addr;
-			// Check if we own this futex (TID in low 30 bits)
-			if ((*futex & FUTEX_TID_MASK) == (uint32_t)task->id) {
-				*futex |= FUTEX_OWNER_DIED;
-				smap_enable();
-				futex_wake_for_task(futex_addr, 1, task);
-				smap_disable();
-			}
-		}
-
-		// Move to next entry
+	while (entry && entry != head && count < max_entries) {
 		if (!validate_user_ptr((uint64_t)entry,
 				       sizeof(struct robust_list)) ||
 		    !mm_user_addr_mapped((uint64_t)entry,
-					 sizeof(struct robust_list))) {
+					 sizeof(struct robust_list)))
 			break;
-		}
-		entry = entry->next;
+		/* Read before the mutex is given up: its next owner links it
+		 * into a list of its own through this same field. */
+		smap_disable();
+		next = entry->next;
+		smap_enable();
+		if (entry != pending)
+			robust_futex_exit((uint64_t)entry + offset, task, false);
+		entry = next;
 		count++;
 	}
-
-	smap_enable();
 }

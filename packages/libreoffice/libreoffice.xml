@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The kinds of drawings LibreOffice Draw reads that the shared list of file
+     types does not know.
+     Copyright (C) 2026 The LikeOS Project -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="image/x-freehand">
+    <comment>FreeHand drawing</comment>
+    <comment xml:lang="de">FreeHand-Zeichnung</comment>
+    <generic-icon name="image-x-generic"/>
+    <glob pattern="*.fh"/>
+    <glob pattern="*.fh1"/>
+    <glob pattern="*.fh2"/>
+    <glob pattern="*.fh3"/>
+    <glob pattern="*.fh4"/>
+    <glob pattern="*.fh5"/>
+    <glob pattern="*.fh6"/>
+    <glob pattern="*.fh7"/>
+    <glob pattern="*.fh8"/>
+    <glob pattern="*.fh9"/>
+    <glob pattern="*.fh10"/>
+    <glob pattern="*.fh11"/>
+  </mime-type>
+  <mime-type type="image/x-cmx">
+    <comment>Corel Presentation Exchange drawing</comment>
+    <comment xml:lang="de">Corel-Presentation-Exchange-Zeichnung</comment>
+    <generic-icon name="image-x-generic"/>
+    <glob pattern="*.cmx"/>
+  </mime-type>
+</mime-info>

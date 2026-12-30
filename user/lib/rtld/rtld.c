@@ -4307,6 +4307,8 @@ void *_rtld_dlsym_from(void *handle, const char *symbol, const void *caller)
 void *_rtld_dlvsym_from(void *handle, const char *symbol, const char *version,
 			const void *caller) __attribute__((visibility("default")));
 int _rtld_dlclose(void *handle) __attribute__((visibility("default")));
+int _rtld_dlinfo(void *handle, int request, void *arg)
+	__attribute__((visibility("default")));
 char *_rtld_dlerror(void) __attribute__((visibility("default")));
 
 /* ------------------------------------------------------------------ *
@@ -4879,6 +4881,50 @@ int _rtld_dlclose(void *handle)
 {
 	rtld_lock();
 	int r = rtld_dlclose_locked(handle);
+	rtld_unlock();
+	return r;
+}
+
+/* dlinfo(): the requests <dlfcn.h> documents, by its numbers. */
+#define RTLD_DI_LINKMAP 2
+#define RTLD_DI_ORIGIN 6
+
+static int rtld_dlinfo_locked(void *handle, int request, void *arg)
+{
+	dso_t *d = handle;
+	const char *dir;
+	char *out = arg;
+	size_t len;
+
+	g_dlerror_set = 0;
+	if (!rtld_valid_handle(handle)) {
+		rtld_set_error("invalid handle");
+		return -1;
+	}
+	switch (request) {
+	case RTLD_DI_LINKMAP:
+		*(struct link_map **)arg = &d->lm;
+		return 0;
+	case RTLD_DI_ORIGIN:
+		dir = rtld_origin(d, &len);
+		if (!dir) {
+			rtld_set_error("directory of the object not known");
+			return -1;
+		}
+		for (size_t i = 0; i < len; i++)
+			out[i] = dir[i];
+		out[len] = '\0';
+		return 0;
+	default:
+		rtld_set_error("dlinfo request not supported");
+		return -1;
+	}
+}
+
+int _rtld_dlinfo(void *handle, int request, void *arg)
+{
+	rtld_lock();
+	int r = rtld_dlinfo_locked(handle, request, arg);
 	rtld_unlock();
 	return r;
 }

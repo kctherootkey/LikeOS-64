@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/timeb.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <sys/times.h>
@@ -1077,6 +1078,19 @@ time_t time(time_t *tloc)
 		return (time_t)-1;
 	}
 	return (time_t)ret;
+}
+
+int ftime(struct timeb *tp)
+{
+	struct timeval tv;
+
+	if (gettimeofday(&tv, NULL) < 0)
+		return -1;
+	tp->time = tv.tv_sec;
+	tp->millitm = (unsigned short)(tv.tv_usec / 1000);
+	tp->timezone = 0;
+	tp->dstflag = 0;
+	return 0;
 }
 
 // Note: alarm() and sleep() are defined in signal.c

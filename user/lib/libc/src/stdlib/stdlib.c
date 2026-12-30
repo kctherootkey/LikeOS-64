@@ -159,97 +159,6 @@ long long atoll(const char *nptr)
 	return strtoll(nptr, NULL, 10);
 }
 
-static int is_space(int c)
-{
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
-	       c == '\v';
-}
-
-static int is_digit(int c)
-{
-	return c >= '0' && c <= '9';
-}
-
-long strtol(const char *nptr, char **endptr, int base)
-{
-	const char *s = nptr;
-	long acc = 0;
-	int neg = 0;
-
-	// Skip whitespace
-	while (is_space(*s)) {
-		s++;
-	}
-
-	// Handle sign
-	if (*s == '-') {
-		neg = 1;
-		s++;
-	} else if (*s == '+') {
-		s++;
-	}
-
-	// Auto-detect base
-	if (base == 0) {
-		if (*s == '0') {
-			if (s[1] == 'x' || s[1] == 'X') {
-				base = 16;
-				s += 2;
-			} else {
-				base = 8;
-			}
-		} else {
-			base = 10;
-		}
-	} else if (base == 16 && *s == '0' && (s[1] == 'x' || s[1] == 'X')) {
-		s += 2;
-	}
-
-	// Convert digits
-	while (*s) {
-		int digit;
-		if (is_digit(*s)) {
-			digit = *s - '0';
-		} else if (*s >= 'a' && *s <= 'z') {
-			digit = *s - 'a' + 10;
-		} else if (*s >= 'A' && *s <= 'Z') {
-			digit = *s - 'A' + 10;
-		} else {
-			break;
-		}
-
-		if (digit >= base) {
-			break;
-		}
-
-		acc = acc * base + digit;
-		s++;
-	}
-
-	if (endptr) {
-		*endptr = (char *)s;
-	}
-
-	return neg ? -acc : acc;
-}
-
-unsigned long strtoul(const char *nptr, char **endptr, int base)
-{
-	// For simplicity, use strtol and cast
-	return (unsigned long)strtol(nptr, endptr, base);
-}
-
-long long strtoll(const char *nptr, char **endptr, int base)
-{
-	// Similar to strtol but with long long
-	return (long long)strtol(nptr, endptr, base);
-}
-
-unsigned long long strtoull(const char *nptr, char **endptr, int base)
-{
-	return (unsigned long long)strtoll(nptr, endptr, base);
-}
-
 /* The conversions in a given locale.  A locale decides only the radix
  * character here, and every locale this system has -- the global one and
  * any newlocale() returns -- uses '.', so they convert exactly as the
@@ -584,16 +493,7 @@ int system(const char *command)
 	return status;
 }
 
-/* strtoimax / strtoumax */
 #include <inttypes.h>
-intmax_t strtoimax(const char *nptr, char **endptr, int base)
-{
-	return (intmax_t)strtoll(nptr, endptr, base);
-}
-uintmax_t strtoumax(const char *nptr, char **endptr, int base)
-{
-	return (uintmax_t)strtoull(nptr, endptr, base);
-}
 
 /* The remaining integer absolute-value and division functions.
  *

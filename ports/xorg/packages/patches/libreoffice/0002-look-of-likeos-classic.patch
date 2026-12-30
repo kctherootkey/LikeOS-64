@@ -1,0 +1,96 @@
+LibreOffice keeps the look of LikeOS Classic on both desktops.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/vcl/unx/gtk3/gtkdata.cxx
++++ b/vcl/unx/gtk3/gtkdata.cxx
+@@ -485,6 +485,35 @@
+     return GTK_STYLE_PROVIDER(pStyleProvider);
+ }
+ 
++#ifdef __LIKEOS__
++// LibreOffice keeps the look of LikeOS Classic whatever the desktop's theme is.
++// A setting made by the program goes before the one the desktop announces; the
++// font is the one of GTK's own files, the user's before the system's.
++static void KeepLookOfClassic()
++{
++    GtkSettings* pSettings = gtk_settings_get_default();
++    g_object_set(pSettings, "gtk-theme-name", "LikeOS", "gtk-icon-theme-name", "LikeOS",
++                 "gtk-overlay-scrolling", true, nullptr);
++
++    gchar* pUserFile
++        = g_build_filename(g_get_user_config_dir(), "gtk-3.0", "settings.ini", nullptr);
++    for (const char* pFile : { "/etc/gtk-3.0/settings.ini", const_cast<const char*>(pUserFile) })
++    {
++        GKeyFile* pKeys = g_key_file_new();
++        if (g_key_file_load_from_file(pKeys, pFile, G_KEY_FILE_NONE, nullptr))
++        {
++            if (gchar* pFont = g_key_file_get_string(pKeys, "Settings", "gtk-font-name", nullptr))
++            {
++                g_object_set(pSettings, "gtk-font-name", pFont, nullptr);
++                g_free(pFont);
++            }
++        }
++        g_key_file_free(pKeys);
++    }
++    g_free(pUserFile);
++}
++#endif
++
+ void GtkSalData::Init()
+ {
+     SAL_INFO( "vcl.gtk", "GtkMainloop::Init()" );
+@@ -570,6 +599,10 @@
+         exit(0);
+     }
+ 
++#ifdef __LIKEOS__
++    KeepLookOfClassic();
++#endif
++
+     ErrorTrapPush();
+ 
+ #if defined(GDK_WINDOWING_X11)
+--- a/vcl/unx/gtk3/gtkframe.cxx
++++ b/vcl/unx/gtk3/gtkframe.cxx
+@@ -1893,9 +1893,40 @@
+     }
+ }
+ 
++#ifdef __LIKEOS__
++// The program's icon is the one of the desktop's theme, which is not always the
++// theme the program's own windows are drawn with.
++static void SetIconOfDesktop(GtkWindow* pWindow, const char* appicon)
++{
++    GValue aTheme = G_VALUE_INIT;
++    g_value_init(&aTheme, G_TYPE_STRING);
++    if (appicon && gdk_screen_get_setting(gtk_window_get_screen(pWindow), "gtk-icon-theme-name", &aTheme)
++        && g_value_get_string(&aTheme))
++    {
++        GtkIconTheme* pTheme = gtk_icon_theme_new();
++        gtk_icon_theme_set_custom_theme(pTheme, g_value_get_string(&aTheme));
++        GList* pIcons = nullptr;
++        for (int nSize : { 16, 24, 32, 48, 64, 128 })
++        {
++            if (GdkPixbuf* pIcon = gtk_icon_theme_load_icon(pTheme, appicon, nSize,
++                                                            GTK_ICON_LOOKUP_FORCE_SIZE, nullptr))
++                pIcons = g_list_prepend(pIcons, pIcon);
++        }
++        if (pIcons)
++            gtk_window_set_icon_list(pWindow, pIcons);
++        g_list_free_full(pIcons, g_object_unref);
++        g_object_unref(pTheme);
++    }
++    g_value_unset(&aTheme);
++}
++#endif
++
+ void GtkSalFrame::SetIcon(const char* appicon)
+ {
+     gtk_window_set_icon_name(GTK_WINDOW(m_pWindow), appicon);
++#ifdef __LIKEOS__
++    SetIconOfDesktop(GTK_WINDOW(m_pWindow), appicon);
++#endif
+ 
+ #if defined(GDK_WINDOWING_WAYLAND)
+     if (!DLSYM_GDK_IS_WAYLAND_DISPLAY(getGdkDisplay()))

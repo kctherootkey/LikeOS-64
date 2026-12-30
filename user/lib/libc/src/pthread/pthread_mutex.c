@@ -17,13 +17,6 @@
 #include "pthread_internal.h"
 
 
-// Futex operations
-extern int futex_wait(volatile int *uaddr, int val,
-		      const struct timespec *timeout);
-extern int __futex_wait_until(volatile int *uaddr, int val,
-			      const struct timespec *abstime);
-extern int futex_wake(volatile int *uaddr, int count);
-
 // ============================================================================
 // MUTEX STATE ENCODING
 // ============================================================================
@@ -33,17 +26,26 @@ extern int futex_wake(volatile int *uaddr, int count);
 //   1 = locked, no waiters
 //   2 = locked, waiters present (need to wake on unlock)
 //
-// For robust mutexes, the owner TID is also tracked separately.
-// If owner dies, kernel sets FUTEX_OWNER_DIED bit in the futex word.
+// A robust mutex keeps its owner's thread id in the word instead, with
+// FUTEX_WAITERS beside it while threads may be asleep on it.  That is what the
+// kernel looks for when a thread ends: in every robust mutex the thread still
+// holds it replaces the id by FUTEX_OWNER_DIED and wakes one waiter.
 
 #define MUTEX_UNLOCKED 0
 #define MUTEX_LOCKED 1
 #define MUTEX_CONTENDED 2
 
 // Robust futex flags (must match kernel)
-#define FUTEX_WAITERS 0x80000000
-#define FUTEX_OWNER_DIED 0x40000000
-#define FUTEX_TID_MASK 0x3FFFFFFF
+#define FUTEX_WAITERS 0x80000000u
+#define FUTEX_OWNER_DIED 0x40000000u
+#define FUTEX_TID_MASK 0x3FFFFFFFu
+
+// What owner_tid holds in a robust mutex, whose owner is named by the word:
+// 0 or the owner's id in the ordinary case, and otherwise that the data it
+// protects was left by a dead owner and pthread_mutex_consistent() has not
+// been called, or never will be.
+#define OWNER_INCONSISTENT 0x7FFFFFFF
+#define OWNER_NOTRECOVERABLE 0x7FFFFFFE
 
 // ============================================================================
 // INTERNAL HELPERS
@@ -67,48 +69,194 @@ static inline pid_t __gettid(void)
 	return __pthread_tid();
 }
 
-// Add mutex to robust list
-static void __robust_list_add(pthread_mutex_t *mutex)
+// ============================================================================
+// ROBUST MUTEXES
+// ============================================================================
+
+/* The kernel reads the list of a thread that has just ended, wherever it was:
+ * what is stored here has to reach memory in the order written.  Only the
+ * thread itself writes, so the compiler is all that could reorder it. */
+#define robust_barrier() __asm__ volatile("" ::: "memory")
+
+/* The calling thread's list of robust mutexes, made and announced to the
+ * kernel the first time it is needed: most threads never lock one. */
+static struct robust_list_head *robust_list(void)
 {
-	// Get current thread's robust list head via TLS
-	struct __pthread *tcb;
-	__asm__ volatile("mov %%fs:0, %0" : "=r"(tcb));
+	struct __pthread *tcb = __pthread_self();
+	struct robust_list_head *head;
 
 	if (!tcb)
-		return;
-
-	struct robust_list_head *head = &tcb->robust_list;
-	struct robust_list *entry = &mutex->robust_node;
-
-	// Insert at head of list
-	entry->next = head->list.next;
-	head->list.next = entry;
+		return NULL;
+	head = &tcb->robust_list;
+	if (!head->list.next) {
+		/* From the list entry inside a mutex to its lock word. */
+		head->futex_offset =
+			(long)__builtin_offsetof(pthread_mutex_t, state) -
+			(long)__builtin_offsetof(pthread_mutex_t, robust_node);
+		head->list_op_pending = NULL;
+		head->list.next = &head->list;
+		robust_barrier();
+		set_robust_list(head, sizeof(*head));
+	}
+	return head;
 }
 
-// Remove mutex from robust list
-static void __robust_list_remove(pthread_mutex_t *mutex)
+/* A mutex is named here for as long as the thread may hold it without its
+ * being on the list, or the other way round: the kernel looks at both.  It is
+ * also how a wake that a dying thread owed is made good. */
+static void robust_pending(struct robust_list_head *head,
+			   pthread_mutex_t *mutex)
 {
-	struct __pthread *tcb;
-	__asm__ volatile("mov %%fs:0, %0" : "=r"(tcb));
+	robust_barrier();
+	if (head)
+		head->list_op_pending = mutex ? &mutex->robust_node : NULL;
+	robust_barrier();
+}
 
-	if (!tcb)
+static void robust_list_add(struct robust_list_head *head,
+			    pthread_mutex_t *mutex)
+{
+	if (!head)
 		return;
+	mutex->robust_node.next = head->list.next;
+	robust_barrier();
+	head->list.next = &mutex->robust_node;
+}
 
-	struct robust_list_head *head = &tcb->robust_list;
-	struct robust_list *prev = &head->list;
-	struct robust_list *curr = prev->next;
-	struct robust_list *entry = &mutex->robust_node;
+/* The caller owns the mutex, so it is on the list -- but perhaps under
+ * another address, if it was locked through another mapping of the memory it
+ * lives in.  Its link is the same memory then, and no two entries of a list
+ * have the same link. */
+static void robust_list_remove(struct robust_list_head *head,
+			       pthread_mutex_t *mutex)
+{
+	struct robust_list *prev, *next = mutex->robust_node.next;
 
-	// Find and remove entry
-	while (curr != &head->list) {
-		if (curr == entry) {
-			prev->next = curr->next;
-			entry->next = NULL;
-			return;
+	if (!head)
+		return;
+	for (prev = &head->list; prev->next && prev->next != &head->list;
+	     prev = prev->next)
+		if (prev->next->next == next) {
+			prev->next = next;
+			break;
 		}
-		prev = curr;
-		curr = curr->next;
+	robust_barrier();
+	mutex->robust_node.next = NULL;
+}
+
+/* Give the lock word up and wake one waiter if there may be any. */
+static void robust_release(pthread_mutex_t *mutex)
+{
+	unsigned int old = (unsigned int)__atomic_exchange_n(
+		&mutex->state, MUTEX_UNLOCKED, __ATOMIC_SEQ_CST);
+
+	if (old & FUTEX_WAITERS)
+		futex_wake_shared(&mutex->state, 1);
+}
+
+/* Lock a robust mutex; `abstime' NULL waits as long as it takes, `try' not at
+ * all.
+ *
+ * The waits and wakes are shared ones whatever the mutex's own attribute
+ * says, because the wake the kernel does for a dead owner is. */
+static int robust_lock(pthread_mutex_t *mutex, const struct timespec *abstime,
+		       int try)
+{
+	unsigned int tid = (unsigned int)__gettid();
+	struct robust_list_head *head;
+	unsigned int old, waiters = 0;
+	int ret = 0;
+
+	old = (unsigned int)__atomic_load_n(&mutex->state, __ATOMIC_RELAXED);
+	if ((old & (FUTEX_TID_MASK | FUTEX_OWNER_DIED)) == tid) {
+		if (mutex->type == PTHREAD_MUTEX_RECURSIVE) {
+			mutex->count++;
+			return 0;
+		}
+		if (mutex->type == PTHREAD_MUTEX_ERRORCHECK && !try)
+			return EDEADLK;
 	}
+
+	head = robust_list();
+	robust_pending(head, mutex);
+	for (;;) {
+		old = (unsigned int)__atomic_load_n(&mutex->state,
+						    __ATOMIC_RELAXED);
+		if (!(old & FUTEX_TID_MASK) || (old & FUTEX_OWNER_DIED)) {
+			/* Free, or its owner is gone.  A thread that slept
+			 * here cannot know whether others still do, so it
+			 * keeps the mark for them. */
+			if (__atomic_compare_exchange_n(
+				    &mutex->state, (int *)&old,
+				    (int)(tid | (old & FUTEX_WAITERS) | waiters),
+				    0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+				break;
+			continue;
+		}
+		if (try) {
+			ret = EBUSY;
+			goto out;
+		}
+		if (!(old & FUTEX_WAITERS)) {
+			if (!__atomic_compare_exchange_n(
+				    &mutex->state, (int *)&old,
+				    (int)(old | FUTEX_WAITERS), 0,
+				    __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+				continue;
+			old |= FUTEX_WAITERS;
+		}
+		waiters = FUTEX_WAITERS;
+		if (__futex_wait_deadline(&mutex->state, (int)old, abstime,
+					  CLOCK_REALTIME, 1) < 0 &&
+		    (errno == ETIMEDOUT || errno == EINVAL)) {
+			ret = errno;
+			goto out;
+		}
+	}
+
+	if (mutex->owner_tid == OWNER_NOTRECOVERABLE) {
+		/* Never to be used again; whoever else waits learns it the
+		 * same way. */
+		robust_release(mutex);
+		ret = ENOTRECOVERABLE;
+		goto out;
+	}
+	if (old & FUTEX_OWNER_DIED) {
+		mutex->owner_tid = OWNER_INCONSISTENT;
+		ret = EOWNERDEAD;
+	} else {
+		mutex->owner_tid = (int)tid;
+	}
+	mutex->count = 1;
+	robust_list_add(head, mutex);
+out:
+	robust_pending(head, NULL);
+	return ret;
+}
+
+static int robust_unlock(pthread_mutex_t *mutex)
+{
+	unsigned int word = (unsigned int)__atomic_load_n(&mutex->state,
+							  __ATOMIC_RELAXED);
+	struct robust_list_head *head;
+
+	if ((word & FUTEX_TID_MASK) != (unsigned int)__gettid())
+		return EPERM;
+	if (mutex->type == PTHREAD_MUTEX_RECURSIVE && --mutex->count > 0)
+		return 0;
+
+	head = robust_list();
+	robust_pending(head, mutex);
+	robust_list_remove(head, mutex);
+	/* Unlocked without pthread_mutex_consistent(): nobody has vouched for
+	 * the data, and nobody can any more. */
+	mutex->owner_tid = mutex->owner_tid == OWNER_INCONSISTENT ?
+				   OWNER_NOTRECOVERABLE :
+				   0;
+	mutex->count = 0;
+	robust_release(mutex);
+	robust_pending(head, NULL);
+	return 0;
 }
 
 // ============================================================================
@@ -265,14 +413,18 @@ int pthread_mutex_destroy(pthread_mutex_t *mutex)
 	if (!mutex)
 		return EINVAL;
 
+	if (mutex->robust == PTHREAD_MUTEX_ROBUST) {
+		unsigned int word = (unsigned int)mutex->state;
+
+		/* One whose owner died is held by nobody. */
+		if ((word & FUTEX_TID_MASK) && !(word & FUTEX_OWNER_DIED))
+			return EBUSY;
+		return 0;
+	}
+
 	// Check if mutex is locked
 	if (mutex->state != MUTEX_UNLOCKED) {
 		return EBUSY;
-	}
-
-	// Remove from robust list if it was there
-	if (mutex->robust_node.next) {
-		__robust_list_remove(mutex);
 	}
 
 	return 0;
@@ -282,6 +434,8 @@ int pthread_mutex_lock(pthread_mutex_t *mutex)
 {
 	if (!mutex)
 		return EINVAL;
+	if (__builtin_expect(mutex->robust == PTHREAD_MUTEX_ROBUST, 0))
+		return robust_lock(mutex, NULL, 0);
 
 	pid_t tid = __gettid();
 
@@ -306,28 +460,7 @@ int pthread_mutex_lock(pthread_mutex_t *mutex)
 		mutex->owner_tid = tid;
 		mutex->count = 1;
 
-		// Add to robust list if robust mutex
-		if (mutex->robust == PTHREAD_MUTEX_ROBUST) {
-			__robust_list_add(mutex);
-		}
-
 		return 0;
-	}
-
-	// Check for owner death (robust mutex)
-	if (mutex->robust == PTHREAD_MUTEX_ROBUST) {
-		if (old & FUTEX_OWNER_DIED) {
-			// Previous owner died - try to acquire
-			int expected = old;
-			int desired = (tid & FUTEX_TID_MASK) | FUTEX_OWNER_DIED;
-			if (__atomic_cas(&mutex->state, expected, desired) ==
-			    expected) {
-				mutex->owner_tid = tid;
-				mutex->count = 1;
-				__robust_list_add(mutex);
-				return EOWNERDEAD; // Caller must call pthread_mutex_consistent
-			}
-		}
 	}
 
 	// Slow path: need to wait
@@ -339,28 +472,16 @@ int pthread_mutex_lock(pthread_mutex_t *mutex)
 	// Loop until we acquire the lock
 	while (old != MUTEX_UNLOCKED) {
 		// Wait on futex
-		futex_wait(&mutex->state, MUTEX_CONTENDED, NULL);
+		__pt_futex_wait(&mutex->state, MUTEX_CONTENDED,
+				mutex->pshared);
 
 		// Try to acquire, setting contended since others might be waiting
 		old = __atomic_xchg(&mutex->state, MUTEX_CONTENDED);
-
-		// Check for owner death
-		if (mutex->robust == PTHREAD_MUTEX_ROBUST &&
-		    (old & FUTEX_OWNER_DIED)) {
-			mutex->owner_tid = tid;
-			mutex->count = 1;
-			__robust_list_add(mutex);
-			return EOWNERDEAD;
-		}
 	}
 
 	// Got the lock
 	mutex->owner_tid = tid;
 	mutex->count = 1;
-
-	if (mutex->robust == PTHREAD_MUTEX_ROBUST) {
-		__robust_list_add(mutex);
-	}
 
 	return 0;
 }
@@ -369,6 +490,8 @@ int pthread_mutex_trylock(pthread_mutex_t *mutex)
 {
 	if (!mutex)
 		return EINVAL;
+	if (__builtin_expect(mutex->robust == PTHREAD_MUTEX_ROBUST, 0))
+		return robust_lock(mutex, NULL, 1);
 
 	pid_t tid = __gettid();
 
@@ -387,28 +510,11 @@ int pthread_mutex_trylock(pthread_mutex_t *mutex)
 	// Try to acquire
 	int old = __atomic_cas(&mutex->state, MUTEX_UNLOCKED, MUTEX_LOCKED);
 	if (old != MUTEX_UNLOCKED) {
-		// Check for owner death
-		if (mutex->robust == PTHREAD_MUTEX_ROBUST &&
-		    (old & FUTEX_OWNER_DIED)) {
-			int expected = old;
-			int desired = (tid & FUTEX_TID_MASK) | FUTEX_OWNER_DIED;
-			if (__atomic_cas(&mutex->state, expected, desired) ==
-			    expected) {
-				mutex->owner_tid = tid;
-				mutex->count = 1;
-				__robust_list_add(mutex);
-				return EOWNERDEAD;
-			}
-		}
 		return EBUSY;
 	}
 
 	mutex->owner_tid = tid;
 	mutex->count = 1;
-
-	if (mutex->robust == PTHREAD_MUTEX_ROBUST) {
-		__robust_list_add(mutex);
-	}
 
 	return 0;
 }
@@ -420,6 +526,8 @@ int pthread_mutex_timedlock(pthread_mutex_t *mutex,
 		return EINVAL;
 	if (!abstime)
 		return pthread_mutex_lock(mutex);
+	if (__builtin_expect(mutex->robust == PTHREAD_MUTEX_ROBUST, 0))
+		return robust_lock(mutex, abstime, 0);
 
 	pid_t tid = __gettid();
 
@@ -440,9 +548,6 @@ int pthread_mutex_timedlock(pthread_mutex_t *mutex,
 	if (old == MUTEX_UNLOCKED) {
 		mutex->owner_tid = tid;
 		mutex->count = 1;
-		if (mutex->robust == PTHREAD_MUTEX_ROBUST) {
-			__robust_list_add(mutex);
-		}
 		return 0;
 	}
 
@@ -453,13 +558,14 @@ int pthread_mutex_timedlock(pthread_mutex_t *mutex,
 
 	while (old != MUTEX_UNLOCKED) {
 		/* The deadline is absolute and the futex timeout is relative;
-		 * __futex_wait_until converts, and recomputes the remaining
+		 * __futex_wait_deadline converts, and recomputes the remaining
 		 * time on each pass so a spurious wake shortens the wait
 		 * rather than restarting it.  EINTR is not reported to the
 		 * caller -- POSIX does not list it for this function -- so the
 		 * loop simply re-tests the lock word. */
-		int ret = __futex_wait_until(&mutex->state, MUTEX_CONTENDED,
-					     abstime);
+		int ret = __futex_wait_deadline(&mutex->state, MUTEX_CONTENDED,
+						abstime, CLOCK_REALTIME,
+						mutex->pshared);
 		if (ret < 0 && errno == ETIMEDOUT) {
 			return ETIMEDOUT;
 		}
@@ -470,10 +576,6 @@ int pthread_mutex_timedlock(pthread_mutex_t *mutex,
 	mutex->owner_tid = tid;
 	mutex->count = 1;
 
-	if (mutex->robust == PTHREAD_MUTEX_ROBUST) {
-		__robust_list_add(mutex);
-	}
-
 	return 0;
 }
 
@@ -481,6 +583,8 @@ int pthread_mutex_unlock(pthread_mutex_t *mutex)
 {
 	if (!mutex)
 		return EINVAL;
+	if (__builtin_expect(mutex->robust == PTHREAD_MUTEX_ROBUST, 0))
+		return robust_unlock(mutex);
 
 	pid_t tid = __gettid();
 
@@ -498,11 +602,6 @@ int pthread_mutex_unlock(pthread_mutex_t *mutex)
 		}
 	}
 
-	// Remove from robust list
-	if (mutex->robust == PTHREAD_MUTEX_ROBUST) {
-		__robust_list_remove(mutex);
-	}
-
 	// Clear owner
 	mutex->owner_tid = 0;
 	mutex->count = 0;
@@ -511,7 +610,7 @@ int pthread_mutex_unlock(pthread_mutex_t *mutex)
 	int old = __atomic_xchg(&mutex->state, MUTEX_UNLOCKED);
 	if (old == MUTEX_CONTENDED) {
 		// There are waiters, wake one
-		futex_wake(&mutex->state, 1);
+		__pt_futex_wake(&mutex->state, 1, mutex->pshared);
 	}
 
 	return 0;
@@ -526,15 +625,14 @@ int pthread_mutex_consistent(pthread_mutex_t *mutex)
 		return EINVAL;
 	}
 
-	// Clear the OWNER_DIED flag
-	// Caller must have acquired the mutex with EOWNERDEAD
-	int old = mutex->state;
-	if (!(old & FUTEX_OWNER_DIED)) {
+	// Caller must have acquired the mutex with EOWNERDEAD, and still hold it
+	if (((unsigned int)mutex->state & FUTEX_TID_MASK) !=
+		    (unsigned int)__gettid() ||
+	    mutex->owner_tid != OWNER_INCONSISTENT)
 		return EINVAL; // Not in inconsistent state
-	}
 
-	// Clear the flag, keep ownership
-	mutex->state = MUTEX_LOCKED;
+	// The word keeps the owner's id, and with it the waiters' mark
+	mutex->owner_tid = __gettid();
 
 	return 0;
 }

@@ -1,0 +1,37 @@
+libstdc++: a locale by any name the C library accepts
+
+The generic locale model knows only the "C" locale and throws
+std::runtime_error for every other name.  std::locale("") takes its name from
+the environment, which on LikeOS says en_US.UTF-8, so a program that asks for
+the user's locale -- the ordinary first line of one -- ended there.
+
+The C library has one locale as well, C with UTF-8 as its character set, and
+setlocale() and newlocale() give it under every name.  std::locale does the
+same now: it keeps the name and has the facets of the "C" locale.
+
+--- a/libstdc++-v3/config/locale/generic/c_locale.cc
++++ b/libstdc++-v3/config/locale/generic/c_locale.cc
+@@ -35,6 +35,7 @@
+ #include <cstdio>
+ #include <locale>
+ #include <limits>
++#include <locale.h>
+ 
+ #ifdef _GLIBCXX_HAVE_IEEEFP_H
+ #include <ieeefp.h>
+@@ -242,6 +243,15 @@
+     // Currently, the generic model only supports the "C" locale.
+     // See http://gcc.gnu.org/ml/libstdc++/2003-02/msg00345.html
+     __cloc = 0;
++#ifdef __LIKEOS__
++    // The C library has that one locale, too, under every name it accepts.
++    locale_t __l = newlocale(LC_ALL_MASK, __s, (locale_t)0);
++    if (__l)
++      {
++	freelocale(__l);
++	return;
++      }
++#endif
+     if (strcmp(__s, "C"))
+       __throw_runtime_error(__N("locale::facet::_S_create_c_locale "
+ 			    "name not valid"));

@@ -11,10 +11,8 @@
  * ones (sem_open, sem_close, sem_unlink) live in the shared memory namespace,
  * as /dev/shm/sem.NAME, and are shared by every process that opens the name.
  *
- * pshared is accepted and must be 0.  A semaphore shared between PROCESSES
- * would have to live in shared memory and be woken across address spaces;
- * asking for one gets ENOSYS rather than a semaphore that silently only works
- * within one process.
+ * A semaphore made with a non-zero pshared in memory that several processes
+ * share works between all of them.
  *
  * Copyright (C) 2026 The LikeOS Project
  */
@@ -52,7 +50,7 @@ typedef struct {
 	volatile int __val[2];
 } sem_t;
 
-/* Prepare a semaphore with an initial count.  pshared must be 0. */
+/* Prepare a semaphore with an initial count. */
 int sem_init(sem_t *sem, int pshared, unsigned int value);
 
 /* Release one.  No memory is owned by a semaphore, so this only checks that

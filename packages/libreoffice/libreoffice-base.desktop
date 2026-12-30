@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=LibreOffice Base
+GenericName=Database
+GenericName[de]=Datenbank
+Comment=Create databases, forms, queries and reports
+Comment[de]=Datenbanken, Formulare, Abfragen und Berichte erstellen
+Exec=lobase %U
+TryExec=lobase
+Icon=libreoffice-base
+Terminal=false
+StartupNotify=true
+StartupWMClass=libreoffice-base
+Categories=Office;Database;
+Keywords=database;table;query;form;sql;odb;
+MimeType=application/vnd.oasis.opendocument.base;

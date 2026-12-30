@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=LibreOffice Writer
+GenericName=Word Processor
+GenericName[de]=Textverarbeitung
+Comment=Write and edit letters, reports and other text documents
+Comment[de]=Briefe, Berichte und andere Textdokumente schreiben und bearbeiten
+Exec=lowriter %U
+TryExec=lowriter
+Icon=libreoffice-writer
+Terminal=false
+StartupNotify=true
+StartupWMClass=libreoffice-writer
+Categories=Office;WordProcessor;
+Keywords=text;letter;document;word;processor;odt;doc;docx;rtf;
+MimeType=application/clarisworks;application/docbook+xml;application/macwriteii;application/msword;application/prs.plucker;application/rtf;application/vnd.apple.pages;application/vnd.lotus-wordpro;application/vnd.ms-word.document.macroEnabled.12;application/vnd.ms-word.template.macroEnabled.12;application/vnd.ms-works;application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.text-flat-xml;application/vnd.oasis.opendocument.text-master;application/vnd.oasis.opendocument.text-master-template;application/vnd.oasis.opendocument.text-template;application/vnd.oasis.opendocument.text-web;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.wordprocessingml.template;application/vnd.palm;application/vnd.stardivision.writer-global;application/vnd.sun.xml.writer;application/vnd.sun.xml.writer.global;application/vnd.sun.xml.writer.template;application/vnd.wordperfect;application/x-abiword;application/x-aportisdoc;application/x-doc;application/x-extension-txt;application/x-fictionbook+xml;application/x-hwp;application/x-mswrite;application/x-pocket-word;application/x-sony-bbeb;application/x-starwriter;application/x-starwriter-global;application/x-t602;text/plain;text/rtf;application/msword-template;application/x-appleworks-document;application/vnd.stardivision.writer;text/html;application/xhtml+xml;text/markdown;

@@ -16,25 +16,25 @@ extern "C" {
 static __inline char *dirname(char *path)
 {
     static char dot[] = ".";
+    static char root[] = "/";
+    char *end;
+
     if (!path || !*path)
         return dot;
 
-    /* Find last slash */
-    char *last_slash = (char *)0;
-    char *p;
-    for (p = path; *p; p++) {
-        if (*p == '/')
-            last_slash = p;
-    }
-
-    if (!last_slash)
-        return dot;
-
-    /* Handle root */
-    if (last_slash == path)
-        return "/";
-
-    *last_slash = '\0';
+    end = path + __builtin_strlen(path);
+    /* The slashes at the end, the last component, the slashes before it. */
+    while (end > path && end[-1] == '/')
+        end--;
+    while (end > path && end[-1] != '/')
+        end--;
+    if (end == path)
+        return *path == '/' ? root : dot;
+    while (end > path && end[-1] == '/')
+        end--;
+    if (end == path)
+        return root;
+    *end = '\0';
     return path;
 }
 

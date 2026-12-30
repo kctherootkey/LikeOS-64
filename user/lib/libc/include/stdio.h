@@ -100,7 +100,7 @@ struct _IO_FILE {
     int flags;
     int error;
     int eof;
-    int ungetc_buf;     /* -1 if empty, else the ungotten char */
+    int ungetc_buf;     /* -1 if empty, else the char put back last */
     /* Orientation, per ISO C: 0 = not yet set, <0 = byte, >0 = wide.  A
      * stream is committed to one or the other by the first read or write and
      * cannot be mixed afterwards, so the two sets of functions never have to
@@ -125,6 +125,10 @@ struct _IO_FILE {
     int ck;
     void *ck_cookie;
     cookie_io_functions_t ck_io;
+    /* Bytes put back before the one in ungetc_buf, the next to be read last:
+     * a wide character is put back as all the bytes it was read from. */
+    int unget_n;
+    unsigned char unget_more[7];
 };
 
 FILE *open_memstream(char **bufp, size_t *sizep);

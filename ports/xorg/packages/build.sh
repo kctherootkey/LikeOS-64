@@ -169,6 +169,10 @@ inputs_of() {
 				"$here/gimp/gimp-splash.png" \
 				"$root/packages/gimp/icons"/*/*/apps/*.png
 		fi
+		if [ "$1" = libreoffice ]; then
+			cat $(sources_of libreoffice)
+			grep ' libreoffice-' "$list"
+		fi
 		cat "$here/wide-string.h" "$here/wide-string.cpp"
 	} | sha256sum | cut -d' ' -f1
 }
@@ -443,6 +447,10 @@ build_gimp() {
 	. "$here/gimp/build.sh"
 }
 
+build_libreoffice() {
+	LIKEOS_PACKAGES_JOBS="$jobs" sh "$here/libreoffice/build.sh"
+}
+
 if [ "$dry" = 0 ] && ! build_wide_string; then
 	echo "ports/xorg/packages: wide-string.cpp does not compile" >&2
 	exit 1
@@ -453,6 +461,8 @@ built=0
 skipped=0
 while read -r section name version rest; do
 	case "$section" in '' | '#'*) continue ;; esac
+	# LibreOffice's build unpacks what it needs of these itself.
+	case "$name" in libreoffice-*) continue ;; esac
 	if [ -n "$want" ]; then
 		case " $want " in *" $name "*) ;; *) continue ;; esac
 	fi

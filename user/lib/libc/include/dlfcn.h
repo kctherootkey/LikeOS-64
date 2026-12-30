@@ -70,6 +70,31 @@ typedef struct {
 int dladdr(const void *addr, Dl_info *info);
 
 /*
+ * What the dynamic linker knows about an object opened with dlopen(), or
+ * about the program itself (the handle dlopen(NULL) returns).
+ *
+ *   RTLD_DI_LINKMAP  *(struct link_map **)arg becomes the object's entry in
+ *                    the list of loaded objects (<link.h>)
+ *   RTLD_DI_ORIGIN   the directory the object was loaded from is copied to
+ *                    (char *)arg, which must have room for it (PATH_MAX)
+ *
+ * Returns 0, or -1 on error (check dlerror()), which is also the answer to
+ * the other requests: they are named but not provided.
+ */
+#define RTLD_DI_LMID        1
+#define RTLD_DI_LINKMAP     2
+#define RTLD_DI_CONFIGADDR  3
+#define RTLD_DI_SERINFO     4
+#define RTLD_DI_SERINFOSIZE 5
+#define RTLD_DI_ORIGIN      6
+#define RTLD_DI_PROFILENAME 7
+#define RTLD_DI_PROFILEOUT  8
+#define RTLD_DI_TLS_MODID   9
+#define RTLD_DI_TLS_DATA    10
+#define RTLD_DI_PHDR        11
+int dlinfo(void *handle, int request, void *arg);
+
+/*
  * Which loaded object covers an address, and where its exception-handling
  * data is.  This is what a C++ runtime's stack unwinder calls on the way out
  * of a throw: it turns the faulting program counter into the PT_GNU_EH_FRAME

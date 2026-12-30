@@ -79,7 +79,9 @@ struct __pthread {
     // TLS/TSD support
     void* tsd_values[MAX_TSD_KEYS];  // Thread-specific data values
     
-    // Robust mutex list
+    // Robust mutexes this thread holds.  list.next is NULL until the thread
+    // locks its first one, which is when the kernel is told of the list
+    // (pthread_mutex.c).
     struct robust_list_head robust_list;
     
     // Linked list of all threads (for cleanup)
@@ -163,6 +165,40 @@ static inline pid_t __pthread_tid(void)
 	if (tid <= 0)
 		tid = gettid();
 	return tid;
+}
+
+/* The futex calls of the synchronisation objects.
+ *
+ * `shared' is the object's process-shared attribute.  A private futex is
+ * keyed by the process and the ADDRESS of the word, which is the quicker
+ * form but never meets a waiter that sleeps on the same word through another
+ * mapping, in this process or another; the shared form is keyed by the memory
+ * itself.  Waiter and waker must agree, so every wait and every wake of an
+ * object goes through these with the object's own attribute. */
+extern int futex_wait(volatile int *uaddr, int val,
+		      const struct timespec *timeout);
+extern int futex_wait_shared(volatile int *uaddr, int val,
+			     const struct timespec *timeout);
+extern int futex_wake(volatile int *uaddr, int count);
+extern int futex_wake_shared(volatile int *uaddr, int count);
+extern int __futex_wait_deadline(volatile int *uaddr, int val,
+				 const struct timespec *abstime, int clock_id,
+				 int shared);
+
+static inline void __pt_futex_wait(volatile int *uaddr, int val, int shared)
+{
+	if (shared)
+		futex_wait_shared(uaddr, val, NULL);
+	else
+		futex_wait(uaddr, val, NULL);
+}
+
+static inline void __pt_futex_wake(volatile int *uaddr, int count, int shared)
+{
+	if (shared)
+		futex_wake_shared(uaddr, count);
+	else
+		futex_wake(uaddr, count);
 }
 
 /* The loader reserves exactly LIKEOS_TCB_RESERVE bytes at the thread pointer

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Starts LibreOffice.  The other names in this directory are links to this
+# file, and each starts its own part of LibreOffice.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+part=
+case ${0##*/} in
+lowriter) part=--writer ;;
+localc) part=--calc ;;
+loimpress) part=--impress ;;
+lodraw) part=--draw ;;
+lobase) part=--base ;;
+lomath) part=--math ;;
+esac
+
+self=$(readlink -f "$0")
+program=${self%/bin/*}/program
+
+# The windows are GTK's.  LibreOffice would find that out by itself, but only
+# where it knows the desktop.
+: "${SAL_USE_VCLPLUGIN=gtk3}"
+export SAL_USE_VCLPLUGIN
+
+exec "$program/soffice" $part "$@"

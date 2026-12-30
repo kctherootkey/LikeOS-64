@@ -208,6 +208,16 @@ extern "C" {
 
 intmax_t    strtoimax(const char* nptr, char** endptr, int base);
 uintmax_t   strtoumax(const char* nptr, char** endptr, int base);
+/* wchar_t by the compiler's name for it: C gets no wchar_t from this header. */
+#ifdef __cplusplus
+intmax_t    wcstoimax(const wchar_t* nptr, wchar_t** endptr, int base);
+uintmax_t   wcstoumax(const wchar_t* nptr, wchar_t** endptr, int base);
+#else
+intmax_t    wcstoimax(const __WCHAR_TYPE__* nptr, __WCHAR_TYPE__** endptr,
+		      int base);
+uintmax_t   wcstoumax(const __WCHAR_TYPE__* nptr, __WCHAR_TYPE__** endptr,
+		      int base);
+#endif
 intmax_t    imaxabs(intmax_t j);
 imaxdiv_t   imaxdiv(intmax_t numer, intmax_t denom);
 

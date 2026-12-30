@@ -41,7 +41,7 @@ PIC_CXXFLAGS = $(CXXFLAGS) -fPIC
 MALLOC_SRC = src/malloc/malloc.c
 STDIO_SRC = src/stdio/stdio.c
 STRING_SRC = src/string/string.c src/string/fnmatch.c src/string/strnlen.c src/string/glob.c
-STDLIB_SRC = src/crt/initfini.c src/stdlib/stdlib.c src/stdlib/strtod.c src/stdlib/env.c src/stdlib/cxa_atexit.c src/stdlib/getopt.c src/stdlib/mkstemps.c src/stdlib/random.c src/stdlib/spawn.c src/stdlib/getloadavg.c src/stdlib/assert.c src/stdlib/search.c
+STDLIB_SRC = src/crt/initfini.c src/stdlib/stdlib.c src/stdlib/strtod.c src/stdlib/strtol.c src/stdlib/env.c src/stdlib/cxa_atexit.c src/stdlib/getopt.c src/stdlib/mkstemps.c src/stdlib/random.c src/stdlib/spawn.c src/stdlib/getloadavg.c src/stdlib/assert.c src/stdlib/search.c
 CTYPE_SRC = src/ctype/ctype.c
 TIME_SRC = src/time/time.c
 DIR_SRC = src/dirent/dirent.c src/dirent/ftw.c
@@ -56,9 +56,9 @@ ICONV_SRC = src/iconv/iconv.c
 # Locale and wide-character support.  unicode.c is generated -- see
 # host/gen-unicode-tables.py.
 LOCALE_SRC = src/locale/locale.c src/locale/multibyte.c src/locale/wctype.c \
-             src/locale/wcwidth.c src/locale/wcstr.c src/locale/unicode.c \
+             src/locale/wcwidth.c src/locale/wcstr.c src/locale/wcsto.c src/locale/unicode.c \
              src/locale/uchar.c src/locale/xlocale.c
-EXTRA_STDIO_SRC = src/stdio/getline.c src/stdio/err.c src/stdio/popen.c src/stdio/vfscanf.c src/stdio/wstdio.c src/stdio/stdio_ext.c src/stdio/mntent.c src/stdio/fmemopen.c
+EXTRA_STDIO_SRC = src/stdio/getline.c src/stdio/err.c src/stdio/popen.c src/stdio/vfscanf.c src/stdio/wstdio.c src/stdio/wprintf.c src/stdio/stdio_ext.c src/stdio/mntent.c src/stdio/fmemopen.c
 SYSCALLS_SRC = src/syscalls/unistd.c src/syscalls/process.c src/syscalls/mman.c src/syscalls/signal.c src/syscalls/termios.c src/syscalls/pty.c src/syscalls/shm.c src/syscalls/sysvshm.c src/syscalls/sysvsem.c src/syscalls/sched.c src/syscalls/socket.c src/syscalls/uio.c src/syscalls/resource.c src/syscalls/pty_util.c src/syscalls/ptrace.c src/syscalls/anonfd.c src/syscalls/inotify.c src/syscalls/readlinkat.c src/syscalls/sysmisc.c
 DLFCN_SRC = src/dl/dlfcn.c
 PWD_SRC = src/pwd/pwd.c src/pwd/grp.c src/pwd/shadow.c src/pwd/creds.c

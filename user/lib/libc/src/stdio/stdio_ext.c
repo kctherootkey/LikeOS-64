@@ -79,6 +79,7 @@ void __fpurge(FILE *fp)
 	fp->buf_pos = 0;
 	fp->buf_end = 0;
 	fp->ungetc_buf = -1;
+	fp->unget_n = 0;
 }
 
 size_t __fpending(FILE *fp)

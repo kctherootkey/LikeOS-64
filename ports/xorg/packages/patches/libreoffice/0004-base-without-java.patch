@@ -1,0 +1,38 @@
+Base makes Firebird databases, and converts the old ones, where there is no
+Java: without it they are the only kind there is.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/dbaccess/source/ui/dlg/generalpage.cxx
++++ b/dbaccess/source/ui/dlg/generalpage.cxx
+@@ -154,7 +154,8 @@
+                 if (m_xEmbeddedDBType->find_text(sDisplayName) == -1 &&
+                     dbaccess::ODsnTypeCollection::isEmbeddedDatabase(sURLPrefix))
+                 {
+-#if !HAVE_FEATURE_MACOSX_SANDBOX
++#if !HAVE_FEATURE_MACOSX_SANDBOX && HAVE_FEATURE_JAVA
++                    // Without Java there is no HSQLDB, and Firebird is the only one.
+                     if( !officecfg::Office::Common::Misc::ExperimentalMode::get()
+                         && sURLPrefix.startsWith("sdbc:embedded:firebird") )
+                         continue;
+--- a/dbaccess/source/core/dataaccess/datasource.cxx
++++ b/dbaccess/source/core/dataaccess/datasource.cxx
+@@ -69,6 +69,7 @@
+ #include <iterator>
+ #include <set>
+ 
++#include <config_features.h>
+ #include <config_firebird.h>
+ 
+ using namespace ::com::sun::star::sdbc;
+@@ -543,8 +544,10 @@
+         bIgnoreMigration = true;
+     }
+ 
++#if HAVE_FEATURE_JAVA // without it the old database can be read no other way
+     if (!officecfg::Office::Common::Misc::ExperimentalMode::get())
+         bIgnoreMigration = true;
++#endif
+ 
+     if(!bIgnoreMigration && m_pImpl->m_sConnectURL == "sdbc:embedded:hsqldb")
+     {

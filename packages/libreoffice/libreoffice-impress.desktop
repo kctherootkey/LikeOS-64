@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=LibreOffice Impress
+GenericName=Presentation
+GenericName[de]=Präsentation
+Comment=Create and show presentations
+Comment[de]=Präsentationen erstellen und vorführen
+Exec=loimpress %U
+TryExec=loimpress
+Icon=libreoffice-impress
+Terminal=false
+StartupNotify=true
+StartupWMClass=libreoffice-impress
+Categories=Office;Presentation;
+Keywords=presentation;slides;slide show;odp;ppt;pptx;
+MimeType=application/vnd.apple.keynote;application/vnd.ms-powerpoint;application/vnd.ms-powerpoint.presentation.macroEnabled.12;application/vnd.ms-powerpoint.slideshow.macroEnabled.12;application/vnd.ms-powerpoint.template.macroEnabled.12;application/vnd.oasis.opendocument.presentation;application/vnd.oasis.opendocument.presentation-flat-xml;application/vnd.oasis.opendocument.presentation-template;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.openxmlformats-officedocument.presentationml.slide;application/vnd.openxmlformats-officedocument.presentationml.slideshow;application/vnd.openxmlformats-officedocument.presentationml.template;application/vnd.stardivision.impress;application/vnd.sun.xml.impress;application/vnd.sun.xml.impress.template;application/x-starimpress;application/vnd.stardivision.impress-packed;

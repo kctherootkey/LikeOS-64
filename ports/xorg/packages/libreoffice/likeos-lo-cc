@@ -1,0 +1,14 @@
+#!/bin/sh
+# The C and, as likeos-lo-c++, the C++ compiler LibreOffice is built with.
+#
+# The toolchain's own, with two of its flags taken back that are there for the
+# C library's sake: the compiler may know what memcpy() or floor() is, and use
+# the vector unit.
+#
+# Copyright (C) 2026 The LikeOS Project
+
+here=$(cd "$(dirname "$0")" && pwd)
+case $0 in
+*c++) exec "$here/../../toolchain/likeos-c++" -fbuiltin -ftree-vectorize "$@" ;;
+esac
+exec "$here/../../toolchain/likeos-cc" -fhosted -fbuiltin -ftree-vectorize "$@"

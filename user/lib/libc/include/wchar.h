@@ -158,6 +158,13 @@ int vfwprintf(FILE *stream, const wchar_t *format, va_list ap);
 int vwprintf(const wchar_t *format, va_list ap);
 int vswprintf(wchar_t *s, size_t n, const wchar_t *format, va_list ap);
 
+int fwscanf(FILE *stream, const wchar_t *format, ...);
+int wscanf(const wchar_t *format, ...);
+int swscanf(const wchar_t *s, const wchar_t *format, ...);
+int vfwscanf(FILE *stream, const wchar_t *format, va_list ap);
+int vwscanf(const wchar_t *format, va_list ap);
+int vswscanf(const wchar_t *s, const wchar_t *format, va_list ap);
+
 /* ---- Time ------------------------------------------------------------- */
 struct tm;
 /* Bound to __tmz_ names like strftime(): see <time.h>. */

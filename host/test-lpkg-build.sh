@@ -387,7 +387,7 @@ bad "the key is another one" "does not belong" \
 bad "signed with an unknown key" "unknown key" \
 	$LPKG verify --keys "$T/2.pub" "$T/a/app.lpkg"
 good "changed packages" python3 -I - "$T/a/app.lpkg" "$T/bad" "$PUB" <<'PY'
-import os, subprocess, struct, sys, zipfile
+import os, subprocess, struct, sys, zipfile, zlib
 src, out, pub = sys.argv[1:]
 os.mkdir(out)
 data = open(src, 'rb').read()
@@ -399,9 +399,27 @@ def flip(at):
     return bytes(b)
 
 # One bit in every part of the file: headers, contents, directory, end.
+# Not the bits after a file's compressed data, up to the end of its last byte:
+# they mean nothing, and what is unpacked and signed is the same with them.
+def padding(at):
+    for i in zipfile.ZipFile(src).infolist():
+        name, extra = struct.unpack('<HH', data[i.header_offset + 26:
+                                                i.header_offset + 30])
+        start = i.header_offset + 30 + name + extra
+        if i.compress_type and at == start + i.compress_size - 1:
+            good = zlib.decompress(data[start:at + 1], -15)
+            z = zlib.decompressobj(-15)
+            try:
+                got = z.decompress(flip(at)[start:at + 1])
+            except zlib.error:
+                return False
+            return z.eof and got == good
+    return False
+
 step = max(1, len(data) // 400)
 for at in list(range(0, len(data), step)) + [len(data) - 1]:
-    cases['flip-%d' % at] = flip(at)
+    if not padding(at):
+        cases['flip-%d' % at] = flip(at)
 # And every bit of what describes a file: its two headers and the end.
 z = zipfile.ZipFile(src)
 first = z.infolist()[0]

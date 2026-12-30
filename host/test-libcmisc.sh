@@ -3,7 +3,10 @@
 # machine: the message-catalog reader (src/misc/nl_catalog.c) and glob()
 # (src/string/glob.c: GLOB_TILDE, missing directories, sorting, wildcards in
 # directory components, GLOB_MARK/ONLYDIR/APPEND/DOOFFS and the other
-# flags) and strtof(), strtod() and strtold() (src/stdlib/strtod.c), with AddressSanitizer and UndefinedBehaviorSanitizer; the
+# flags) and strtof(), strtod() and strtold() (src/stdlib/strtod.c), strtol(),
+# wcstol(), wcstod() and their families (src/stdlib/strtol.c,
+# src/locale/wcsto.c) and the scanf family for bytes and wide characters
+# (src/stdio/vfscanf.c) and wprintf() and its family (src/stdio/wprintf.c), with AddressSanitizer and UndefinedBehaviorSanitizer; the
 # control-message functions of <sys/socket.h>; the C++ meaning of __THROW in
 # <sys/cdefs.h> (noexcept, throw() before C++11); and the headers as
 # Chromium's C++ sees them (host/libcmisc/headers.cc: NULL, the allocator
@@ -67,6 +70,23 @@ $CC $SAN -Wall -Wextra -Werror \
 $CC $SAN -Wall -Wextra -Werror host/libcmisc/test_strtod.c "$OUT/strtod.o" \
 	-lm -o "$OUT/test_strtod"
 "$OUT/test_strtod"
+
+# Integers from text, numbers from wide text, scanf and wide printf.  rename.h gives the
+# C library's functions names of their own.
+RENAME="-DLIBCMISC_RENAME -include host/libcmisc/rename.h"
+for src in stdlib/strtol locale/wcsto stdio/vfscanf stdio/wprintf; do
+	$CC $SAN -Wall -Wextra -Werror $RENAME -c user/lib/libc/src/$src.c \
+		-o "$OUT/${src##*/}.o"
+done
+$CC $SAN -Wall -Wextra -Werror host/libcmisc/test_strtol.c "$OUT/strtol.o" \
+	"$OUT/wcsto.o" -o "$OUT/test_strtol"
+"$OUT/test_strtol"
+$CC $SAN -Wall -Wextra -Werror host/libcmisc/test_scanf.c "$OUT/vfscanf.o" \
+	-ldl -o "$OUT/test_scanf"
+"$OUT/test_scanf" "$OUT"
+$CC $SAN -Wall -Wextra -Werror host/libcmisc/test_wprintf.c "$OUT/wprintf.o" \
+	-o "$OUT/test_wprintf"
+"$OUT/test_wprintf" "$OUT"
 
 # CMSG_FIRSTHDR / CMSG_NXTHDR / CMSG_DATA: inline in the header, built
 # against the C library's headers only.

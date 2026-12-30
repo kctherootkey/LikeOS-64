@@ -250,6 +250,7 @@ FILE *fopen(const char *pathname, const char *mode)
 	fp->error = 0;
 	fp->eof = 0;
 	fp->ungetc_buf = -1;
+	fp->unget_n = 0;
 	/* Orientation is decided by the first read or write, and the wide
 	 * decoder starts in the initial shift state. */
 	fp->wide_mode = 0;
@@ -389,6 +390,22 @@ static int __fill_rbuf(FILE *stream)
 	return 0;
 }
 
+/* The byte put back last, which there must be; the one before it is next. */
+static int unget_take(FILE *stream)
+{
+	int c = stream->ungetc_buf;
+
+	stream->ungetc_buf = stream->unget_n > 0 ?
+			     stream->unget_more[--stream->unget_n] : -1;
+	return c;
+}
+
+/* How many bytes are put back. */
+static int unget_count(const FILE *stream)
+{
+	return stream->ungetc_buf >= 0 ? 1 + stream->unget_n : 0;
+}
+
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
 {
 	if (!stream || !ptr || size == 0 || nmemb == 0)
@@ -398,10 +415,9 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
 	unsigned char *dst = (unsigned char *)ptr;
 	size_t got = 0;
 
-	/* First: return any ungotten char */
-	if (stream->ungetc_buf >= 0 && got < total) {
-		*dst++ = (unsigned char)stream->ungetc_buf;
-		stream->ungetc_buf = -1;
+	/* First: return what was put back */
+	while (stream->ungetc_buf >= 0 && got < total) {
+		*dst++ = (unsigned char)unget_take(stream);
 		got++;
 	}
 
@@ -548,11 +564,8 @@ int fgetc(FILE *stream)
 		return EOF;
 
 	/* Check ungetc buffer first */
-	if (stream->ungetc_buf >= 0) {
-		int c = stream->ungetc_buf;
-		stream->ungetc_buf = -1;
-		return c;
-	}
+	if (stream->ungetc_buf >= 0)
+		return unget_take(stream);
 
 	/* Read from buffer */
 	if (stream->buffer && stream->buf_size > 0) {
@@ -670,6 +683,7 @@ FILE *fdopen(int fd, const char *mode)
 	fp->error = 0;
 	fp->eof = 0;
 	fp->ungetc_buf = -1;
+	fp->unget_n = 0;
 	/* Orientation is decided by the first read or write, and the wide
 	 * decoder starts in the initial shift state. */
 	fp->wide_mode = 0;
@@ -735,6 +749,11 @@ FILE *freopen(const char *pathname, const char *mode, FILE *stream)
 	stream->error = 0;
 	stream->eof = 0;
 	stream->ungetc_buf = -1;
+	stream->unget_n = 0;
+	/* A reopened stream has no orientation yet. */
+	stream->wide_mode = 0;
+	stream->wc_count = 0;
+	stream->wc_value = 0;
 	return stream;
 }
 
@@ -898,9 +917,9 @@ int fseek(FILE *stream, long offset, int whence)
 	__flush_wbuf(stream);
 
 	/* The descriptor is ahead of the stream by what was read into the buffer
-	 * and not taken from it yet, and by a character put back. */
+	 * and not taken from it yet, and by what was put back. */
 	if (whence == SEEK_CUR) {
-		long ahead = stream->ungetc_buf >= 0 ? 1 : 0;
+		long ahead = unget_count(stream);
 
 		if (stream->buffer && stream->buf_end > stream->buf_pos)
 			ahead += (long)(stream->buf_end - stream->buf_pos);
@@ -918,6 +937,10 @@ int fseek(FILE *stream, long offset, int whence)
 	stream->buf_pos = 0;
 	stream->buf_end = 0;
 	stream->ungetc_buf = -1;
+	stream->unget_n = 0;
+	/* and what was read of a multibyte character before the seek */
+	stream->wc_count = 0;
+	stream->wc_value = 0;
 
 	/* Clear EOF flag on seek */
 	stream->eof = 0;
@@ -944,9 +967,8 @@ long ftell(FILE *stream)
 	if (stream->buffer && stream->buf_end > stream->buf_pos)
 		pos -= (long)(stream->buf_end - stream->buf_pos);
 
-	/* Account for ungetc'd character */
-	if (stream->ungetc_buf >= 0)
-		pos--;
+	/* Account for what was put back */
+	pos -= unget_count(stream);
 
 	return pos;
 }
@@ -978,6 +1000,12 @@ int ungetc(int c, FILE *stream)
 {
 	if (!stream || c == EOF)
 		return EOF;
+	if (stream->ungetc_buf >= 0) {
+		if (stream->unget_n == (int)sizeof(stream->unget_more))
+			return EOF;
+		stream->unget_more[stream->unget_n++] =
+			(unsigned char)stream->ungetc_buf;
+	}
 	stream->ungetc_buf = (unsigned char)c;
 	stream->eof = 0;
 	return (unsigned char)c;

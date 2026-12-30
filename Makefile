@@ -1493,7 +1493,7 @@ ROOT_BIN_PROGS = bash ls cat cmp pwd stat uname shutdown poweroff reboot halt ps
 	traceroute arping dhclient dig nslookup host nano tmux nc openssl curl login \
 	id whoami groups su passwd adduser addgroup deluser delgroup kdump drminfo \
 	backlight gdb gdbserver loadkeys dumpkeys kbd_mode setleds setmetamode showkey \
-	lsblk mount umount getopt mktemp
+	lsblk mount umount getopt mktemp basename dirname
 # System binaries -> /sbin/<name>, the disk administration tools (hdparm,
 # blkid, fdisk, sfdisk, wipefs, blockdev, blkdiscard, findfs) and the file
 # system tools (e2fsprogs: mke2fs, e2fsck, tune2fs, dumpe2fs, resize2fs,
@@ -3089,6 +3089,16 @@ $(BUILD_DIR)/readlink: userland-libc userland-rtld | $(BUILD_DIR)
 $(BUILD_DIR)/rmdir: userland-libc userland-rtld | $(BUILD_DIR)
 	$(MAKE) -C $(USER_DIR) rmdir
 	cp $(USER_DIR)/rmdir $@
+	$(USER_STRIP) --strip-unneeded $@
+
+$(BUILD_DIR)/basename: userland-libc userland-rtld | $(BUILD_DIR)
+	$(MAKE) -C $(USER_DIR) basename
+	cp $(USER_DIR)/basename $@
+	$(USER_STRIP) --strip-unneeded $@
+
+$(BUILD_DIR)/dirname: userland-libc userland-rtld | $(BUILD_DIR)
+	$(MAKE) -C $(USER_DIR) dirname
+	cp $(USER_DIR)/dirname $@
 	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/mktemp: userland-libc userland-rtld | $(BUILD_DIR)

@@ -48,7 +48,9 @@
 #define FUTEX_OP_CMP_GT 4
 #define FUTEX_OP_CMP_GE 5
 
-// Futex owner died flag (for robust mutexes)
+// The word of a robust mutex: the owner's thread id, "threads may be asleep on
+// it" and "its owner died holding it"
+#define FUTEX_WAITERS 0x80000000u
 #define FUTEX_OWNER_DIED (1 << 30)
 #define FUTEX_TID_MASK 0x3FFFFFFF
 

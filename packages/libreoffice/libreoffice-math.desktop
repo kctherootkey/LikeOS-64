@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=LibreOffice Math
+GenericName=Formula Editor
+GenericName[de]=Formeleditor
+Comment=Write mathematical formulas for documents
+Comment[de]=Mathematische Formeln für Dokumente schreiben
+Exec=lomath %U
+TryExec=lomath
+Icon=libreoffice-math
+Terminal=false
+StartupNotify=true
+StartupWMClass=libreoffice-math
+Categories=Office;
+Keywords=formula;equation;mathematics;odf;mathml;
+MimeType=application/mathml+xml;application/vnd.oasis.opendocument.formula;application/vnd.oasis.opendocument.formula-template;application/vnd.stardivision.math;application/vnd.sun.xml.math;application/x-starmath;

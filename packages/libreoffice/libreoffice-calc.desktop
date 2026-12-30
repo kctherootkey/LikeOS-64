@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=LibreOffice Calc
+GenericName=Spreadsheet
+GenericName[de]=Tabellenkalkulation
+Comment=Calculate, analyse and chart data in spreadsheets
+Comment[de]=Daten in Tabellen berechnen, auswerten und in Diagrammen zeigen
+Exec=localc %U
+TryExec=localc
+Icon=libreoffice-calc
+Terminal=false
+StartupNotify=true
+StartupWMClass=libreoffice-calc
+Categories=Office;Spreadsheet;
+Keywords=spreadsheet;table;formula;chart;accounting;ods;xls;xlsx;csv;
+MimeType=application/clarisworks;application/csv;application/excel;application/tab-separated-values;application/vnd.apache.parquet;application/vnd.apple.numbers;application/vnd.lotus-1-2-3;application/vnd.ms-excel;application/vnd.ms-excel.sheet.binary.macroEnabled.12;application/vnd.ms-excel.sheet.macroEnabled.12;application/vnd.ms-excel.template.macroEnabled.12;application/vnd.ms-works;application/vnd.oasis.opendocument.chart;application/vnd.oasis.opendocument.chart-template;application/vnd.oasis.opendocument.spreadsheet;application/vnd.oasis.opendocument.spreadsheet-flat-xml;application/vnd.oasis.opendocument.spreadsheet-template;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.openxmlformats-officedocument.spreadsheetml.template;application/vnd.stardivision.calc;application/vnd.stardivision.chart;application/vnd.sun.xml.calc;application/vnd.sun.xml.calc.template;application/x-dos_ms_excel;application/x-excel;application/x-gnumeric;application/x-ms-excel;application/x-quattropro;application/x-starcalc;application/x-starchart;text/comma-separated-values;text/csv;text/tab-separated-values;application/vnd.dbf;application/x-sylk;

@@ -192,6 +192,7 @@ icons are drawn by the `draw-icons.py` of each package.
     ports/xorg/packages/effectcraft/update.sh --build
     ports/xorg/packages/vectorcraft/update.sh --build
     ports/xorg/packages/gimp/update.sh --build
+    ports/xorg/packages/libreoffice/update.sh --build
 
 which finds the newest stable release, puts it into the port, compiles it and
 makes and signs the package.  Without `--build` it stops before compiling, with
@@ -216,8 +217,8 @@ where it is not there the next one counts.
 
 Word documents, Excel workbooks and PowerPoint presentations attached to a mail
 open from Claws Mail in WordCraft, GridCraft and DeckCraft while those are
-installed, by rules in the same `mailcap`; without them Claws asks for a
-program.
+installed, else in LibreOffice, by rules in the same `mailcap`; without any of
+them Claws asks for a program.
 
 LightCraft opens the raw files of cameras while it is installed, by its desktop
 entry alone.  Other pictures stay with the Image Viewer.
@@ -255,6 +256,20 @@ whose C library does not have them; it can go when none of those is in use.
 AppImage; the versions of the other libraries are in `packages.list`.
 Its icon is GIMP's logo in the two looks of the desktop, by `draw-icons.py`.
 GIMP opens its own XCF files; pictures stay with the programs they have.
+
+LibreOffice is there as one package with its seven programs, each with an entry
+in the menu and an icon on the desktop.  `libreoffice/build.sh` compiles it with
+the libraries it brings along; `update.sh` raises it with its dictionaries and
+translations.  Only its application icons have the two looks of the desktop,
+made by `draw-icons.py` from LibreOffice's own; everything inside its windows is
+as LibreOffice has it.  The icons of databases, formulas and drawings, which
+the desktop does not have, are in the package too.
+
+Documents open in WordCraft, GridCraft, DeckCraft and VectorCraft while those are
+installed, otherwise in LibreOffice: `mimeapps.list` and `mailcap` name both, in
+this order.  An image from before that has no such lines in `mimeapps.list`; the
+order is the same there, because `mimeinfo.cache` has the desktop entries of a
+type by their names, and those of the Craft programs come first.
 
 fzssh is under the GNU Affero General Public License with additional terms
 (`lib-fzssh/NOTICE`): whoever passes on the package has to offer the source

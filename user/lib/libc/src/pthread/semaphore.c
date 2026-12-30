@@ -12,9 +12,9 @@
  * waking someone who is blocked, costs a syscall.
  *
  * Every semaphore sleeps and wakes with the SHARED futex form, so one that
- * sem_open() mapped into several processes pairs its waiters with posts from
- * any of them.  For a semaphore in a process's own memory the kernel keys the
- * shared form exactly as it keys the private one.
+ * several processes map (sem_open(), or sem_init() in shared memory) pairs its
+ * waiters with posts from any of them.  For a semaphore in a process's own
+ * memory the kernel keys the shared form exactly as it keys the private one.
  *
  * See <semaphore.h> for what is deliberately not implemented.
  *
@@ -53,14 +53,9 @@ int sem_init(sem_t *sem, int pshared, unsigned int value)
 		errno = EINVAL;
 		return -1;
 	}
-	if (pshared) {
-		/* Would have to live in shared memory and be woken across
-		 * address spaces.  Refusing is better than returning a
-		 * semaphore that works only within one process, which would
-		 * fail as lost wakeups somewhere far away. */
-		errno = ENOSYS;
-		return -1;
-	}
+	/* Nothing to record: every semaphore waits and posts in the shared
+	 * form (see the top of this file). */
+	(void)pshared;
 	__atomic_store_n(SEM_COUNT(sem), (int)value, __ATOMIC_RELEASE);
 	__atomic_store_n(SEM_WAITERS(sem), 0, __ATOMIC_RELEASE);
 	return 0;

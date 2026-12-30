@@ -355,6 +355,15 @@ void __pthread_fork_child(void)
 	 * starts again from it. */
 	__pthread_live = 1;
 
+	/* The robust mutexes on the list belong to the parent's thread, and
+	 * the kernel does not carry the list over: the child starts without
+	 * one, as a new thread does. */
+	struct __pthread *me = __get_tcb();
+	if (me) {
+		me->robust_list.list.next = NULL;
+		me->robust_list.list_op_pending = NULL;
+	}
+
 	if (__pthread_initialized) {
 		/* Only the calling thread survives fork — reset the thread
 		 * list to a self-linked singleton so pthread_exit /
@@ -424,6 +433,10 @@ static void __pthread_init_main(void)
 		main = &__main_thread;
 	}
 
+	/* Robust mutexes locked before this first pthread_create() stay on
+	 * the list: the kernel already knows its address. */
+	struct robust_list_head robust = main->robust_list;
+
 	// Zero out
 	for (size_t i = 0; i < sizeof(*main); i++) {
 		((char *)main)[i] = 0;
@@ -442,13 +455,7 @@ static void __pthread_init_main(void)
 	main->cancel_state = PTHREAD_CANCEL_ENABLE;
 	main->cancel_type = PTHREAD_CANCEL_DEFERRED;
 
-	// Initialize robust list
-	main->robust_list.list.next = &main->robust_list.list;
-	main->robust_list.futex_offset = (long)&((pthread_mutex_t *)0)->state;
-	main->robust_list.list_op_pending = NULL;
-
-	// Register robust list with kernel
-	set_robust_list(&main->robust_list, sizeof(main->robust_list));
+	main->robust_list = robust;
 	/* Cleared and woken by the kernel when the main thread ends by itself
 	 * (pthread_exit()), so that pthread_join() on it returns. */
 	set_tid_address((int *)&main->tid_futex);
@@ -473,9 +480,6 @@ static int __pthread_start(void *arg)
 
 	// Set TLS to our TCB
 	__set_tls(tcb);
-
-	// Register robust futex list with kernel
-	set_robust_list(&tcb->robust_list, sizeof(tcb->robust_list));
 
 	// Apply CPU affinity if specified
 	if (tcb->cpuset_valid) {
@@ -638,11 +642,6 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 		tcb->cpuset = cpuset;
 		tcb->cpuset_valid = 1;
 	}
-
-	// Initialize robust list
-	tcb->robust_list.list.next = &tcb->robust_list.list;
-	tcb->robust_list.futex_offset = (long)&((pthread_mutex_t *)0)->state;
-	tcb->robust_list.list_op_pending = NULL;
 
 	/* Calculate the child's stack pointer.
 	 *

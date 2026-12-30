@@ -19,16 +19,6 @@
 #include "pthread_internal.h"
 
 
-// Futex operations
-extern int futex_wait(volatile int *uaddr, int val,
-		      const struct timespec *timeout);
-extern int __futex_wait_until(volatile int *uaddr, int val,
-			      const struct timespec *abstime);
-extern int __futex_wait_until_clock(volatile int *uaddr, int val,
-				    const struct timespec *abstime,
-				    int clock_id);
-extern int futex_wake(volatile int *uaddr, int count);
-
 // Futex requeue operation
 #define FUTEX_REQUEUE 3
 #define FUTEX_CMP_REQUEUE 4
@@ -169,7 +159,8 @@ int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex)
 	// Wait for signal (seq to change)
 	// Loop to handle spurious wakeups
 	while (cond->seq == seq) {
-		futex_wait((int *)&cond->seq, seq, NULL);
+		__pt_futex_wait((volatile int *)&cond->seq, seq,
+				cond->pshared);
 	}
 
 	// Decrement waiter count
@@ -203,13 +194,14 @@ int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
 	// Wait with timeout
 	int timeout_ret = 0;
 	while (cond->seq == seq) {
-		/* Absolute deadline: __futex_wait_until does the conversion the
+		/* Absolute deadline: __futex_wait_deadline does the conversion the
 		 * kernel's relative timeout needs.  EINTR and spurious wakes
 		 * fall through to the loop condition, which re-checks the
 		 * sequence -- POSIX does not allow this function to report
 		 * either to its caller. */
-		int fret = __futex_wait_until_clock((int *)&cond->seq, seq,
-						    abstime, cond->clock_id);
+		int fret = __futex_wait_deadline((volatile int *)&cond->seq,
+						 seq, abstime, cond->clock_id,
+						 cond->pshared);
 		if (fret < 0 && errno == ETIMEDOUT) {
 			timeout_ret = ETIMEDOUT;
 			break;
@@ -241,7 +233,7 @@ int pthread_cond_signal(pthread_cond_t *cond)
 
 	// Wake one waiter
 	if (cond->waiters > 0) {
-		futex_wake((int *)&cond->seq, 1);
+		__pt_futex_wake((volatile int *)&cond->seq, 1, cond->pshared);
 	}
 
 	return 0;
@@ -258,7 +250,8 @@ int pthread_cond_broadcast(pthread_cond_t *cond)
 	// If there are waiters, wake all of them
 	if (cond->waiters > 0) {
 		// Option 1: Simple wake-all
-		futex_wake((int *)&cond->seq, 0x7FFFFFFF);
+		__pt_futex_wake((volatile int *)&cond->seq, 0x7FFFFFFF,
+				cond->pshared);
 
 		// Option 2: Use FUTEX_REQUEUE to move waiters to mutex futex
 		// This is more efficient as it avoids thundering herd on mutex

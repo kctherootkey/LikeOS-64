@@ -1,0 +1,548 @@
+The libraries LibreOffice brings along, cross compiled for LikeOS.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- /dev/null
++++ b/external/boost/likeos.patch.1
+@@ -0,0 +1,33 @@
++Boost on LikeOS: a system with POSIX's interfaces and a clock of microseconds.
++
++--- boost/boost/config/detail/select_platform_config.hpp
+++++ boost/boost/config/detail/select_platform_config.hpp
++@@ -13,7 +13,11 @@
++ // <header_name> in order to prevent macro expansion within the header
++ // name (for example "linux" is a macro on linux systems).
++ 
++-#if (defined(linux) || defined(__linux) || defined(__linux__) || defined(__GNU__) || defined(__GLIBC__)) && !defined(_CRAYC)
+++#if defined(__LIKEOS__)
+++// LikeOS:
+++#  define BOOST_PLATFORM_CONFIG "boost/config/platform/likeos.hpp"
+++
+++#elif (defined(linux) || defined(__linux) || defined(__linux__) || defined(__GNU__) || defined(__GLIBC__)) && !defined(_CRAYC)
++ // linux, also other platforms (Hurd etc) that use GLIBC, should these really have their own config headers though?
++ #  define BOOST_PLATFORM_CONFIG "boost/config/platform/linux.hpp"
++ 
++--- /dev/null
+++++ boost/boost/config/platform/likeos.hpp
++@@ -0,0 +1,13 @@
+++//  Copyright (C) 2026 The LikeOS Project
+++//  Use, modification and distribution are subject to the
+++//  Boost Software License, Version 1.0. (See accompanying file
+++//  LICENSE_1_0.txt or copy at http://www.boost.org/LICENSE_1_0.txt)
+++
+++//  LikeOS specific config options:
+++
+++#define BOOST_PLATFORM "LikeOS"
+++
+++#define BOOST_HAS_UNISTD_H
+++#define BOOST_HAS_STDINT_H
+++#define BOOST_HAS_GETTIMEOFDAY
+++#include <boost/config/detail/posix_features.hpp>
+--- a/external/boost/UnpackedTarball_boost.mk
++++ b/external/boost/UnpackedTarball_boost.mk
+@@ -38,6 +38,8 @@
+ 
+ boost_patches += unreachable_code.patch.1
+ 
++boost_patches += likeos.patch.1
++
+ $(eval $(call gb_UnpackedTarball_UnpackedTarball,boost))
+ 
+ $(eval $(call gb_UnpackedTarball_set_tarball,boost,$(BOOST_TARBALL)))
+--- a/external/bzip2/ExternalProject_bzip2.mk
++++ b/external/bzip2/ExternalProject_bzip2.mk
+@@ -28,6 +28,7 @@
+ 	$(call gb_ExternalProject_run,build,\
+ 		$(MAKE) \
+ 		CC="$(CC) -fPIC" \
++		$(if $(CROSS_COMPILING),libbz2.a) \
+ 	)
+ 	$(call gb_Trace_EndRange,bzip2,EXTERNAL)
+ endif
+--- a/external/curl/ExternalProject_curl.mk
++++ b/external/curl/ExternalProject_curl.mk
+@@ -51,7 +51,7 @@
+ 			--disable-ldap --disable-ldaps --disable-manual --disable-pop3 \
+ 			--disable-rtsp --disable-smb --disable-smtp --disable-telnet  \
+ 			--disable-tftp  \
+-			$(if $(ENABLE_OPENSSL),--with-openssl$(if $(SYSTEM_OPENSSL),,="$(gb_UnpackedTarball_workdir)/openssl")) \
++			$(if $(ENABLE_OPENSSL),--with-openssl$(if $(SYSTEM_OPENSSL),,="$(gb_UnpackedTarball_workdir)/openssl"),--without-ssl) \
+ 			$(if $(filter iOS MACOSX,$(OS)),--with-apple-sectrust) \
+ 			$(if $(filter LINUX,$(OS)),--without-ca-bundle --without-ca-path) \
+ 			$(gb_CONFIGURE_PLATFORMS) \
+--- a/external/firebird/ExternalProject_firebird.mk
++++ b/external/firebird/ExternalProject_firebird.mk
+@@ -25,6 +25,55 @@
+ firebird_BUILDDIR = $(EXTERNAL_WORKDIR)/gen/$(if $(ENABLE_DEBUG),Debug,Release)/firebird
+ firebird_VERSION := 3.0.14
+ 
++ifneq ($(CROSS_COMPILING),)
++
++# Firebird's build runs programs it has compiled: btyacc and gpre write parts
++# of its source code, isql and build_file the databases and the messages. So
++# the engine and these programs are compiled for this computer first, quickly
++# and in a copy of the tree ("cross1" is Firebird's own name for that part).
++firebird_NATIVE = $(EXTERNAL_WORKDIR)/native
++firebird_NATIVE_ICU := $(WORKDIR_FOR_BUILD)/UnpackedTarball/icu/source
++
++$(eval $(call gb_ExternalProject_register_targets,firebird,\
++	native \
++))
++
++$(call gb_ExternalProject_get_state_target,firebird,build) : \
++	$(call gb_ExternalProject_get_state_target,firebird,native)
++
++$(call gb_ExternalProject_get_state_target,firebird,native) :
++	$(call gb_Trace_StartRange,firebird,EXTERNAL)
++	$(call gb_ExternalProject_run,native,\
++		rm -rf native && mkdir native \
++		&& tar -cf - --exclude=./native --exclude=./native.log . | tar -xf - -C native \
++		&& mkdir native/libtommath \
++		&& cp $(gb_UnpackedTarball_workdir)/libtommath/*.[ch] native/libtommath \
++		&& unset AR CPP LD NM OBJDUMP RANLIB READELF STRIP LIBS \
++		&& export PKG_CONFIG="" CC="$(CC_FOR_BUILD)" CXX="$(CXX_FOR_BUILD)" CFLAGS="-g0 -w" \
++			CPPFLAGS="$(BOOST_CPPFLAGS) -I$(firebird_NATIVE)/libtommath \
++				-I$(firebird_NATIVE_ICU)/i18n -I$(firebird_NATIVE_ICU)/common" \
++			CXXFLAGS="$(CXXFLAGS_CXX11) -g0 -w -fno-sized-deallocation -fno-delete-null-pointer-checks" \
++			LDFLAGS="-L$(firebird_NATIVE)/libtommath -L$(firebird_NATIVE_ICU)/lib" \
++			LD_LIBRARY_PATH="$(firebird_NATIVE_ICU)/lib" \
++		&& (cd native/libtommath && $$CC -O2 -fPIC -c *.c && ar rcs libtommath.a *.o) \
++		&& cd native \
++		&& ./configure --build=$(BUILD_PLATFORM) \
++			--without-editline \
++			--with-wire-compress=no \
++			--enable-shared --disable-static \
++		&& export LC_ALL=C \
++		&& for goal in cross1 preliminaryCheck message_file; do \
++			$(MAKE) -C gen SHELL='$(SHELL)' TARGET=Release OPTIMIZE_FLAGS= \
++				CXXFLAGS="$$CXXFLAGS" \
++				MATHLIB="-L$(firebird_NATIVE)/libtommath -ltommath" $$goal || exit 1; \
++		done \
++		&& rm -rf temp \
++		&& cd .. \
++	)
++	$(call gb_Trace_EndRange,firebird,EXTERNAL)
++
++endif
++
+ $(call gb_ExternalProject_get_state_target,firebird,build):
+ 	$(call gb_Trace_StartRange,firebird,EXTERNAL)
+ 	$(call gb_ExternalProject_run,build,\
+@@ -79,6 +128,12 @@
+ 			--without-editline \
+ 			--with-wire-compress=no \
+ 			$(gb_CONFIGURE_PLATFORMS) \
++			$(if $(CROSS_COMPILING), \
++				ac_cv_file__proc_self_exe=yes \
++				ac_cv_file__proc_self_maps=yes \
++				ac_cv_func_mmap_fixed_mapped=yes \
++				ac_cv_func_setpgrp_void=yes \
++			) \
+ 			$(if $(DISABLE_DYNLOADING), \
+ 				--enable-static --disable-shared \
+ 			, \
+@@ -87,6 +142,7 @@
+ 			$(if $(HAVE_LIBCPP),CXX='$(CXX) -D_LIBCPP_ENABLE_CXX17_REMOVED_AUTO_PTR') \
+ 		&& LC_ALL=C $(MAKE) \
+ 			$(if $(ENABLE_DEBUG),Debug) SHELL='$(SHELL)' $(if $(filter LINUX,$(OS)),CXXFLAGS="$$CXXFLAGS") \
++			$(if $(CROSS_COMPILING),NATIVE=$(firebird_NATIVE)) \
+ 			MATHLIB="$(if $(SYSTEM_LIBTOMMATH),$(LIBTOMMATH_LIBS),-L$(gb_UnpackedTarball_workdir)/libtommath -ltommath)" \
+ 			LIBO_TUNNEL_LIBRARY_PATH='$(subst ','\'',$(subst $$,$$$$,$(call gb_Helper_extend_ld_path,$(gb_UnpackedTarball_workdir)/icu/source/lib)$(call gb_Helper_extend_ld_path,$(firebird_BUILDDIR)/lib)))' \
+ 		$(if $(filter MACOSX,$(OS)), \
+--- /dev/null
++++ b/external/firebird/likeos-cross-compiling.patch.1
+@@ -0,0 +1,209 @@
++Compile Firebird for a machine whose programs do not run here.
++
++configure computes with the compiler, or takes for granted, what it otherwise
++finds out by running a program.  "make NATIVE=dir" builds the libraries for an
++embedded database; whatever has to be run or is the same everywhere comes from
++dir, a tree of the same sources built for the computer that compiles.
++
++On LikeOS shared memory is written to its file before it is mapped anew.
++
++Copyright (C) 2026 The LikeOS Project
++
++--- a/builds/posix/Makefile.in
+++++ b/builds/posix/Makefile.in
++@@ -58,7 +58,18 @@
++   Process := master_process
++ endif
++ 
++-.PHONY:	master_process cross_process firebird Debug Release extern
+++ifneq ($(NATIVE),)
+++# Compiling for a machine whose programs do not run here.  NATIVE is a tree of
+++# the same sources that was built for this one: its programs are used, and its
+++# databases and messages are taken over.
+++  Process := embedded_process
+++  FIREBIRD = $(NATIVE)/gen/Release/firebird
+++  GPRE_CURRENT = $(GPRE_BOOT)
+++  BTYACC = $(NATIVE)/extern/btyacc/btyacc
+++  CLOOP = $(NATIVE)/gen/Release/cloop/release/bin/cloop
+++endif
+++
+++.PHONY:	master_process cross_process embedded_process firebird Debug Release extern
++ 
++ all:	firebird
++ 
++@@ -214,6 +225,18 @@
++ 	$(MAKE) rest
++ 
++ 
+++# what a program needs that has the engine built in
+++embedded_process:
+++	ln -sf $(SRC_ROOT)/include/gen/autoconfig.auto $(SRC_ROOT)/include/gen/autoconfig.h
+++	$(MAKE) updateBuildNum
+++	$(MAKE) export_lists
+++	$(MAKE) updateCloopInterfaces
+++	$(MAKE) yvalve
+++	$(MAKE) engine
+++	$(MAKE) fbintl
+++	$(CP) -R $(FIREBIRD)/include $(FIREBIRD)/firebird.msg $(FIREBIRD)/security3.fdb $(FB_BUILD)
+++
+++
++ cross_process:
++ 	$(MAKE) TARGET=Native cross1
++ 	$(MAKE) CROSS_OUT=Y cross2
++--- a/configure
+++++ b/configure
++@@ -20718,10 +20718,9 @@
++ { $as_echo "$as_me:${as_lineno-$LINENO}: checking for working sem_init()" >&5
++ $as_echo_n "checking for working sem_init()... " >&6; }
++ if test "$cross_compiling" = yes; then :
++-  { { $as_echo "$as_me:${as_lineno-$LINENO}: error: in \`$ac_pwd':" >&5
++-$as_echo "$as_me: error: in \`$ac_pwd':" >&2;}
++-as_fn_error $? "cannot run test program while cross compiling
++-See \`config.log' for more details" "$LINENO" 5; }
+++$as_echo "#define WORKING_SEM_INIT 1" >>confdefs.h
+++{ $as_echo "$as_me:${as_lineno-$LINENO}: result: assumed, cross compiling" >&5
+++$as_echo "assumed, cross compiling" >&6; }
++ else
++   cat confdefs.h - <<_ACEOF >conftest.$ac_ext
++ /* end confdefs.h.  */
++@@ -21463,10 +21462,9 @@
++   { $as_echo "$as_me:${as_lineno-$LINENO}: checking for native large file support" >&5
++ $as_echo_n "checking for native large file support... " >&6; }
++   if test "$cross_compiling" = yes; then :
++-  { { $as_echo "$as_me:${as_lineno-$LINENO}: error: in \`$ac_pwd':" >&5
++-$as_echo "$as_me: error: in \`$ac_pwd':" >&2;}
++-as_fn_error $? "cannot run test program while cross compiling
++-See \`config.log' for more details" "$LINENO" 5; }
+++  ac_cv_sys_file_offset_bits=64; $as_echo "#define _FILE_OFFSET_BITS 64" >>confdefs.h
+++{ $as_echo "$as_me:${as_lineno-$LINENO}: result: assumed, cross compiling" >&5
+++$as_echo "assumed, cross compiling" >&6; }
++ else
++   cat confdefs.h - <<_ACEOF >conftest.$ac_ext
++ /* end confdefs.h.  */
++@@ -21678,10 +21676,14 @@
++ { $as_echo "$as_me:${as_lineno-$LINENO}: checking alignment of long" >&5
++ $as_echo_n "checking alignment of long... " >&6; }
++ if test "$cross_compiling" = yes; then :
++-  { { $as_echo "$as_me:${as_lineno-$LINENO}: error: in \`$ac_pwd':" >&5
++-$as_echo "$as_me: error: in \`$ac_pwd':" >&2;}
++-as_fn_error $? "cannot run test program while cross compiling
++-See \`config.log' for more details" "$LINENO" 5; }
+++  if ac_fn_c_compute_int "$LINENO" "offsetof(struct s, b)" "ac_cv_c_alignment"        "#include <stddef.h>
+++#include <semaphore.h>
+++struct s {
+++    char a;
+++    union { long long x; sem_t y; } b;
+++  };"; then :
+++
+++fi
++ else
++   cat confdefs.h - <<_ACEOF >conftest.$ac_ext
++ /* end confdefs.h.  */
++@@ -21714,10 +21716,13 @@
++ { $as_echo "$as_me:${as_lineno-$LINENO}: checking alignment of double" >&5
++ $as_echo_n "checking alignment of double... " >&6; }
++ if test "$cross_compiling" = yes; then :
++-  { { $as_echo "$as_me:${as_lineno-$LINENO}: error: in \`$ac_pwd':" >&5
++-$as_echo "$as_me: error: in \`$ac_pwd':" >&2;}
++-as_fn_error $? "cannot run test program while cross compiling
++-See \`config.log' for more details" "$LINENO" 5; }
+++  if ac_fn_c_compute_int "$LINENO" "offsetof(struct s, b)" "ac_cv_c_double_align"        "#include <stddef.h>
+++struct s {
+++    char a;
+++    double b;
+++  };"; then :
+++
+++fi
++ else
++   cat confdefs.h - <<_ACEOF >conftest.$ac_ext
++ /* end confdefs.h.  */
++--- a/configure.ac
+++++ b/configure.ac
++@@ -982,7 +982,9 @@
++ 		}
++ 	]])],[AC_DEFINE(WORKING_SEM_INIT,1,[Define this if sem_init() works on the platform])
++ AC_MSG_RESULT(yes)],[AC_MSG_RESULT(no)
++-AC_SEARCH_LIBS(sem_open, rt pthread)],[])
+++AC_SEARCH_LIBS(sem_open, rt pthread)],
+++[AC_DEFINE(WORKING_SEM_INIT)
+++AC_MSG_RESULT([assumed, cross compiling])])
++ fi
++ fi
++ 
++@@ -1012,7 +1014,9 @@
++     int main () {
++     return !(sizeof(off_t) == 8);
++   }]])],[ac_cv_sys_file_offset_bits=64; AC_DEFINE(_FILE_OFFSET_BITS,64)
++-   AC_MSG_RESULT(yes)],[AC_MSG_RESULT(no)],[])
+++   AC_MSG_RESULT(yes)],[AC_MSG_RESULT(no)],
+++   [ac_cv_sys_file_offset_bits=64; AC_DEFINE(_FILE_OFFSET_BITS,64)
+++   AC_MSG_RESULT([assumed, cross compiling])])
++ fi
++ 
++ AC_CHECK_SIZEOF(void *)
++@@ -1053,7 +1057,13 @@
++     union { long long x; sem_t y; } b;
++   };
++   return (int)&((struct s*)0)->b;
++-}]])],[ac_cv_c_alignment=$ac_status],[ac_cv_c_alignment=$ac_status],[])
+++}]])],[ac_cv_c_alignment=$ac_status],[ac_cv_c_alignment=$ac_status],
+++[AC_COMPUTE_INT(ac_cv_c_alignment, [offsetof(struct s, b)], [#include <stddef.h>
+++#include <semaphore.h>
+++struct s {
+++    char a;
+++    union { long long x; sem_t y; } b;
+++  };])])
++ AC_MSG_RESULT($ac_cv_c_alignment)
++ AC_DEFINE_UNQUOTED(FB_ALIGNMENT, $ac_cv_c_alignment, [Alignment of long])
++ 
++@@ -1064,7 +1074,12 @@
++     double b;
++   };
++   return (int)&((struct s*)0)->b;
++-}]])],[ac_cv_c_double_align=$ac_status],[ac_cv_c_double_align=$ac_status],[])
+++}]])],[ac_cv_c_double_align=$ac_status],[ac_cv_c_double_align=$ac_status],
+++[AC_COMPUTE_INT(ac_cv_c_double_align, [offsetof(struct s, b)], [#include <stddef.h>
+++struct s {
+++    char a;
+++    double b;
+++  };])])
++ AC_MSG_RESULT($ac_cv_c_double_align)
++ AC_DEFINE_UNQUOTED(FB_DOUBLE_ALIGN, $ac_cv_c_double_align, [Alignment of double])
++ 
++--- a/src/misc/writeBuildNum.sh
+++++ b/src/misc/writeBuildNum.sh
++@@ -109,6 +109,8 @@
++ { return ODS_VERSION; }
++ eof
++ 
+++# the program is run right here
+++[ -n "$CXX_FOR_BUILD" ] && CXX=$CXX_FOR_BUILD
++ [ -z "$CXX" ] && CXX=g++
++ 
++ $CXX $TestCpp -o $AOut
++--- a/src/common/isc_sync.cpp
+++++ b/src/common/isc_sync.cpp
++@@ -2527,6 +2527,12 @@
++ 		}
++ 	}
++ 
+++#ifdef __LIKEOS__
+++	// A new mapping shows what is in the file, not what the old mapping has
+++	// in memory.
+++	msync(sh_mem_header, sh_mem_length_mapped, MS_SYNC);
+++#endif
+++
++ 	MemoryHeader* const address = (MemoryHeader*)
++ 		mmap(0, new_length, PROT_READ | PROT_WRITE, MAP_SHARED, mainLock->getFd(), 0);
++ 	if ((U_IPTR) address == (U_IPTR) -1)
++--- a/builds/posix/make.defaults
+++++ b/builds/posix/make.defaults
++@@ -330,7 +330,7 @@
++ LINK_IB_UTIL_LIBS = $(THR_LIBS)
++ 
++ LINK_INTL = $(LIB_LINK) $(LINK_FBINTL_SYMBOLS) $(LIB_LINK_OPTIONS) $(UNDEF_FLAGS)\
++- $(call LIB_LINK_SONAME,libfbintl.$(SHRLIB_EXT).1) $(call LIB_LINK_RPATH,lib) $(call LINK_DARWIN_RPATH,..)
+++ $(call LIB_LINK_SONAME,libfbintl.$(SHRLIB_EXT).1) $(call LIB_LINK_RPATH,lib) $(call LINK_DARWIN_RPATH,..) -Wl,-rpath,'$$ORIGIN/..'
++ LINK_INTL_LIBS = -L$(LIB) $(SO_LINK_LIBS) $(FIREBIRD_LIBRARY_LINK)
++ 
++ LINK_TRACE = $(LIB_LINK) $(LINK_PLUGIN_SYMBOLS) $(LIB_LINK_OPTIONS) $(UNDEF_FLAGS)\
+--- a/external/firebird/UnpackedTarball_firebird.mk
++++ b/external/firebird/UnpackedTarball_firebird.mk
+@@ -55,6 +55,12 @@
+     external/firebird/c++20.patch \
+ ))
+ 
++ifneq ($(CROSS_COMPILING),)
++$(eval $(call gb_UnpackedTarball_add_patches,firebird,\
++	external/firebird/likeos-cross-compiling.patch.1 \
++))
++endif
++
+ ifeq ($(OS),WNT)
+ $(eval $(call gb_UnpackedTarball_add_patches,firebird,\
+ 	external/firebird/firebird-cygwin-msvc.patch \
+--- a/external/libffi/ExternalProject_libffi.mk
++++ b/external/libffi/ExternalProject_libffi.mk
+@@ -32,7 +32,8 @@
+ 			$(gb_CONFIGURE_PLATFORMS) \
+ 			$(if $(filter LINUX,$(OS)), \
+ 			    --disable-shared \
+-			    CC="$(CC) -fvisibility=hidden" \
++			    CC="$(CC) -fvisibility=hidden $(if $(CROSS_COMPILING),-DFFI_MMAP_EXEC_WRIT=1 -Wa$(COMMA)--noexecstack)" \
++			    $(if $(CROSS_COMPILING),--disable-exec-static-tramp) \
+ 				--with-pic \
+ 				--enable-portable-binary) \
+ 			$(if $(filter WNT,$(OS)), \
+--- a/external/mariadb-connector-c/StaticLibrary_mariadb-connector-c.mk
++++ b/external/mariadb-connector-c/StaticLibrary_mariadb-connector-c.mk
+@@ -52,7 +52,9 @@
+ 	UnpackedTarball/mariadb-connector-c/libmariadb/ma_password \
+ 	UnpackedTarball/mariadb-connector-c/libmariadb/ma_pvio \
+ 	UnpackedTarball/mariadb-connector-c/libmariadb/secure/openssl \
+-	UnpackedTarball/mariadb-connector-c/plugins/auth/auth_gssapi_client \
++	$(if $(WITH_GSSAPI)$(filter WNT,$(OS)), \
++		UnpackedTarball/mariadb-connector-c/plugins/auth/auth_gssapi_client \
++	) \
+ 	UnpackedTarball/mariadb-connector-c/libmariadb/ma_stmt_codec \
+ 	UnpackedTarball/mariadb-connector-c/libmariadb/ma_string \
+ 	UnpackedTarball/mariadb-connector-c/libmariadb/ma_time \
+@@ -76,8 +78,10 @@
+ 		UnpackedTarball/mariadb-connector-c/plugins/auth/sspi_errmsg \
+ 		, \
+ 		UnpackedTarball/mariadb-connector-c/libmariadb/secure/openssl_crypt \
+-		UnpackedTarball/mariadb-connector-c/plugins/auth/gssapi_client \
+-		UnpackedTarball/mariadb-connector-c/plugins/auth/gssapi_errmsg \
++		$(if $(WITH_GSSAPI), \
++			UnpackedTarball/mariadb-connector-c/plugins/auth/gssapi_client \
++			UnpackedTarball/mariadb-connector-c/plugins/auth/gssapi_errmsg \
++		) \
+ 	) \
+ ))
+ 
+--- a/external/mariadb-connector-c/UnpackedTarball_mariadb-connector-c.mk
++++ b/external/mariadb-connector-c/UnpackedTarball_mariadb-connector-c.mk
+@@ -41,7 +41,9 @@
+ 			extern struct st_mysql_client_plugin pvio_socket_client_plugin\; \
+ 			extern struct st_mysql_client_plugin caching_sha2_password_client_plugin\; \
+ 			extern struct st_mysql_client_plugin mysql_native_password_client_plugin\; \
+-			extern struct st_mysql_client_plugin_AUTHENTICATION auth_gssapi_client_client_plugin\; \
++			$(if $(WITH_GSSAPI)$(filter WNT,$(OS)), \
++				extern struct st_mysql_client_plugin_AUTHENTICATION auth_gssapi_client_client_plugin\; \
++			) \
+ 			$(if $(filter WNT,$(OS)), \
+ 				extern struct st_mysql_client_plugin pvio_shmem_client_plugin\; \
+ 				extern struct st_mysql_client_plugin pvio_npipe_client_plugin\; \
+@@ -51,7 +53,9 @@
+ 			(struct st_mysql_client_plugin *)\&pvio_socket_client_plugin$(COMMA) \
+ 			(struct st_mysql_client_plugin *)\&caching_sha2_password_client_plugin$(COMMA) \
+ 			(struct st_mysql_client_plugin *)\&mysql_native_password_client_plugin$(COMMA) \
+-			(struct st_mysql_client_plugin *)\&auth_gssapi_client_client_plugin$(COMMA) \
++			$(if $(WITH_GSSAPI)$(filter WNT,$(OS)), \
++				(struct st_mysql_client_plugin *)\&auth_gssapi_client_client_plugin$(COMMA) \
++			) \
+ 			$(if $(filter WNT,$(OS)), \
+ 				(struct st_mysql_client_plugin *)\&pvio_shmem_client_plugin$(COMMA) \
+ 				(struct st_mysql_client_plugin *)\&pvio_npipe_client_plugin$(COMMA) \
+--- /dev/null
++++ b/external/pdfium/likeos.patch.1
+@@ -0,0 +1,11 @@
++--- pdfium/build/build_config.h
+++++ pdfium/build/build_config.h
++@@ -83,7 +83,7 @@
++ #else
++ #define OS_MAC 1
++ #endif  // defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
++-#elif defined(__linux__)
+++#elif defined(__linux__) || defined(__LIKEOS__)
++ #if !defined(OS_CHROMEOS)
++ // Do not define OS_LINUX on Chrome OS build.
++ // The OS_CHROMEOS macro is defined in GN.
+--- a/external/pdfium/UnpackedTarball_pdfium.mk
++++ b/external/pdfium/UnpackedTarball_pdfium.mk
+@@ -31,6 +31,7 @@
+ pdfium_patches += ofz451333752.patch
+ # Hide bundled FreeType symbols
+ pdfium_patches += freetype-hidden-visibility.patch
++pdfium_patches += likeos.patch.1
+ 
+ $(eval $(call gb_UnpackedTarball_UnpackedTarball,pdfium))
+ 
+--- a/external/python3/ExternalPackage_python3.mk
++++ b/external/python3/ExternalPackage_python3.mk
+@@ -129,7 +129,7 @@
+ 	Modules/syslog.$(python3_EXTENSION_MODULE_SUFFIX).so \
+ 	Modules/termios.$(python3_EXTENSION_MODULE_SUFFIX).so \
+ 	Modules/unicodedata.$(python3_EXTENSION_MODULE_SUFFIX).so \
+-	Modules/_uuid.$(python3_EXTENSION_MODULE_SUFFIX).so \
++	$(if $(CROSS_COMPILING),,Modules/_uuid.$(python3_EXTENSION_MODULE_SUFFIX).so) \
+ 	Modules/xxlimited_35.$(python3_EXTENSION_MODULE_SUFFIX).so \
+ 	Modules/xxlimited.$(python3_EXTENSION_MODULE_SUFFIX).so \
+ 	Modules/xxsubtype.$(python3_EXTENSION_MODULE_SUFFIX).so \
+@@ -166,7 +166,7 @@
+ ))
+ else
+ $(eval $(call gb_ExternalPackage_add_files,python3,$(LIBO_BIN_FOLDER)/python-core-$(PYTHON_VERSION)/lib,\
+-	LO_lib/_sysconfigdata_$(if $(ENABLE_DBGUTIL),d)_linux_$(subst i686,i386,$(subst -pc,,$(HOST_PLATFORM))).py \
++	LO_lib/_sysconfigdata_$(if $(ENABLE_DBGUTIL),d)_linux_$(subst i686,i386,$(subst -pc,,$(subst -likeos,,$(HOST_PLATFORM)))).py \
+ ))
+ endif
+ endif
+--- a/external/python3/ExternalProject_python3.mk
++++ b/external/python3/ExternalProject_python3.mk
+@@ -97,6 +97,15 @@
+ 		) \
+ 		$(gb_RUN_CONFIGURE) ./configure \
+ 		$(gb_CONFIGURE_PLATFORMS) \
++		$(if $(CROSS_COMPILING), \
++			--with-build-python=$(PYTHON_NATIVE) \
++			ac_cv_file__dev_ptmx=yes \
++			ac_cv_file__dev_ptc=no \
++			ac_cv_buggy_getaddrinfo=no \
++			ac_cv_header_linux_can_h=no \
++			py_cv_module__curses=n/a \
++			LIBFFI_LIBS=$(gb_UnpackedTarball_workdir)/libffi/$(HOST_PLATFORM)/.libs/libffi.a \
++		) \
+ 		$(if $(ENABLE_VALGRIND),--with-valgrind) \
+ 		$(if $(ENABLE_DBGUTIL),--with-pydebug) \
+ 		--prefix=/python-inst \
+@@ -120,7 +129,7 @@
+ 			$(if $(SYSTEM_SQLITE3),,-I$(gb_UnpackedTarball_workdir)/sqlite3) \
+ 			$(if $(SYSTEM_LZMA),,-I$(gb_UnpackedTarball_workdir)/lzma/src/liblzma/api) \
+ 			$(if $(SYSBASE), -I$(SYSBASE)/usr/include) \
+-			$(if $(filter LINUX,$(OS)),-I/usr/include/ncursesw) \
++			$(if $(CROSS_COMPILING),,$(if $(filter LINUX,$(OS)),-I/usr/include/ncursesw)) \
+ 			)" \
+ 		$(if $(python3_cflags),CFLAGS='$(python3_cflags)') \
+ 		$(if $(filter -fsanitize=%,$(CC)),LINKCC="$(CXX) -pthread") \
+--- /dev/null
++++ b/external/python3/likeos.patch.1
+@@ -0,0 +1,13 @@
++--- python3/Misc/platform_triplet.c
+++++ python3/Misc/platform_triplet.c
++@@ -26,6 +26,10 @@
++ #    error unknown Android platform
++ #  endif
++ 
+++#elif defined(__LIKEOS__)
+++/* LikeOS: the compiler of the PC is asked for its multiarch name. */
+++PLATFORM_TRIPLET=x86_64-linux-gnu
+++
++ #elif defined(__linux__)
++ /*
++  * BEGIN of Linux block
+--- a/external/python3/UnpackedTarball_python3.mk
++++ b/external/python3/UnpackedTarball_python3.mk
+@@ -46,6 +46,7 @@
+ 	external/python3/lzma.patch.1 \
+ 	external/python3/decimal.patch.1 \
+ 	external/python3/destdir-darwin.patch.1 \
++	external/python3/likeos.patch.1 \
+ ))
+ 
+ ifneq ($(filter DRAGONFLY FREEBSD LINUX NETBSD OPENBSD SOLARIS,$(OS)),)
+--- a/external/redland/ExternalProject_raptor.mk
++++ b/external/redland/ExternalProject_raptor.mk
+@@ -35,7 +35,7 @@
+ 		    $(if $(filter LINUX FREEBSD,$(OS)),$(strip -Wl,-z,origin -Wl,-rpath,\$$$$ORIGIN -Wl,-rpath-link,$(INSTROOT)/$(LIBO_URE_LIB_FOLDER))) \
+ 		    $(if $(SYSBASE),$(if $(filter LINUX SOLARIS,$(OS)),-L$(SYSBASE)/lib -L$(SYSBASE)/usr/lib -lpthread -ldl)))' \
+ 		CPPFLAGS="$(if $(SYSBASE),-I$(SYSBASE)/usr/include) $(gb_EMSCRIPTEN_CPPFLAGS)" \
+-		ICU_LIBS='$(if $(filter-out MACOSX,$(OS)),$(ICU_LIBS))' \
++		ICU_LIBS='$(if $(filter-out MACOSX,$(OS)),$(ICU_LIBS)$(if $(SYSTEM_ICU), -licuuc))' \
+ 		$(gb_RUN_CONFIGURE) ./configure --disable-gtk-doc \
+ 			--enable-parsers="rdfxml" \
+ 			--without-www \

@@ -225,6 +225,10 @@ int recvmmsg(int sockfd, struct mmsghdr *msgvec, unsigned int vlen, int flags,
 
 ssize_t sendfile(int out_fd, int in_fd, int64_t *offset, size_t count)
 {
+	/* The most one call transfers; the kernel's count is an int.  The
+	 * caller has to go on after a short transfer anyway. */
+	if (count > 0x7ffff000)
+		count = 0x7ffff000;
 	long ret = syscall4(SYS_SENDFILE, out_fd, in_fd, (long)offset,
 			    (long)count);
 	if (ret < 0) {

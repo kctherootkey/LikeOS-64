@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/time.h>
+#include <sys/timeb.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <signal.h>
@@ -5210,6 +5211,108 @@ static void test_locale_numbers(void)
 		    program_invocation_short_name &&
 			    program_invocation_short_name[0] &&
 			    strchr(program_invocation_short_name, '/') == NULL);
+}
+
+/* Integers that do not fit, scanf and printf for wide characters, and what
+ * may be put back into a stream. */
+static void test_wide_numbers_and_scanf(void)
+{
+	static const wchar_t word[] = L"Gr\u00fc\u00df" L"e";
+	char path[64], bytes[32] = "", *end = NULL;
+	wchar_t wide[32] = L"", *wend = NULL;
+	wint_t c = 0;
+	long l;
+	int i = 0, n = 0;
+	double d = 0;
+	FILE *f;
+
+	printf("\n[TEST] strtol range, wide scanf and printf, ungetwc\n");
+
+	errno = 0;
+	l = strtol("9223372036854775808x", &end, 10);
+	test_result("strtol above LONG_MAX: ERANGE, LONG_MAX, end behind it",
+		    l == LONG_MAX && errno == ERANGE && *end == 'x');
+	errno = 0;
+	test_result("strtol below LONG_MIN: ERANGE, LONG_MIN",
+		    strtol("-9223372036854775809", NULL, 10) == LONG_MIN &&
+			    errno == ERANGE);
+	errno = 0;
+	test_result("strtol of LONG_MIN itself, and strtoull of the largest",
+		    strtol("-9223372036854775808", NULL, 10) == LONG_MIN &&
+			    strtoull("18446744073709551615", NULL, 10) ==
+				    ULLONG_MAX && errno == 0);
+	test_result("strtoul above ULONG_MAX: ERANGE, ULONG_MAX",
+		    strtoul("18446744073709551616", NULL, 10) == ULONG_MAX &&
+			    errno == ERANGE);
+	test_result("strtol without a number: end at the start",
+		    strtol("  x", &end, 10) == 0 && strcmp(end, "  x") == 0);
+	test_result("strtol: \"0x\" without a digit is a zero",
+		    strtol("0xg", &end, 0) == 0 && strcmp(end, "xg") == 0);
+	errno = 0;
+	test_result("wcstoull above ULLONG_MAX: ERANGE",
+		    wcstoull(L"99999999999999999999", &wend, 10) == ULLONG_MAX &&
+			    errno == ERANGE && *wend == 0);
+	test_result("wcstol stops at a letter of another script",
+		    wcstol(L" 12\u00e9", &wend, 10) == 12 && *wend == 0xe9);
+
+	test_result("swscanf: %d, %lf, %ls and %n",
+		    swscanf(L"7 2.5 Gr\u00fc\u00df" L"e!", L"%d %lf %5ls%n", &i, &d,
+			    wide, &n) == 3 &&
+			    i == 7 && d == 2.5 && wcscmp(wide, word) == 0 &&
+			    n == 11);
+	test_result("swscanf: %s gives multibyte characters",
+		    swscanf(word, L"%s", bytes) == 1 &&
+			    strcmp(bytes, "Gr\xc3\xbc\xc3\x9f" "e") == 0);
+	test_result("swscanf: %l[ with a range outside of ASCII",
+		    swscanf(L"\u00e4\u00f6x", L"%l[\u00e0-\u00ff]%lc", wide,
+			    &c) == 2 &&
+			    wcscmp(wide, L"\u00e4\u00f6") == 0 && c == L'x');
+	test_result("sscanf: %ls and %lc read multibyte characters",
+		    sscanf("\xc3\xbc\xe2\x82\xac", "%lc%ls", (wint_t *)&c,
+			   wide) == 2 &&
+			    c == 0xfc && wcscmp(wide, L"\u20ac") == 0);
+	test_result("swscanf: no input is EOF, another text is 0",
+		    swscanf(L"", L"%d", &i) == EOF &&
+			    swscanf(L"x", L"%d", &i) == 0 &&
+			    swscanf(L"-", L"%d", &i) == 0);
+	test_result("sscanf: %f reads inf, nan and hexadecimal",
+		    sscanf("-inf 0x1.8p1", "%lf %lf", &d, &d) == 2 && d == 3);
+
+	test_result("swprintf: width and precision count characters",
+		    swprintf(wide, 32, L"%.2ls|%4ls|%-3s|", L"\u00e4\u00f6\u00fc",
+			     L"\u20ac", "\xc3\xa4") == 12 &&
+			    wcscmp(wide, L"\u00e4\u00f6|   \u20ac|\u00e4  |") == 0);
+	test_result("swprintf: a text that does not fit is an error",
+		    swprintf(wide, 4, L"%d", 12345) == -1);
+
+	snprintf(path, sizeof(path), "/tmp/wide%d", (int)getpid());
+	f = fopen(path, "w");
+	test_result("fwprintf returns the count of characters",
+		    f && fwprintf(f, L"%ls %d\n", word, 42) == 9);
+	if (f)
+		fclose(f);
+	f = fopen(path, "r");
+	test_result("fwscanf leaves the rest in the stream",
+		    f && fwscanf(f, L"Gr%lc%ls", &c, wide) == 2 && c == 0xfc &&
+			    wcscmp(wide, L"\u00df" L"e") == 0 &&
+			    fwscanf(f, L"%d", &i) == 1 && i == 42);
+	if (f) {
+		rewind(f);
+		getwc(f);
+		getwc(f);
+		c = getwc(f);
+		l = ftell(f);
+		test_result("ungetwc puts back all bytes of a character",
+			    c == 0xfc && l == 4 && ungetwc(c, f) == c &&
+				    ftell(f) == 2 && getwc(f) == c &&
+				    getwc(f) == 0xdf);
+		test_result("fseek forgets what was put back",
+			    ungetwc(0x20ac, f) == 0x20ac &&
+				    fseek(f, 0, SEEK_SET) == 0 &&
+				    getwc(f) == L'G');
+		fclose(f);
+	}
+	unlink(path);
 }
 
 /* libudev (user/lib/libudev): what libinput and likeos-input-devices learn
@@ -11132,6 +11235,435 @@ static void run_auth_tests(void)
 }
 
 /* ------------------------------------------------------------------ *
+ * Locks in memory that several mappings and several processes share, robust
+ * mutexes, and dlinfo().
+ *
+ * The memory is a memfd object mapped twice: two addresses in one process are
+ * as different to a wake as two processes are.  Every wait that should end by
+ * a wake has a deadline far behind it, and what is checked is that it ended
+ * long before.
+ * ------------------------------------------------------------------ */
+struct shl_mem {
+	pthread_mutex_t m, r;
+	pthread_cond_t c;
+	pthread_rwlock_t rw;
+	pthread_barrier_t b;
+	sem_t sem;
+	volatile int go, n, ready;
+};
+static struct shl_mem *shl_a, *shl_b;
+#define SHL_FAR 10 /* seconds */
+
+static struct timespec shl_in(int s)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_REALTIME, &t);
+	t.tv_sec += s;
+	return t;
+}
+
+/* The child's exit status, or -1 when it did not end by itself. */
+static int shl_child(int (*fn)(struct shl_mem *), struct shl_mem *p, pid_t *out)
+{
+	int st;
+	pid_t pid;
+
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0)
+		_exit(fn(p));
+	if (out) {
+		*out = pid;
+		return 0;
+	}
+	if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st))
+		return -1;
+	return WEXITSTATUS(st);
+}
+
+static int shl_wait_status(pid_t pid)
+{
+	int st;
+
+	return waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) :
+							      -1;
+}
+
+/* Up to two seconds for `cond' to come true, without a wake of any kind. */
+#define SHL_UNTIL(cond)                                        \
+	do {                                                   \
+		for (int i_ = 0; i_ < 2000 && !(cond); i_++)   \
+			usleep(1000);                          \
+	} while (0)
+
+static int shl_cond_waiter(struct shl_mem *p)
+{
+	struct timespec t = shl_in(SHL_FAR);
+	int r = 0;
+
+	pthread_mutex_lock(&p->m);
+	p->ready = 1;
+	while (!p->go && !r)
+		r = pthread_cond_timedwait(&p->c, &p->m, &t);
+	pthread_mutex_unlock(&p->m);
+	return r || time(NULL) >= t.tv_sec - SHL_FAR / 2;
+}
+
+static void *shl_cond_thread(void *arg)
+{
+	return (void *)(long)shl_cond_waiter(arg);
+}
+
+static void shl_cond_post(struct shl_mem *p)
+{
+	SHL_UNTIL(p->ready);
+	usleep(50000);
+	pthread_mutex_lock(&p->m);
+	p->go = 1;
+	pthread_cond_broadcast(&p->c);
+	pthread_mutex_unlock(&p->m);
+}
+
+static int shl_count(struct shl_mem *p)
+{
+	for (int i = 0; i < 2000; i++) {
+		if (pthread_mutex_lock(&p->m))
+			return 1;
+		int v = p->n;
+		if (i % 50 == 0)
+			sched_yield();
+		p->n = v + 1;
+		if (pthread_mutex_unlock(&p->m))
+			return 1;
+	}
+	return 0;
+}
+
+static int shl_count_robust(struct shl_mem *p)
+{
+	for (int i = 0; i < 2000; i++) {
+		if (pthread_mutex_lock(&p->r))
+			return 1;
+		int v = p->n;
+		if (i % 50 == 0)
+			sched_yield();
+		p->n = v + 1;
+		if (pthread_mutex_unlock(&p->r))
+			return 1;
+	}
+	return 0;
+}
+
+/* Barrier, then a semaphore posted by the other side, then a read lock the
+ * other side holds for writing. */
+static int shl_rest(struct shl_mem *p)
+{
+	struct timespec t = shl_in(SHL_FAR);
+	int r;
+
+	r = pthread_barrier_wait(&p->b);
+	if (r && r != PTHREAD_BARRIER_SERIAL_THREAD)
+		return 1;
+	if (sem_timedwait(&p->sem, &t))
+		return 2;
+	p->ready = 1;
+	if (pthread_rwlock_timedrdlock(&p->rw, &t))
+		return 3;
+	pthread_rwlock_unlock(&p->rw);
+	return time(NULL) >= t.tv_sec - SHL_FAR / 2 ? 4 : 0;
+}
+
+static int shl_dies(struct shl_mem *p)
+{
+	return pthread_mutex_lock(&p->r);
+}
+
+/* Holds the robust mutex until it is killed. */
+static int shl_holds(struct shl_mem *p)
+{
+	pthread_mutex_lock(&p->r);
+	p->ready = 1;
+	while (p->ready)
+		pause();
+	return 0;
+}
+
+static void *shl_dies_thread(void *arg)
+{
+	return (void *)(long)pthread_mutex_lock(arg);
+}
+
+/* What the lock answered; one that answers EOWNERDEAD vouches for the data
+ * when `go' says so, and everyone gives it back. */
+static void *shl_robust_thread(void *arg)
+{
+	struct shl_mem *p = arg;
+	struct timespec t = shl_in(SHL_FAR);
+	int r;
+
+	__sync_fetch_and_add(&p->ready, 1);
+	r = pthread_mutex_timedlock(&p->r, &t);
+	if (r == EOWNERDEAD && p->go)
+		pthread_mutex_consistent(&p->r);
+	if (r == 0 || r == EOWNERDEAD)
+		pthread_mutex_unlock(&p->r);
+	return (void *)(long)r;
+}
+
+/* Three threads asleep on the mutex when its owner is killed: the number of
+ * them that got each answer. */
+static void shl_owner_killed(int vouch, int *dead, int *ok, int *lost)
+{
+	pthread_t t[3];
+	void *res;
+	pid_t pid;
+
+	shl_a->ready = 0;
+	shl_a->go = vouch;
+	shl_child(shl_holds, shl_b, &pid);
+	SHL_UNTIL(shl_a->ready);
+	for (int i = 0; i < 3; i++)
+		pthread_create(&t[i], NULL, shl_robust_thread, shl_a);
+	SHL_UNTIL(shl_a->ready == 4);
+	usleep(100000);
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	*dead = *ok = *lost = 0;
+	for (int i = 0; i < 3; i++) {
+		pthread_join(t[i], &res);
+		*dead += (long)res == EOWNERDEAD;
+		*ok += (long)res == 0;
+		*lost += (long)res == ENOTRECOVERABLE;
+	}
+}
+
+static void test_shared_and_robust_locks(void)
+{
+	pthread_mutexattr_t ma;
+	pthread_condattr_t ca;
+	pthread_rwlockattr_t ra;
+	pthread_barrierattr_t ba;
+	pthread_mutex_t mine;
+	struct timespec t;
+	pthread_t th;
+	void *res;
+	pid_t pid, pid2;
+	int fd, r, dead, ok, lost;
+
+	printf("\n[TEST] process-shared and robust locks\n");
+
+	/* Programs already installed carry these sizes and initialisers. */
+	{
+		pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+		pthread_mutex_t z;
+
+		memset(&z, 0, sizeof(z));
+		test_result("sizes of the lock types",
+			    sizeof(pthread_mutex_t) == 32 &&
+				    sizeof(pthread_cond_t) == 24 &&
+				    sizeof(pthread_rwlock_t) == 20 &&
+				    sizeof(pthread_barrier_t) == 16 &&
+				    sizeof(sem_t) == 8);
+		test_result("PTHREAD_MUTEX_INITIALIZER is all zero",
+			    memcmp(&m, &z, sizeof(m)) == 0);
+	}
+
+	fd = memfd_create("testlibc-locks", MFD_CLOEXEC);
+	if (fd < 0 || ftruncate(fd, 4096) != 0) {
+		test_fail("shared memory for the lock tests");
+		return;
+	}
+	shl_a = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	shl_b = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	close(fd);
+	if (shl_a == MAP_FAILED || shl_b == MAP_FAILED || shl_a == shl_b) {
+		test_fail("two mappings of the shared memory");
+		return;
+	}
+
+	pthread_mutexattr_init(&ma);
+	pthread_condattr_init(&ca);
+	pthread_rwlockattr_init(&ra);
+	pthread_barrierattr_init(&ba);
+	pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+	pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+	pthread_rwlockattr_setpshared(&ra, PTHREAD_PROCESS_SHARED);
+	pthread_barrierattr_setpshared(&ba, PTHREAD_PROCESS_SHARED);
+	pthread_mutex_init(&shl_a->m, &ma);
+	pthread_cond_init(&shl_a->c, &ca);
+	pthread_rwlock_init(&shl_a->rw, &ra);
+	pthread_barrier_init(&shl_a->b, &ba, 2);
+	test_result("sem_init(pshared)", sem_init(&shl_a->sem, 1, 0) == 0);
+	pthread_mutexattr_setrobust(&ma, PTHREAD_MUTEX_ROBUST);
+	pthread_mutex_init(&shl_a->r, &ma);
+
+	/* ---- waits and wakes through different mappings ---- */
+	pthread_create(&th, NULL, shl_cond_thread, shl_b);
+	shl_cond_post(shl_a);
+	pthread_join(th, &res);
+	test_result("condition: two mappings in one process", res == NULL);
+	shl_a->go = shl_a->ready = 0;
+	shl_child(shl_cond_waiter, shl_b, &pid);
+	shl_cond_post(shl_a);
+	test_result("condition: two processes", shl_wait_status(pid) == 0);
+
+	shl_a->n = 0;
+	shl_child(shl_count, shl_a, &pid);
+	shl_child(shl_count, shl_b, &pid2);
+	r = shl_count(shl_a);
+	test_result("mutex: three processes count together",
+		    r == 0 && shl_wait_status(pid) == 0 &&
+			    shl_wait_status(pid2) == 0 && shl_a->n == 6000);
+	shl_a->n = 0;
+	shl_child(shl_count_robust, shl_a, &pid);
+	shl_child(shl_count_robust, shl_b, &pid2);
+	r = shl_count_robust(shl_a);
+	test_result("robust mutex: three processes count together",
+		    r == 0 && shl_wait_status(pid) == 0 &&
+			    shl_wait_status(pid2) == 0 && shl_a->n == 6000);
+
+	shl_a->ready = 0;
+	pthread_rwlock_wrlock(&shl_a->rw);
+	t = shl_in(0);
+	test_result("pthread_rwlock_timedrdlock() with a past deadline",
+		    pthread_rwlock_timedrdlock(&shl_a->rw, &t) == ETIMEDOUT);
+	test_result("pthread_rwlock_timedwrlock() with a past deadline",
+		    pthread_rwlock_timedwrlock(&shl_a->rw, &t) == ETIMEDOUT);
+	shl_child(shl_rest, shl_b, &pid);
+	r = pthread_barrier_wait(&shl_a->b);
+	usleep(50000);
+	sem_post(&shl_a->sem);
+	SHL_UNTIL(shl_a->ready);
+	usleep(50000);
+	pthread_rwlock_unlock(&shl_a->rw);
+	test_result("barrier, semaphore and read-write lock: two processes",
+		    (r == 0 || r == PTHREAD_BARRIER_SERIAL_THREAD) &&
+			    shl_wait_status(pid) == 0);
+
+	/* ---- robust mutexes ---- */
+	r = shl_child(shl_dies, shl_b, NULL);
+	t = shl_in(3);
+	test_result("owner process gone: EOWNERDEAD",
+		    r == 0 && pthread_mutex_timedlock(&shl_a->r, &t) ==
+				      EOWNERDEAD);
+	test_result("pthread_mutex_consistent()",
+		    pthread_mutex_consistent(&shl_a->r) == 0);
+	test_result("pthread_mutex_consistent() a second time",
+		    pthread_mutex_consistent(&shl_a->r) == EINVAL);
+	test_result("held again: trylock is EBUSY, destroy too",
+		    pthread_mutex_trylock(&shl_a->r) == EBUSY &&
+			    pthread_mutex_destroy(&shl_a->r) == EBUSY);
+	/* Locked under one address, unlocked under the other. */
+	test_result("unlocked through the other mapping",
+		    pthread_mutex_unlock(&shl_b->r) == 0 &&
+			    pthread_mutex_unlock(&shl_a->r) == EPERM);
+	test_result("an ordinary mutex again",
+		    pthread_mutex_lock(&shl_a->r) == 0 &&
+			    pthread_mutex_unlock(&shl_a->r) == 0);
+
+	r = shl_child(shl_dies, shl_b, NULL);
+	test_result("pthread_mutex_trylock() reports EOWNERDEAD",
+		    r == 0 && pthread_mutex_trylock(&shl_a->r) == EOWNERDEAD);
+	pthread_mutex_unlock(&shl_a->r);
+	test_result("not made consistent: ENOTRECOVERABLE from then on",
+		    pthread_mutex_lock(&shl_a->r) == ENOTRECOVERABLE &&
+			    pthread_mutex_trylock(&shl_a->r) ==
+				    ENOTRECOVERABLE);
+	test_result("... and it can be destroyed and made new",
+		    pthread_mutex_destroy(&shl_a->r) == 0 &&
+			    pthread_mutex_init(&shl_a->r, &ma) == 0 &&
+			    pthread_mutex_lock(&shl_a->r) == 0 &&
+			    pthread_mutex_unlock(&shl_a->r) == 0);
+
+	shl_owner_killed(1, &dead, &ok, &lost);
+	test_result("owner killed, three asleep: one EOWNERDEAD, two get it",
+		    dead == 1 && ok == 2 && lost == 0);
+	shl_owner_killed(0, &dead, &ok, &lost);
+	test_result("the same without consistent: all are told",
+		    dead == 1 && ok == 0 && lost == 2);
+
+	/* Private memory, private attribute, the owner a thread. */
+	pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_PRIVATE);
+	pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
+	pthread_mutex_init(&mine, &ma);
+	pthread_create(&th, NULL, shl_dies_thread, &mine);
+	pthread_join(th, NULL);
+	t = shl_in(3);
+	r = pthread_mutex_timedlock(&mine, &t);
+	test_result("owner thread gone, private recursive mutex: EOWNERDEAD",
+		    r == EOWNERDEAD && pthread_mutex_consistent(&mine) == 0);
+	test_result("it still counts",
+		    pthread_mutex_lock(&mine) == 0 &&
+			    pthread_mutex_unlock(&mine) == 0 &&
+			    pthread_mutex_unlock(&mine) == 0 &&
+			    pthread_mutex_unlock(&mine) == EPERM);
+	pthread_mutex_destroy(&mine);
+
+	pthread_mutexattr_destroy(&ma);
+	munmap(shl_a, 4096);
+	munmap(shl_b, 4096);
+}
+
+static void test_ftime(void)
+{
+	struct timeval before, after;
+	struct timeb tb;
+	long long b, t, a;
+
+	printf("\n[TEST] ftime()\n");
+	memset(&tb, 0x55, sizeof(tb));
+	gettimeofday(&before, NULL);
+	int r = ftime(&tb);
+	gettimeofday(&after, NULL);
+	b = before.tv_sec * 1000LL + before.tv_usec / 1000;
+	a = after.tv_sec * 1000LL + after.tv_usec / 1000;
+	t = tb.time * 1000LL + tb.millitm;
+	test_result("ftime() agrees with gettimeofday()",
+		    r == 0 && tb.millitm < 1000 && b <= t && t <= a);
+	test_result("ftime() reports no zone", tb.timezone == 0 &&
+						       tb.dstflag == 0);
+}
+
+static void test_dlinfo(void)
+{
+	struct link_map *lm = NULL;
+	char dir[PATH_MAX];
+	Dl_info info;
+	void *self = dlopen(NULL, RTLD_NOW);
+	void *c = dlopen("libc.so", RTLD_NOW);
+
+	printf("\n[TEST] dlinfo()\n");
+	test_result("RTLD_DI_LINKMAP of the program",
+		    self && dlinfo(self, RTLD_DI_LINKMAP, &lm) == 0 && lm &&
+			    lm->l_name && lm->l_name[0] == '\0' &&
+			    lm->l_prev == NULL);
+	test_result("RTLD_DI_ORIGIN of the program",
+		    dlinfo(self, RTLD_DI_ORIGIN, dir) == 0 && dir[0] == '/');
+	lm = NULL;
+	test_result("RTLD_DI_LINKMAP of a library",
+		    c && dlinfo(c, RTLD_DI_LINKMAP, &lm) == 0 && lm &&
+			    dladdr((const void *)(uintptr_t)&strlen, &info) &&
+			    (void *)lm->l_addr == info.dli_fbase &&
+			    strcmp(lm->l_name, info.dli_fname) == 0);
+	test_result("RTLD_DI_ORIGIN of a library",
+		    c && lm && dlinfo(c, RTLD_DI_ORIGIN, dir) == 0 &&
+			    strncmp(lm->l_name, dir, strlen(dir)) == 0 &&
+			    strcmp(lm->l_name + strlen(dir), "/libc.so") == 0);
+	dlerror();
+	test_result("another request is an error with a message",
+		    dlinfo(self, RTLD_DI_TLS_MODID, dir) == -1 &&
+			    dlerror() != NULL);
+	test_result("no handle is an error with a message",
+		    dlinfo(NULL, RTLD_DI_LINKMAP, &lm) == -1 &&
+			    dlerror() != NULL && dlerror() == NULL);
+	if (c)
+		dlclose(c);
+	if (self)
+		dlclose(self);
+}
+
+/* ------------------------------------------------------------------ *
  * Loader introspection: dladdr, dl_iterate_phdr, _dl_find_object.
  *
  * Three ways of asking the runtime linker the same question -- which loaded
@@ -12683,9 +13215,6 @@ static void test_semaphores(void)
 		    sem_post(&s) == 0 && sem_wait(&s) == 0);
 	test_result("sem_destroy() with no waiters", sem_destroy(&s) == 0);
 
-	/* pshared is refused rather than silently ignored. */
-	test_result("sem_init(pshared) reports ENOSYS",
-		    sem_init(&s, 1, 0) == -1 && errno == ENOSYS);
 	errno = 0;
 	test_result("sem_open() of a missing name without O_CREAT is ENOENT",
 		    sem_open("/likeos-no-such-sem", 0) == SEM_FAILED &&
@@ -39043,6 +39572,10 @@ int main(int argc, char **argv)
 	test_evdev();
 	test_libudev();
 	test_locale_numbers();
+	test_wide_numbers_and_scanf();
+	test_shared_and_robust_locks();
+	test_dlinfo();
+	test_ftime();
 	test_i2c_dev();
 	test_dmi_sysfs();
 	test_shebang();

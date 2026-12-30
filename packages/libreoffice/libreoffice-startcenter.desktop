@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=LibreOffice
+GenericName=Office Suite
+GenericName[de]=Büropaket
+Comment=Documents, spreadsheets, presentations, drawings, databases and formulas; recently used documents
+Comment[de]=Texte, Tabellen, Präsentationen, Zeichnungen, Datenbanken und Formeln; zuletzt verwendete Dokumente
+Exec=libreoffice %U
+TryExec=libreoffice
+Icon=libreoffice-startcenter
+Terminal=false
+StartupNotify=true
+StartupWMClass=libreoffice-startcenter
+Categories=Office;
+Keywords=office;suite;documents;start;
+MimeType=application/vnd.openofficeorg.extension;x-scheme-handler/vnd.libreoffice.cmis;x-scheme-handler/vnd.sun.star.webdav;x-scheme-handler/vnd.sun.star.webdavs;x-scheme-handler/vnd.libreoffice.command;x-scheme-handler/ms-word;x-scheme-handler/ms-powerpoint;x-scheme-handler/ms-excel;x-scheme-handler/ms-visio;x-scheme-handler/ms-access;

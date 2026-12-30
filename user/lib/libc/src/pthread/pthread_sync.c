@@ -13,11 +13,6 @@
 #include "pthread_internal.h"
 
 
-// Futex operations
-extern int futex_wait(volatile int *uaddr, int val,
-		      const struct timespec *timeout);
-extern int futex_wake(volatile int *uaddr, int count);
-
 // ============================================================================
 // READ-WRITE LOCKS
 // ============================================================================
@@ -162,9 +157,10 @@ int pthread_rwlock_rdlock(pthread_rwlock_t *rwlock)
 		__atomic_add(&rwlock->waiters_readers, 1);
 
 		if (state < 0)
-			futex_wait(&rwlock->state, state, NULL);
+			__pt_futex_wait(&rwlock->state, state, rwlock->pshared);
 		else
-			futex_wait(&rwlock->waiters_writers, writers, NULL);
+			__pt_futex_wait(&rwlock->waiters_writers, writers,
+					rwlock->pshared);
 
 		__atomic_sub(&rwlock->waiters_readers, 1);
 	}
@@ -214,15 +210,19 @@ int pthread_rwlock_timedrdlock(pthread_rwlock_t *rwlock,
 		 * not make waiting on the wrong one correct. */
 		int ret;
 		if (state < 0)
-			ret = futex_wait(&rwlock->state, state, abstime);
+			ret = __futex_wait_deadline(&rwlock->state, state,
+						    abstime, CLOCK_REALTIME,
+						    rwlock->pshared);
 		else
-			ret = futex_wait(&rwlock->waiters_writers, writers,
-					 abstime);
+			ret = __futex_wait_deadline(&rwlock->waiters_writers,
+						    writers, abstime,
+						    CLOCK_REALTIME,
+						    rwlock->pshared);
 
 		__atomic_sub(&rwlock->waiters_readers, 1);
 
-		if (ret < 0 && errno == ETIMEDOUT) {
-			return ETIMEDOUT;
+		if (ret < 0 && (errno == ETIMEDOUT || errno == EINVAL)) {
+			return errno;
 		}
 	}
 }
@@ -253,15 +253,15 @@ int pthread_rwlock_wrlock(pthread_rwlock_t *rwlock)
 				 * lock is write-held at this point, so a woken
 				 * reader goes straight back to sleep -- on the
 				 * state, where the unlock will find it. */
-				futex_wake(&rwlock->waiters_writers,
-					   0x7FFFFFFF);
+				__pt_futex_wake(&rwlock->waiters_writers,
+						0x7FFFFFFF, rwlock->pshared);
 				return 0;
 			}
 			continue;
 		}
 
 		// Wait
-		futex_wait(&rwlock->state, state, NULL);
+		__pt_futex_wait(&rwlock->state, state, rwlock->pshared);
 	}
 }
 
@@ -306,22 +306,27 @@ int pthread_rwlock_timedwrlock(pthread_rwlock_t *rwlock,
 				 * lock is write-held at this point, so a woken
 				 * reader goes straight back to sleep -- on the
 				 * state, where the unlock will find it. */
-				futex_wake(&rwlock->waiters_writers,
-					   0x7FFFFFFF);
+				__pt_futex_wake(&rwlock->waiters_writers,
+						0x7FFFFFFF, rwlock->pshared);
 				return 0;
 			}
 			continue;
 		}
 
-		int ret = futex_wait(&rwlock->state, state, abstime);
+		int ret = __futex_wait_deadline(&rwlock->state, state, abstime,
+						CLOCK_REALTIME,
+						rwlock->pshared);
 
-		if (ret < 0 && errno == ETIMEDOUT) {
+		if (ret < 0 && (errno == ETIMEDOUT || errno == EINVAL)) {
+			int err = errno;
+
 			__atomic_sub(&rwlock->waiters_writers, 1);
 			/* Giving up is also a change to the count readers are
 			 * deferring to -- and here it can be the LAST writer,
 			 * leaving readers asleep with nothing to release. */
-			futex_wake(&rwlock->waiters_writers, 0x7FFFFFFF);
-			return ETIMEDOUT;
+			__pt_futex_wake(&rwlock->waiters_writers, 0x7FFFFFFF,
+					rwlock->pshared);
+			return err;
 		}
 	}
 }
@@ -339,14 +344,15 @@ int pthread_rwlock_unlock(pthread_rwlock_t *rwlock)
 		rwlock->state = RWLOCK_UNLOCKED;
 
 		// Wake all waiters (both readers and writers can try to acquire)
-		futex_wake(&rwlock->state, 0x7FFFFFFF);
+		__pt_futex_wake(&rwlock->state, 0x7FFFFFFF, rwlock->pshared);
 	} else if (state > 0) {
 		// Reader unlocking
 		int new_state = __atomic_sub(&rwlock->state, 1);
 
 		// If we were the last reader, wake waiting writers
 		if (new_state == 1) { // Was 1, now 0
-			futex_wake(&rwlock->state, 0x7FFFFFFF);
+			__pt_futex_wake(&rwlock->state, 0x7FFFFFFF,
+					rwlock->pshared);
 		}
 	} else {
 		// Not locked
@@ -519,7 +525,8 @@ int pthread_barrier_wait(pthread_barrier_t *barrier)
 		__sync_fetch_and_add(&barrier->generation, 1);
 
 		// Wake all waiting threads
-		futex_wake((int *)&barrier->generation, 0x7FFFFFFF);
+		__pt_futex_wake((volatile int *)&barrier->generation,
+				0x7FFFFFFF, barrier->pshared);
 
 		// This thread returns special value
 		return PTHREAD_BARRIER_SERIAL_THREAD;
@@ -527,7 +534,8 @@ int pthread_barrier_wait(pthread_barrier_t *barrier)
 
 	// Wait for generation to change
 	while (barrier->generation == gen) {
-		futex_wait((int *)&barrier->generation, gen, NULL);
+		__pt_futex_wait((volatile int *)&barrier->generation, gen,
+				barrier->pshared);
 	}
 
 	return 0;

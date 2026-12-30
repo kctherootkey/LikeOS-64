@@ -165,3 +165,15 @@
 -         babl               0.1.128    https://download.gimp.org/babl/0.1/babl-%VERSION%.tar.xz
 -         gegl               0.4.72     https://download.gimp.org/gegl/0.4/gegl-%VERSION%.tar.xz
 -         gimp               3.2.8      https://download.gimp.org/gimp/v3.2/gimp-%VERSION%.tar.xz
+
+# ---- LibreOffice --------------------------------------------------------
+# The office suite.  libreoffice/update.sh takes a new release: it changes the
+# three lines below and the package's version.  The directory on the server has
+# the version without its last number, which counts the candidates for a
+# release.  The dictionaries and translations are unpacked beside the program
+# and belong to the same release; the help is not here, LibreOffice shows the
+# one on the Internet.  The libraries it brings along are in
+# libreoffice-externals, by the list in its own source (download.lst).
+-         libreoffice-dictionaries  26.8.4.1  https://download.documentfoundation.org/libreoffice/src/26.8.4/libreoffice-dictionaries-%VERSION%.tar.xz
+-         libreoffice-translations  26.8.4.1  https://download.documentfoundation.org/libreoffice/src/26.8.4/libreoffice-translations-%VERSION%.tar.xz
+-         libreoffice        26.8.4.1   https://download.documentfoundation.org/libreoffice/src/26.8.4/libreoffice-%VERSION%.tar.xz

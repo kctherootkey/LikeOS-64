@@ -1,0 +1,33 @@
+The file dialog is never higher than the screen.
+
+Copyright (C) 2026 The LikeOS Project
+
+--- a/vcl/unx/gtk3/fpicker/SalGtkFilePicker.cxx
++++ b/vcl/unx/gtk3/fpicker/SalGtkFilePicker.cxx
+@@ -116,6 +116,26 @@
+ #endif
+     }
+     gtk_widget_set_size_request (m_pPreview, -1, -1);
++
++#ifdef __LIKEOS__
++    // GTK asks for a size that is higher than a small screen, and the window
++    // manager leaves it at that: the buttons would be below the screen's edge.
++    GdkWindow* pWindow = gtk_widget_get_window(m_pDialog);
++    GdkMonitor* pMonitor = pWindow ? gdk_display_get_monitor_at_window(
++                                         gtk_widget_get_display(m_pDialog), pWindow)
++                                   : nullptr;
++    if (pMonitor)
++    {
++        const int nTitleBar = 48;
++        GdkRectangle aArea;
++        gdk_monitor_get_workarea(pMonitor, &aArea);
++        int nWidth, nHeight;
++        gtk_window_get_size(GTK_WINDOW(m_pDialog), &nWidth, &nHeight);
++        if (nWidth > aArea.width || nHeight > aArea.height - nTitleBar)
++            gtk_window_resize(GTK_WINDOW(m_pDialog), std::min(nWidth, aArea.width),
++                              std::min(nHeight, aArea.height - nTitleBar));
++    }
++#endif
+ }
+ 
+ SalGtkFilePicker::SalGtkFilePicker( const uno::Reference< uno::XComponentContext >& xContext ) :

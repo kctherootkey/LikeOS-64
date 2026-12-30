@@ -205,16 +205,18 @@ int futex_wait_shared(volatile int *uaddr, int val,
  * deadline instead of restarting from it.  An already-expired deadline waits
  * not at all, as POSIX requires.
  *
- * `abstime' is against CLOCK_REALTIME, the clock POSIX names for all of these
- * interfaces.  NULL waits indefinitely, exactly as futex_wait(..., NULL) does.
+ * `abstime' is against `clock_id'; NULL waits indefinitely, exactly as
+ * futex_wait(..., NULL) does.  `shared' chooses the shared form of the wait.
  */
-int __futex_wait_until_clock(volatile int *uaddr, int val,
-			     const struct timespec *abstime, int clock_id)
+int __futex_wait_deadline(volatile int *uaddr, int val,
+			  const struct timespec *abstime, int clock_id,
+			  int shared)
 {
 	struct timespec now, rel;
 
 	if (!abstime)
-		return futex_wait(uaddr, val, NULL);
+		return shared ? futex_wait_shared(uaddr, val, NULL) :
+				futex_wait(uaddr, val, NULL);
 
 	if (abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000L) {
 		errno = EINVAL;
@@ -238,35 +240,14 @@ int __futex_wait_until_clock(volatile int *uaddr, int val,
 		return -1;
 	}
 
-	return futex_wait(uaddr, val, &rel);
+	return shared ? futex_wait_shared(uaddr, val, &rel) :
+			futex_wait(uaddr, val, &rel);
 }
 
 int __futex_wait_until(volatile int *uaddr, int val,
 		       const struct timespec *abstime)
 {
-	struct timespec now, rel;
-
-	if (!abstime)
-		return futex_wait(uaddr, val, NULL);
-
-	if (abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000L) {
-		errno = EINVAL;
-		return -1;
-	}
-
-	clock_gettime(CLOCK_REALTIME, &now);
-	rel.tv_sec = abstime->tv_sec - now.tv_sec;
-	rel.tv_nsec = abstime->tv_nsec - now.tv_nsec;
-	if (rel.tv_nsec < 0) {
-		rel.tv_nsec += 1000000000L;
-		rel.tv_sec--;
-	}
-	if (rel.tv_sec < 0) {
-		errno = ETIMEDOUT;
-		return -1;
-	}
-
-	return futex_wait(uaddr, val, &rel);
+	return __futex_wait_deadline(uaddr, val, abstime, CLOCK_REALTIME, 0);
 }
 
 /* __futex_wait_until in the shared form, for a word that may live in memory
@@ -275,29 +256,7 @@ int __futex_wait_until(volatile int *uaddr, int val,
 int __futex_wait_until_shared(volatile int *uaddr, int val,
 			      const struct timespec *abstime)
 {
-	struct timespec now, rel;
-
-	if (!abstime)
-		return futex_wait_shared(uaddr, val, NULL);
-
-	if (abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000L) {
-		errno = EINVAL;
-		return -1;
-	}
-
-	clock_gettime(CLOCK_REALTIME, &now);
-	rel.tv_sec = abstime->tv_sec - now.tv_sec;
-	rel.tv_nsec = abstime->tv_nsec - now.tv_nsec;
-	if (rel.tv_nsec < 0) {
-		rel.tv_nsec += 1000000000L;
-		rel.tv_sec--;
-	}
-	if (rel.tv_sec < 0) {
-		errno = ETIMEDOUT;
-		return -1;
-	}
-
-	return futex_wait_shared(uaddr, val, &rel);
+	return __futex_wait_deadline(uaddr, val, abstime, CLOCK_REALTIME, 1);
 }
 
 /* The wake that pairs with the shared waits above. */
