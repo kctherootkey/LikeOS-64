@@ -24,6 +24,9 @@
 
 volatile uint32_t g_smp_up_mode;
 uint64_t g_direct_map_bytes;
+__asm__(".globl __physmap_base, __vmalloc_base\n"
+	".set __physmap_base, 0xFFFF880000000000\n"
+	".set __vmalloc_base, 0xFFFFC90000000000");
 
 void *kalloc(size_t size)
 {
@@ -115,6 +118,13 @@ void tty_printf(tty_t *tty, const char *fmt, ...)
 void spin_report_stall(spinlock_t *lock)
 {
 	kprintf("spinlock %s stalled\n", lock->name ? lock->name : "?");
+	h_abort();
+}
+
+void bug_report_atomic_sleep(const char *file, int line, const char *func)
+{
+	kprintf("sleeping function called from invalid context at %s:%d %s()\n",
+		file, line, func);
 	h_abort();
 }
 

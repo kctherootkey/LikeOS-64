@@ -24,14 +24,14 @@ BIN_DIR = ../../bin
 DEPFLAGS = -MMD -MP
 
 CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
-	-Werror=misleading-indentation -Werror=format-security -O2 -nostdlib \
+	-Werror=misleading-indentation -Werror=format-security -O2 -g -nostdlib \
 	-fno-builtin -fstack-protector-strong \
 	-mno-red-zone -ffreestanding -fPIE -D__LIKEOS__ -I$(LIBC_DIR)/include \
 	-I$(LIBUDEV_DIR)/include -fno-tree-vectorize -fno-strict-aliasing
 
 LDSCRIPT = $(BIN_DIR)/user_dyn.lds
 
-LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --build-id=sha1 --hash-style=gnu \
 	-z now -z relro --eh-frame-hdr \
 	-rpath /lib -dynamic-linker /lib/ld-likeos.so \
 	-L$(LIBC_DIR) -L$(RTLD_DIR) -L$(LIBUDEV_DIR) \
@@ -48,7 +48,7 @@ all: likeos-input-devices
 likeos-input-devices: $(CRT1) $(OBJS) $(LDSCRIPT) $(LIBUDEV_DIR)/libudev.so.1
 	$(LD) $(LDFLAGS) $(CRT1) $(OBJS) $(LIBS) -o $@
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # ---- host tests -------------------------------------------------------------

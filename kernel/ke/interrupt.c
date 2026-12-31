@@ -6,17 +6,24 @@
 #include <kernel/ke/irq_internal.h>
 #include <kernel/ke/hrtimer.h>
 #include <kernel/ke/interrupt.h>
+#include <kernel/dev/usb/usb_serial.h>
 #include <kernel/dev/usb/xhci.h>
 #include <kernel/ke/timer.h>
+#include <kernel/mm/layout.h>
 #include <kernel/mm/memory.h>
+#include <kernel/mm/pti.h>
 #include <kernel/ke/sched.h>
 #include <kernel/hal/serial.h>
 #include <kernel/ke/signal.h>
 #include <kernel/io/tty.h>
 #include <kernel/hal/lapic.h>
 #include <kernel/hal/efi.h>
+#include <kernel/ke/cpu_area.h>
 #include <kernel/ke/percpu.h>
+#include <kernel/ke/unwind.h>
+#include <kernel/ke/modmap.h>
 #include <kernel/ke/smp.h>
+#include <kernel/ke/umip.h>
 #include <kernel/net/net.h>
 #include <kernel/dev/nic/e1000.h>
 #include <kernel/net/softirq.h>
@@ -28,15 +35,66 @@
 // Safe to call from exception context: PTY path is lock-free (ring buffer);
 // console TTY path holds a brief spinlock — acceptable since we're about to
 // kill the process anyway.
+//
+// What goes to a TTY goes to the kernel log as well: a terminal is closed, or
+// its program was what crashed.  (The kernel console does that by itself.)
+static task_t *g_user_report_unlogged; // whose report is not to be logged
+
+static void crash_log_text(const char *text, int serial)
+{
+	int len = (int)kstrlen(text);
+
+	if (g_user_report_unlogged &&
+	    g_user_report_unlogged == sched_current())
+		return;
+	klog_append(text, len);
+	if (serial)
+		usbserial_log_write(text, (uint32_t)len);
+}
+
+/* A program with more rights than whoever started it: its registers and
+ * addresses are not for the terminal it was started from. */
+static int crash_is_private(task_t *t)
+{
+	return t && !task_dumpable(t);
+}
+
 static void __attribute__((format(printf, 2, 3)))
 task_tty_printf(task_t *t, const char *fmt, ...)
 {
-	char buf[256];
+	char buf[320];
+	int private = crash_is_private(t);
 	va_list args;
 	__builtin_va_start(args, fmt);
 	kvsnprintf(buf, sizeof(buf), fmt, args);
 	__builtin_va_end(args);
-	tty_printf(t ? t->ctty : NULL, "%s", buf);
+	if (!private)
+		tty_printf(t ? t->ctty : NULL, "%s", buf);
+	/* (the console's TTY has a copy on the USB serial line already) */
+	if (private || (t && t->ctty))
+		crash_log_text(buf, private || t->ctty != tty_get_console());
+}
+
+/* What the terminal of such a program gets instead. */
+static void crash_tell_private(task_t *t, const char *signame)
+{
+	if (crash_is_private(t) && t->ctty)
+		tty_printf(t->ctty,
+			   "%.32s[%d]: ended by %s; it has rights its user has not, so the report is only in the kernel log\n",
+			   t->comm, t->tgid, signame);
+}
+
+// Only to the kernel log, which only root can read: what says where the
+// kernel is.
+static void __attribute__((format(printf, 1, 2)))
+crash_log_printf(const char *fmt, ...)
+{
+	char buf[320];
+	va_list args;
+	__builtin_va_start(args, fmt);
+	kvsnprintf(buf, sizeof(buf), fmt, args);
+	__builtin_va_end(args);
+	crash_log_text(buf, 1);
 }
 
 #define PS2_STATUS_PORT 0x64
@@ -96,9 +154,16 @@ static void ps2_drain_output(void)
 // ACPI SCI dispatch (from oslikeos.c)
 extern int acpi_sci_dispatch(void);
 
-static struct idt_entry idt[IDT_ENTRIES];
+/* Among the constants: nothing changes it after idt_init(), and those become
+ * read-only wherever they are mapped (mm_remap_kernel_with_nx). */
+__asm__(".pushsection .rodata\n"
+	".balign 4096\n"
+	"idt:\n"
+	".zero 4096\n"
+	".popsection");
+extern struct idt_entry idt[IDT_ENTRIES];
 static struct idt_descriptor idt_desc;
-static struct tss_entry tss; // BSP TSS
+static struct tss_entry tss; // BSP TSS, until it has its own area
 
 // ============================================================================
 // INTERRUPT / IST STACK LAYOUT (guard pages)
@@ -108,17 +173,10 @@ static struct tss_entry tss; // BSP TSS
 // memory.  Layout per stack:
 //
 //   [base + 0          .. base + PAGE_SIZE - 1]   NOT PRESENT (guard)
-//   [base + PAGE_SIZE  .. base + TOTAL_SIZE - 1]  present + writable (usable)
+//   [base + PAGE_SIZE  .. base + PAGE_SIZE + IST_STACK_SIZE - 1]  usable
 //
-// The TSS RSP0 / IST pointers are set to (base + TOTAL_SIZE) so the CPU
-// starts using the stack just below the usable region's top.
-// mm_mark_guard_page() is called on 'base' during tss_init() / tss_init_ap()
-// to make the guard page not-present.  Arrays are page-aligned so the guard
-// occupies exactly one 4 KB PTE without overlapping adjacent variables.
-
-// Usable sizes (same as before — we add one guard page on top)
-#define IRQ_USABLE_SIZE 16384
-#define IRQ_TOTAL_SIZE (PAGE_SIZE + IRQ_USABLE_SIZE)
+// Each processor has its own ones: kernel/ke/cpu_area.h.  The four here serve
+// the boot processor until then.
 
 // IST (Interrupt Stack Table) stacks for critical exceptions that need
 // guaranteed separate stacks (double fault, NMI, machine check).
@@ -136,52 +194,31 @@ static struct tss_entry tss; // BSP TSS
 // chain of triggering the guard.  Bumping to 8 KiB gives every IST
 // handler a comfortable margin while keeping the guard page below for
 // detection of any real runaway.
-//
-// Per-CPU rows are static arrays of IST_TOTAL_SIZE; the row stride
-// MUST be a multiple of PAGE_SIZE so each AP's guard lands on its own
-// 4 KiB PTE.  4096 + 8192 = 12288 = 3·PAGE_SIZE — OK.
-#define IST_USABLE_SIZE 8192
-#define IST_TOTAL_SIZE (PAGE_SIZE + IST_USABLE_SIZE)
-/* The stack begins below one 16-byte slot, whose first half holds the CPU's
- * per-CPU pointer: see ist_set_percpu(). */
-#define IST_TOP (IST_TOTAL_SIZE - 16)
-_Static_assert((IST_TOTAL_SIZE & (PAGE_SIZE - 1)) == 0,
-	       "IST_TOTAL_SIZE must be a multiple of PAGE_SIZE so per-AP "
-	       "stack rows are page-aligned and guard pages do not "
-	       "overlap adjacent CPUs' stacks");
 
 // IST stack assignments:
 //   IST1 = Double Fault (#DF, INT 8)  - CRITICAL: prevents triple fault
 //   IST2 = NMI (INT 2)                - can interrupt at any time
 //   IST3 = Machine Check (#MC, INT 18) - similar to NMI
+//   IST4 = Debug exception (#DB, INT 1) - can come at the first instruction of
+//          a system call, with the program's stack pointer
 
-// BSP stacks — must be page-aligned so guard page does not overlap neighbours
-static uint8_t interrupt_stack[IRQ_TOTAL_SIZE]
-	__attribute__((aligned(PAGE_SIZE)));
+static uint8_t early_ist_stacks[4][IST_STACK_SIZE]
+	__attribute__((aligned(16)));
 
-// BSP IST stacks
-static uint8_t bsp_ist1_stack[IST_TOTAL_SIZE]
-	__attribute__((aligned(PAGE_SIZE))); // Double Fault
-static uint8_t bsp_ist2_stack[IST_TOTAL_SIZE]
-	__attribute__((aligned(PAGE_SIZE))); // NMI
-static uint8_t bsp_ist3_stack[IST_TOTAL_SIZE]
-	__attribute__((aligned(PAGE_SIZE))); // Machine Check
+__no_stack_protector int interrupt_stack_bounds(uint64_t sp, uint64_t *lo,
+						uint64_t *hi)
+{
+	for (int i = 0; i < 4; i++) {
+		uint64_t base = (uint64_t)early_ist_stacks[i];
 
-// Per-CPU TSS for SMP (index 0 = BSP, 1..MAX_CPUS-1 = APs)
-#define MAX_CPUS_TSS 64
-static struct tss_entry ap_tss[MAX_CPUS_TSS] __attribute__((aligned(16)));
-static uint8_t ap_interrupt_stacks[MAX_CPUS_TSS][IRQ_TOTAL_SIZE]
-	__attribute__((aligned(PAGE_SIZE)));
-
-// Per-AP IST stacks — IRQ_TOTAL_SIZE = 5*PAGE_SIZE, IST_TOTAL_SIZE = 3*PAGE_SIZE
-// (1 guard + 8 KiB usable), so every row starts at a page boundary (the
-// _Static_assert above on IST_TOTAL_SIZE % PAGE_SIZE enforces this).
-static uint8_t ap_ist1_stacks[MAX_CPUS_TSS][IST_TOTAL_SIZE]
-	__attribute__((aligned(PAGE_SIZE))); // Double Fault
-static uint8_t ap_ist2_stacks[MAX_CPUS_TSS][IST_TOTAL_SIZE]
-	__attribute__((aligned(PAGE_SIZE))); // NMI
-static uint8_t ap_ist3_stacks[MAX_CPUS_TSS][IST_TOTAL_SIZE]
-	__attribute__((aligned(PAGE_SIZE))); // Machine Check
+		if (sp <= base || sp > base + IST_STACK_SIZE)
+			continue;
+		*lo = base;
+		*hi = base + IST_STACK_SIZE;
+		return 1;
+	}
+	return cpu_area_stack_bounds(sp, lo, hi);
+}
 
 static void my_memset(void *dest, int val, size_t len)
 {
@@ -419,7 +456,8 @@ void idt_init()
 	}
 
 	idt_set_entry(0, (uint64_t)isr0, 0x08, 0x8E);
-	idt_set_entry(1, (uint64_t)isr1, 0x08, 0x8E);
+	idt_set_entry_ist(1, (uint64_t)isr1, 0x08, 0x8E,
+			  4); // Debug exception -> IST4
 	idt_set_entry_ist(2, (uint64_t)isr2, 0x08, 0x8E, 2); // NMI -> IST2
 	/* Breakpoint (int3) is reachable FROM USER MODE, so its gate is DPL 3
 	 * (0xEE) rather than DPL 0 like every other entry here.
@@ -541,6 +579,11 @@ void idt_init()
 	kprintf("IDT initialized\n");
 }
 
+const void *interrupts_idt(void)
+{
+	return idt;
+}
+
 static const char *exception_messages[] = { "Division by Zero",
 					    "Debug",
 					    "Non-Maskable Interrupt",
@@ -649,26 +692,6 @@ static void oops_rip_bytes(uint64_t rip)
 		kprintf("\n");
 	}
 #endif /* DEBUG */
-}
-
-/* Walk the RBP frame chain and print return addresses via kprintf */
-static void oops_stack_trace(uint64_t rbp, uint64_t fault_rip)
-{
-	kprintf("\nCall Trace:\n");
-	kprintf("  [<%016llx>] (fault RIP)\n", fault_rip);
-	int depth = 0;
-	while (is_kernel_addr(rbp) && depth < 20) {
-		uint64_t *frame = (uint64_t *)rbp;
-		uint64_t ret_addr = frame[1]; /* [rbp+8] = return address */
-		uint64_t next_rbp = frame[0]; /* [rbp+0] = saved RBP */
-		if (!ret_addr || !is_kernel_addr(ret_addr))
-			break;
-		kprintf("  [<%016llx>]\n", ret_addr);
-		if (next_rbp <= rbp) /* prevent loops / upward drift */
-			break;
-		rbp = next_rbp;
-		depth++;
-	}
 }
 
 /* Decode page-fault error code bits into human-readable form.
@@ -796,205 +819,148 @@ static void oops_pf_decode(uint64_t err, uint64_t cr2)
  *   * Per-CPU `g_oops_in_progress` short-circuits same-CPU recursion to
  *     a one-line halt — no further regs/PTE/locks touched.
  *
- *   * `g_oops_writer` is a global atomic CAS-claim: only one CPU at a
- *     time gets to be the active oops printer.  Any other CPU that
- *     simultaneously oopses spins waiting for the first one to finish.
- *     (We do this *instead of* halting the others, which is what caused
- *     the deadlock above.)
+ *   * report_begin() (bug.c) lets one CPU at a time print a report; any
+ *     other that has one waits, for a few seconds at most, and halts when
+ *     this one was the machine's last.  (We do this *instead of* halting
+ *     the others, which is what caused the deadlock above.)
  *
- *   * Other CPUs are halted only AFTER all printing has completed —
- *     see the call to smp_halt_others() at the bottom of kernel_oops.
- *     By then console_lock is no longer needed.
+ *   * Other CPUs are halted only AFTER all printing has completed --
+ *     see report_stop_others() at the bottom of kernel_oops.  By then
+ *     console_lock is no longer needed.
+ *
+ *   * The list of tasks comes first, where it scrolls away: what tells
+ *     the cause stays on the screen, and the line that sums it up is the
+ *     last one.  The list follows pointers that may be what is broken, so
+ *     a fault in it only cuts it short.
  *
  *   * Recursion-safe printer: even the recursive-entry path uses kprintf
  *     because console_lock itself is recursion-safe via try-acquisition
  *     semantics in our serial path — at worst the inner line is dropped.
  */
 static volatile uint32_t g_oops_in_progress[MAX_CPUS];
-static volatile uint32_t g_oops_writer =
-	0xFFFFFFFFu; /* CPU id of active printer, or ~0 */
+/* The report whose list of tasks is being printed. */
+static volatile uint32_t g_oops_tasks_cpu; /* CPU id + 1, or 0 */
+static const char *g_oops_reason;
+static uint64_t *g_oops_regs;
+
+/* Did the exception entry of this very stack store this frame? */
+static int oops_regs_valid(const uint64_t *regs)
+{
+	uint64_t here = (uint64_t)__builtin_frame_address(0);
+
+	return !((uint64_t)regs & 7) && (uint64_t)regs > here &&
+	       (uint64_t)regs - here < KERNEL_STACK_SIZE;
+}
+
+/* A fault while a report of this CPU was being printed.  One line, and if
+ * not even that works, none. */
+static void oops_in_report(uint32_t depth, uint32_t cpu, uint64_t *regs)
+{
+	if (depth == 1 && oops_regs_valid(regs))
+		kprintf("\n[oops: a fault in the report itself, CPU %u, INT %llu at %pS -- halting]\n",
+			cpu, (unsigned long long)regs[REGS_INTNO],
+			(void *)regs[REGS_RIP]);
+	else if (depth == 1)
+		kprintf("\n[oops: recursive entry on CPU %u -- halting]\n",
+			cpu);
+	if (depth <= 2)
+		report_stop_others();
+	report_halt();
+}
 
 void kernel_oops(const char *reason, uint64_t *regs)
 {
 	__asm__ volatile("cli" ::: "memory");
+	console_break_lock();
 	serial_set_sync(); /* the report must reach the serial log */
 
 	/* Determine our CPU id, but don't fault doing it: percpu/GS may not be
      * set up (early boot) or may itself be the thing that broke. */
-	uint32_t cpu_id_safe = read_gs_base_msr() ? this_cpu_id() : 0;
-	if (cpu_id_safe >= MAX_CPUS)
-		cpu_id_safe = 0;
+	uint32_t cpu = report_cpu();
+	uint32_t depth = __atomic_fetch_add(&g_oops_in_progress[cpu], 1,
+					    __ATOMIC_ACQ_REL);
 
-	if (__atomic_exchange_n(&g_oops_in_progress[cpu_id_safe], 1,
-				__ATOMIC_ACQ_REL)) {
-		/* Recursive entry on the same CPU — almost certainly a fault
-         * inside our own printers.  Don't try to print anything that
-         * touches regs again; just halt. */
-		kprintf("\n[oops: recursive entry on CPU %u — halting]\n",
-			cpu_id_safe);
-		for (;;)
-			__asm__ volatile("cli; hlt");
+	if (depth == 1 && g_oops_tasks_cpu == cpu + 1) {
+		/* The list of tasks is damaged: the report goes on without. */
+		kprintf("  (the list cannot be read any further)\n");
+		reason = g_oops_reason;
+		regs = g_oops_regs;
+		g_oops_tasks_cpu = 0;
+	} else if (depth) {
+		oops_in_report(depth, cpu, regs);
+	} else {
+		report_begin();
+		console_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+		g_oops_reason = reason;
+		g_oops_regs = regs;
+		g_oops_tasks_cpu = cpu + 1;
+		sched_print_tasks();
+		g_oops_tasks_cpu = 0;
 	}
 
-	/* Claim the global oops-writer slot.  Concurrent oopses on other CPUs
-     * spin here until we're done printing; they then take over and print
-     * their own report.  This serialises output WITHOUT halting the other
-     * CPUs first (which would deadlock the printer if they were holding
-     * console_lock).  No timeout — we'd rather wait than print into a
-     * lock that the previous writer still owns.
-     *
-     * Note: this CAS is the ONLY place we synchronise with other CPUs
-     * before printing.  We never call smp_halt_others() here.  Other
-     * CPUs are halted at the very END of kernel_oops, after all kprintf
-     * calls have released console_lock for the last time. */
-	uint32_t expected = 0xFFFFFFFFu;
-	while (!__atomic_compare_exchange_n(
-		&g_oops_writer, &expected, cpu_id_safe,
-		/* weak */ 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-		if (expected == cpu_id_safe)
-			break; /* shouldn't happen, but be defensive */
-		expected = 0xFFFFFFFFu;
-		__asm__ volatile("pause" ::: "memory");
-	}
-
-	/* Sanity-check regs.  If it isn't a canonical kernel pointer, we
-     * cannot dereference it — print what we can and halt.  This is what
-     * was crashing recursively: the fault inside the page-table walk in
-     * oops_pf_decode caused exception_handler to re-enter kernel_oops
-     * with a regs frame on the new (recursive) fault stack, and at some
-     * point in the cascade the value we read back from -0x90(%rbp) here
-     * was no longer a valid pointer. */
-	if (!regs || !is_kernel_addr((uint64_t)regs)) {
-		kprintf("\n");
-		kprintf("============================================================\n");
-		kprintf("Oops: %s\n", reason ? reason : "kernel exception");
-		kprintf("(regs pointer invalid: %p — cannot decode register frame.\n",
-			(void *)regs);
-		kprintf(" Likely a recursive fault inside the oops handler on CPU %u.)\n",
-			cpu_id_safe);
-		kprintf("============================================================\n");
-		kprintf("System halted.\n");
-		for (;;)
-			__asm__ volatile("cli; hlt");
+	/* Sanity-check regs: without a frame that can be read, the calls that
+	 * led here are all there is to say. */
+	if (!oops_regs_valid(regs)) {
+		kprintf("\nOops: %s\n", reason ? reason : "kernel exception");
+		kprintf("(regs pointer invalid: %px)\n", (void *)regs);
+		report_who();
+		dump_stack();
+		report_kernel(1);
+		kprintf("---[ end Oops: %s ]---\n",
+			reason ? reason : "kernel exception");
+		report_stop_others();
+		report_halt();
 	}
 
 	uint64_t rip = regs[REGS_RIP];
-	uint64_t rsp = regs[REGS_RSP];
-	uint64_t rbp = regs[REGS_RBP];
-	uint64_t cs = regs[REGS_CS];
-	uint64_t rflags = regs[REGS_RFLAGS];
 	uint64_t int_no = regs[REGS_INTNO];
 	uint64_t err_code = regs[REGS_ERRC];
-	int user_mode = (cs & 0x3) == 0x3;
-
-	uint64_t cr2, cr3, cr4;
-	__asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-	__asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-	__asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
-
-	console_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
-
-	kprintf("\n");
-	kprintf("============================================================\n");
-	kprintf("Oops: %s\n", reason ? reason : "kernel exception");
-	kprintf("============================================================\n");
-
-	/* Exception identity */
+	int syscall_nr = read_gs_base_msr() ? this_cpu()->current_syscall_nr :
+					      -1;
 	const char *exc_name =
 		(int_no < 32) ? exception_messages[int_no] : "Unknown";
-	kprintf("Exception : INT %llu  (%s)\n", int_no, exc_name);
-	kprintf("Mode      : %s\n", user_mode ? "user" : "kernel");
+	uint64_t cr2;
 
-	/* CPU / thread identification (GS may be unset during early boot) */
-	uint32_t cpu_id = 0;
-	task_t *cur = NULL;
-	if (read_gs_base_msr()) {
-		cpu_id = this_cpu_id();
-		cur = sched_current();
-		percpu_t *pcpu = this_cpu();
-		int syscall_nr = pcpu ? pcpu->current_syscall_nr : -1;
-		kprintf("CPU       : %u\n", cpu_id);
-		if (cur) {
-			kprintf("Process   : pid=%d tgid=%d comm=\"%s\"\n",
-				cur->id, cur->tgid,
-				cur->comm[0] ? cur->comm : "(anon)");
-			kprintf("Thread    : tid=%d\n", cur->id);
-		}
-		if (syscall_nr >= 0)
-			kprintf("Syscall   : nr=%d (in-progress)\n",
-				syscall_nr);
-		else
-			kprintf("Syscall   : not in syscall\n");
-	} else {
-		kprintf("CPU       : (GS not set — early boot)\n");
-	}
+	__asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
 
-	/* Instruction / stack pointers */
-	kprintf("\n--- Fault Location ---\n");
-	kprintf("RIP       : 0x%016llx\n", rip);
-	kprintf("RSP       : 0x%016llx\n", rsp);
-	kprintf("RFLAGS    : 0x%016llx\n", rflags);
-	kprintf("CS        : 0x%04llx\n", cs);
-
-	/* Page-fault specific info */
-	if (int_no == 14) {
-		kprintf("\n--- Page Fault ---\n");
+	kprintf("\n============================================================\n");
+	kprintf("Oops: %s\n", reason ? reason : "kernel exception");
+	kprintf("Exception : INT %llu  (%s) in %s mode, error code %04llx\n",
+		int_no, exc_name,
+		(regs[REGS_CS] & 0x3) == 0x3 ? "user" : "kernel", err_code);
+	if (int_no == 14)
 		oops_pf_decode(err_code, cr2);
-	} else if (err_code) {
-		kprintf("Error Code: 0x%016llx\n", err_code);
-	}
-
-	/* Full register dump */
-	kprintf("\n--- Registers ---\n");
-	kprintf("RAX: 0x%016llx  RBX: 0x%016llx  RCX: 0x%016llx\n",
-		regs[REGS_RAX], regs[REGS_RBX], regs[REGS_RCX]);
-	kprintf("RDX: 0x%016llx  RSI: 0x%016llx  RDI: 0x%016llx\n",
-		regs[REGS_RDX], regs[REGS_RSI], regs[REGS_RDI]);
-	kprintf("RBP: 0x%016llx  RSP: 0x%016llx\n", rbp, rsp);
-	kprintf("R8 : 0x%016llx  R9 : 0x%016llx  R10: 0x%016llx\n",
-		regs[REGS_R8], regs[REGS_R9], regs[REGS_R10]);
-	kprintf("R11: 0x%016llx  R12: 0x%016llx  R13: 0x%016llx\n",
-		regs[REGS_R11], regs[REGS_R12], regs[REGS_R13]);
-	kprintf("R14: 0x%016llx  R15: 0x%016llx\n", regs[REGS_R14],
-		regs[REGS_R15]);
-	kprintf("CR2: 0x%016llx  CR3: 0x%016llx  CR4: 0x%016llx\n", cr2, cr3,
-		cr4);
+	report_registers(regs);
 
 	/* Faulting-instruction bytes (post-mortem disassembly) */
 	oops_rip_bytes(rip);
 
-	/* Stack trace */
-	oops_stack_trace(rbp, rip);
-
-	/* Scheduler state */
-	kprintf("\n--- Scheduler State ---\n");
-	sched_print_tasks();
-
-	kprintf("\n============================================================\n");
+	if (syscall_nr >= 0)
+		kprintf("Syscall   : nr=%d (in-progress)\n", syscall_nr);
+	report_who();
+	if (int_no == 6)
+		report_bug(regs);
+	kprintf("RIP: %04llx:%pS\n", (unsigned long long)regs[REGS_CS],
+		(void *)rip);
+	show_trace_regs(regs);
+	report_kernel(1);
+	kprintf("---[ end Oops: %s at %pS ]---\n",
+		reason ? reason : "kernel exception", (void *)rip);
 	kprintf("System halted.\n");
-	console_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
 
 	/* All printing done — NOW safe to stop the other CPUs.  Doing this
      * earlier would risk console_lock being held by a CPU we just parked,
      * causing kprintf to deadlock and the system to hang silently.
-     * Best-effort: skip if SMP isn't initialised.  Note we keep this
-     * CPU's oops-writer claim — we are about to halt forever, releasing
-     * it would just let the next faulting CPU print on top of us. */
-	if (sched_is_smp()) {
-		smp_halt_others();
-	}
-
-	/* Halt this CPU.  exception_handler's epilogue will spin on hlt
-     * with IRQs disabled too, but make it explicit here so the function
-     * is self-contained — there are kernel paths that may call
-     * kernel_oops() directly in the future. */
-	for (;;)
-		__asm__ volatile("cli; hlt");
+     * report_begin() has no report_end(): we are about to halt forever, and
+     * the next faulting CPU would only print on top of us. */
+	report_stop_others();
+	report_halt();
 }
 
 void panic(const char *fmt, ...)
 {
 	__asm__ volatile("cli" ::: "memory");
+	console_break_lock();
 	serial_set_sync();
 	char msg[256];
 	va_list ap;
@@ -1002,24 +968,169 @@ void panic(const char *fmt, ...)
 	kvsnprintf(msg, sizeof(msg), fmt, ap);
 	__builtin_va_end(ap);
 
+	size_t len = kstrlen(msg);
+
+	if (len && msg[len - 1] == '\n')
+		msg[len - 1] = '\0';
+	/* A fault from here on is one in a report. */
+	uint32_t cpu = report_cpu();
+	uint32_t depth = __atomic_fetch_add(&g_oops_in_progress[cpu], 1,
+					    __ATOMIC_ACQ_REL);
+
+	if (depth) {
+		if (depth == 1)
+			kprintf("\nKERNEL PANIC: %s\n", msg);
+		oops_in_report(depth, cpu, NULL);
+	}
+	report_begin();
 	console_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
 	kprintf("\n============================================================\n");
 	kprintf("KERNEL PANIC: %s\n", msg);
-	kprintf("============================================================\n");
-	console_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+	report_who();
+	dump_stack();
+	report_kernel(1);
+	kprintf("---[ end KERNEL PANIC: %s ]---\n", msg);
 
-	for (;;) {
-		__asm__ volatile("hlt");
-	}
+	/* As in kernel_oops(): only now. */
+	report_stop_others();
+	report_halt();
+}
+
+/* The whole crash of a program in one line:
+ *
+ *   cat[44]: segfault at 10 ip 00007f0012341234 sp 00007ffc00001000 error 4
+ *   (read, page not present) in libfoo.so.1[1234,7f0012341000+5000] (build
+ *   ID 0123456789ab)
+ *
+ * In the brackets are the address in the file, as the tools for ELF files
+ * count it, and the mapping it is in. */
+/* The error code as the program may know it: whether there is a page at an
+ * address of the kernel is none of its business. */
+static uint64_t crash_error(const uint64_t *regs, uint64_t int_no, uint64_t cr2)
+{
+	return regs[REGS_ERRC] | (int_no == 14 && cr2 >= TASK_SIZE);
+}
+
+static void report_crash_line(task_t *cur, const uint64_t *regs,
+			      const char *signame, uint64_t cr2,
+			      uint64_t int_no, const char *what)
+{
+	uint64_t rip = regs[REGS_RIP];
+	struct modmap m;
+	char cause[48], in[MODMAP_PATH_MAX + 96] = "", id[MODMAP_ID_TEXT];
+
+	if (int_no == 14)
+		ksnprintf(cause, sizeof(cause), "segfault at %llx",
+			  (unsigned long long)cr2);
+	else if (int_no < 32)
+		ksnprintf(cause, sizeof(cause), "trap %s",
+			  exception_messages[int_no]);
+	else
+		ksnprintf(cause, sizeof(cause), "%s", signame);
+	if (rip < TASK_SIZE && modmap_find(cur, rip, &m) && m.bias_known)
+		ksnprintf(in, sizeof(in),
+			  " in %.48s[%llx,%llx+%llx] (build ID %s)",
+			  modmap_name(&m), (unsigned long long)(rip - m.bias),
+			  (unsigned long long)m.map_start,
+			  (unsigned long long)(m.map_end - m.map_start),
+			  modmap_id_text(id, &m, 12));
+	task_tty_printf(cur, "%.32s[%d]: %s ip %016llx sp %016llx error %llx (%s)%s\n",
+			cur ? cur->comm : "?", cur ? cur->tgid : -1, cause,
+			(unsigned long long)rip,
+			(unsigned long long)regs[REGS_RSP],
+			(unsigned long long)crash_error(regs, int_no, cr2),
+			what, in);
 }
 
 #ifdef CRASH_VERBOSE
+/* Possible return addresses that are shown, and how much of the stack is
+ * searched for them. */
+#define CRASH_CHAIN_MAX 24
+#define CRASH_CHAIN_BYTES 2048
+/* So many files are listed; and so often the region table is searched for
+ * them, which is over in some ten milliseconds. */
+#define CRASH_FILES_MAX 200
+#define CRASH_SEARCHES_MAX 20000
+
+/* One loaded file.  Run-time address - load bias = address in the file. */
+static int crash_module_line(char *buf, size_t size, const struct modmap *m)
+{
+	char id[MODMAP_ID_TEXT];
+
+	if (!m->bias_known)
+		return ksnprintf(buf, size,
+				 "  %016llx-%016llx %s (load bias unknown)\n",
+				 (unsigned long long)m->start,
+				 (unsigned long long)m->end, m->path);
+	return ksnprintf(buf, size,
+			 "  %016llx-%016llx %s (load bias 0x%llx, build ID %s)\n",
+			 (unsigned long long)m->start,
+			 (unsigned long long)m->end, m->path,
+			 (unsigned long long)m->bias, modmap_id_text(id, m, 0));
+}
+
+/* An address as module+offset, with enough of the build ID to find it in the
+ * list of files; or what kind of memory it is in. */
+static void crash_place(task_t *cur, uint64_t addr, char *buf, size_t size)
+{
+	char id[MODMAP_ID_TEXT];
+	struct modmap m;
+	int n;
+
+	/* (nor does it get to know what is at an address of the kernel) */
+	if (addr >= TASK_SIZE) {
+		ksnprintf(buf, size, "not mapped");
+	} else if (modmap_find(cur, addr, &m)) {
+		n = modmap_text(buf, size, &m, addr);
+		if (n > 0 && (size_t)n < size)
+			ksnprintf(buf + n, size - (size_t)n, " (build ID %s)",
+				  modmap_id_text(id, &m, 12));
+	} else if (m.kind == MODMAP_ANON) {
+		ksnprintf(buf, size, "%s %llx-%llx %c%c%c", m.path,
+			  (unsigned long long)m.map_start,
+			  (unsigned long long)m.map_end,
+			  (m.map_prot & 1) ? 'r' : '-',
+			  (m.map_prot & 2) ? 'w' : '-',
+			  (m.map_prot & 4) ? 'x' : '-');
+	} else {
+		ksnprintf(buf, size, "not mapped");
+	}
+}
+
+/* A program that crashes again and again must not push everything else out of
+ * the kernel log: three reports in ten seconds.  The caller has the report to
+ * itself. */
+static int crash_log_allowed(void)
+{
+	static uint64_t since;
+	static int count;
+	uint64_t now = timer_ticks();
+
+	if (!count || now - since > timer_s_to_ticks(10)) {
+		since = now;
+		count = 0;
+	}
+	return ++count <= 3;
+}
+
 static void report_userspace_crash_detailed(task_t *cur, uint64_t *regs,
 					    int signum, const char *signame,
 					    uint64_t cr2, uint64_t int_no)
 {
 	(void)signum;
-	uint64_t err_code = regs[REGS_ERRC];
+	/* addresses worth a line, and the files they are in */
+	uint64_t chain[CRASH_CHAIN_MAX];
+	uint64_t seen[CRASH_CHAIN_MAX + 2];
+	int nchain = 0, nseen = 0, listed = 0, more = 0;
+	uint32_t searches = CRASH_SEARCHES_MAX;
+	char line[320];
+	struct modmap m;
+
+	/* One report at a time, and on one processor. */
+	percpu_preempt_disable();
+	report_begin();
+	g_user_report_unlogged = crash_log_allowed() ? NULL : cur;
+	uint64_t err_code = crash_error(regs, int_no, cr2);
 	uint64_t rip = regs[REGS_RIP];
 	uint64_t rsp = regs[REGS_RSP];
 	uint64_t rbp = regs[REGS_RBP];
@@ -1053,40 +1164,16 @@ static void report_userspace_crash_detailed(task_t *cur, uint64_t *regs,
 
 	task_tty_printf(cur, "\n========================================\n");
 	task_tty_printf(cur, "USERSPACE CRASH\n\n");
-	task_tty_printf(cur, "Process:   %s\n", cur ? cur->comm : "?");
-	task_tty_printf(cur, "PID:       %d\n", cur ? cur->tgid : -1);
-	task_tty_printf(cur, "Thread:    %d\n", cur ? (int)cur->id : -1);
-	task_tty_printf(cur, "CPU:       %u\n\n", this_cpu_id());
-	task_tty_printf(cur, "Signal:    %s\n", signame);
-	task_tty_printf(cur, "Reason:    %s\n", reason);
-	if (int_no == 14 || (int_no == (uint64_t)-2 && cr2))
-		task_tty_printf(cur, "Fault VA:  %016llx\n", cr2);
-	task_tty_printf(cur, "Access:    %s\n", access);
-	task_tty_printf(cur, "Mode:      user\n\n");
-	/* err_code is the smoking gun for #GP / #PF.  For #GP: zero ⇒
-     * instruction-level cause (SSE alignment, non-canonical operand,
-     * privileged instruction); non-zero ⇒ segment selector index +
-     * EXT/IDT/TI bits.  For #PF: bit 0 P, bit 1 W, bit 2 U, bit 3 RSVD,
-     * bit 4 I/D, bit 5 PK, bit 15 SGX. */
-	task_tty_printf(cur, "err_code:  %016llx\n", err_code);
-	task_tty_printf(cur, "RIP:       %016llx\n", rip);
-	task_tty_printf(cur, "RSP:       %016llx\n", rsp);
-	task_tty_printf(cur, "RBP:       %016llx\n\n", rbp);
-	task_tty_printf(cur, "Registers:\n");
-	task_tty_printf(cur, "RAX: %016llx  RBX: %016llx\n", regs[REGS_RAX],
-			regs[REGS_RBX]);
-	task_tty_printf(cur, "RCX: %016llx  RDX: %016llx\n", regs[REGS_RCX],
-			regs[REGS_RDX]);
-	task_tty_printf(cur, "RSI: %016llx  RDI: %016llx\n", regs[REGS_RSI],
-			regs[REGS_RDI]);
-	task_tty_printf(cur, "R8:  %016llx  R9:  %016llx\n", regs[REGS_R8],
-			regs[REGS_R9]);
-	task_tty_printf(cur, "R10: %016llx  R11: %016llx\n", regs[REGS_R10],
-			regs[REGS_R11]);
-	task_tty_printf(cur, "R12: %016llx  R13: %016llx\n", regs[REGS_R12],
-			regs[REGS_R13]);
-	task_tty_printf(cur, "R14: %016llx  R15: %016llx\n", regs[REGS_R14],
-			regs[REGS_R15]);
+	task_tty_printf(cur, "RAX: %016llx  RBX: %016llx  RCX: %016llx\n",
+			regs[REGS_RAX], regs[REGS_RBX], regs[REGS_RCX]);
+	task_tty_printf(cur, "RDX: %016llx  RSI: %016llx  RDI: %016llx\n",
+			regs[REGS_RDX], regs[REGS_RSI], regs[REGS_RDI]);
+	task_tty_printf(cur, "RBP: %016llx  R8:  %016llx  R9:  %016llx\n",
+			rbp, regs[REGS_R8], regs[REGS_R9]);
+	task_tty_printf(cur, "R10: %016llx  R11: %016llx  R12: %016llx\n",
+			regs[REGS_R10], regs[REGS_R11], regs[REGS_R12]);
+	task_tty_printf(cur, "R13: %016llx  R14: %016llx  R15: %016llx\n",
+			regs[REGS_R13], regs[REGS_R14], regs[REGS_R15]);
 	task_tty_printf(cur, "RFLAGS: %016llx\n", regs[REGS_RFLAGS]);
 
 	/* User-segment / TLS state.  If FS_BASE or GS_BASE got clobbered to a
@@ -1113,11 +1200,13 @@ static void report_userspace_crash_detailed(task_t *cur, uint64_t *regs,
 				 (fs_base >> 47) != 0x1FFFFULL) ?
 					"  (NON-CANONICAL!)" :
 					"");
-		task_tty_printf(cur, "GS_BASE:        %016llx\n", gs_base);
-		task_tty_printf(cur, "KERNEL_GS_BASE: %016llx\n", kgs_base);
+		/* In here the two are exchanged: the program's own is the
+		 * one that waits for the SWAPGS on the way out. */
+		task_tty_printf(cur, "GS_BASE:        %016llx\n", kgs_base);
+		crash_log_printf("kernel GS:      %016llx\n", gs_base);
 		if (cur)
-			task_tty_printf(cur, "task->fs_base:  %016llx\n",
-					cur->fs_base);
+			crash_log_printf("task->fs_base:  %016llx\n",
+					 cur->fs_base);
 	}
 
 	/* Bytes around RIP for post-mortem disassembly.  Only emitted in a full
@@ -1188,71 +1277,7 @@ static void report_userspace_crash_detailed(task_t *cur, uint64_t *regs,
 	}
 #endif /* DEBUG */
 
-	task_tty_printf(
-		cur, "\nMemory map (mmap regions tracked by syscall layer):\n");
-	if (cur) {
-		/* The table belongs to the address space, which means the
-		 * thread-group LEADER -- task_mm_owner() -- not to whichever
-		 * thread happened to fault.  A thread gets its own record
-		 * array and that array stays empty, so reading `cur` directly
-		 * printed "(none recorded)" for every crash in a thread, and
-		 * took the call chain below down with it: that scan decides
-		 * which stack values are executable by looking them up in this
-		 * same list, so an empty list means "(none found)" no matter
-		 * what is on the stack.  Browser crashes are nearly all in
-		 * threads, so nearly all of them reported nothing.
-		 *
-		 * (mm_struct carries mmap_regions / mmap_count / mmap_capacity
-		 * too, and those really are dead -- never allocated, never
-		 * incremented.  sys_mmap records into the task array.) */
-		task_t *mmo = task_mm_owner(cur);
-		mmap_region_t *regions = mmo ? mmo->mmap_regions : NULL;
-		uint32_t ncap = mmo ? mmo->mmap_capacity : 0;
-		int shown = 0;
-
-		for (uint32_t i = 0; regions && i < ncap; i++) {
-			mmap_region_t *r = &regions[i];
-			if (!r->in_use)
-				continue;
-			char perms[5];
-			perms[0] = (r->prot & 0x1) ? 'r' : '-';
-			perms[1] = (r->prot & 0x2) ? 'w' : '-';
-			perms[2] = (r->prot & 0x4) ? 'x' : '-';
-			perms[3] = '-';
-			perms[4] = '\0';
-			/* Mark the region the instruction pointer is in, and
-			 * the one the faulting address is in.  A userspace RIP
-			 * on its own says nothing -- shared objects are mapped
-			 * at run time, so the number has to be turned back into
-			 * "this library, this far in" before it means anything.
-			 * The offset is what identifies the code. */
-			const char *tag = "";
-			if (rip >= r->start && rip < r->start + r->length)
-				tag = "  <== RIP";
-			task_tty_printf(cur, "  %016llx-%016llx %s%s%s\n",
-					r->start, r->start + r->length, perms,
-					r->file ? " file" : "", tag);
-			if (rip >= r->start && rip < r->start + r->length)
-				task_tty_printf(cur,
-						"      RIP is at +0x%llx in this mapping\n",
-						rip - r->start);
-			shown++;
-		}
-		if (!shown)
-			task_tty_printf(cur, "  (none recorded)\n");
-	}
-
-	/* Same table as the map above, and for the same reason: the region
-	 * records belong to the address space -- the thread-group leader --
-	 * and a thread's own array is empty.  This scan decides which stack
-	 * values are executable by looking them up in that list, so reading
-	 * the wrong one makes it find nothing at all. */
-	task_t *chain_mmo = task_mm_owner(cur);
-	mmap_region_t *chain_regions = chain_mmo ? chain_mmo->mmap_regions :
-						   NULL;
-	uint32_t chain_cap = chain_mmo ? chain_mmo->mmap_capacity : 0;
-
-	/* Probable call chain, recovered by scanning the stack.
+	/* Where was it, and who called?
 	 *
 	 * A userspace crash arrives with no backtrace and often no way to build
 	 * one: the frame pointer is optimised away in every library worth
@@ -1262,70 +1287,70 @@ static void report_userspace_crash_detailed(task_t *cur, uint64_t *regs,
 	 * pointer, not who.
 	 *
 	 * What does survive is that the stack still holds the return address of
-	 * every frame that got there by CALL.  So scan it for values landing
-	 * inside a mapped EXECUTABLE region and print each one the way RIP is
-	 * printed above -- as "this mapping, this far in".  That is the form
-	 * that can be turned back into a function:
+	 * every frame that got there by CALL.  So it is searched for values
+	 * that lie in executable memory, right behind a call instruction.
 	 *
-	 *   1. find the library whose segment sizes match the mapping
-	 *   2. addr2line -f -e <that .so> <offset>
-	 *
-	 * Deliberately a heuristic: some hits are stale slots or function
-	 * pointers living in locals rather than live return addresses. It is
-	 * still the difference between a call chain and nothing at all. */
-	if (cur && (rsp >> 47) == 0 && (rsp & 7) == 0) {
-		int printed = 0;
+	 * Deliberately a heuristic: some are left over from calls that returned
+	 * long ago.  It is still the difference between a call chain and
+	 * nothing at all. */
+	for (uint64_t at = rsp; cur && (rsp >> 47) == 0 && (rsp & 7) == 0 &&
+				at < rsp + CRASH_CHAIN_BYTES &&
+				nchain < CRASH_CHAIN_MAX;
+	     at += 8) {
+		uint64_t v;
 
-		task_tty_printf(
-			cur,
-			"\nProbable call chain (executable addresses found on the stack):\n");
-		for (int chunk = 0; chunk < 16 && printed < 24; chunk++) {
-			uint64_t at = rsp + (uint64_t)chunk * 128;
-			uint64_t q[16];
-
-			if (!mm_user_addr_mapped(at, sizeof(q)))
-				break;
-			smap_disable();
-			for (int i = 0; i < 16; i++)
-				q[i] = ((const uint64_t *)at)[i];
-			smap_enable();
-
-			for (int i = 0; i < 16 && printed < 24; i++) {
-				uint64_t v = q[i];
-
-				if ((v >> 47) != 0 || v < 0x1000)
-					continue;
-				for (uint32_t r = 0; chain_regions && r < chain_cap;
-				     r++) {
-					mmap_region_t *reg =
-						&chain_regions[r];
-
-					if (!reg->in_use || !(reg->prot & 0x4))
-						continue;
-					if (v < reg->start ||
-					    v >= reg->start + reg->length)
-						continue;
-					task_tty_printf(
-						cur,
-						"  %016llx  = %016llx + 0x%llx\n",
-						v, reg->start, v - reg->start);
-					printed++;
-					break;
-				}
-			}
-		}
-		if (!printed)
-			task_tty_printf(cur, "  (none found)\n");
+		if (!crash_read(modmap_root(cur), at, &v, sizeof(v)))
+			break;
+		if ((v >> 47) != 0 || v < 0x1000 || !modmap_after_call(cur, v))
+			continue;
+		modmap_find(cur, v, &m);
+		if (m.map_prot & 0x4)
+			chain[nchain++] = v;
 	}
+
+	/* The files these addresses are in; the log gets the others too.  The
+	 * numbers alone say nothing: every start has others. */
+	task_tty_printf(cur, "\nLoaded files (address - load bias = address in the file):\n");
+	for (int i = -2; i < nchain; i++) {
+		uint64_t v = i == -2 ? rip : i == -1 ? cr2 : chain[i];
+		int known = 0;
+
+		if (!modmap_find(cur, v, &m) || (v >> 47) != 0)
+			continue;
+		for (int k = 0; k < nseen; k++)
+			known |= seen[k] == m.start;
+		if (known)
+			continue;
+		seen[nseen++] = m.start;
+		crash_module_line(line, sizeof(line), &m);
+		task_tty_printf(cur, "%s", line);
+	}
+	if (!nseen)
+		task_tty_printf(cur, "  (no address of the crash is in a file)\n");
+	for (uint64_t at = 0; !g_user_report_unlogged &&
+			      modmap_next(cur, at, &m, &searches);
+	     at = m.end) {
+		int known = 0;
+
+		for (int k = 0; k < nseen; k++)
+			known |= seen[k] == m.start;
+		if (known)
+			continue;
+		if (listed++ >= CRASH_FILES_MAX) {
+			more++;
+			continue;
+		}
+		crash_module_line(line, sizeof(line), &m);
+		crash_log_printf("%s", line);
+	}
+	if (more || !searches)
+		crash_log_printf("  ... and %s%d more\n",
+				 searches ? "" : "at least ", more);
 
 	/* Page-table walk of the faulting address — gives the definitive
      * mapping state (present / writable / user / NX) for cr2.
      *
-     * Goes through task_tty_printf so it lands in the same terminal as
-     * the rest of the crash report.  The PTY-slave write path is a
-     * non-blocking ring enqueue and the faulting (slave-side) thread
-     * does not normally hold pty->lock, so this is safe from #PF
-     * context.
+     * To the kernel log only: these are physical addresses.
      *
      * Each level checks _PAGE_PSE (bit 7): a PDPT entry with PSE is a
      * 1 GB huge page (terminal), not a PD pointer; a PD entry with PSE
@@ -1340,40 +1365,43 @@ static void report_userspace_crash_detailed(task_t *cur, uint64_t *regs,
 		uint64_t pdi = (va >> 21) & 0x1FF;
 		uint64_t pti = (va >> 12) & 0x1FF;
 		uint64_t pml4e = cur->pml4[pml4i];
-		task_tty_printf(cur, "\nPage table walk for VA %016llx:\n",
+		crash_log_printf("\nPage table walk for VA %016llx:\n",
 				cr2);
-		task_tty_printf(cur, "  PML4[%llu] = %016llx %s\n", pml4i, pml4e,
+		crash_log_printf("  PML4[%llu] = %016llx %s\n", pml4i, pml4e,
 				(pml4e & 1) ? "present" : "NOT PRESENT");
-		if (pml4e & 1) {
+		/* (a table that lies nowhere may be what is wrong) */
+		if ((pml4e & 1) &&
+		    is_phys_in_direct_map(pml4e & 0x000FFFFFFFFFF000ULL)) {
 			uint64_t pdpt_phys = pml4e & 0x000FFFFFFFFFF000ULL;
 			uint64_t *pdpt = (uint64_t *)phys_to_virt(pdpt_phys);
 			uint64_t pdpte = pdpt[pdpti];
 			int pdpt_huge = (pdpte & 0x80) != 0;
-			task_tty_printf(cur, "  PDPT[%llu] = %016llx %s%s\n",
+			crash_log_printf("  PDPT[%llu] = %016llx %s%s\n",
 					pdpti, pdpte,
 					(pdpte & 1) ? "present" : "NOT PRESENT",
 					pdpt_huge ? " 1G-huge" : "");
-			if ((pdpte & 1) && !pdpt_huge) {
+			if ((pdpte & 1) && !pdpt_huge &&
+			    is_phys_in_direct_map(pdpte &
+						  0x000FFFFFFFFFF000ULL)) {
 				uint64_t pd_phys =
 					pdpte & 0x000FFFFFFFFFF000ULL;
 				uint64_t *pd =
 					(uint64_t *)phys_to_virt(pd_phys);
 				uint64_t pde = pd[pdi];
 				int pd_huge = (pde & 0x80) != 0;
-				task_tty_printf(
-					cur, "  PD[%llu]   = %016llx %s%s\n",
+				crash_log_printf("  PD[%llu]   = %016llx %s%s\n",
 					pdi, pde,
 					(pde & 1) ? "present" : "NOT PRESENT",
 					pd_huge ? " 2M-huge" : "");
-				if ((pde & 1) && !pd_huge) {
+				if ((pde & 1) && !pd_huge &&
+				    is_phys_in_direct_map(
+					    pde & 0x000FFFFFFFFFF000ULL)) {
 					uint64_t pt_phys =
 						pde & 0x000FFFFFFFFFF000ULL;
 					uint64_t *pt = (uint64_t *)phys_to_virt(
 						pt_phys);
 					uint64_t pte = pt[pti];
-					task_tty_printf(
-						cur,
-						"  PT[%llu]   = %016llx %s%s%s%s%s\n",
+					crash_log_printf("  PT[%llu]   = %016llx %s%s%s%s%s\n",
 						pti, pte,
 						(pte & 1) ? " present" :
 							    " NOT-PRESENT",
@@ -1386,6 +1414,43 @@ static void report_userspace_crash_detailed(task_t *cur, uint64_t *regs,
 			}
 		}
 	}
+
+	/* What tells the cause comes last, where it stays on the screen. */
+	task_tty_printf(cur, "\nProcess:   %s\n", cur ? cur->comm : "?");
+	task_tty_printf(cur, "PID:       %d   Thread: %d   CPU: %u\n",
+			cur ? cur->tgid : -1, cur ? (int)cur->id : -1,
+			this_cpu_id());
+	task_tty_printf(cur, "Signal:    %s\n", signame);
+	task_tty_printf(cur, "Reason:    %s\n", reason);
+	/* err_code is the smoking gun for #GP / #PF.  For #GP: zero ⇒
+     * instruction-level cause (SSE alignment, non-canonical operand,
+     * privileged instruction); non-zero ⇒ segment selector index +
+     * EXT/IDT/TI bits.  For #PF: bit 0 P, bit 1 W, bit 2 U, bit 3 RSVD,
+     * bit 4 I/D, bit 5 PK, bit 15 SGX. */
+	task_tty_printf(cur, "Access:    %s, error code %llx\n", access,
+			(unsigned long long)err_code);
+	if (int_no == 14 || (int_no == (uint64_t)-2 && cr2)) {
+		crash_place(cur, cr2, line, sizeof(line));
+		task_tty_printf(cur, "Fault VA:  %016llx  %s\n", cr2, line);
+	}
+	crash_place(cur, rip, line, sizeof(line));
+	task_tty_printf(cur, "RIP:       %016llx  %s\n", rip, line);
+	crash_place(cur, rsp, line, sizeof(line));
+	task_tty_printf(cur, "RSP:       %016llx  %s\n", rsp, line);
+	task_tty_printf(cur, "Probable call chain (from the stack):\n");
+	for (int i = 0; i < nchain; i++) {
+		crash_place(cur, chain[i], line, sizeof(line));
+		task_tty_printf(cur, "  %016llx  %s\n", chain[i], line);
+	}
+	if (!nchain)
+		task_tty_printf(cur, "  (none found)\n");
+	ksnprintf(line, sizeof(line), "%s, %s", access, reason);
+	report_crash_line(cur, regs, signame, cr2, int_no,
+			  int_no == 14 ? line : reason);
+
+	g_user_report_unlogged = NULL;
+	report_end();
+	percpu_preempt_enable();
 }
 #endif /* CRASH_VERBOSE */
 
@@ -1466,6 +1531,7 @@ static void report_userspace_crash(task_t *cur, uint64_t *regs, int signum,
 	/* Stay quiet when the program has said it will handle this itself. */
 	if (!fault_signal_is_fatal(cur, signum))
 		return;
+	crash_tell_private(cur, signame);
 #ifdef CRASH_VERBOSE
 	/* Interrupts go back on for the duration of the report.
 	 *
@@ -1494,8 +1560,7 @@ static void report_userspace_crash(task_t *cur, uint64_t *regs, int signum,
 	if (reenable)
 		__asm__ volatile("cli" ::: "memory");
 #else
-	task_tty_printf(cur, "User process %d killed by %s\n",
-			cur ? (int)cur->id : -1, signame);
+	report_crash_line(cur, regs, signame, cr2, int_no, signame);
 #endif
 }
 
@@ -1552,6 +1617,7 @@ void report_userspace_self_signal(task_t *sender, int signum,
 
 	kprintf("process %d (%s) raised %s (%d) on itself from thread %d\n",
 		tgid, sender->comm, signame, signum, (int)sender->id);
+	crash_tell_private(sender, signame);
 #ifdef CRASH_VERBOSE
 	uint64_t regs[22];
 
@@ -1598,6 +1664,7 @@ void report_userspace_bad_frame(task_t *t, int signum, uint64_t fault_addr,
 	    signum != SIGFPE && signum != SIGTRAP)
 		fault_addr = 0;
 	tgid = t->tgid ? (int)t->tgid : (int)t->id;
+	crash_tell_private(t, name);
 	task_tty_printf(t,
 			"process %d (%s) thread %d: no room on the stack for "
 			"the %s (%d) handler's frame (RSP %016llx); killed "
@@ -1655,17 +1722,20 @@ static void report_syscall_user_fault(task_t *t, uint64_t *regs,
 		return;
 	f = t->syscall_frame;
 	tgid = t->tgid ? (int)t->tgid : (int)t->id;
+	crash_tell_private(t, "SIGSEGV");
 	task_tty_printf(t,
 			"process %d (%s) thread %d: system call %lld faulted "
-			"on user address %016llx (%s, %s) at kernel RIP "
-			"%016llx; killed by SIGSEGV\n",
+			"on user address %016llx (%s, %s); killed by "
+			"SIGSEGV\n",
 			tgid, t->comm, (int)t->id,
 			f ? (long long)f->rax : -1LL,
 			(unsigned long long)fault_addr,
 			(err & 0x2) ? "write" : "read",
 			(err & 0x1) ? "protection violation" :
-				      "page not present",
-			(unsigned long long)regs[REGS_RIP]);
+				      "page not present");
+	crash_log_printf("  ... in the kernel at RIP: %04llx:%pS\n",
+			 (unsigned long long)regs[REGS_CS],
+			 (void *)regs[REGS_RIP]);
 #ifdef CRASH_VERBOSE
 	static int reported;
 	uint64_t own[22];
@@ -1858,13 +1928,78 @@ static void irqentry_exit(uint64_t *regs, int allow_preempt)
 
 static void exception_handler_body(uint64_t *regs);
 
-/* Every exception, entered from the stub.  One taken from user mode
+/* in_nmi() is true for as long as this runs.  An NMI can come before this
+ * processor has a per-CPU area. */
+static void nmi_handler(uint64_t *regs)
+{
+	percpu_t *cpu = read_gs_base_msr() ? this_cpu() : NULL;
+
+	/* The last word of a CPU that reported the end: stop here. */
+	if (report_stopping())
+		report_halt();
+	if (cpu)
+		cpu->interrupt_nesting += NMI_NESTING;
+	exception_handler_body(regs);
+	if (cpu)
+		cpu->interrupt_nesting -= NMI_NESTING;
+}
+
+/* Has this exception interrupted code that runs on the stack for NMIs?  From
+ * user mode an NMI goes on on the task's stack: there another one does no
+ * harm. */
+static __no_stack_protector bool on_nmi_stack(const uint64_t *regs)
+{
+	uint64_t sp = regs[REGS_RSP], base = (uint64_t)early_ist_stacks[1];
+
+	if (read_gs_base_msr())
+		base = this_cpu()->tss.ist2 - IST_STACK_START;
+	return !(regs[REGS_CS] & 0x3) && sp - base <= IST_STACK_SIZE;
+}
+
+/* A debug exception in kernel mode is not the kernel's doing: a program that
+ * is being debugged has a watchpoint on memory the kernel reads or writes for
+ * it, or it came to the system call with one held back (see isr_ist_stub).
+ * The debugger finds it in DR6 when the program stops next.  At any
+ * instruction, like an NMI: nothing here may sleep or take a lock.
+ *
+ * Has it interrupted the handler of an NMI?  The stack alone does not say so:
+ * right behind SYSCALL the stack pointer is the program's, which can give it
+ * any value.  (Without a per-CPU area there is no program yet.) */
+static __no_stack_protector bool kernel_debug_trap(uint64_t *regs)
+{
+	task_t *cur = read_gs_base_msr() ? sched_current() : NULL;
+	uint64_t dr6;
+
+	__asm__ volatile("mov %%dr6, %0" : "=r"(dr6));
+	__asm__ volatile("mov %0, %%dr6" : : "r"(0UL));
+	if (cur && cur->dr_active)
+		cur->dr_status |= dr6 & 0xF;
+	regs[REGS_RFLAGS] &= ~0x100ULL; /* TF: no steps in the kernel */
+	return on_nmi_stack(regs) && (!read_gs_base_msr() || in_nmi());
+}
+
+/* Every exception, entered from the stub.  Not 0: go back without IRETQ (see
+ * PREPARE_RETURN_IN_NMI there), for one from kernel mode.
+ *
+ * One taken from user mode
  * publishes its frame for as long as it is being handled: a fault handler
  * may sleep (demand paging, copy-on-write), and a thread stopped by its
  * tracer while it sleeps there has its user registers in this frame and
  * nowhere else (see ptrace_user_frame). */
-void exception_handler(uint64_t *regs)
+__no_stack_protector int exception_handler(uint64_t *regs)
 {
+	/* A WARN() or BUG(), before anything that needs more than the stack:
+	 * they can stand anywhere. */
+	if (regs[REGS_INTNO] == 6 && !(regs[REGS_CS] & 0x3) &&
+	    handle_bug_trap(regs))
+		return on_nmi_stack(regs);
+	if (regs[REGS_INTNO] == 1 && !(regs[REGS_CS] & 0x3))
+		return kernel_debug_trap(regs);
+	if (regs[REGS_INTNO] == 2) {
+		nmi_handler(regs);
+		return 0;
+	}
+
 	task_t *cur = (regs[REGS_CS] & 0x3) == 0x3 ? sched_current() : NULL;
 	interrupt_frame_t *outer = NULL;
 
@@ -1875,6 +2010,7 @@ void exception_handler(uint64_t *regs)
 	exception_handler_body(regs);
 	if (cur)
 		cur->user_fault_frame = outer;
+	return 0;
 }
 
 static void exception_handler_body(uint64_t *regs)
@@ -1883,6 +2019,7 @@ static void exception_handler_body(uint64_t *regs)
 	uint64_t err_code = regs[REGS_ERRC];
 	uint64_t cs = regs[REGS_CS];
 	int user_mode = (cs & 0x3) == 0x3;
+	uint64_t cr2 = 0; /* of a page fault; the register is anybody's later */
 
 	/* The user's data-segment selectors, while they are still the user's.
 	 * A trap or a fault is where a debugger's tracee most often stops, and
@@ -1911,7 +2048,6 @@ static void exception_handler_body(uint64_t *regs)
 	}
 
 	if (int_no == 14) {
-		uint64_t cr2;
 		__asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
 		// Demand paging: not-present fault (err bit 0 clear) on a user
 		// address.  Like COW below, this fires from BOTH CPU modes —
@@ -1959,10 +2095,10 @@ static void exception_handler_body(uint64_t *regs)
 			 * the message so the two cases are told apart. */
 			WARN_RATELIMIT(
 				!irqs_were_on,
-				"user address %llx faulted from %s RIP %llx with interrupts disabled (cs=%llx rflags=%llx) - a kernel caller needs mm_prefault_user_range() before its lock; a USER frame here means the saved RFLAGS is wrong",
+				"user address %llx faulted from %s RIP %pS with interrupts disabled (cs=%llx rflags=%llx) - a kernel caller needs mm_prefault_user_range() before its lock; a USER frame here means the saved RFLAGS is wrong",
 				(unsigned long long)cr2,
 				user_mode ? "USER" : "kernel",
-				(unsigned long long)regs[REGS_RIP],
+				(void *)regs[REGS_RIP],
 				(unsigned long long)cs,
 				(unsigned long long)regs[REGS_RFLAGS]);
 
@@ -2072,6 +2208,10 @@ static void exception_handler_body(uint64_t *regs)
 		/* Its process is ending around it (task_group_exiting). */
 		if (int_no == 14 && task_group_exiting(cur))
 			task_end_as_killed(cur);
+		if (umip_fixup(regs, &int_no, &err_code, &cr2)) {
+			irqentry_exit(regs, 0);
+			return;
+		}
 		/* A trap that belongs to a debugger rather than to the process.
 		 *
 		 * #BP is a planted breakpoint and #DB is a completed single
@@ -2109,6 +2249,7 @@ static void exception_handler_body(uint64_t *regs)
 			 * resuming would step again forever.  One step was
 			 * asked for; clear it and let the tracer ask again. */
 			frame->rflags &= ~0x100ULL;
+			cur->ptrace_step = false;
 
 			/* Publish the frame so the tracer's GETREGS reports
 			 * where the trap happened.  It lives on this task's
@@ -2151,15 +2292,23 @@ static void exception_handler_body(uint64_t *regs)
 		/* si_code says WHICH kind of fault this was.  A debugger prints
 		 * it, and it is only knowable here. */
 		int fault_code = SI_KERNEL;
+		uint64_t dr6;
 		switch (int_no) {
 		case 14:
-			__asm__ volatile("mov %%cr2, %0" : "=r"(fault_addr));
+			fault_addr = cr2;
 			fault_sig = SIGSEGV;
 			fault_name = "SIGSEGV";
 			/* Bit 0 of the error code: 0 = nothing mapped there,
 			 * 1 = mapped but this access was not allowed. */
 			fault_code = (err_code & 0x1) ? SEGV_ACCERR :
 						       SEGV_MAPERR;
+			/* For the kernel's half the answer is always the
+			 * same, also in the handler's context: whether memory
+			 * is there is not the program's business. */
+			if (fault_addr >= TASK_SIZE) {
+				fault_code = SEGV_MAPERR;
+				regs[REGS_ERRC] |= 0x1;
+			}
 			break;
 		case 6:
 			fault_sig = SIGILL;
@@ -2180,6 +2329,17 @@ static void exception_handler_body(uint64_t *regs)
 		 * instruction and #BR (5) a bound-range check; all three are
 		 * trap-class events, and SIGTRAP is what they mean. */
 		case 1:
+			/* Which of them it was (the register keeps its bits
+			 * until somebody clears them), and where. */
+			__asm__ volatile("mov %%dr6, %0" : "=r"(dr6));
+			__asm__ volatile("mov %0, %%dr6" : : "r"(0UL));
+			fault_code = (dr6 & 0x4000) ? TRAP_TRACE :
+				     (dr6 & 0xF)    ? TRAP_HWBKPT :
+						      TRAP_BRKPT;
+			fault_addr = regs[REGS_RIP];
+			fault_sig = SIGTRAP;
+			fault_name = "SIGTRAP";
+			break;
 		case 3:
 		case 5:
 			fault_sig = SIGTRAP;
@@ -2335,7 +2495,7 @@ static int irq_handler_body(uint64_t *regs)
 {
 	BUG_ON(regs == NULL);
 	uint64_t int_no = regs[REGS_INTNO];
-	WARN_RATELIMIT(int_no >= 256, "irq_handler: bogus int_no=%lu", int_no);
+	WARN_RATELIMIT(int_no >= 256, "irq_handler: bogus int_no=%llu", int_no);
 	uint8_t irq = (uint8_t)(int_no - 32);
 
 	/* Same as in exception_handler, and it has to be here rather than
@@ -2687,11 +2847,7 @@ static void ipi_handler_body(uint64_t *regs)
 	case IPI_HALT_VECTOR:
 		// Halt this CPU
 		lapic_eoi();
-		__asm__ volatile("cli");
-		while (1) {
-			__asm__ volatile("hlt");
-		}
-		break;
+		report_halt();
 
 	case IPI_TLB_SHOOTDOWN:
 		/* Apply the sender's invalidation request -- the named pages
@@ -2733,60 +2889,44 @@ void ipi_handler(uint64_t *regs)
 	irqentry_exit(regs, 1);
 }
 
-void interrupts_init()
+static void tss_setup(void);
+
+/* The first thing the kernel does: from here on an exception reaches its
+ * handler, and with it every WARN() and BUG().  On the boot loader's stack,
+ * before the console, the memory manager and the per-CPU area; only static
+ * memory is touched.  The four exceptions with stacks of their own need the
+ * TSS, so it is loaded here as well. */
+void traps_init_early(void)
 {
 	extern void gdt_init();
 	gdt_init();
-	tss_init();
+	tss_setup();
 	gdt_install_tss();
+	idt_init();
+}
+
+void interrupts_init()
+{
 	pic_init();
 	imcr_route_to_pic();
-	idt_init();
 	kprintf("Interrupt system initialized\n");
 }
 
-/* These three events can strike while the program's GS base is loaded in
- * kernel mode, and then nothing in a register names the CPU -- but the stack
- * they run on belongs to exactly one.  Called with the per-CPU data of a CPU
- * as soon as it exists. */
-void ist_set_percpu(uint32_t cpu_id, void *percpu)
+static void tss_setup(void)
 {
-	uint8_t *stacks[3];
-
-	if (cpu_id >= MAX_CPUS_TSS)
-		return;
-	stacks[0] = cpu_id ? ap_ist1_stacks[cpu_id] : bsp_ist1_stack;
-	stacks[1] = cpu_id ? ap_ist2_stacks[cpu_id] : bsp_ist2_stack;
-	stacks[2] = cpu_id ? ap_ist3_stacks[cpu_id] : bsp_ist3_stack;
-	for (int i = 0; i < 3; i++)
-		*(void *volatile *)(stacks[i] + IST_TOP) = percpu;
-}
-
-void tss_init()
-{
-	BUILD_BUG_ON(IST_TOTAL_SIZE < PAGE_SIZE + 512);
 	my_memset(&tss, 0, sizeof(tss));
-	tss.rsp0 = (uint64_t)(interrupt_stack + sizeof(interrupt_stack));
 
 	// Configure IST entries for critical exceptions
 	// IST1: Double Fault - MUST have separate stack to avoid triple fault
-	tss.ist1 = (uint64_t)(bsp_ist1_stack + IST_TOP);
+	tss.ist1 = (uint64_t)early_ist_stacks[0] + IST_STACK_START;
 	// IST2: NMI - can interrupt at any time, needs guaranteed stack
-	tss.ist2 = (uint64_t)(bsp_ist2_stack + IST_TOP);
+	tss.ist2 = (uint64_t)early_ist_stacks[1] + IST_STACK_START;
 	// IST3: Machine Check - similar to NMI
-	tss.ist3 = (uint64_t)(bsp_ist3_stack + IST_TOP);
+	tss.ist3 = (uint64_t)early_ist_stacks[2] + IST_STACK_START;
+	// IST4: Debug exception - the stack pointer may be the program's
+	tss.ist4 = (uint64_t)early_ist_stacks[3] + IST_STACK_START;
 
 	tss.iopb_offset = sizeof(tss);
-
-	// Install guard pages on all BSP interrupt/IST stacks.
-	// The guard page is the first PAGE_SIZE bytes of each array (lowest address).
-	// Any stack overflow will immediately fault on the guard page.
-	mm_mark_guard_page((uint64_t)interrupt_stack);
-	mm_mark_guard_page((uint64_t)bsp_ist1_stack);
-	mm_mark_guard_page((uint64_t)bsp_ist2_stack);
-	mm_mark_guard_page((uint64_t)bsp_ist3_stack);
-
-	kprintf("TSS initialized with IST entries\n");
 }
 
 void gdt_install_tss()
@@ -2795,115 +2935,20 @@ void gdt_install_tss()
 	gdt_install_tss_real((uint64_t)&tss, sizeof(tss) - 1);
 }
 
+/* When programs have page tables of their own the processor begins on another
+ * stack (cpu_area_create), and the entry code goes on on this one. */
 void tss_set_kernel_stack(uint64_t stack_top)
 {
-	// In SMP mode, set the per-CPU TSS RSP0
-	if (sched_is_smp()) {
-		uint32_t cpu = this_cpu_id();
-		if (cpu == 0) {
-			tss.rsp0 = stack_top;
-		} else if (cpu < MAX_CPUS_TSS) {
-			ap_tss[cpu].rsp0 = stack_top;
-		}
-	} else {
-		tss.rsp0 = stack_top;
-	}
+	if (pti_on())
+		this_cpu()->syscall_kernel_rsp = stack_top;
+	else
+		this_cpu()->tss.rsp0 = stack_top;
 }
 
 uint64_t tss_get_kernel_stack(void)
 {
-	if (sched_is_smp()) {
-		uint32_t cpu = this_cpu_id();
-		if (cpu == 0) {
-			return tss.rsp0;
-		} else if (cpu < MAX_CPUS_TSS) {
-			return ap_tss[cpu].rsp0;
-		}
-	}
-	return tss.rsp0;
-}
-
-// Initialize TSS for an Application Processor
-// Each AP needs its own TSS with a unique RSP0 for kernel entry
-// CRITICAL: We must NOT call gdt_flush() here because it reloads GS with
-// selector 0x10 (data segment), which zeroes the GS base and destroys the
-// per-CPU data pointer set up by percpu_init_cpu().
-// Instead, we directly update the GDT TSS entry and do LTR.
-// This is safe because APs start serially (one at a time in smp_boot_aps).
-void tss_init_ap(uint32_t cpu_id)
-{
-	BUG_ON(cpu_id >=
-	       MAX_CPUS_TSS); /* cpu_id exceeds ap_tss[] array bounds: MAX_CPUS_TSS must be increased */
-	if (cpu_id == 0 || cpu_id >= MAX_CPUS_TSS) {
-		return;
-	}
-
-	// Initialize the per-CPU TSS
-	my_memset(&ap_tss[cpu_id], 0, sizeof(struct tss_entry));
-	ap_tss[cpu_id].rsp0 = (uint64_t)(ap_interrupt_stacks[cpu_id] +
-					 sizeof(ap_interrupt_stacks[cpu_id]));
-
-	// Configure IST entries for this AP - each AP MUST have its own IST stacks
-	// to avoid stack corruption when handling critical exceptions on different CPUs
-	ap_tss[cpu_id].ist1 = (uint64_t)(ap_ist1_stacks[cpu_id] +
-					 IST_TOP); // Double Fault
-	ap_tss[cpu_id].ist2 =
-		(uint64_t)(ap_ist2_stacks[cpu_id] + IST_TOP); // NMI
-	ap_tss[cpu_id].ist3 = (uint64_t)(ap_ist3_stacks[cpu_id] +
-					 IST_TOP); // Machine Check
-
-	ap_tss[cpu_id].iopb_offset = sizeof(struct tss_entry);
-
-	// Install guard pages on this AP's interrupt/IST stacks.
-	mm_mark_guard_page((uint64_t)ap_interrupt_stacks[cpu_id]);
-	mm_mark_guard_page((uint64_t)ap_ist1_stacks[cpu_id]);
-	mm_mark_guard_page((uint64_t)ap_ist2_stacks[cpu_id]);
-	mm_mark_guard_page((uint64_t)ap_ist3_stacks[cpu_id]);
-
-	// Directly update the shared GDT's TSS entry (slots 5-6) without gdt_flush.
-	// The GDT is already loaded via lgdt in ap_entry(); we just need to update
-	// the in-memory TSS descriptor and then LTR to load it into this CPU's TR.
-	//
-	// Access the GDT through the pointer returned by gdt_get_descriptor().
-	// The gdt_ptr structure: { uint16_t limit; uint64_t base; }
-	struct {
-		uint16_t limit;
-		uint64_t base;
-	} __attribute__((packed)) *gdtp = gdt_get_descriptor();
-
-	// GDT entry is 8 bytes each; TSS descriptor is at entries 5-6 (offset 40)
-	uint8_t *gdt_base = (uint8_t *)(gdtp->base);
-	uint8_t *tss_desc = gdt_base + (5 * 8); // Entry 5
-
-	uint64_t base = (uint64_t)&ap_tss[cpu_id];
-	uint64_t limit = sizeof(struct tss_entry) - 1;
-
-	// First 8 bytes (standard TSS descriptor format)
-	tss_desc[0] = limit & 0xFF; // Limit low byte 0
-	tss_desc[1] = (limit >> 8) & 0xFF; // Limit low byte 1
-	tss_desc[2] = base & 0xFF; // Base low byte 0
-	tss_desc[3] = (base >> 8) & 0xFF; // Base low byte 1
-	tss_desc[4] = (base >> 16) & 0xFF; // Base middle
-	tss_desc[5] =
-		0x89; // Access: Present, Ring 0, TSS Available (not Busy!)
-	tss_desc[6] = (limit >> 16) & 0x0F; // Granularity + limit high nibble
-	tss_desc[7] = (base >> 24) & 0xFF; // Base high byte
-
-	// Second 8 bytes (upper 32 bits of base for 64-bit TSS)
-	tss_desc[8] = (base >> 32) & 0xFF;
-	tss_desc[9] = (base >> 40) & 0xFF;
-	tss_desc[10] = (base >> 48) & 0xFF;
-	tss_desc[11] = (base >> 56) & 0xFF;
-	tss_desc[12] = 0;
-	tss_desc[13] = 0;
-	tss_desc[14] = 0;
-	tss_desc[15] = 0;
-
-	// Memory barrier to ensure GDT writes are visible before LTR
-	__asm__ volatile("mfence" ::: "memory");
-
-	// Load Task Register (selector 0x28 = entry 5)
-	__asm__ volatile("ltr %0" : : "r"((uint16_t)0x28));
+	return pti_on() ? this_cpu()->syscall_kernel_rsp :
+			  this_cpu()->tss.rsp0;
 }
 
 // Get IDT descriptor for AP initialization

@@ -1232,7 +1232,7 @@ static void report_bad_irq(struct irq_desc *d, int action_ret)
 		kprintf("irq %d: nobody cared\n", d->irq);
 	kprintf("handlers:\n");
 	for (int i = 0; i < d->nact; i++)
-		kprintf("  [<%p>] %s%s\n", (void *)d->act[i].handler,
+		kprintf("  [<%pS>] %s%s\n", (void *)d->act[i].handler,
 			d->act[i].name ? d->act[i].name : "?",
 			d->act[i].thread_fn ? " threaded" : "");
 }

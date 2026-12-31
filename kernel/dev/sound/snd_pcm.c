@@ -2064,7 +2064,7 @@ void snd_pcm_diag(struct snd_card *card, struct snd_text *t)
 					hw->dma_coherent ? ", coherent" : "");
 
 			struct audio_params p;
-			uint64_t hwf, apf, phys;
+			uint64_t hwf, apf;
 			uint32_t st, xr, irqs, mode, off, opened, uid, bb;
 			spin_lock_irqsave(&ss->lock, &fl);
 			p = ss->params;
@@ -2077,7 +2077,6 @@ void snd_pcm_diag(struct snd_card *card, struct snd_text *t)
 			off = ss->last_hw_offset;
 			opened = (uint32_t)ss->opened;
 			uid = ss->owner_uid;
-			phys = ss->dma_phys;
 			bb = ss->buffer_bytes;
 			spin_unlock_irqrestore(&ss->lock, fl);
 
@@ -2090,10 +2089,10 @@ void snd_pcm_diag(struct snd_card *card, struct snd_text *t)
 			if (st == AUDIO_STATE_OPEN)
 				continue;
 			snd_text_printf(t,
-					"    %s %u Hz %u ch, period %u frames x %u, ring %u bytes at phys 0x%llx (%s)\n",
+					"    %s %u Hz %u ch, period %u frames x %u, ring %u bytes (%s)\n",
 					snd_format_name(p.format), p.rate,
 					p.channels, p.period_frames, p.periods,
-					bb, (unsigned long long)phys,
+					bb,
 					rt->ring && rt->ring->coherent ? "write-back" :
 									  "uncached");
 			snd_text_printf(t,

@@ -114,7 +114,7 @@ void h_srandom(unsigned int seed);
 static inline void spinlock_init(spinlock_t *l, const char *name)
 {
 	l->locked = 0;
-	l->owner_cpu = 0xFFFFFFFF;
+	l->owner = 0xFFFFFFFF;
 	l->name = name;
 }
 
@@ -124,12 +124,12 @@ static inline void spin_lock(spinlock_t *l)
 	uint32_t me = test_thread_id();
 
 	if (__atomic_load_n(&l->locked, __ATOMIC_RELAXED) &&
-	    __atomic_load_n(&l->owner_cpu, __ATOMIC_RELAXED) == me)
+	    __atomic_load_n(&l->owner, __ATOMIC_RELAXED) == me)
 		test_fatal("spin_lock of a lock this thread holds (deadlock)",
 			   l->name);
 	while (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE))
 		test_spin_wait(l, &spins);
-	__atomic_store_n(&l->owner_cpu, me, __ATOMIC_RELAXED);
+	__atomic_store_n(&l->owner, me, __ATOMIC_RELAXED);
 	test_spins_held++;
 }
 
@@ -137,7 +137,7 @@ static inline int spin_trylock(spinlock_t *l)
 {
 	if (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE))
 		return 0;
-	__atomic_store_n(&l->owner_cpu, test_thread_id(), __ATOMIC_RELAXED);
+	__atomic_store_n(&l->owner, test_thread_id(), __ATOMIC_RELAXED);
 	test_spins_held++;
 	return 1;
 }
@@ -146,11 +146,11 @@ static inline void spin_unlock(spinlock_t *l)
 {
 	if (!__atomic_load_n(&l->locked, __ATOMIC_RELAXED))
 		test_fatal("spin_unlock of a lock that is not held", l->name);
-	if (__atomic_load_n(&l->owner_cpu, __ATOMIC_RELAXED) !=
+	if (__atomic_load_n(&l->owner, __ATOMIC_RELAXED) !=
 	    test_thread_id())
 		test_fatal("spin_unlock of a lock another thread holds",
 			   l->name);
-	__atomic_store_n(&l->owner_cpu, 0xFFFFFFFF, __ATOMIC_RELAXED);
+	__atomic_store_n(&l->owner, 0xFFFFFFFF, __ATOMIC_RELAXED);
 	__atomic_store_n(&l->locked, 0, __ATOMIC_RELEASE);
 	test_spins_held--;
 }

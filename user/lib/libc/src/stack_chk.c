@@ -5,6 +5,9 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include <stdint.h>
+#ifdef STACK_SMASH_DEBUG
+#include <link.h>
+#endif
 
 uint64_t __stack_chk_guard = 0xDEADBEEFCAFEBABEULL;
 
@@ -72,6 +75,63 @@ static __attribute__((no_stack_protector)) void _sc_whex(uint64_t v)
 	_sc_wbuf(buf, 23);
 }
 
+/* The loaded file an address is in.  dl_iterate_phdr() takes no lock and
+ * allocates nothing. */
+struct _sc_file {
+	uint64_t addr;
+	uint64_t bias;
+	const char *name;
+};
+
+static int __attribute__((no_stack_protector))
+_sc_is_file(struct dl_phdr_info *info, size_t size, void *data)
+{
+	struct _sc_file *f = data;
+
+	(void)size;
+	for (int i = 0; i < info->dlpi_phnum; i++) {
+		const Elf64_Phdr *p = &info->dlpi_phdr[i];
+
+		if (p->p_type != PT_LOAD ||
+		    f->addr - info->dlpi_addr - p->p_vaddr >= p->p_memsz)
+			continue;
+		f->bias = info->dlpi_addr;
+		f->name = info->dlpi_name && info->dlpi_name[0] ?
+				  info->dlpi_name :
+				  __progname;
+		return 1;
+	}
+	return 0;
+}
+
+/* A code address, and what it is in the file: the same at every start. */
+static void __attribute__((no_stack_protector)) _sc_wcode(uint64_t v)
+{
+	struct _sc_file f = { v, 0, 0 };
+	const char *name;
+	char buf[20];
+	int i = 19;
+
+	_sc_whex(v);
+	if (!dl_iterate_phdr(_sc_is_file, &f) || !f.name)
+		return;
+	name = f.name;
+	for (const char *p = f.name; *p; p++)
+		if (*p == '/' && p[1])
+			name = p + 1;
+	v -= f.bias;
+	buf[i] = '\n';
+	do
+		buf[--i] = "0123456789abcdef"[v & 0xf];
+	while (v >>= 4);
+	buf[--i] = 'x';
+	buf[--i] = '0';
+	buf[--i] = '+';
+	_sc_ws("      = ");
+	_sc_ws(name);
+	_sc_wbuf(buf + i, 20 - i);
+}
+
 static void __attribute__((no_stack_protector)) _sc_trace(uint64_t rbp)
 {
 	_sc_ws("Call Trace:\n");
@@ -83,7 +143,7 @@ static void __attribute__((no_stack_protector)) _sc_trace(uint64_t rbp)
 		if (!_sc_is_user(ret))
 			break;
 		_sc_ws("    ");
-		_sc_whex(ret);
+		_sc_wcode(ret);
 		if (!_sc_is_user(up) || up <= rbp)
 			break;
 		rbp = up;
@@ -201,7 +261,7 @@ __attribute__((noreturn, no_stack_protector)) void __stack_chk_fail(void)
 	_sc_ws("\n");
 
 	_sc_ws("\nInstruction Pointer:\n    RIP: ");
-	_sc_whex(rip);
+	_sc_wcode(rip);
 
 	_sc_ws("\nStack Pointer:\n    RSP: ");
 	_sc_whex(rsp);

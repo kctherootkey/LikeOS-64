@@ -90,6 +90,24 @@ void panic(const char *fmt, ...)
 	test_fatal("panic", buf);
 }
 
+/* What a plain %p needs (kernel/io/pointer.c): no key here, so it prints
+ * its placeholder and never gets as far as the hash. */
+int random_get_bytes(void *buf, size_t len, int blocking)
+{
+	(void)buf;
+	(void)len;
+	(void)blocking;
+	return -EAGAIN;
+}
+
+uint64_t siphash_2_4(const uint8_t key[16], const void *data, size_t len)
+{
+	(void)key;
+	(void)data;
+	(void)len;
+	test_fatal("siphash_2_4 without a key", NULL);
+}
+
 /* ------------------------------------------------------------------ */
 /* kernel log                                                           */
 /* ------------------------------------------------------------------ */
@@ -437,6 +455,10 @@ unsigned long test_vm_shrink(unsigned long nr)
 /* A page is host memory; its "physical address" is the address the
  * kernel's phys_to_virt() turns back into that pointer, so the direct map
  * is the identity on host addresses. */
+__asm__(".globl __physmap_base, __vmalloc_base\n"
+	".set __physmap_base, 0xFFFF880000000000\n"
+	".set __vmalloc_base, 0xFFFFC90000000000");
+
 /* No physical memory is direct-mapped here: a path buffer
  * (kernel/fs/pathbuf.c) gives its page back and comes from kalloc(). */
 uint64_t g_direct_map_bytes;
@@ -671,7 +693,6 @@ uint64_t test_yield_limit = 1000000;
 int test_have_task = 1; /* 0: run as "kernel context" (no task) */
 
 volatile uint32_t g_smp_up_mode = 0;
-volatile int g_preempt_count = 0;
 uint32_t g_cpu_features_ext = 0;
 spinlock_t g_task_list_lock = SPINLOCK_INIT("task_list");
 spinlock_t g_wait_lock = SPINLOCK_INIT("wait");

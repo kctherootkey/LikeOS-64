@@ -36,9 +36,8 @@ CPPFLAGS = -I. -I$(B) \
            -DSMARTMONTOOLS_DRIVEDBDIR='"/usr/share/smartmontools"'
 # The flags configure adds for g++ (-Wall -W); C++17, the compiler default.
 CXXFLAGS = -std=gnu++17 -Wall -W
-# The executable link script discards every .note section, so the build ID
-# the host compiler asks for by default would only draw a linker warning.
-LDFLAGS = -Wl,--build-id=none
+# The build ID: what the debug information of this exact link is found by.
+LDFLAGS = -Wl,--build-id=sha1
 
 COMMON = atacmdnames atacmds dev_ata_cmd_set dev_intelliprop dev_interface \
          dev_jmb39x_raid knowndrives nvmecmds scsicmds scsiata scsinvme \

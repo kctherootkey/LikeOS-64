@@ -38,11 +38,11 @@ static inline volatile uint32_t *get_ioapic_base(void)
 	if (!ioapic_base) {
 		/* IOAPIC uses indirect registers (IOREGSEL/IOWIN) that require UC access.
            mm_map_device_mmio remaps the direct-map PTE with PWT+PCD (UC-). */
-		void *va = mm_map_device_mmio(IOAPIC_DEFAULT_BASE, 1);
+		uint64_t va = mm_map_device_mmio(IOAPIC_DEFAULT_BASE, 1);
 		if (va) {
 			ioapic_base = (volatile uint32_t *)va;
-			kprintf("IOAPIC: UC-remapped 0x%lx -> VA %p\n",
-				IOAPIC_DEFAULT_BASE, va);
+			kprintf("IOAPIC: 0x%lx mapped uncached\n",
+				IOAPIC_DEFAULT_BASE);
 		} else {
 			ioapic_base = (volatile uint32_t *)phys_to_virt(
 				IOAPIC_DEFAULT_BASE);

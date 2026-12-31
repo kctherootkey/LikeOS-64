@@ -18,7 +18,8 @@ TMP=${TMPDIR:-/tmp}/likeos-mempressure.$$
 trap '[ -n "$KEEP" ] || rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/kernel/mm"
 # the direct map starts where the test's own memory does
-sed 's/^#define PHYS_MAP_BASE .*/extern uint64_t test_map_base;\n#define PHYS_MAP_BASE test_map_base/' \
+sed -e 's/^#define PHYS_MAP_BASE .*/extern uint64_t test_map_base;\n#define PHYS_MAP_BASE test_map_base/' \
+	-e 's/^#define PAGEREF_BASE .*/extern uint64_t test_pageref_base;\n#define PAGEREF_BASE test_pageref_base/' \
 	kernel/mm/memory.h > "$TMP/kernel/mm/memory.h"
 # the page allocator, whole
 {
@@ -31,11 +32,12 @@ sed 's/^#define PHYS_MAP_BASE .*/extern uint64_t test_map_base;\n#define PHYS_MA
 	     on { b = b $0 "\n" }
 	     /^\}/ && on { on = 0; if (/mm_state/) printf "%s", b }' \
 		kernel/mm/memory.c
+	grep '^#define PAGE_REFS ' kernel/mm/memory.c
 	echo '#define PAGE_OWNER_SET(pg, ra) do { } while (0)'
 	echo 'static inline uint64_t page_to_index(uint64_t phys_addr);'
 	echo 'static bool is_page_allocated(uint64_t page);'
 	echo 'static spinlock_t mm_phys_lock = SPINLOCK_INIT("mm_phys");'
-	sed -n '/^static uint64_t g_alloc_hint/,/^\/\/ Initialize physical memory manager/p' kernel/mm/memory.c
+	sed -n '/^static uint64_t g_alloc_hint/,/^\/\* The kernel still runs on/{/^\/\* The kernel still/!p}' kernel/mm/memory.c
 	sed -n '/^\/\* The allocator proper/,/^\/\/ VIRTUAL MEMORY MANAGER IMPL/p' kernel/mm/memory.c
 	sed -n '/^\/\/ Get page index from physical address/,/^}/p; /^void mm_get_page(/,/^}/p; /^void mm_put_page(/,/^}/p; /^uint16_t mm_get_page_refcount(/,/^}/p' kernel/mm/memory.c
 	cat host/mempressure/machine.c

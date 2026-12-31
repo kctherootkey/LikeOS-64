@@ -27,14 +27,14 @@ SYSROOT_LIB = ../../../build/xorg-sysroot/usr/lib
 DEPFLAGS = -MMD -MP
 WARN = -Wall -Wextra -Werror
 
-CFLAGS = $(DEPFLAGS) $(WARN) -O2 -nostdlib -fno-builtin \
+CFLAGS = $(DEPFLAGS) $(WARN) -O2 -g -nostdlib -fno-builtin \
 	-fstack-protector-strong -mno-red-zone -ffreestanding -fPIE \
 	-I$(LIBC_DIR)/include -I$(LIBPAM_DIR)/include -I$(ENGINE)/include \
 	-fno-tree-vectorize -fno-strict-aliasing
 
 LDSCRIPT = ../../bin/user_dyn.lds
 
-LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --build-id=sha1 --hash-style=gnu \
 	-z now -z relro --eh-frame-hdr \
 	-rpath /lib -dynamic-linker /lib/ld-likeos.so \
 	-L$(LIBC_DIR) -L$(RTLD_DIR) -L$(LIBPAM_DIR) -L$(LIBCRYPT_DIR) \
@@ -52,7 +52,7 @@ all: likepkgd
 likepkgd: $(CRT1) $(OBJS) $(ENGINE)/liblikepkg.a $(LDSCRIPT)
 	$(LD) $(LDFLAGS) $(CRT1) $(OBJS) $(ENGINE)/liblikepkg.a $(LIBS) -o $@
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(ENGINE)/liblikepkg.a: FORCE

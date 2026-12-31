@@ -8,8 +8,14 @@
 
 #include <kernel/uapi/types.h>
 
-// Initialize the CSPRNG (call early in boot, before networking)
+// Initialize the CSPRNG: from the processor's random numbers and from timing.
+// Once, early in boot, as soon as the per-CPU area is there.
 void random_init(void);
+
+// Take in a seed from elsewhere (the firmware, the boot loader), of which
+// `bits' bits are unknown to everybody: 0 for data that merely differs from
+// machine to machine.  Before or after random_init().
+void random_add_seed(const void *data, size_t len, unsigned bits);
 
 // Add entropy to the pool (from IRQ handlers, timers, devices)
 void random_add_entropy(const void *data, size_t len);

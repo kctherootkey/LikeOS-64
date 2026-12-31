@@ -103,6 +103,11 @@ int shm_unlink_name(const char *name);
  * object that is currently mapped cannot shrink (a mapping would be left
  * pointing at freed pages), which is reported as -EBUSY. */
 int shm_set_size(shm_object_t *obj, unsigned long size);
+/* For write(): room for the first `bytes' bytes, with the size as it is ... */
+int shm_reserve(shm_object_t *obj, unsigned long bytes);
+/* ... and that the object was written up to `end' (within that room), which is
+ * where it ends now unless it is longer already. */
+void shm_written_to(shm_object_t *obj, unsigned long end);
 
 /* Physical address of one page, or 0 if the index is past the end. */
 uint64_t shm_page_phys(shm_object_t *obj, unsigned long index);

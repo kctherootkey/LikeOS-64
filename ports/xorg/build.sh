@@ -2800,12 +2800,19 @@ build_one() {
 			cp -f "$here/toolchain/config.sub" source/config.sub
 			cp -f "$here/toolchain/config.guess" source/config.guess
 
+			# noexecstack: pkgdata writes the object file of
+			# libicudata (33 MB of tables, no code) itself and
+			# leaves out the section that says it needs no
+			# executable stack.  The linker then says nothing
+			# about it in the library either, which a loader has
+			# to take for a yes.
 			rm -rf .likeos-build
 			mkdir -p .likeos-build
 			cd .likeos-build || exit 1
 			CC="$here/toolchain/likeos-cc" \
 			CXX="$here/toolchain/likeos-c++" \
 			AR=ar RANLIB=ranlib \
+			LDFLAGS="-Wl,-z,noexecstack" \
 			icu_cv_host_frag=mh-linux \
 			../source/configure \
 				--host=x86_64-unknown-likeos \

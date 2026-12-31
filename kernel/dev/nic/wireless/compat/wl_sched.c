@@ -122,7 +122,7 @@ void tasklet_unlock_wait(struct tasklet_struct *t)
 
 	while (test_bit_acquire(TASKLET_STATE_RUN, &t->state)) {
 		cpu_relax();
-		if (++spins > 1000000 && !in_atomic()) {
+		if (++spins > 1000000 && preemptible()) {
 			msleep(1);
 			spins = 0;
 		}

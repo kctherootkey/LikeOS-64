@@ -350,6 +350,7 @@ int64_t sys_fgetxattr(uint64_t fd, uint64_t u_name, uint64_t u_val,
 
 static int64_t fgetxattr_held(task_t *cur, vfs_file_t *f, uint64_t u_name, uint64_t u_val, uint64_t size)
 {
+	(void)cur;
 	if (fd_is_special(f))
 		return -EOPNOTSUPP;
 	char kname[256];
@@ -393,6 +394,7 @@ int64_t sys_flistxattr(uint64_t fd, uint64_t u_list, uint64_t size)
 
 static int64_t flistxattr_held(task_t *cur, vfs_file_t *f, uint64_t u_list, uint64_t size)
 {
+	(void)cur;
 	/* As fsetxattr_held(): a marker has no inode. */
 	if (fd_is_special(f))
 		return -EOPNOTSUPP;

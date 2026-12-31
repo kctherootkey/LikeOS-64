@@ -57,7 +57,7 @@ CFLAGS += -Wall
 # structures, trailing zero-length arrays): not this port's to fix.
 CFLAGS += -Wno-address-of-packed-member -Wno-zero-length-bounds
 
-LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --build-id=sha1 --hash-style=gnu \
           -z now -z relro -rpath /lib -dynamic-linker /lib/ld-likeos.so \
           -L$(LIBC_DIR) -L$(RTLD_DIR)
 CRT1 = $(LIBC_DIR)/crt1.o

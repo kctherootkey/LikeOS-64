@@ -270,6 +270,8 @@ static void test_notebook(void)
 	g_assert_cmpstr(d->name, ==, "Intel(R) Core(TM) Ultra 7 155H");
 	g_assert_cmpint(d->status, ==, DV_ST_SYSTEM);
 	g_assert_cmpstr(dv_device_prop(d, "Firmware path"), ==, "\\_SB_.PR03");
+	g_assert_cmpstr(dv_device_prop(d, "Maximum clock"), ==, "4.80 GHz");
+	g_assert_cmpstr(dv_device_prop(d, "Current clock"), ==, "3.00 GHz");
 	g_assert_null(dv_scan_find(s, "acpi:ACPI0007:00"));
 
 	/* Sound card and its connections. */
@@ -368,6 +370,7 @@ static void test_vm(void)
 	/* No model name, no question to the processor: a plain name. */
 	g_assert_cmpstr(need(s, "cpu:1")->name, ==, "x86-64 processor");
 	g_assert_cmpstr(need(s, "cpu:1")->vendor, ==, "Intel Corporation");
+	g_assert_null(dv_device_prop(need(s, "cpu:1"), "Maximum clock"));
 
 	/* SATA disk and optical drive on the AHCI controller. */
 	d = need(s, "disk:sda");

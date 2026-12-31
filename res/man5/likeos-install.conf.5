@@ -121,8 +121,10 @@ KEYS
               word is not given.
 
        user_extra_groups=yes|no
-              Put the account in the groups audio, render and  users  (default
-              yes), so it can play sound and use the graphics hardware.
+              Put the account in the groups audio and render as well  (default
+              no).  Whoever is logged in at the machine has the microphone and
+              the graphics hardware without them; the groups also give them to
+              the account's logins over the network.
 
 SECURITY
        An  answer  file with plain-text passwords gives them to anyone who can
@@ -158,7 +160,7 @@ EXAMPLE
        user_fullname="Erika Mustermann"
        user_name=erika
        user_password_hash=$y$j9T$...
-       user_extra_groups=yes
+       user_extra_groups=no
 
 SEE ALSO
        likeos-install(1), likeos-installer(1), crypt(3), fstab(5)

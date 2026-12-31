@@ -182,8 +182,11 @@ int prctl(int option, ...)
 	case PR_GET_NAME:
 		return pthread_getname_np(pthread_self(), (char *)a1, 16) ? -1 : 0;
 	case PR_GET_DUMPABLE:
-	case PR_SET_DUMPABLE: {
-		/* Kernel state: what decides who may trace this process. */
+	case PR_SET_DUMPABLE:
+	case PR_GET_PDEATHSIG:
+	case PR_SET_PDEATHSIG: {
+		/* Kernel state: what decides who may trace this process, and
+		 * the signal for the death of the parent. */
 		long ret = syscall2(SYS_PRCTL, option, (long)a1);
 		if (ret < 0) {
 			errno = (int)-ret;
@@ -191,11 +194,9 @@ int prctl(int option, ...)
 		}
 		return (int)ret;
 	}
-	case PR_SET_PDEATHSIG:
 	case PR_SET_NO_NEW_PRIVS:
 	case PR_SET_CHILD_SUBREAPER:
 		return 0; /* accepted; nothing behind it here */
-	case PR_GET_PDEATHSIG:
 	case PR_GET_NO_NEW_PRIVS:
 	case PR_GET_CHILD_SUBREAPER:
 		if (a1)

@@ -1358,12 +1358,12 @@ static void xapic_icr_send(uint32_t high, uint32_t low)
 {
 	uint64_t f;
 
-	__asm__ volatile("pushfq; popq %0; cli" : "=r"(f)::"memory");
+	f = local_irq_save();
 	lapic_ipi_wait();
 	lapic_write(LAPIC_ICR_HIGH, high);
 	lapic_write(LAPIC_ICR_LOW, low);
 	lapic_ipi_wait();
-	__asm__ volatile("pushq %0; popfq" ::"r"(f) : "memory", "cc");
+	local_irq_restore(f);
 }
 
 // x2APIC helper: write the single 64-bit ICR MSR (0x830)

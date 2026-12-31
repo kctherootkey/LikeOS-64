@@ -1741,9 +1741,8 @@ static void diag_streams(struct ich_chip *c, struct ich_dbuf *d)
 			    s->reg, s->configured ? "configured" : "idle",
 			    s->running ? ", running" : "",
 			    s->paused ? ", paused" : "");
-		dbuf_printf(d, "  BDBAR 0x%08x CIV %u LVI %u PIV %u SR 0x%02x "
+		dbuf_printf(d, "  CIV %u LVI %u PIV %u SR 0x%02x "
 			       "PICB %u CR 0x%02x\n",
-			    bm_rd32(c, s->reg + ICH_OFF_BDBAR),
 			    bm_rd8(c, s->reg + ICH_OFF_CIV) & ICH_IDX_MASK,
 			    bm_rd8(c, s->reg + ICH_OFF_LVI) & ICH_IDX_MASK,
 			    bm_rd8(c, s->reg + ICH_OFF_PIV) & ICH_IDX_MASK,

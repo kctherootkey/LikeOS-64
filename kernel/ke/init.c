@@ -6,6 +6,7 @@ void vmwgfx_init(void);
 int i915_init(void);
 void drm_console_start_worker(void);
 #include <kernel/fs/sysfs.h>
+#include <kernel/dev/rand/random.h>
 #include <kernel/dev/sound/snd.h>
 void procfs_init(void);
 #include <kernel/fs/tmpfs.h>
@@ -18,6 +19,7 @@ void procfs_init(void);
 #include <kernel/dev/input/mouse.h>
 #include <kernel/mm/memory.h>
 #include <kernel/dev/video/fbdev.h>
+#include <kernel/mm/pti.h>
 #include <kernel/mm/slab.h>
 #include <kernel/io/scrollbar.h>
 #include <kernel/dev/video/fb.h>
@@ -25,6 +27,8 @@ void procfs_init(void);
 #include <kernel/hal/pci.h>
 #include <kernel/dev/hid/ps2.h>
 #include <kernel/hal/ioapic.h>
+#include <kernel/ke/cpu_area.h>
+#include <kernel/ke/modmap.h>
 #include <kernel/ke/xhci_boot.h>
 #include <kernel/ke/storage.h>
 #include <kernel/hal/serial.h>
@@ -66,7 +70,6 @@ void kernel_main(boot_info_t *boot_info);
 
 static xhci_boot_state_t g_xhci_boot;
 static storage_fs_state_t g_storage_state;
-static boot_info_t *g_boot_info;
 static uint64_t
 	g_rsdp_address; // Saved RSDP address (copied before identity unmap)
 uint64_t g_boot_smbios_entry; // SMBIOS entry points from the bootloader
@@ -74,6 +77,17 @@ uint64_t g_boot_smbios3_entry;
 static uint64_t
 	g_smp_trampoline_address; // Saved SMP trampoline address from bootloader
 static uint64_t g_boot_epoch_saved; // Saved boot epoch from UEFI GetTime
+
+/* The boot information, copied out of the boot loader's memory: that is
+ * ordinary free memory once mm_initialize_physical_memory() has run. */
+static boot_info_t g_boot_info_copy;
+
+/* The random numbers in it are for this kernel alone. */
+static void boot_seed_wipe(boot_info_t *boot_info)
+{
+	mm_memset(boot_info->seed, 0, sizeof(boot_info->seed));
+	__asm__ volatile("" : : "r"(boot_info->seed) : "memory");
+}
 
 /* Poll the controllers that have no interrupt to announce themselves: USB
  * hotplug, the boot controllers, the input devices, and storage arrival.
@@ -125,6 +139,12 @@ static void devpoll_thread(void *arg)
 
 __no_stack_protector void kernel_main(boot_info_t *boot_info)
 {
+	/* The firmware may have left interrupts on, and the timer's comes as
+	 * vector 8 until interrupts_init() has moved it: a double fault to
+	 * the table loaded here. */
+	__asm__ volatile("cli" ::: "memory");
+	/* Before the first BUG_ON() and WARN_ON(): they are exceptions. */
+	traps_init_early();
 	BUG_ON(boot_info == NULL);
 
 	/* Enforce CR0.WP on the boot processor before anything else runs.
@@ -145,7 +165,10 @@ __no_stack_protector void kernel_main(boot_info_t *boot_info)
 							       (1ULL << 16)));
 	}
 
-	g_boot_info = boot_info;
+	mm_memcpy(&g_boot_info_copy, boot_info, sizeof(g_boot_info_copy));
+	if (boot_info->kaslr_magic == BOOT_KASLR_MAGIC)
+		boot_seed_wipe(boot_info);
+	boot_info = &g_boot_info_copy;
 	/* The direct map's real extent first: the console's framebuffer setup
 	 * below already asks whether the framebuffer lies inside it. */
 	mm_init_direct_map_limit(boot_info);
@@ -209,8 +232,25 @@ __no_stack_protector void system_startup(boot_info_t *boot_info)
 
 	mm_print_memory_stats();
 
+	/* Do programs need page tables of their own?  Before the kernel's code
+	 * becomes read-only, and before anything asks pti_on(). */
+	boot_info->cmdline[sizeof(boot_info->cmdline) - 1] = '\0';
+	pti_init(boot_info->rootid_magic == BOOT_ROOTID_MAGIC ?
+			 boot_info->cmdline :
+			 NULL,
+		 boot_info->rsdp_address &&
+				 boot_info->rsdp_address < 0xFFFFF000ULL ?
+			 (const char *)boot_info->rsdp_address + 9 :
+			 NULL);
+
 	mm_enable_nx();
 	mm_remap_kernel_with_nx();
+	/* From here on the per-CPU area is there, but nobody may ask for it
+	 * before percpu_init(). */
+	BUG_ON(!cpu_area_create(0));
+	cpu_area_load(0);
+	BUG_ON(!pti_map_cpu(0));
+	pti_init_cpu();
 	mm_enable_smep_smap();
 	/* Extended register state: pick XCR0 and size the per-task save
 	 * image before the first task_t is built around it. */
@@ -270,6 +310,31 @@ __no_stack_protector void continue_system_startup(void)
 	// stack-protected callee runs (compiler emits gs:104 canary loads).
 	percpu_init();
 	mm_initialize_syscall();
+
+	/* An interrupt finds its per-CPU data from here on. */
+	__asm__ volatile("sti");
+
+	/* Random numbers, before anything asks for them: what differs from
+	 * boot to boot and from machine to machine first. */
+	{
+		uint64_t boot[] = { g_boot_epoch_saved, g_rsdp_address,
+				    g_boot_smbios_entry, g_boot_smbios3_entry,
+				    g_smp_trampoline_address };
+
+		random_add_seed(boot, sizeof(boot), 0);
+		/* What the boot loader drew for us. */
+		if (g_boot_info_copy.kaslr_magic == BOOT_KASLR_MAGIC) {
+			random_add_seed(g_boot_info_copy.seed,
+					sizeof(g_boot_info_copy.seed),
+					(g_boot_info_copy.kaslr_flags &
+					 BOOT_KASLR_ENTROPY) ?
+						256 :
+						0);
+			boot_seed_wipe(&g_boot_info_copy);
+		}
+		random_init();
+	}
+	modmap_init();
 
 	pci_init();
 	pci_enumerate();

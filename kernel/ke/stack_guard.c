@@ -6,6 +6,7 @@
 #include <kernel/mm/memory.h>
 #include <kernel/ke/percpu.h>
 #include <kernel/ke/sched.h>
+#include <kernel/ke/unwind.h>
 #include <kernel/uapi/bug.h>
 
 // Fallback guard symbol for any kernel object compiled with =global guard mode.
@@ -17,47 +18,6 @@ uint64_t __stack_chk_guard = 0xDEADBEEFCAFEBABEULL;
 static int __attribute__((no_stack_protector)) _ksc_is_kern(uint64_t a)
 {
 	return a >= 0xffff800000000000ULL && a < 0xfffffffffffff000ULL;
-}
-
-static void __attribute__((no_stack_protector)) _ksc_trace(uint64_t rbp,
-							   uint64_t rip)
-{
-	kprintf("Call Trace:\n");
-	kprintf("  [<%016llx>]\n", rip);
-	int depth = 0;
-	while (_ksc_is_kern(rbp) && depth < 16) {
-		uint64_t *f;
-		uint64_t ret, up;
-
-		/* The frame has to be READABLE before it is read.
-		 *
-		 * A frame chain that runs to the top of a kernel stack leaves
-		 * the last rbp one word below the guard page, so reading
-		 * [rbp+8] faults -- and a fault HERE cannot be recovered from:
-		 * this runs from the oops path and from __stack_chk_fail, so
-		 * the second fault comes back as "recursive entry on CPU 0 --
-		 * halting" and takes the machine down instead of printing a
-		 * trace.  A might_sleep() report from softirq context
-		 * (net_rx_softirq -> tcp_rx -> slab_free -> the page-batch
-		 * free) did exactly that: a DEBUG warning became a halt.
-		 *
-		 * mm_user_addr_mapped() is not user-only -- it walks the
-		 * current CR3 by index and answers for any address, kernel
-		 * ones included.  Read-only and lock-free, which is what a
-		 * crash path needs. */
-		if ((rbp & 7) || !mm_user_addr_mapped(rbp, 16))
-			break;
-		f = (uint64_t *)rbp;
-		ret = f[1]; /* [rbp+8] = return address */
-		up = f[0]; /* [rbp+0] = saved RBP     */
-		if (!ret || !_ksc_is_kern(ret))
-			break;
-		kprintf("  [<%016llx>]\n", ret);
-		if (up <= rbp)
-			break;
-		rbp = up;
-		depth++;
-	}
 }
 
 static void __attribute__((no_stack_protector)) _ksc_dump(uint64_t rsp)
@@ -96,40 +56,134 @@ static const char *__attribute__((no_stack_protector)) _ksc_pattern(uint64_t c)
  * that name is never the useful one: every filesystem semaphore looks the same
  * from there, and the question is always which entry point took a spinlock (or
  * arrived from an interrupt) and then called into the filesystem.  So report
- * the caller chain as well, in the same form as the oops "Call Trace", to be
- * resolved with
- *   addr2line -f -e build/kernel.elf <addr> ...
- * (build with NO_STRIP=1 to keep the symbols).  Rate-limited: a path that does
- * this once normally does it on every iteration of a loop. */
+ * the callers as well.  Rate-limited: a path that does this once normally does
+ * it on every iteration of a loop. */
 /* Set once the boot CPU enabled interrupts for the first time.  Before
  * that the boot thread runs everything with interrupts off and nothing can
- * sleep anyway (every wait polls): a might_sleep() there is not a bug, as
- * during the established kernel's SYSTEM_BOOTING state. */
+ * sleep anyway (every wait polls): a might_sleep() there is not a bug. */
 volatile int g_might_sleep_armed;
+
+static void __attribute__((no_stack_protector))
+report_context(const char *what, const char *file, int line, const char *func)
+{
+	static int count;
+	int gs_ok, n;
+	task_t *cur;
+	uint64_t word;
+
+	if (!__atomic_load_n(&g_might_sleep_armed, __ATOMIC_RELAXED) ||
+	    __atomic_load_n(&count, __ATOMIC_RELAXED) >= 10)
+		return;
+	n = __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED);
+	if (n > 10)
+		return;
+
+	gs_ok = read_gs_base_msr() != 0;
+	cur = gs_ok ? sched_current() : NULL;
+	word = gs_ok ? preempt_word() : 0;
+	kprintf("BUG: %s at %s:%d %s()\n", what, file, line, func);
+	kprintf("preempt_count: %d, interrupt nesting: %x, interrupts %s, "
+		"pid: %d, name: %s\n",
+		(int)(uint32_t)word, (unsigned)(word >> 32),
+		irqs_disabled() ? "off" : "on", cur ? cur->id : -1,
+		cur ? (cur->comm[0] ? cur->comm : "(anon)") : "(no task)");
+	dump_stack();
+	if (n == 10)
+		kprintf("Further reports of this kind are not shown\n");
+}
 
 void __attribute__((no_stack_protector))
 bug_report_atomic_sleep(const char *file, int line, const char *func)
 {
-	static int count = 0;
-	if (!__atomic_load_n(&g_might_sleep_armed, __ATOMIC_RELAXED))
-		return;
-	if (count >= 10)
-		return;
-	count++;
-
-	uint64_t rbp;
-	__asm__ volatile("mov %%rbp, %0" : "=r"(rbp));
-
-	task_t *cur = read_gs_base_msr() ? sched_current() : NULL;
-
-	kprintf("WARNING: might_sleep() called with IRQs disabled at %s:%d %s()"
-		" [%s pid=%d]\n",
-		file, line, func, cur ? (cur->comm[0] ? cur->comm : "(anon)") : "(no task)",
-		cur ? cur->id : -1);
-	_ksc_trace(rbp, (uint64_t)__builtin_return_address(0));
-	if (count == 10)
-		kprintf("WARNING: further might_sleep() reports suppressed\n");
+	report_context("sleeping function called from invalid context", file,
+		       line, func);
 }
+
+void __attribute__((no_stack_protector))
+bug_report_cant_sleep(const char *file, int line, const char *func)
+{
+	report_context("assuming atomic context", file, line, func);
+}
+
+#ifdef DEBUG
+/* ---- held spinlocks (DEBUG=1) ----
+ *
+ * No protection against interrupts is needed for the count: a handler gives
+ * back what it takes.  Before the per-CPU area exists nothing is counted, and
+ * nothing is held across its creation. */
+void __attribute__((no_stack_protector)) spin_debug_taken(spinlock_t *lock)
+{
+	percpu_t *cpu = this_cpu_early();
+
+	if (!cpu)
+		return;
+	lock->owner = cpu->current_task ? (uint32_t)cpu->current_task->id :
+					  SPIN_NO_OWNER - 1;
+	__asm__ volatile("incl %%gs:%c0"
+			 :
+			 : "i"(__builtin_offsetof(percpu_t, debug_spins_held))
+			 : "memory", "cc");
+}
+
+void __attribute__((no_stack_protector)) spin_debug_dropping(spinlock_t *lock)
+{
+	if (!this_cpu_early() || lock->owner == SPIN_NO_OWNER)
+		return;
+	__asm__ volatile("decl %%gs:%c0"
+			 :
+			 : "i"(__builtin_offsetof(percpu_t, debug_spins_held))
+			 : "memory", "cc");
+}
+
+void __attribute__((no_stack_protector)) spin_debug_switch(task_t *prev,
+							   task_t *next)
+{
+	uint64_t flags = local_irq_save();
+	percpu_t *cpu = this_cpu();
+
+	prev->debug_spins_held = cpu->debug_spins_held;
+	cpu->debug_spins_held = next->debug_spins_held;
+	local_irq_restore(flags);
+}
+
+int spin_debug_held_by_me(const volatile spinlock_t *lock)
+{
+	task_t *cur;
+
+	if (!lock->locked)
+		return 0;
+	/* An owner is known only of a lock taken since there are tasks. */
+	if (!this_cpu_early() || lock->owner >= SPIN_NO_OWNER - 1)
+		return 1;
+	cur = sched_current();
+	return !cur || lock->owner == (uint32_t)cur->id;
+}
+
+int debug_sleep_forbidden(void)
+{
+	percpu_t *cpu = this_cpu_early();
+	task_t *cur = cpu ? cpu->current_task : NULL;
+
+	return cpu && (cpu->debug_spins_held > 0 ||
+		       (cur && cur->debug_non_block > 0));
+}
+
+void non_block_start(void)
+{
+	task_t *cur = sched_current();
+
+	if (cur)
+		cur->debug_non_block++;
+}
+
+void non_block_end(void)
+{
+	task_t *cur = sched_current();
+
+	if (cur)
+		WARN_ON(cur->debug_non_block-- <= 0);
+}
+#endif /* DEBUG */
 
 /* ---- spinlock stall reporter ----
  *
@@ -166,9 +220,6 @@ void __attribute__((no_stack_protector)) spin_report_stall(spinlock_t *lock)
 		return;
 	count++;
 
-	uint64_t rbp;
-	__asm__ volatile("mov %%rbp, %0" : "=r"(rbp));
-
 	int gs_ok = (int)read_gs_base_msr();
 	task_t *cur = gs_ok ? sched_current() : NULL;
 
@@ -183,9 +234,9 @@ void __attribute__((no_stack_protector)) spin_report_stall(spinlock_t *lock)
 	 * the useful half of the report with it.  The address alone identifies
 	 * the object, and `locked=1' with a name that does not resolve is
 	 * itself the diagnosis. */
-	kprintf("WARNING: spinlock %016llx (locked=%u) not acquired after "
+	kprintf("WARNING: spinlock %p (locked=%u) not acquired after "
 		"%u million spins; cpu %d [%s pid=%d]\n",
-		(uint64_t)(uintptr_t)lock, (unsigned)lock->locked,
+		(void *)lock, (unsigned)lock->locked,
 		(unsigned)(SPIN_STALL_PAUSES / 1000000u),
 		gs_ok ? (int)this_cpu_id() : -1,
 		cur ? (cur->comm[0] ? cur->comm : "(anon)") : "(no task)",
@@ -206,12 +257,12 @@ void __attribute__((no_stack_protector)) spin_report_stall(spinlock_t *lock)
 		kprintf("  name '%s'%s\n", buf,
 			i == 32 ? " (truncated)" : "");
 	} else {
-		kprintf("  name pointer %016llx is not readable -- this lock is "
+		kprintf("  name pointer %p is not readable -- this lock is "
 			"very likely in freed memory\n",
-			(uint64_t)(uintptr_t)nm);
+			(const void *)nm);
 	}
 
-	_ksc_trace(rbp, (uint64_t)__builtin_return_address(0));
+	dump_stack();
 	if (count == 8)
 		kprintf("WARNING: further spinlock stall reports suppressed\n");
 
@@ -223,6 +274,7 @@ void __attribute__((no_stack_protector)) spin_report_stall(spinlock_t *lock)
 __attribute__((noreturn, no_stack_protector)) void __stack_chk_fail(void)
 {
 	__asm__ volatile("cli" ::: "memory");
+	console_break_lock();
 
 	/* Capture registers before touching anything else. */
 	uint64_t rip = (uint64_t)__builtin_return_address(0);
@@ -238,9 +290,10 @@ __attribute__((noreturn, no_stack_protector)) void __stack_chk_fail(void)
 
 	/* Found (possibly corrupted) canary: GCC stores it at [caller_rbp - 8]. */
 	uint64_t found = 0;
-	void *caller_frame = __builtin_frame_address(1);
-	if (caller_frame && _ksc_is_kern((uint64_t)caller_frame))
-		found = *(uint64_t *)((uint8_t *)caller_frame - 8);
+	uint64_t caller_frame = *(uint64_t *)__builtin_frame_address(0);
+	if (!(caller_frame & 7) && _ksc_is_kern(caller_frame) &&
+	    mm_user_addr_mapped(caller_frame - 8, 8))
+		found = *(uint64_t *)(caller_frame - 8);
 
 	/* CPU / task identification. */
 	uint32_t cpu_id = 0;
@@ -253,8 +306,7 @@ __attribute__((noreturn, no_stack_protector)) void __stack_chk_fail(void)
 	}
 
 	/* Interrupt state from RFLAGS. */
-	uint64_t rflags = 0;
-	__asm__ volatile("pushfq; pop %0" : "=r"(rflags));
+	uint64_t rflags = arch_save_flags();
 
 	console_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
 	kprintf("\n========================================\n");
@@ -264,17 +316,12 @@ __attribute__((noreturn, no_stack_protector)) void __stack_chk_fail(void)
 	if (cur) {
 		kprintf("TASK:   %s\n", cur->comm[0] ? cur->comm : "(anon)");
 		kprintf("PID:    %d\n", cur->tgid);
-		kprintf("THREAD: %016llx\n", (uint64_t)(uintptr_t)cur);
+		kprintf("THREAD: %p\n", (void *)cur);
 	} else {
 		kprintf("TASK:   (none — early boot)\n");
 	}
 
-	kprintf("\nRIP:    %016llx\n", rip);
-	kprintf("RSP:    %016llx\n", rsp);
-	kprintf("RBP:    %016llx\n", rbp);
-
-	kprintf("\nEXPECTED CANARY:\n  %016llx\n", expected);
-	kprintf("\nFOUND CANARY:\n  %016llx\n", found);
+	kprintf("\nRIP:    %pB\n", (void *)rip);
 
 	const char *pat = _ksc_pattern(found);
 	if (pat)
@@ -319,8 +366,8 @@ __attribute__((noreturn, no_stack_protector)) void __stack_chk_fail(void)
 			kprintf("    This is almost certainly a genuine stack buffer overflow.\n");
 		} else if (race_cpu >= 0) {
 			kprintf("*** SCHEDULER RACE (likely false positive):\n");
-			kprintf("    'found' (%016llx) matches CPU %d's current active canary.\n",
-				found, race_cpu);
+			kprintf("    'found' matches CPU %d's current active canary.\n",
+				race_cpu);
 			kprintf("    GS:104 was updated by a context switch between this function's\n");
 			kprintf("    prologue (saved 'found') and epilogue (read 'expected').\n");
 			kprintf("    No actual stack smash occurred.\n");
@@ -354,6 +401,14 @@ __attribute__((noreturn, no_stack_protector)) void __stack_chk_fail(void)
 		}
 	}
 
+	/* Where the stack is, and the canaries: not when the kernel goes on. */
+	if (!is_sched_race) {
+		kprintf("\nRSP:    %016llx\n", rsp);
+		kprintf("RBP:    %016llx\n", rbp);
+		kprintf("\nEXPECTED CANARY:\n  %016llx\n", expected);
+		kprintf("\nFOUND CANARY:\n  %016llx\n", found);
+	}
+
 	kprintf("\nInterrupt state:\n");
 	kprintf("  interrupts=%-8s  in_irq=%-3s  preempt_count=%d\n",
 		(rflags >> 9) & 1 ? "enabled" : "disabled",
@@ -361,9 +416,12 @@ __attribute__((noreturn, no_stack_protector)) void __stack_chk_fail(void)
 		pcpu ? pcpu->preempt_count : 0);
 
 	kprintf("\n");
-	_ksc_trace(rbp, rip);
+	dump_stack();
+	/* (nothing about where the kernel is when it goes on) */
+	report_kernel(!is_sched_race);
 	kprintf("\n");
-	_ksc_dump(rsp);
+	if (!is_sched_race)
+		_ksc_dump(rsp);
 
 	if (is_sched_race) {
 		/* Confirmed scheduler-race false positive: 'found' matches
@@ -407,6 +465,6 @@ __attribute__((noreturn, no_stack_protector)) void __stack_chk_fail(void)
 	kprintf("\nSYSTEM HALTED\n");
 	kprintf("========================================\n");
 
-	for (;;)
-		__asm__ volatile("hlt");
+	report_stop_others();
+	report_halt();
 }

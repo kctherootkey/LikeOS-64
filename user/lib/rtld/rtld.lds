@@ -12,6 +12,13 @@ SECTIONS
 {
     . = SIZEOF_HEADERS;
 
+    /* The build ID (ld --build-id=sha1): a hash of this exact link, which a
+     * crash report prints and by which the debug information of the program is
+     * found again (host/install-debug.sh, host/symbolize.py).  In front of the
+     * code, so that it lies in the first loaded segment and can be read from
+     * the running program through its PT_NOTE. */
+    .note.gnu.build-id : { *(.note.gnu.build-id) }
+
     .hash           : { *(.hash) }
     .gnu.hash       : { *(.gnu.hash) }
     .dynsym         : { *(.dynsym) }
@@ -25,13 +32,22 @@ SECTIONS
     .text           : { *(.text .text.*) }
     .rodata         : { *(.rodata .rodata.*) }
 
-    . = ALIGN(0x1000);
+    /* Written while the loader relocates itself and never again: from here to
+     * DATA_SEGMENT_RELRO_END is PT_GNU_RELRO, which _dl_main makes read-only
+     * together with that of every other object. */
+    . = DATA_SEGMENT_ALIGN (CONSTANT (MAXPAGESIZE), CONSTANT (COMMONPAGESIZE));
 
+    .data.rel.ro    : { *(.data.rel.ro .data.rel.ro.*) }
     .dynamic        : { *(.dynamic) }
     .got            : { *(.got) }
     .got.plt        : { *(.got.plt) }
+
+    . = DATA_SEGMENT_RELRO_END (0, .);
+
     .data           : { *(.data .data.*) }
     .bss            : { *(.bss .bss.*) *(COMMON) }
+
+    . = DATA_SEGMENT_END (.);
 
     /DISCARD/ : {
         *(.note*)

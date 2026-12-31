@@ -369,7 +369,8 @@ static void pfs_apply(struct pfs_node *n, const struct pfs_node *t)
 		n->uid = t->uid;
 	if (t->gid)
 		n->gid = t->gid;
-	if (t->show || t->store || t->read_at || t->list || t->lookup ||
+	if (t->show || t->store || t->read_at || t->read_from || t->list ||
+	    t->lookup ||
 	    t->list_snap || t->create || t->unlink || t->arg || t->arg2) {
 		n->arg = t->arg;
 		n->arg2 = t->arg2;
@@ -390,6 +391,8 @@ static void pfs_apply(struct pfs_node *n, const struct pfs_node *t)
 		__atomic_store_n(&n->store, t->store, __ATOMIC_RELEASE);
 	if (t->read_at)
 		__atomic_store_n(&n->read_at, t->read_at, __ATOMIC_RELEASE);
+	if (t->read_from)
+		__atomic_store_n(&n->read_from, t->read_from, __ATOMIC_RELEASE);
 	if (t->list_free)
 		__atomic_store_n(&n->list_free, t->list_free, __ATOMIC_RELEASE);
 	if (t->list_snap)
@@ -599,6 +602,7 @@ typedef struct {
 	 * whether a rewind asked for a fresh one. */
 	void *dirsnap;
 	int dirsnap_refresh;
+	struct pfs_reader reader;
 } pfs_file_t;
 
 /* Strip the mount prefix: "/sys/bus/pci" -> "bus/pci". */
@@ -805,6 +809,7 @@ static int pfs_open_common(vfs_mount_t *m, struct pfs *fs, const char *path,
 	pf->vfs.fs_private = pf;
 	pf->fs = fs;
 	pf->node = n;
+	pf->reader.root = capable();
 	if (n->type == PFS_FILE) {
 		long len = pfs_generate(n, &pf->data, &pf->cap);
 		if (len < 0) {
@@ -868,9 +873,12 @@ static long pfs_read(vfs_file_t *f, void *buf, long bytes)
 
 	if (!pf || pf->node->type != PFS_FILE)
 		return -EISDIR;
-	if (pf->node->read_at) {
-		long n = pf->node->read_at(pf->node, (uint64_t)pf->pos, buf,
-					   bytes);
+	if (pf->node->read_at || pf->node->read_from) {
+		uint64_t pos = (uint64_t)pf->pos;
+		long n = pf->node->read_at ?
+				 pf->node->read_at(pf->node, pos, buf, bytes) :
+				 pf->node->read_from(pf->node, &pf->reader, pos,
+						     buf, bytes);
 		if (n > 0)
 			pf->pos += n;
 		return n;

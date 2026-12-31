@@ -16,8 +16,12 @@ LIBNETMGR_DIR = ../lib/libnetmgr
 # it was not compiled for.  See the note in the top Makefile.
 DEPFLAGS = -MMD -MP
 
+# -g costs the image nothing: the copies that go into it are stripped, and
+# their debug information is kept in symbols/ by build ID (USER_STRIP in the
+# top Makefile, host/install-debug.sh).  The objects depend on this file, so a
+# change of the flags reaches them.
 CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
-	-Werror=misleading-indentation -O2 -nostdlib -fno-builtin -fstack-protector-strong \
+	-Werror=misleading-indentation -O2 -g -nostdlib -fno-builtin -fstack-protector-strong \
          -mno-red-zone -ffreestanding -fPIE -I$(LIBC_DIR)/include \
          -I$(LIBPAM_DIR)/include -I$(LIBAUDIO_DIR)/include \
          -I$(LIBUDEV_DIR)/include -I$(LIBNETMGR_DIR)/include \
@@ -38,7 +42,7 @@ CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
 # through a corrupted PLT slot with nothing left to say who broke it.
 LDSCRIPT = user_dyn.lds
 
-LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --build-id=sha1 --hash-style=gnu \
           -z now -z relro --eh-frame-hdr \
           -rpath /lib -dynamic-linker /lib/ld-likeos.so \
           -L$(LIBC_DIR) -L$(RTLD_DIR)
@@ -57,12 +61,12 @@ AUTH_LDFLAGS = -L$(LIBPAM_DIR) -L$(LIBCRYPT_DIR) \
 
 # Programs (sources live alongside this Makefile in user/bin/)
 # getty/init link only against libc; login needs libpam+libcrypt (custom rule below).
-PROGRAMS = hello ls cat cmp pwd stat progerr memstat uname nproc shutdown poweroff ps cp mv rm mkdir rmdir touch more less clear env kill find df du hexdump sleep strings file grep wc head tail echo printf free uptime dmesg which date time sort uniq cut tr sed expr tty yes true false top man hostname ping ifconfig netstat route arp traceroute arping dhclient dig nslookup host ln chmod readlink getty id whoami groups adduser deluser permbench kdump drminfo backlight likeos-display-save likeos-keyboard-save mktemp basename dirname
+PROGRAMS = hello ls cat cmp pwd stat progerr memstat uname nproc shutdown poweroff ps cp mv rm mkdir rmdir touch more less clear env kill find df du hexdump sleep strings file grep wc head tail echo printf free uptime dmesg which date time sort uniq cut tr sed expr tty yes true false top man hostname ping ifconfig netstat route arp traceroute arping dhclient dig nslookup host ln chmod readlink getty id whoami groups adduser deluser permbench kdump drminfo backlight likeos-display-save likeos-keyboard-save mktemp basename dirname setarch
 
 # Test programs (sources live in user/bin/tests/, built as tests/<name>)
 # test_libc has a custom rule (needs libpam+libcrypt for the auth tests).
 TESTS = test_syscalls testmem teststress netstress openssltest usbtest ext4test fbtest pmap ttydump \
-	forkstress wkstress codecheck disktest mounttest usbhotplug pathtest flocktest exectest threadtest
+	forkstress wkstress codecheck disktest mounttest usbhotplug pathtest flocktest exectest threadtest kbench
 TEST_BINS = $(addprefix tests/,$(TESTS))
 
 # The audio tools talk to audiod through libaudio (custom rule below).
@@ -119,10 +123,10 @@ $(foreach prog,$(NETMGR_PROGS),$(eval $(call NETMGR_LINK_RULE,$(prog))))
 
 # likeos-theme-save reads the theme setting and the CDE palettes with the
 # desktop's own code (shell/theme-conf.c).
-theme-conf.o: shell/theme-conf.c shell/theme-conf.h
+theme-conf.o: shell/theme-conf.c shell/theme-conf.h Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
-likeos-theme-save.o: likeos-theme-save.c shell/theme-conf.h
+likeos-theme-save.o: likeos-theme-save.c shell/theme-conf.h Makefile
 	$(CC) $(CFLAGS) -Ishell -c $< -o $@
 
 likeos-theme-save: $(CRT1) likeos-theme-save.o theme-conf.o $(LDSCRIPT)
@@ -152,10 +156,10 @@ reboot: poweroff
 halt: poweroff
 	cp poweroff halt
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
-%.o: %.S
+%.o: %.S Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

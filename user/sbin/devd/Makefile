@@ -14,14 +14,14 @@ BIN_DIR = ../../bin
 DEPFLAGS = -MMD -MP
 
 CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
-	-Werror=misleading-indentation -Werror=format-security -O2 -nostdlib \
+	-Werror=misleading-indentation -Werror=format-security -O2 -g -nostdlib \
 	-fno-builtin -fstack-protector-strong \
 	-mno-red-zone -ffreestanding -fPIE -I$(LIBC_DIR)/include \
 	-fno-tree-vectorize -fno-strict-aliasing
 
 LDSCRIPT = $(BIN_DIR)/user_dyn.lds
 
-LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --build-id=sha1 --hash-style=gnu \
 	-z now -z relro --eh-frame-hdr \
 	-rpath /lib -dynamic-linker /lib/ld-likeos.so \
 	-L$(LIBC_DIR) -L$(RTLD_DIR)
@@ -43,7 +43,7 @@ devd: $(CRT1) $(DEVD_OBJS) $(LDSCRIPT)
 devctl: $(CRT1) $(DEVCTL_OBJS) $(LDSCRIPT)
 	$(LD) $(LDFLAGS) $(CRT1) $(DEVCTL_OBJS) $(LIBS) -o $@
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Host unit tests (sanitizers; run on the build machine, touch nothing)

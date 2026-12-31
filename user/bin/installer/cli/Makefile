@@ -26,14 +26,14 @@ BACKEND_LIBS ?=
 DEPFLAGS = -MMD -MP
 
 CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
-	-Werror=misleading-indentation -O2 -nostdlib -fno-builtin \
+	-Werror=misleading-indentation -O2 -g -nostdlib -fno-builtin \
 	-fstack-protector-strong -mno-red-zone -ffreestanding -fPIE \
 	-I$(LIBC_DIR)/include -I$(BACKEND_DIR)/include \
 	-fno-tree-vectorize -fno-strict-aliasing
 
 LDSCRIPT = ../../user_dyn.lds
 
-LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --build-id=sha1 --hash-style=gnu \
 	-z now -z relro --eh-frame-hdr \
 	-rpath /lib -dynamic-linker /lib/ld-likeos.so \
 	-L$(LIBC_DIR) -L$(RTLD_DIR) -L$(LIBCRYPT_DIR) \
@@ -51,7 +51,7 @@ likeos-install: $(CRT1) $(OBJ) $(BACKEND_LIBS) $(LDSCRIPT)
 	@test -n "$(BACKEND_LIBS)" || { echo "likeos-install: BACKEND_LIBS is not set (build it through user/bin/installer/installer.mk: make build/likeos-install)" >&2; exit 1; }
 	$(LD) $(LDFLAGS) $(CRT1) $(OBJ) $(BACKEND_LIBS) $(LIBS) -o $@
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

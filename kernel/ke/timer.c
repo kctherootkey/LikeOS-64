@@ -5,6 +5,7 @@
 #include <kernel/ke/vdso.h>
 #include <kernel/ke/hrtimer.h>
 #include <kernel/ke/timer.h>
+#include <kernel/ke/posix_timers.h>
 #include <kernel/ke/interrupt.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/sched.h>
@@ -17,6 +18,7 @@
 #include <kernel/ke/syscall.h> /* errno values */
 #include <kernel/mm/memory.h>
 #include <kernel/hal/lapic.h>
+#include <kernel/hal/cpu_pstate.h>
 #include <kernel/dev/rand/random.h>
 #include <kernel/uapi/bug.h>
 
@@ -270,29 +272,27 @@ uint64_t timer_pmtimer_delta_us(uint32_t t0, uint32_t t1)
  */
 static uint8_t cmos_read(uint8_t addr)
 {
-	uint64_t flags;
-	__asm__ volatile("pushfq; pop %0; cli" : "=r"(flags)::"memory");
+	uint64_t flags = local_irq_save();
 
 	outb(0x70, addr);
 	io_delay();
 	uint8_t val = inb(0x71);
 	io_delay();
 
-	__asm__ volatile("push %0; popfq" ::"r"(flags) : "memory");
+	local_irq_restore(flags);
 	return val;
 }
 
 static void cmos_write(uint8_t addr, uint8_t val)
 {
-	uint64_t flags;
-	__asm__ volatile("pushfq; pop %0; cli" : "=r"(flags)::"memory");
+	uint64_t flags = local_irq_save();
 
 	outb(0x70, addr);
 	io_delay();
 	outb(0x71, val);
 	io_delay();
 
-	__asm__ volatile("push %0; popfq" ::"r"(flags) : "memory");
+	local_irq_restore(flags);
 }
 
 /*
@@ -839,6 +839,7 @@ static void rt_update(int64_t new_adj, int64_t new_slew, uint64_t start)
 	__atomic_add_fetch(&g_rt_seq, 1, __ATOMIC_ACQ_REL);
 	timer_vvar_publish_locked();
 	spin_unlock_irqrestore(&g_rt_lock, fl);
+	posix_timers_clock_set();
 }
 
 /* Set the wall clock to `epoch_ns' now. */
@@ -877,6 +878,7 @@ static void timer_host_time_sync(int announce)
 	adj = g_rt_adj_ns + rt_slewed(g_rt_slew_ns, g_rt_slew_start_ns, mono);
 	if (!g_rt_synced || mag >= 1000000000LL) {
 		rt_update(adj + diff, 0, mono);
+		posix_timers_clock_set();
 		/* The step has corrected the clock, including whatever part
 		 * of the difference was the hypervisor holding the guest's
 		 * time back for timer interrupts it still owes.  So that
@@ -1541,14 +1543,13 @@ void timer_start(void)
  * mask. */
 void timer_stop(void)
 {
-	uint64_t flags;
+	uint64_t flags = local_irq_save();
 
-	__asm__ volatile("pushfq; pop %0; cli" : "=r"(flags)::"memory");
 	outb(PIT_CMD, 0x30); /* channel 0, lobyte/hibyte, mode 0 */
 	outb(PIT_CHANNEL0_DATA, 0);
 	outb(PIT_CHANNEL0_DATA, 0);
 	outb(PIT_CMD, 0x30); /* mode 0 again: no count, no countdown */
-	__asm__ volatile("push %0; popfq" ::"r"(flags) : "memory");
+	local_irq_restore(flags);
 
 	irq_disable(0); // Disable IRQ0
 }
@@ -1741,6 +1742,8 @@ void timer_irq_handler(int from_user)
 
 			__atomic_store_n(total, *total + delta_us,
 					 __ATOMIC_RELAXED);
+			/* When exactly the tick came nobody can tell. */
+			cpu->syscall_stack_random += rdtsc();
 		}
 		if (!skip && delta_us) {
 			/* What the interrupt landed in is on the interrupt
@@ -1760,6 +1763,7 @@ void timer_irq_handler(int from_user)
 			signal_cputime_tick(cur, delta_us,
 					    cur->privilege == TASK_USER &&
 						    from_user);
+			posix_timers_cpu_tick(cur);
 		}
 
 		sched_tick_account(cur);
@@ -1786,6 +1790,7 @@ void timer_irq_handler(int from_user)
 	if (sched_is_smp()) {
 		percpu_t *cpu = this_cpu();
 		cpu->timer_ticks++;
+		cpu_clock_tick(cpu->cpu_id);
 		if ((cpu->timer_ticks % 50) == 0) {
 			sched_load_balance();
 		}

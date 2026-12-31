@@ -34,16 +34,15 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
-#include <ucontext.h>
 #include <unistd.h>
 
 #include "kglue.h"
@@ -65,24 +64,14 @@ struct new_group_input {
 
 _Static_assert(sizeof(struct new_group_input) == 40, "GROUP_ADD layout");
 
-/* The "cli" in spin_lock_irqsave traps in user mode: step over it. */
 const char *__asan_default_options(void);
 const char *__asan_default_options(void)
 {
-	return "handle_segv=0:detect_leaks=1";
-}
-
-static void on_segv(int sig, siginfo_t *si, void *ctx)
-{
-	ucontext_t *uc = ctx;
-	unsigned char *ip = (unsigned char *)uc->uc_mcontext.gregs[REG_RIP];
-
-	(void)si;
-	if (*ip == 0xFA) { /* cli */
-		uc->uc_mcontext.gregs[REG_RIP]++;
-		return;
-	}
-	signal(sig, SIG_DFL);
+	/* Freed memory stays unused for the next 24 MB of allocations: the
+	 * default of ten times that mostly makes the cases slow, by touching
+	 * new memory all the time. */
+	return "handle_segv=0:detect_leaks=1:quarantine_size_mb=24:"
+	       "malloc_context_size=8:max_malloc_fill_size=0"; /* kalloc fills */
 }
 
 /* ---- options, log ------------------------------------------------------------- */
@@ -93,7 +82,13 @@ static long g_crash_only = -1; /* -n: only this crash point */
 static char **g_only;
 static int g_n_only;
 
-static long g_pass, g_fail;
+/* Shared by the processes the cases run in (job_start, split). */
+static struct counts {
+	long pass, fail, warnings;
+} *g_n;
+#define g_pass (g_n->pass)
+#define g_fail (g_n->fail)
+#define PASS() __atomic_add_fetch(&g_pass, 1, __ATOMIC_SEQ_CST)
 static const char *g_case = "";
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -136,13 +131,13 @@ unsigned long long host_time(void)
 			__LINE__);                                      \
 		fprintf(stderr, __VA_ARGS__);                           \
 		fprintf(stderr, "\n");                                  \
-		g_fail++;                                               \
+		__atomic_add_fetch(&g_fail, 1, __ATOMIC_SEQ_CST);       \
 	} while (0)
 
 #define CHECK(cond, ...)                \
 	do {                            \
 		if (cond)               \
-			g_pass++;       \
+			PASS();         \
 		else {                  \
 			FAIL(__VA_ARGS__); \
 			goto out;       \
@@ -155,7 +150,7 @@ unsigned long long host_time(void)
  * it replaced, so that a crash can keep any part of the unflushed ones. */
 struct pending {
 	unsigned long lba, n;
-	unsigned char *data, *old;
+	unsigned char *data, *old; /* NULL: zeroes */
 };
 
 struct dev {
@@ -215,12 +210,72 @@ static void dev_close(struct dev *d)
 	pthread_mutex_destroy(&d->lock);
 }
 
+/* (Uninstrumented: it reads every block written, inside its bounds.) */
+__attribute__((no_sanitize("address", "undefined"), optimize("O2"))) static int
+all_zero(const void *p, size_t n)
+{
+	const uint64_t *q = p;
+	uint64_t any = 0;
+
+	for (size_t i = 0; i < n / 8 && !any; i += 64) {
+		size_t end = i + 64 < n / 8 ? i + 64 : n / 8;
+
+		for (size_t k = i; k < end; k++)
+			any |= q[k];
+	}
+	return !any;
+}
+
+/* Zeroes (inode tables) stay holes: the images stay small. */
+static int put(int fd, const void *buf, unsigned long lba, unsigned long n)
+{
+	static const unsigned char zero[4096];
+
+	if ((!buf || (n * 512 >= 4096 && all_zero(buf, n * 512))) &&
+	    fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+		      (off_t)lba * 512, (off_t)n * 512) == 0)
+		return 0;
+	for (unsigned long k = 0; !buf && k < n; k += 8) {
+		size_t l = (n - k < 8 ? n - k : 8) * 512;
+
+		if (pwrite(fd, zero, l, (off_t)(lba + k) * 512) != (ssize_t)l)
+			return -1;
+	}
+	return !buf || pwrite(fd, buf, n * 512, (off_t)lba * 512) ==
+			       (ssize_t)(n * 512) ?
+		       0 :
+		       -1;
+}
+
 static int copy_file(const char *from, const char *to)
 {
-	char cmd[1200];
+	int in = open(from, O_RDONLY);
+	int out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	struct stat st;
+	off_t at = 0;
+	int r = -1;
 
-	snprintf(cmd, sizeof(cmd), "cp --sparse=always '%s' '%s'", from, to);
-	return system(cmd) == 0 ? 0 : -1;
+	/* Only what is not a hole. */
+	if (in < 0 || out < 0 || fstat(in, &st) || ftruncate(out, st.st_size))
+		goto out;
+	while ((at = lseek(in, at, SEEK_DATA)) >= 0) {
+		off_t end = lseek(in, at, SEEK_HOLE), to_at = at;
+
+		while (at < end) {
+			ssize_t n = copy_file_range(in, &at, out, &to_at,
+						    (size_t)(end - at), 0);
+
+			if (n <= 0)
+				goto out;
+		}
+	}
+	r = errno == ENXIO ? 0 : -1;
+out:
+	if (in >= 0)
+		close(in);
+	if (out >= 0 && close(out))
+		r = -1;
+	return r;
 }
 
 static unsigned rnd(unsigned *s)
@@ -242,13 +297,11 @@ static void dev_crash(struct dev *d)
 	}
 	fd = open(d->crash_path, O_RDWR);
 	for (long i = d->n_pend - 1; i >= 0; i--)
-		if (pwrite(fd, d->pend[i].old, d->pend[i].n * 512,
-			   (off_t)d->pend[i].lba * 512) < 0)
+		if (put(fd, d->pend[i].old, d->pend[i].lba, d->pend[i].n))
 			exit(2);
 	for (long i = 0; i < d->n_pend; i++)
 		if ((d->keep_mode == 0 || (rnd(&d->rng) & 1)) &&
-		    pwrite(fd, d->pend[i].data, d->pend[i].n * 512,
-			   (off_t)d->pend[i].lba * 512) < 0)
+		    put(fd, d->pend[i].data, d->pend[i].lba, d->pend[i].n))
 			exit(2);
 	close(fd);
 	dev_drop_pending(d);
@@ -262,21 +315,11 @@ int host_dev_read(void *dv, unsigned long lba, unsigned long n, void *buf)
 	return r == (ssize_t)(n * 512) ? 0 : -1;
 }
 
-static int all_zero(const void *p, size_t n)
-{
-	const uint64_t *q = p;
-
-	for (size_t i = 0; i < n / 8; i++)
-		if (q[i])
-			return 0;
-	return 1;
-}
-
 int host_dev_write(void *dv, unsigned long lba, unsigned long n,
 		   const void *buf)
 {
 	struct dev *d = dv;
-	ssize_t r;
+	int r;
 
 	/* Outside the lock: the error stores the superblock, a write.
 	 * Counted: the writes in a resize's window. */
@@ -304,21 +347,21 @@ int host_dev_write(void *dv, unsigned long lba, unsigned long n,
 		p = &d->pend[d->n_pend++];
 		p->lba = lba;
 		p->n = n;
-		p->data = malloc(n * 512);
+		p->data = NULL;
+		if (!all_zero(buf, n * 512)) {
+			p->data = malloc(n * 512);
+			memcpy(p->data, buf, n * 512);
+		}
 		p->old = malloc(n * 512);
-		memcpy(p->data, buf, n * 512);
-		if (pread(d->fd, p->old, n * 512, (off_t)lba * 512) < 0)
-			memset(p->old, 0, n * 512);
+		if (pread(d->fd, p->old, n * 512, (off_t)lba * 512) < 0 ||
+		    all_zero(p->old, n * 512)) {
+			free(p->old);
+			p->old = NULL;
+		}
 	}
-	/* Zeroes (inode tables) stay holes: the images stay small. */
-	if (n * 512 >= 4096 && all_zero(buf, n * 512) &&
-	    fallocate(d->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-		      (off_t)lba * 512, (off_t)n * 512) == 0)
-		r = (ssize_t)(n * 512);
-	else
-		r = pwrite(d->fd, buf, n * 512, (off_t)lba * 512);
+	r = put(d->fd, buf, lba, n);
 	pthread_mutex_unlock(&d->lock);
-	return r == (ssize_t)(n * 512) ? 0 : -1;
+	return r;
 }
 
 int host_dev_sync(void *dv)
@@ -341,12 +384,20 @@ int host_dev_sync(void *dv)
 
 static int run(const char *log, const char *fmt, ...)
 {
-	char cmd[2048];
+	char cmd[2600];
+	const char *nosync = getenv("NOSYNC_LIB");
 	va_list ap;
+	size_t n = 0;
 	int st;
 
+	if (nosync)
+		n = (size_t)snprintf(cmd, 512,
+				     "export LD_PRELOAD='%.400s'; ", nosync);
+	/* The shell need not stay for a single command. */
+	if (!strpbrk(fmt, "&|;"))
+		n += (size_t)snprintf(cmd + n, 8, "exec ");
 	va_start(ap, fmt);
-	vsnprintf(cmd, sizeof(cmd), fmt, ap);
+	vsnprintf(cmd + n, sizeof(cmd) - n, fmt, ap);
 	va_end(ap);
 	if (log) {
 		size_t l = strlen(cmd);
@@ -377,7 +428,7 @@ static char g_tmplog[600];
 /* e2fsck -fn: 0 = nothing found. */
 static int fsck_clean(const char *img)
 {
-	int r = run(g_tmplog, "LC_ALL=C e2fsck -fn '%s'", img);
+	int r = run(g_tmplog, "e2fsck -fn '%s'", img);
 
 	if (r != 0) {
 		fprintf(stderr, "e2fsck -fn %s: exit %d\n", img, r);
@@ -398,7 +449,7 @@ static int sbinfo(const char *img, struct sbinfo *s)
 	FILE *p;
 
 	memset(s, 0, sizeof(*s));
-	snprintf(cmd, sizeof(cmd), "LC_ALL=C dumpe2fs -h '%s' 2>/dev/null",
+	snprintf(cmd, sizeof(cmd), "dumpe2fs -h '%s' 2>/dev/null",
 		 img);
 	p = popen(cmd, "r");
 	if (!p)
@@ -460,7 +511,7 @@ static int make_image(const char *img, unsigned long dev_bytes,
 	if (fd < 0 || ftruncate(fd, (off_t)dev_bytes))
 		return -1;
 	close(fd);
-	if (run(g_tmplog, "LC_ALL=C mke2fs -q -F %s '%s' %luk", opts, img,
+	if (run(g_tmplog, "mke2fs -q -F %s '%s' %luk", opts, img,
 		fs_kb)) {
 		show_file(g_tmplog, 20);
 		return -1;
@@ -499,12 +550,103 @@ static int umount_img(struct dev *d, kg_mount *m)
 static long resize_to(kg_mount *m, uint64_t blocks)
 {
 	long r = kg_ioctl(m, "/", EXT4_IOC_RESIZE_FS, &blocks);
-	long spare = kg_journal_spare(m, 64); /* the journal's batch */
+	/* The batch keeps room for one operation on top of a full one. */
+	long spare = kg_journal_spare(m, 64, 2 * 64);
 
 	/* The room a resize made in the journal is given back with it. */
 	if (spare)
 		FAIL("%ld journal buffers kept after the resize", spare);
 	return r;
+}
+
+/* ---- several processes ------------------------------------------------------------- */
+
+/* The cases are independent of each other, and so are the points of a sweep:
+ * each case runs in a process of its own, and a sweep is shared out among
+ * g_jobs of them, which take every g_jobs-th point.  Only one of the two at a
+ * time, and nothing is mounted when they part. */
+static int g_jobs = 1, g_running;
+
+static void enter_process(void)
+{
+	snprintf(g_tmplog, sizeof(g_tmplog), "%s/tool.%d.log", g_work,
+		 (int)getpid());
+}
+
+static void leave_process(void)
+{
+	unlink(g_tmplog);
+	__atomic_add_fetch(&g_n->warnings, kg_warnings(), __ATOMIC_SEQ_CST);
+	exit(0); /* looks for leaks */
+}
+
+static void reap(void)
+{
+	int st;
+
+	if (wait(&st) < 0 || st)
+		FAIL("a test process ended with status %#x", st);
+	g_running--;
+}
+
+static void jobs_wait(void)
+{
+	while (g_running)
+		reap();
+}
+
+static int job_start(void)
+{
+	pid_t p;
+
+	while (g_running >= g_jobs)
+		reap();
+	fflush(NULL);
+	p = fork();
+	if (p == 0) {
+		g_running = 0;
+		enter_process();
+		return 1;
+	}
+	if (p < 0)
+		FAIL("fork");
+	else
+		g_running++;
+	return 0;
+}
+
+#define JOB(call)                        \
+	do {                             \
+		if (job_start()) {       \
+			call;            \
+			leave_process(); \
+		}                        \
+	} while (0)
+
+/* From here to join() the case runs g_jobs times; the caller's number. */
+static int split(void)
+{
+	jobs_wait();
+	for (int i = 1; i < g_jobs; i++)
+		if (job_start())
+			return i;
+	return 0;
+}
+
+static void join(int me)
+{
+	if (me)
+		leave_process();
+	jobs_wait();
+}
+
+/* The images of point sweeps are named after the process as well. */
+static const char *own_name(const char *name)
+{
+	static char own[80];
+
+	snprintf(own, sizeof(own), "%s.%d", name, (int)getpid());
+	return own;
 }
 
 /* ---- the files a case keeps ------------------------------------------------------ */
@@ -677,7 +819,7 @@ static void growth_case(const struct gcase *c)
 		      s1.groups, s1.ipg);
 
 		/* resize2fs offline on the copy: same size? */
-		if (run(g_tmplog, "LC_ALL=C resize2fs -f '%s' %lu", off, t) ==
+		if (run(g_tmplog, "resize2fs -f '%s' %lu", off, t) ==
 			    0 &&
 		    sbinfo(off, &so) == 0)
 			printf("  %-28s %8lu -> %8lu blocks (resize2fs offline: "
@@ -881,7 +1023,7 @@ static void partition_case(void)
 		  "bs=512 seek=%lu conv=notrunc status=none",
 		  other, other, img, p_start + p_len) == 0,
 	      "fill partition 2");
-	CHECK(run(g_tmplog, "LC_ALL=C mke2fs -q -F -t ext4 -E offset=%lu "
+	CHECK(run(g_tmplog, "mke2fs -q -F -t ext4 -E offset=%lu "
 			    "'%s' 100M",
 		  p_start * 512, img) == 0,
 	      "mke2fs");
@@ -946,7 +1088,7 @@ static void partition_grow_case(void)
 		  "printf 'label: gpt\nstart=%lu, size=%lu\n' | sfdisk -q '%s'",
 		  p_start, p_len, img) == 0,
 	      "sfdisk");
-	CHECK(run(g_tmplog, "LC_ALL=C mke2fs -q -F -t ext4 -E offset=%lu "
+	CHECK(run(g_tmplog, "mke2fs -q -F -t ext4 -E offset=%lu "
 			    "'%s' 100M",
 		  p_start * 512, img) == 0,
 	      "mke2fs");
@@ -1188,7 +1330,7 @@ static void replayed_sb_case(const char *name, const char *mkfs,
 	CHECK(m, "mount after the replay: %d", err);
 	/* The superblock as the replay stored it: a valid checksum. */
 	CHECK(!(flags & RSB_STALE_CSUM) ||
-		      run(g_tmplog, "LC_ALL=C dumpe2fs -h '%s'", img) == 0,
+		      run(g_tmplog, "dumpe2fs -h '%s'", img) == 0,
 	      "the replayed superblock's checksum on disk");
 	CHECK(check_files(m, fs) == 0, "files");
 	if (expect == RSB_RO) {
@@ -1519,7 +1661,7 @@ static int crash_point(const struct ccase *c, const char *base,
 
 	/* e2fsck's own replay must leave a clean filesystem as well. */
 	if (copy_file(crashed, host) ||
-	    run(g_tmplog, "LC_ALL=C e2fsck -y -E journal_only '%s'", host) >
+	    run(g_tmplog, "e2fsck -y -E journal_only '%s'", host) >
 		    1) {
 		FAIL("e2fsck journal replay at write %ld", n);
 		show_file(g_tmplog, 30);
@@ -1575,7 +1717,7 @@ static int crash_point(const struct ccase *c, const char *base,
 		goto out;
 	}
 	ok = 1;
-	g_pass++;
+	PASS();
 out:
 	if (!ok)
 		dump_log();
@@ -1588,6 +1730,8 @@ out:
 
 static void crash_case(const struct ccase *c)
 {
+	struct ccase mine = *c;
+	int me;
 	char base[600];
 	struct dev d;
 	struct fileset *fs = calloc(1, sizeof(*fs));
@@ -1620,6 +1764,8 @@ static void crash_case(const struct ccase *c)
 	      "uninterrupted run");
 	/* Every write when there are few (the ordered model), a sample of
 	 * them otherwise; the random-subset model on a sample. */
+	me = split();
+	mine.name = own_name(c->name);
 	for (int keep = 0; keep < 2; keep++) {
 		long step = keep == 0 ? (writes <= 300 ? 1 : writes / 300 + 1) :
 					writes / 100 + 1;
@@ -1628,13 +1774,15 @@ static void crash_case(const struct ccase *c)
 			if (g_crash_only >= 0 &&
 			    (n != g_crash_only || keep != 0))
 				continue;
-			points++;
-			if (!crash_point(c, base, fs, n, keep, old, t, NULL) &&
+			if (points++ % g_jobs != me)
+				continue;
+			if (!crash_point(&mine, base, fs, n, keep, old, t, NULL) &&
 			    g_fail - fails0 > 3)
 				goto done;
 		}
 	}
 done:
+	join(me);
 	printf("  %-28s %ld writes, %ld crash points, %ld failed\n", c->name,
 	       writes, points, g_fail - fails0);
 	ok = g_fail == fails0;
@@ -1745,7 +1893,7 @@ static int oom_point(const struct ccase *c, const char *base,
 	}
 	/* The disk at the moment the resize returned. */
 	if (copy_file(snap, host) ||
-	    run(g_tmplog, "LC_ALL=C e2fsck -y -E journal_only '%s'", host) >
+	    run(g_tmplog, "e2fsck -y -E journal_only '%s'", host) >
 		    1 ||
 	    !fsck_clean(host)) {
 		FAIL("e2fsck of the disk after allocation %ld%s failed", k,
@@ -1771,7 +1919,7 @@ static int oom_point(const struct ccase *c, const char *base,
 		goto out;
 	}
 	ok = 1;
-	g_pass++;
+	PASS();
 out:
 	if (!ok)
 		dump_log();
@@ -1785,6 +1933,8 @@ out:
 
 static void oom_case(const struct ccase *c)
 {
+	struct ccase mine = *c;
+	int me;
 	char base[600];
 	struct dev d;
 	struct fileset *fs = calloc(1, sizeof(*fs));
@@ -1817,6 +1967,8 @@ static void oom_case(const struct ccase *c)
 	      "uninterrupted run");
 	/* Each allocation failing alone (a sample when there are many),
 	 * and all of them from a point on. */
+	me = split();
+	mine.name = own_name(c->name);
 	for (int from_on = 0; from_on < 2; from_on++) {
 		long step = from_on ? allocs / 60 + 1 :
 				      (allocs <= 400 ? 1 : allocs / 400 + 1);
@@ -1824,13 +1976,15 @@ static void oom_case(const struct ccase *c)
 		for (long k = 0; k < allocs; k += step) {
 			if (g_crash_only >= 0 && k != g_crash_only)
 				continue;
-			points++;
-			if (!oom_point(c, base, fs, k, from_on, old, t, NULL) &&
+			if (points++ % g_jobs != me)
+				continue;
+			if (!oom_point(&mine, base, fs, k, from_on, old, t, NULL) &&
 			    g_fail - fails0 > 3)
 				goto done;
 		}
 	}
 done:
+	join(me);
 	printf("  %-28s %ld allocations, %ld failure points, %ld failed\n",
 	       c->name, allocs, points, g_fail - fails0);
 	ok = g_fail == fails0;
@@ -1887,7 +2041,7 @@ static int disk_ok(const char *img, const char *host,
 	 * superblock, a descriptor, or any other inode or directory. */
 	if (repair &&
 	    (copy_file(img, host) ||
-	     run(g_tmplog, "LC_ALL=C e2fsck -fn '%s'", host) >= 8 ||
+	     run(g_tmplog, "e2fsck -fn '%s'", host) >= 8 ||
 	     run(NULL,
 		 "awk '/^Pass 5/ { p5 = 1 } /\\? no|IGNORED/ { if (!p5 && "
 		 "!/[Ii]node 7[ .,]|[Rr]esize inode|^Clear inode\\? no|"
@@ -1902,8 +2056,8 @@ static int disk_ok(const char *img, const char *host,
 		return 0;
 	}
 	if (copy_file(img, host) ||
-	    run(g_tmplog, repair ? "LC_ALL=C e2fsck -fy '%s'" :
-				   "LC_ALL=C e2fsck -y -E journal_only '%s'",
+	    run(g_tmplog, repair ? "e2fsck -fy '%s'" :
+				   "e2fsck -y -E journal_only '%s'",
 		host) > 1 ||
 	    !fsck_clean(host)) {
 		FAIL("e2fsck of the disk %s, point %ld", what, k);
@@ -1989,7 +2143,7 @@ static int error_point(const struct ccase *c, const char *base,
 	    !disk_ok(live, host, fs, "after the unmount", k, repair))
 		goto out;
 	ok = 1;
-	g_pass++;
+	PASS();
 out:
 	if (!ok)
 		dump_log();
@@ -2003,6 +2157,8 @@ out:
 
 static void error_case(const struct ccase *c)
 {
+	struct ccase mine = *c;
+	int me;
 	char base[600];
 	struct fileset *fs = calloc(1, sizeof(*fs));
 	long allocs = 0, fails0 = g_fail, points = 0;
@@ -2021,14 +2177,18 @@ static void error_case(const struct ccase *c)
 		      "uninterrupted run");
 		step = n <= 400 ? 1 : n / 400 + 1;
 		allocs += n;
+		me = split();
+		mine.name = own_name(c->name);
 		for (long k = 0; k < n; k += step) {
 			if (g_crash_only >= 0 && k != g_crash_only)
 				continue;
-			points++;
-			if (!error_point(c, base, fs, k, at_write, NULL) &&
+			if (points++ % g_jobs != me)
+				continue;
+			if (!error_point(&mine, base, fs, k, at_write, NULL) &&
 			    g_fail - fails0 > 3)
 				break;
 		}
+		join(me);
 		if (g_fail - fails0 > 3)
 			break;
 	}
@@ -2089,7 +2249,7 @@ static int rinode_point(long k, long *mark, long *allocs, long *failed)
 	CHECK(disk_ok(img, host, fs, "after the failed allocation", k, 0),
 	      "disk");
 	ok = 1;
-	g_pass++;
+	PASS();
 out:
 	if (m)
 		umount_img(&d, m);
@@ -2191,7 +2351,7 @@ unmount:
 	if (!disk_ok(live, host, fs, "after a failed flush", k, 0))
 		goto out;
 	ok = 1;
-	g_pass++;
+	PASS();
 out:
 	if (m)
 		umount_img(&d, m);
@@ -2218,15 +2378,21 @@ static void sync_case(const struct ccase *c)
 	CHECK(sync_point(c, base, fs, -1, &syncs), "uninterrupted run");
 	{
 		long step = syncs <= 100 ? 1 : syncs / 100 + 1;
+		int me = split();
+		struct ccase mine = *c;
+
+		mine.name = own_name(c->name);
 
 		for (long k = 0; k < syncs; k += step) {
 			if (g_crash_only >= 0 && k != g_crash_only)
 				continue;
-			points++;
-			if (!sync_point(c, base, fs, k, NULL) &&
+			if (points++ % g_jobs != me)
+				continue;
+			if (!sync_point(&mine, base, fs, k, NULL) &&
 			    g_fail - fails0 > 3)
 				break;
 		}
+		join(me);
 	}
 	printf("  %-28s %ld flushes, %ld failure points, %ld failed\n",
 	       c->name, syncs, points, g_fail - fails0);
@@ -2325,10 +2491,9 @@ static const struct ccase g_sync[] = {
 
 int main(int argc, char **argv)
 {
-	struct sigaction sa;
 	int c;
 
-	while ((c = getopt(argc, argv, "w:qvkn:")) != -1)
+	while ((c = getopt(argc, argv, "w:qvkn:j:")) != -1)
 		switch (c) {
 		case 'w':
 			g_work = optarg;
@@ -2342,11 +2507,16 @@ int main(int argc, char **argv)
 		case 'k':
 			g_keep = 1;
 			break;
+		case 'j':
+			g_jobs = atoi(optarg);
+			if (g_jobs < 1)
+				g_jobs = 1;
+			break;
 		case 'n':
 			g_crash_only = atol(optarg);
 			break;
 		default:
-			fprintf(stderr, "usage: %s -w DIR [-q] [-v] [-k] "
+			fprintf(stderr, "usage: %s -w DIR [-q] [-v] [-k] [-j JOBS] "
 					"[case...]\n",
 				argv[0]);
 			return 2;
@@ -2354,46 +2524,52 @@ int main(int argc, char **argv)
 	g_only = argv + optind;
 	g_n_only = argc - optind;
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	snprintf(g_tmplog, sizeof(g_tmplog), "%s/tool.log", g_work);
+	enter_process();
 
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_sigaction = on_segv;
-	sa.sa_flags = SA_SIGINFO;
-	sigaction(SIGSEGV, &sa, NULL);
+	g_n = mmap(NULL, sizeof(*g_n), PROT_READ | PROT_WRITE,
+		   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (g_n == MAP_FAILED)
+		return 2;
+	setenv("LC_ALL", "C", 1);
 	kg_init();
 
 	printf("growth cases:\n");
 	for (size_t i = 0; i < sizeof(g_cases) / sizeof(g_cases[0]); i++)
 		if (selected(g_cases[i].name))
-			growth_case(&g_cases[i]);
+			JOB(growth_case(&g_cases[i]));
+	jobs_wait();
 	printf("the older protocol:\n");
-	group_add_case("ext3-4k-group-add", "-t ext3", MB(200), 1024, 3);
-	group_add_case("ext4-4k-noflex-group-add", "-t ext4 -O ^flex_bg",
-		       MB(200), 1024, 3);
+	JOB(group_add_case("ext3-4k-group-add", "-t ext3", MB(200), 1024, 3));
+	JOB(group_add_case("ext4-4k-noflex-group-add", "-t ext4 -O ^flex_bg",
+		       MB(200), 1024, 3));
+	jobs_wait();
 	printf("refusals:\n");
-	negative_cases();
-	small_journal_case();
-	partition_case();
-	partition_grow_case();
-	partition_replay_case();
+	JOB(negative_cases());
+	JOB(small_journal_case());
+	JOB(partition_case());
+	JOB(partition_grow_case());
+	JOB(partition_replay_case());
+	jobs_wait();
 	printf("a superblock in the journal:\n");
-	replayed_sb_case("replayed-sb-ext4-4k", "-t ext4 -O ^dir_nlink",
-			 MB(64), "feature dir_nlink", RSB_RW, "dir_nlink", 0);
-	replayed_sb_case("replayed-sb-ext3-1k",
+	JOB(replayed_sb_case("replayed-sb-ext4-4k", "-t ext4 -O ^dir_nlink",
+			 MB(64), "feature dir_nlink", RSB_RW, "dir_nlink", 0));
+	JOB(replayed_sb_case("replayed-sb-ext3-1k",
 			 "-t ext3 -b 1024 -O ^large_file,^ext_attr", MB(16),
-			 "feature large_file ext_attr", RSB_RW, "large_file", 0);
-	replayed_sb_case("replayed-sb-unknown-ro", "-t ext4", MB(64),
-			 "feature FEATURE_R30", RSB_RO, NULL, 0);
-	replayed_sb_case("replayed-sb-unknown-incompat", "-t ext4", MB(64),
-			 "feature FEATURE_I30", RSB_REFUSED, NULL, 0);
-	replayed_sb_case("replayed-sb-stale-csum", "-t ext4 -O ^dir_nlink",
+			 "feature large_file ext_attr", RSB_RW, "large_file", 0));
+	JOB(replayed_sb_case("replayed-sb-unknown-ro", "-t ext4", MB(64),
+			 "feature FEATURE_R30", RSB_RO, NULL, 0));
+	JOB(replayed_sb_case("replayed-sb-unknown-incompat", "-t ext4", MB(64),
+			 "feature FEATURE_I30", RSB_REFUSED, NULL, 0));
+	JOB(replayed_sb_case("replayed-sb-stale-csum", "-t ext4 -O ^dir_nlink",
 			 MB(64), "feature dir_nlink", RSB_RW, "dir_nlink",
-			 RSB_STALE_CSUM);
-	replayed_sb_case("replayed-sb-newer-errors", "-t ext4 -O ^dir_nlink",
+			 RSB_STALE_CSUM));
+	JOB(replayed_sb_case("replayed-sb-newer-errors", "-t ext4 -O ^dir_nlink",
 			 MB(64), "feature dir_nlink", RSB_RW, "dir_nlink",
-			 RSB_NEWER_ERRORS);
+			 RSB_NEWER_ERRORS));
+	jobs_wait();
 	printf("concurrency:\n");
-	concurrency_case();
+	JOB(concurrency_case());
+	jobs_wait();
 	if (!g_quick) {
 		printf("errors and failed flushes during a resize:\n");
 		for (size_t i = 0; i < sizeof(g_err) / sizeof(g_err[0]); i++)
@@ -2413,8 +2589,7 @@ int main(int argc, char **argv)
 			if (selected(g_crash[i].name))
 				crash_case(&g_crash[i]);
 	}
-	unlink(g_tmplog);
 	printf("%ld checks passed, %ld failed, %ld kernel warnings\n", g_pass,
-	       g_fail, kg_warnings());
+	       g_fail, g_n->warnings + kg_warnings());
 	return g_fail ? 1 : 0;
 }

@@ -13,6 +13,8 @@
 ;
 ; Copyright (C) 2026 The LikeOS Project
 
+%include "kernel/ke/orc.inc"
+
 [bits 16]
 section .text
 
@@ -27,6 +29,7 @@ global ap_trampoline_entry
 global ap_trampoline_gdt
 
 ap_trampoline_start:
+    ORC_END             ; runs only as a copy in low memory
     ; Entry point - we're in real mode
     ; CS is set to the trampoline base >> 4
     cli

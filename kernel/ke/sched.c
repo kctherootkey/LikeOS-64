@@ -22,6 +22,7 @@
 #include <kernel/ke/task_path.h>
 #include <kernel/fs/file.h>
 #include <kernel/ke/sched.h>
+#include <kernel/ke/posix_timers.h>
 #include <kernel/io/console.h>
 #include <kernel/mm/memory.h>
 #include <kernel/mm/rwsem.h>
@@ -33,6 +34,7 @@
 #include <kernel/ke/signal.h>
 #include <kernel/ke/timer.h>
 #include <kernel/ke/syscall.h>
+#include <kernel/mm/regions.h>
 #include <kernel/mm/reserve.h> // OOM badness
 #include <kernel/ke/percpu.h>
 #include <kernel/ke/smp.h>
@@ -129,6 +131,7 @@ void task_debugreg_clear(task_t *t)
 	t->dr_addr[2] = 0;
 	t->dr_addr[3] = 0;
 	t->dr_status = 0;
+	t->ptrace_step = false;
 	t->dr_control = 0;
 
 	if (!t->dr_active)
@@ -329,9 +332,6 @@ static inline void task_fpu_restore(task_t *t)
 // ============================================================================
 // GLOBAL STATE
 // ============================================================================
-
-// Preemption control – global counter (used pre-SMP; post-SMP uses per-CPU)
-volatile int g_preempt_count = 0;
 
 // Global all-tasks linked list (linear, via task->next)
 static task_t *g_task_list_head = NULL;
@@ -795,6 +795,7 @@ void task_mm_regions_release_exit(task_t *task, task_t *owner, uint64_t *pml4)
 		r->in_use = false;
 		r->lazy = false;
 	}
+	owner->mmap_tree.bytes = 0;
 }
 
 // Queue a dead thread for deferred reaping (called from sched_mark_task_exited)
@@ -1670,10 +1671,10 @@ static void rq_report_running_on_queue(percpu_t *cpu, task_t *t)
 		running_on, (int)t->state, t->sp ? "saved" : "0",
 		t->need_resched, (unsigned long long)t->cpu_affinity,
 		(int)t->has_exited);
-	kprintf("  enqueued %llu us ago onto cpu %d by %llx, woken via %llx; its state then %d, stack %s, current on cpu %d at that moment (-1: not on its recorded cpu or this one)\n",
+	kprintf("  enqueued %llu us ago onto cpu %d by %pS, woken via %pS; its state then %d, stack %s, current on cpu %d at that moment (-1: not on its recorded cpu or this one)\n",
 		(unsigned long long)((now - t->sched_enq_tsc) / per_us),
-		t->sched_enq_cpu, (unsigned long long)t->sched_enq_site,
-		(unsigned long long)t->sched_enq_wake_site,
+		t->sched_enq_cpu, (void *)t->sched_enq_site,
+		(void *)t->sched_enq_wake_site,
 		(int)t->sched_enq_state,
 		t->sched_enq_sp_zero ? "in use" : "saved",
 		t->sched_enq_running_on);
@@ -1688,9 +1689,9 @@ static void rq_note_sp0_refusal(task_t *task)
 	if (++task->sp0_refusals != SCHED_SP0_REFUSAL_WARN)
 		return;
 	WARN_ON_ONCE(1);
-	kprintf("BUG: pid %d stuck unrunnable (sp=0) after %u refusals - committed to cpu %u, state %d, wchan %llx\n",
+	kprintf("BUG: pid %d stuck unrunnable (sp=0) after %u refusals - committed to cpu %u, state %d, wchan %pS\n",
 		task->id, task->sp0_refusals, task->on_cpu, (int)task->state,
-		(unsigned long long)task->wchan_rip);
+		(void *)task->wchan_rip);
 }
 
 /* Unlink `task` from one CPU's run queue if it is linked there.  Returns 1
@@ -2228,6 +2229,8 @@ static void task_init_common(task_t *t)
 	t->user_stack_top = 0;
 	t->kernel_stack_top = 0;
 	t->kernel_stack_base = NULL;
+	t->kthread_stack = 0;
+	t->kthread_stack_size = 0;
 	t->pgid = 0;
 	t->sid = 0;
 	t->ctty = NULL;
@@ -2315,14 +2318,14 @@ static void task_init_common(task_t *t)
 	t->brk_start = 0;
 	t->brk = 0;
 	t->mmap_base = 0;
+	t->mmap_ceiling = 0;
+	t->mmap_low_offset = 0;
 	/* The table is allocated, not inlined, so it starts empty by
 	 * construction.  A task that cannot get one still runs: the first
 	 * mmap() retries the allocation and fails with ENOMEM if it cannot. */
 	t->mmap_regions = NULL;
 	t->mmap_capacity = 0;
-	t->mmap_hwm = 0;
-	t->mmap_hint = 0;
-	t->mmap_gap_hint = 0;
+	mm_regions_reset(t);
 	mm_regions_init(t);
 	/* One address-space lock per task_t; only the group leader's is ever
 	 * taken (see task_mm_owner), but every task_t carries an initialised
@@ -2469,6 +2472,8 @@ static task_t *sched_add_kthread(task_entry_t entry, void *arg, void *stack_mem,
 	t->privilege = TASK_KERNEL;
 	t->id = sched_alloc_task_id();
 	task_init_common(t);
+	t->kthread_stack = (uint64_t)stack_mem;
+	t->kthread_stack_size = stack_size;
 	t->on_cpu = 0; // Default to BSP
 	if (pin_cpu >= 0 && pin_cpu < MAX_CPUS) {
 		t->on_cpu = (uint32_t)pin_cpu;
@@ -2570,6 +2575,7 @@ task_t *sched_add_user_task(task_entry_t entry, void *arg, uint64_t *pml4,
 	t->brk_start = 0x500000;
 	t->brk = t->brk_start;
 	t->mmap_base = user_stack - (4 * 1024 * 1024);
+	t->mmap_ceiling = t->mmap_base;
 
 	// Assign to least-loaded CPU
 	if (g_smp_initialized) {
@@ -2589,7 +2595,7 @@ task_t *sched_add_user_task(task_entry_t entry, void *arg, uint64_t *pml4,
 	// setup_user_tls_canary).  Enqueueing before setup_user_tls_canary
 	// creates an SMP race: an AP can pick up the task immediately, run
 	// arch_prctl to set fs_base = &_bootstrap_tls, and then the BSP
-	// overwrites fs_base = USER_INITIAL_TLS_VA, corrupting TLS on the
+	// overwrites fs_base with the first TLS page, corrupting TLS on the
 	// next context switch and causing a false stack-protector mismatch.
 
 	return t;
@@ -2959,6 +2965,7 @@ static __attribute__((no_stack_protector)) void __sched_schedule(void)
 	task_fpu_save(prev);
 	task_fpu_restore(next);
 	task_debugreg_switch(prev, next);
+	spin_debug_switch(prev, next);
 	ctx_switch_asm(&prev->sp, next_sp);
 
 	// Resumed on the new task's stack.  Process the deferred zombie BEFORE
@@ -3176,6 +3183,7 @@ __attribute__((no_stack_protector)) void sched_run_ready(void)
 	task_fpu_save(prev);
 	task_fpu_restore(next);
 	task_debugreg_switch(prev, next);
+	spin_debug_switch(prev, next);
 	ctx_switch_asm(&prev->sp, next_sp);
 
 	// Resumed on the new task's stack.  Process the deferred zombie BEFORE
@@ -3929,7 +3937,7 @@ __attribute__((noreturn)) void sched_exit_park(void)
 	if (me && !me->has_exited && me->state != TASK_ZOMBIE) {
 		task_t *l = me->group_leader;
 
-		WARN_RATELIMIT(1, "pid %d tgid %d '%s' parks unexited from %p: state %d exit_lock %d exit_code %d term_sig %d dethread_victim %d leader %d group_exiting %d group_exec %p in_exit_path %d",
+		WARN_RATELIMIT(1, "pid %d tgid %d '%s' parks unexited from %pS: state %d exit_lock %d exit_code %d term_sig %d dethread_victim %d leader %d group_exiting %d group_exec %p in_exit_path %d",
 			       me->id, me->tgid, me->comm,
 			       __builtin_return_address(0), (int)me->state,
 			       (int)me->exit_lock, me->exit_code,
@@ -4286,9 +4294,8 @@ void sched_remove_task(task_t *task)
 		task->pml4 = NULL;
 	}
 
-	// Free kernel stack - the TLB shootdown above already synchronized with
-	// all CPUs, ensuring none are still in the context switch epilogue using
-	// this task's kernel stack.
+	// Free kernel stack - no CPU is on it any more: the wait for task->sp
+	// above ended only after the switch away from it.
 	if (task->kernel_stack_base && task->privilege == TASK_USER) {
 		mm_free_guarded_kstack(task->kernel_stack_base,
 				       KERNEL_STACK_SIZE);
@@ -4364,36 +4371,27 @@ void sched_remove_task(task_t *task)
 // Demand-paged region registration (used by the ELF loader for BSS)
 // ============================================================================
 
-int task_register_lazy_region(task_t *task, uint64_t start, uint64_t length,
-			      uint64_t prot, struct vfs_file *file,
-			      uint64_t offset)
+mmap_region_t *task_register_lazy_region(task_t *task, uint64_t start,
+					 uint64_t length, uint64_t prot,
+					 struct vfs_file *file, uint64_t offset)
 {
+	mmap_region_t *r;
+
 	if (!task || !length)
-		return -1;
-	for (uint32_t i = 0; i < task->mmap_capacity; i++) {
-		mmap_region_t *r = &task->mmap_regions[i];
-		if (r->in_use)
-			continue;
-		/* This claims a slot directly instead of going through
-		 * mm_alloc_mmap_region(), so it owes the bound the same
-		 * update: a region the lookup's high-water mark does not
-		 * cover is a region that cannot be found, and these are the
-		 * executable's own lazy mappings. */
-		if (i + 1 > task->mmap_hwm)
-			task->mmap_hwm = i + 1;
-		r->start = start;
-		r->length = length;
-		r->prot = prot;
-		r->flags = 0;
-		r->fd = -1;
-		r->offset = offset;
-		r->lazy = true;
-		r->file = file ? vfs_dup(file) : NULL;
-		r->in_use = true;
-		return 0;
-	}
-	WARN_ON_ONCE(1); /* mmap region table full — lazy range dropped */
-	return -1;
+		return NULL;
+	r = mm_alloc_mmap_region(task);
+	if (!r)
+		return NULL;
+	r->start = start;
+	r->length = length;
+	r->prot = prot;
+	r->flags = 0;
+	r->fd = -1;
+	r->offset = offset;
+	r->lazy = true;
+	r->file = file ? vfs_dup(file) : NULL;
+	mm_region_insert(task, r);
+	return r;
 }
 
 // ============================================================================
@@ -4412,19 +4410,6 @@ task_t *sched_fork_current(void)
 	if (!child)
 		return NULL;
 
-	/* MAP_SHARED regions must be shared outright rather than COW'd.  The
-	 * region table is handed to the cloner as-is: copying the ranges into
-	 * a local array here would put TASK_MAX_MMAP * 2 uint64s on a 16 KB
-	 * kernel stack, which does not survive a large TASK_MAX_MMAP. */
-	bool has_shared = false;
-	for (uint32_t i = 0; i < cur->mmap_capacity; i++) {
-		if (cur->mmap_regions[i].in_use &&
-		    (cur->mmap_regions[i].flags & MAP_SHARED)) {
-			has_shared = true;
-			break;
-		}
-	}
-
 	/* Cloning write-protects every page of the PARENT as it goes, and takes
 	 * a reference on each.  A page fault in another thread of this process
 	 * must not run in the middle of that: it holds the address-space
@@ -4435,9 +4420,19 @@ task_t *sched_fork_current(void)
 	task_t *mm_owner = mm_owner_lock(cur, true);
 	uint64_t *child_pml4;
 
+	/* MAP_SHARED regions must be shared outright rather than COW'd. */
+	bool has_shared = false;
+	for (uint32_t i = 0; mm_owner && i < mm_owner->mmap_hwm; i++) {
+		if (mm_owner->mmap_regions[i].in_use &&
+		    (mm_owner->mmap_regions[i].flags & MAP_SHARED)) {
+			has_shared = true;
+			break;
+		}
+	}
+
 	if (has_shared) {
-		child_pml4 = mm_clone_address_space_with_shared(
-			cur->pml4, cur->mmap_regions, cur->mmap_capacity);
+		child_pml4 = mm_clone_address_space_with_shared(cur->pml4,
+								mm_owner);
 	} else {
 		child_pml4 = mm_clone_address_space(cur->pml4);
 	}
@@ -4513,6 +4508,8 @@ task_t *sched_fork_current(void)
 		child->brk_start = mm_src->brk_start;
 		child->brk = mm_src->brk;
 		child->mmap_base = mm_src->mmap_base;
+		child->mmap_ceiling = mm_src->mmap_ceiling;
+		child->mmap_low_offset = mm_src->mmap_low_offset;
 	}
 
 	/* Fresh address space, fresh lock -- the copy took the parent's, which
@@ -4542,6 +4539,7 @@ task_t *sched_fork_current(void)
 	child->dr_addr[2] = 0;
 	child->dr_addr[3] = 0;
 	child->dr_status = 0;
+	child->ptrace_step = false;
 	child->dr_control = 0;
 	child->dr_active = 0;
 	child->ptrace_options = 0;
@@ -5865,23 +5863,26 @@ static void dethread_take_leader(task_t *cur, task_t *ldr)
 		mmap_region_t *regions = cur->mmap_regions;
 		uint32_t capacity = cur->mmap_capacity;
 		uint32_t hwm = cur->mmap_hwm;
+		struct mmap_tree tree = cur->mmap_tree;
 
 		cur->mmap_regions = ldr->mmap_regions;
 		cur->mmap_capacity = ldr->mmap_capacity;
 		cur->mmap_hwm = ldr->mmap_hwm;
 		cur->mmap_hint = ldr->mmap_hint;
-		cur->mmap_gap_hint = ldr->mmap_gap_hint;
+		cur->mmap_tree = ldr->mmap_tree;
 		ldr->mmap_regions = regions;
 		ldr->mmap_capacity = capacity;
 		ldr->mmap_hwm = hwm;
 		ldr->mmap_hint = 0;
-		ldr->mmap_gap_hint = 0;
+		ldr->mmap_tree = tree;
 		cur->brk_start = ldr->brk_start;
 		cur->brk = ldr->brk;
 		cur->mmap_base = ldr->mmap_base;
+		cur->mmap_ceiling = ldr->mmap_ceiling;
+		cur->mmap_low_offset = ldr->mmap_low_offset;
 	}
-	/* (The auxiliary vector's place is already the new image's: the
-	 * stack was built, by this thread, before the de-thread.)
+	/* (Where the auxiliary vector and the image's parts are, exec records
+	 * once this has returned.)
 	 *
 	 * Moved on, on both, past anything a reader noted: one that noted
 	 * the old leader's value and re-reads through the new owner sees a
@@ -7590,7 +7591,7 @@ void sched_mark_task_exited(task_t *task, int status)
 			frlock_release_for_task((uint32_t)task->tgid);
 			/* timer_create()'s timers are the process's: they end
 			 * with it (left, they kept their slots for good). */
-			signal_exec_drop_timers(task);
+			posix_timers_drop((int)task->tgid);
 			/* the semaphore adjustments the process asked to have
 			 * undone: now, before its parent can see it gone */
 			sysv_sem_exit(task);
@@ -8805,8 +8806,9 @@ static void sig_proc_wake(task_t *t, enum sig_proc_wake what)
 	}
 }
 
-int sched_signal_process_info(task_t *member, int pid, int sig,
-			      const siginfo_t *infop)
+/* With `own', the signal is queued with that entry, and *own is NULL then. */
+static int sig_proc_send(task_t *member, int pid, int sig,
+			 const siginfo_t *infop, pending_signal_t **own)
 {
 	pending_signal_t *node = NULL, *dead = NULL;
 	task_t *ldr, *rep, *taker = NULL;
@@ -8829,14 +8831,17 @@ int sched_signal_process_info(task_t *member, int pid, int sig,
 	 * be read with sigwaitinfo() or from a signalfd by any thread.
 	 * Allocated before the lock; a standard signal already pending does
 	 * not need it. */
-	if (sig != SIGKILL && sig != SIGSTOP && infop)
+	if (own)
+		node = *own;
+	else if (sig != SIGKILL && sig != SIGSTOP && infop)
 		node = signal_node_alloc(sig, &info);
 
 	spin_lock_irqsave(&g_task_list_lock, &fl);
 	ldr = sig_proc_find_locked(member, pid);
 	if (!ldr) {
 		spin_unlock_irqrestore(&g_task_list_lock, fl);
-		signal_free_nodes(node);
+		if (!own)
+			signal_free_nodes(node);
 		return -ESRCH;
 	}
 	rep = sched_signal_process_target_locked(ldr);
@@ -8846,7 +8851,8 @@ int sched_signal_process_info(task_t *member, int pid, int sig,
 	if (ldr->group_exiting || !task_ptr_ok(rep) || rep->has_exited ||
 	    rep->state == TASK_ZOMBIE || !sched_task_pin(ldr)) {
 		spin_unlock_irqrestore(&g_task_list_lock, fl);
-		signal_free_nodes(node);
+		if (!own)
+			signal_free_nodes(node);
 		return 0;
 	}
 
@@ -8931,9 +8937,23 @@ unlock:
 	/* sigwait()ers and signalfd readers and pollers of the process. */
 	signal_proc_notify(ldr);
 	sched_task_unpin(ldr);
-	signal_free_nodes(node);
+	if (own)
+		*own = node;
+	else
+		signal_free_nodes(node);
 	signal_free_nodes(dead);
 	return ret;
+}
+
+int sched_signal_process_info(task_t *member, int pid, int sig,
+			      const siginfo_t *infop)
+{
+	return sig_proc_send(member, pid, sig, infop, NULL);
+}
+
+int sched_signal_process_node(int pid, int sig, pending_signal_t **node)
+{
+	return sig_proc_send(NULL, pid, sig, &(*node)->info, node);
 }
 
 int sched_signal_process_from(task_t *member, int pid, int sig,
@@ -9279,14 +9299,23 @@ void sched_dump_tasks(struct tty *tty)
 		const char *sn = (snaps[i].state <= TASK_ZOMBIE) ?
 					 state_names[snaps[i].state] :
 					 "???";
+		/* Of a user address, which may be of any user's program, only
+		 * the offset in its page. */
+		char rip[96];
+		if ((int64_t)snaps[i].last_rip < 0)
+			ksnprintf(rip, sizeof(rip), "%pS",
+				  (void *)snaps[i].last_rip);
+		else
+			ksnprintf(rip, sizeof(rip), "%03llx",
+				  snaps[i].last_rip & (PAGE_SIZE - 1));
 		tty_printf(
 			tty,
-			"%c%3d  %4d %4d  %3u  %-6s  %4d  %3d   %c   %016llx  %016llx  %016llx  %016llx\n",
+			"%c%3d  %4d %4d  %3u  %-6s  %4d  %3d   %c   %s  %03llx  %p  %p\n",
 			snaps[i].marker, snaps[i].id, snaps[i].tgid,
 			snaps[i].ppid, snaps[i].on_cpu, sn, snaps[i].on_rq,
 			snaps[i].nr_threads, snaps[i].is_leader,
-			snaps[i].last_rip, snaps[i].user_rip,
-			(uint64_t)snaps[i].sp, (uint64_t)snaps[i].wait_channel);
+			rip, snaps[i].user_rip & (PAGE_SIZE - 1),
+			(void *)snaps[i].sp, (void *)snaps[i].wait_channel);
 		if (snaps[i].refus || snaps[i].aff)
 			tty_printf(tty, "      refus=%u aff=%llx\n",
 				   snaps[i].refus,
@@ -9349,10 +9378,10 @@ void sched_print_tasks(void)
 			running++;
 		else if (t->state == TASK_BLOCKED)
 			blocked++;
-		kprintf("  [%d] tgid=%d %-12s %-8s cpu=%u rip=%016llx\n", t->id,
+		kprintf("  [%d] tgid=%d %-12s %-8s cpu=%u rip=%pS\n", t->id,
 			t->tgid, t->comm[0] ? t->comm : "(anon)", s, t->on_cpu,
-			t->preempt_frame ? t->preempt_frame->rip :
-					   t->syscall_rip);
+			(void *)(t->preempt_frame ? t->preempt_frame->rip :
+						    t->syscall_rip));
 		t = t->next;
 		total++;
 	}
@@ -9605,6 +9634,7 @@ __attribute__((no_stack_protector)) void sched_preempt(interrupt_frame_t *frame)
 	task_fpu_save(prev);
 	task_fpu_restore(next);
 	task_debugreg_switch(prev, next);
+	spin_debug_switch(prev, next);
 	ctx_switch_asm(&prev->sp, next_sp);
 
 	// Resumed from timer preemption. IF is left at 0 — the interrupt
@@ -9757,6 +9787,8 @@ void sched_init_ap(uint32_t cpu_id)
      * (two different but valid canaries: frame holds the per-CPU value, GS:104
      * holds the random per-task value). */
 	idle->stack_canary = cpu->stack_canary;
+	/* The stack it runs on is the one the processor started with. */
+	idle->kthread_stack = smp_ap_stack(cpu_id, &idle->kthread_stack_size);
 	idle->on_cpu = cpu_id;
 	// Name the AP idle task (conventional Unix naming: kernel idle/N)
 	{

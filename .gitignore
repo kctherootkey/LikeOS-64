@@ -8,6 +8,10 @@
 # --- Kernel / OS build tree (kernel.elf, bootloader.efi, disk images, objects)
 /build/
 
+# --- Debug information of what was built, by build ID (host/install-debug.sh).
+#     `make clean' leaves it: crash logs of older images need it.
+/symbols/
+
 # --- Compiled objects & libraries (userland libc/rtld and in-tree ports build
 #     their .o next to the sources).  *.o also covers *.pic.o and *.lib.o.
 *.o

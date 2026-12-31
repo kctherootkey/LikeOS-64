@@ -37,6 +37,8 @@ int main(int argc, char **argv)
 
 	if (strcmp(argv[1], "badkernel") == 0 ||
 	    strcmp(argv[1], "kernel") == 0) {
+		/* Whatever the kernel has there, and wherever its image is:
+		 * no address of the upper half is a program's to touch. */
 		volatile uint64_t *p = (uint64_t *)0xFFFFFFFF80000000ULL;
 		*p = 0xDEADBEEFCAFEBABEULL;
 		return 0;

@@ -575,6 +575,16 @@ int random_get_bytes(void *buf, size_t len, int blocking)
 	return (int)len;
 }
 
+/* Asked for by kernel/io/pointer.c once it has a key; pointer_init() never
+ * runs here, so a plain %p prints its placeholder. */
+uint64_t siphash_2_4(const uint8_t key[16], const void *data, size_t len)
+{
+	(void)key;
+	(void)data;
+	(void)len;
+	test_bug("siphash_2_4 without a key", __FILE__, __LINE__, __func__);
+}
+
 void random_add_entropy(const void *data, size_t len)
 {
 	(void)data;

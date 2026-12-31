@@ -228,14 +228,9 @@ typedef s64 time64_t;
 #define IS_REACHABLE(option) IS_ENABLED(option)
 
 /* ---- build-time checks ---- */
-#define BUILD_BUG_ON_ZERO(e) ((int)(sizeof(struct { int : (-!!(e)); })))
-#define BUILD_BUG_ON_MSG(cond, msg) _Static_assert(!(cond), msg)
-#define BUILD_BUG_ON_NOT_POWER_OF_2(n) \
-	BUILD_BUG_ON((n) == 0 || (((n) & ((n) - 1)) != 0))
-#define BUILD_BUG() BUILD_BUG_ON(1)
 #define static_assert(expr, ...) _Static_assert(expr, #expr)
 #define compiletime_assert(cond, msg) _Static_assert(cond, msg)
-/* BUILD_BUG_ON above is a declaration (_Static_assert): it needs an
+/* BUILD_BUG_ON (bug.h) is a declaration (_Static_assert): it needs an
  * integer constant expression and cannot follow a label.  BUILD_BUG_ON_FOLDED
  * is the conventional statement form instead: the condition only has to
  * fold at -O2 (sizeof of a string literal's last character, an inline
@@ -255,11 +250,7 @@ typedef s64 time64_t;
  * arithmetic width) define WL_CONVENTIONAL_DRIVER before their first
  * header. */
 
-/* ---- likely / unlikely (bug.h has them) ---- */
-#ifndef likely
-#define likely(x) __builtin_expect(!!(x), 1)
-#define unlikely(x) __builtin_expect(!!(x), 0)
-#endif
+/* ---- likely / unlikely: bug.h ---- */
 #define likely_notrace(x) likely(x)
 #define unlikely_notrace(x) unlikely(x)
 

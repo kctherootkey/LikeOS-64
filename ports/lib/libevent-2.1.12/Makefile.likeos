@@ -46,7 +46,7 @@ all: $(LIBEVENT_SO)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(LIBEVENT_SO): $(OBJS)
-	$(LD) -shared -nostdlib -Bsymbolic-functions --hash-style=gnu \
+	$(LD) -shared -nostdlib -Bsymbolic-functions --build-id=sha1 --hash-style=gnu \
 	    -soname libevent.so -o $@ $(OBJS)
 
 clean:

@@ -250,6 +250,7 @@
 #define SYS_SPLICE 451 /* (fd_in, off_in*, fd_out, off_out*, len, flags) */
 #define SYS_TEE 452 /* (fd_in, fd_out, len, flags) */
 #define SYS_VMSPLICE 453 /* (fd, iov*, nr_segs, flags) */
+#define SYS_PERSONALITY 454 /* (persona) */
 #define SYS_PTRACE      408   /* (request, pid, addr, data) — see sys/ptrace.h */
 
 #endif /* _LIBC_SYSNUM_H */

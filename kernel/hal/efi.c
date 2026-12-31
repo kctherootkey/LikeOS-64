@@ -84,6 +84,7 @@
 #include <kernel/ke/timer.h>
 #include <kernel/ke/storage.h>
 #include <kernel/ke/syscall.h>
+#include <kernel/mm/pti.h>
 #include <kernel/io/console.h>
 #include <kernel/uapi/bug.h>
 
@@ -194,18 +195,27 @@ __asm__(".text\n"
 	".globl efi_call_thunk\n"
 	".type efi_call_thunk, @function\n"
 	"efi_call_thunk:\n"
+	ORC_CALL(8)
 	"	pushq %rbp\n"
+	ORC_CALL_BP(16, 16)
 	"	pushq %rbx\n"
+	ORC_CALL_BP(24, 16)
 	"	pushq %r12\n"
+	ORC_CALL_BP(32, 16)
 	"	pushq %r13\n"
+	ORC_CALL_BP(40, 16)
 	"	pushq %r14\n"
+	ORC_CALL_BP(48, 16)
 	"	pushq %r15\n"
+	ORC_CALL_BP(56, 16)
 	"	movabsq $g_efi_thunk_rsp, %rax\n"
 	"	movq %rsp, (%rax)\n"
 	/* the 7th argument: above the return address and six pushes */
 	"	movq 56(%rsp), %rax\n"
 	"	andq $-16, %rax\n"
 	"	movq %rax, %rsp\n"
+	/* on the firmware's stack */
+	ORC_UNKNOWN
 	/* 32 bytes of shadow space and the fifth argument, aligned */
 	"	subq $48, %rsp\n"
 	"	movq %r9, 32(%rsp)\n"
@@ -218,12 +228,19 @@ __asm__(".text\n"
 	"efi_call_thunk_resume:\n"
 	"	movabsq $g_efi_thunk_rsp, %rcx\n"
 	"	movq (%rcx), %rsp\n"
+	ORC_CALL_BP(56, 16)
 	"	popq %r15\n"
+	ORC_CALL_BP(48, 16)
 	"	popq %r14\n"
+	ORC_CALL_BP(40, 16)
 	"	popq %r13\n"
+	ORC_CALL_BP(32, 16)
 	"	popq %r12\n"
+	ORC_CALL_BP(24, 16)
 	"	popq %rbx\n"
+	ORC_CALL_BP(16, 16)
 	"	popq %rbp\n"
+	ORC_CALL(8)
 	"	cld\n"
 	"	retq\n"
 	".size efi_call_thunk, . - efi_call_thunk\n");
@@ -253,10 +270,7 @@ static inline uint64_t efi_read_cr2(void)
 
 static inline uint64_t efi_read_flags(void)
 {
-	uint64_t f;
-
-	__asm__ volatile("pushfq; popq %0" : "=r"(f) : : "memory");
-	return f;
+	return arch_save_flags();
 }
 
 /* The FPU as the calling convention wants it: x87 control word 0x037F
@@ -1008,20 +1022,17 @@ void efi_init(void)
 		kprintf("EFI: note: %u runtime region(s) were not passed on; a call that needs one is caught by the guard\n",
 			g_efi_boot.dropped);
 
-	/* The kernel's page-table pool is carved out by address, without
-	 * consulting the firmware's map: the firmware's regions must lie
-	 * elsewhere, or the first page table written there corrupts it. */
+	/* The firmware's regions must lie outside of the kernel's page-table
+	 * pool, or the first page table written there corrupts one. */
 	mm_pt_pool_range(&pool_lo, &pool_hi);
 	for (uint32_t i = 0; i < g_efi_boot.n; i++) {
 		const struct efi_region *r = &g_efi_boot.r[i];
 		uint64_t end = r->phys + r->pages * PAGE_SIZE;
 
 		if (r->phys < pool_hi && end > pool_lo) {
-			kprintf("EFI: runtime region %llx-%llx overlaps the kernel page-table pool %llx-%llx -- runtime services disabled\n",
+			kprintf("EFI: runtime region %llx-%llx overlaps the kernel page-table pool -- runtime services disabled\n",
 				(unsigned long long)r->phys,
-				(unsigned long long)end,
-				(unsigned long long)pool_lo,
-				(unsigned long long)pool_hi);
+				(unsigned long long)end);
 			return;
 		}
 	}
@@ -1039,7 +1050,9 @@ void efi_init(void)
 	}
 
 	/* The page table. */
-	g_efi_pml4_phys = mm_allocate_physical_page();
+	/* (on an even page where bit 12 of CR3 has a meaning: mm/pti.h) */
+	g_efi_pml4_phys = pti_on() ? mm_allocate_contiguous_pages_aligned(2, 2) :
+				     mm_allocate_physical_page();
 	if (!g_efi_pml4_phys) {
 		kprintf("EFI: out of memory for the page table\n");
 		return;
@@ -1084,8 +1097,7 @@ void efi_init(void)
 		return;
 	}
 	if (g_efi_area_phys + EFI_AREA_PAGES * PAGE_SIZE > 0x100000000ULL)
-		kprintf("EFI: note: the call area is above 4 GiB (%llx)\n",
-			(unsigned long long)g_efi_area_phys);
+		kprintf("EFI: note: the call area is above 4 GiB\n");
 	BUILD_BUG_ON(EB_END > PAGE_SIZE);
 
 	/* The table of entry points. */
@@ -1128,10 +1140,9 @@ void efi_init(void)
 	    efi_check_entry(g_rt_query_variable_info, "QueryVariableInfo"))
 		g_rt_query_variable_info = 0;
 
-	kprintf("EFI: runtime regions mapped 1:1: %llu KiB code, %llu KiB data, %llu KiB I/O; call area at %llx\n",
+	kprintf("EFI: runtime regions mapped 1:1: %llu KiB code, %llu KiB data, %llu KiB I/O\n",
 		(unsigned long long)code * 4, (unsigned long long)data * 4,
-		(unsigned long long)mmio * 4,
-		(unsigned long long)g_efi_area_phys);
+		(unsigned long long)mmio * 4);
 
 	/* A first call, the cheapest one: the first variable's name. */
 	__atomic_store_n(&g_efi_enabled, 1, __ATOMIC_RELEASE);

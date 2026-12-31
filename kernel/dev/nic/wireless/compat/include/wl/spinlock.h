@@ -52,7 +52,6 @@ static inline void wl_gate_down(void)
 #define migrate_disable() wl_gate_up()
 #define migrate_enable() wl_gate_down()
 #define preempt_count() percpu_preempt_count()
-#define preemptible() (percpu_preempt_count() == 0 && !irqs_disabled())
 static inline void local_bh_disable(void)
 {
 	wl_gate_up();
@@ -64,11 +63,8 @@ static inline void local_bh_enable(void)
 	wl_gate_down();
 }
 #define _local_bh_enable() local_bh_enable()
-/* In a hard interrupt handler. */
-static inline bool in_hardirq(void)
-{
-	return this_cpu()->interrupt_nesting > 0;
-}
+/* The core's (kernel/ke/preempt.h): in_atomic, in_hardirq, in_nmi, in_task,
+ * preemptible, might_sleep, might_sleep_if, cant_sleep. */
 #define in_irq() in_hardirq()
 /* Bottom halves disabled by a section of this layer. */
 static inline bool in_softirq(void)
@@ -76,37 +72,12 @@ static inline bool in_softirq(void)
 	return wl_bh_count[this_cpu_id()] > 0;
 }
 #define in_serving_softirq() in_softirq()
-static inline bool in_interrupt(void)
-{
-	return in_hardirq() || in_softirq();
-}
-static inline bool in_atomic(void)
-{
-	return percpu_preempt_count() != 0 || irqs_disabled();
-}
-static inline bool in_task(void)
-{
-	return !in_hardirq();
-}
-#define in_nmi() 0
+/* Here a section with bottom halves disabled counts as well. */
+#undef in_interrupt
+#define in_interrupt() (!in_task() || in_softirq())
 #define softirq_count() (in_softirq() ? 1 : 0)
 #define hardirq_count() (in_hardirq() ? 1 : 0)
 
-/* Sleeping where it is not allowed: report once per call site. */
-void wl_report_atomic_sleep(const char *file, int line, const char *func);
-#undef might_sleep
-#define might_sleep()                                                    \
-	do {                                                             \
-		if (unlikely(percpu_preempt_count() != 0 ||              \
-			     irqs_disabled()))                           \
-			wl_report_atomic_sleep(__FILE__, __LINE__, __func__); \
-	} while (0)
-#define might_sleep_if(cond)                                             \
-	do {                                                             \
-		if (cond)                                                \
-			might_sleep();                                   \
-	} while (0)
-#define cant_sleep() WARN_ON_ONCE(!in_atomic())
 #define might_resched() do { } while (0)
 #define cond_resched()                                                   \
 	({                                                               \

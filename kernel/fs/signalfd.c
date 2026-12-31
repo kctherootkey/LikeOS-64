@@ -78,6 +78,14 @@ static void signalfd_fill(struct signalfd_siginfo *out, const siginfo_t *in)
 	out->ssi_addr = (uint64_t)(uintptr_t)in->si_addr;
 	out->ssi_int = in->si_int;
 	out->ssi_ptr = (uint64_t)(uintptr_t)in->si_ptr;
+	if (in->si_code == SI_TIMER) {
+		out->ssi_pid = 0;
+		out->ssi_uid = 0;
+		out->ssi_status = 0;
+		out->ssi_addr = 0;
+		out->ssi_tid = (uint32_t)in->si_timerid;
+		out->ssi_overrun = (uint32_t)in->si_overrun;
+	}
 }
 
 static long signalfd_read(vfs_file_t *f, void *buf, long bytes, int nonblock)

@@ -19,11 +19,15 @@
 #include <kernel/fs/devfs.h>
 #include <kernel/fs/kdev_t.h>
 #include <kernel/ke/vdso.h>
+#include <kernel/ke/elf.h>
+#include <kernel/ke/kallsyms.h>
 #include <kernel/ke/sched.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/ke/timer.h>
 #include <kernel/ke/cred.h>
+#include <kernel/ke/uaccess.h>
 #include <kernel/mm/memory.h>
+#include <kernel/mm/regions.h>
 #include <kernel/mm/reserve.h>
 #include <kernel/fs/icache.h>
 #include <kernel/fs/dcache.h>
@@ -31,7 +35,9 @@
 #include <kernel/ke/pipe.h>
 #include <kernel/ke/smp.h>
 #include <kernel/hal/lapic.h>
+#include <kernel/hal/cpu_pstate.h>
 #include <kernel/io/console.h>
+#include <kernel/io/pointer.h>
 #include <kernel/ke/userinit.h>
 #include <kernel/uapi/dirent.h>
 #include <kernel/ke/storage.h> /* the root device for /proc/mounts */
@@ -157,10 +163,67 @@ static const char *state_letter(task_t *t)
 	}
 }
 
+/* Fields 25 to 52 of a stat line.  Those that tell addresses -- where the
+ * code, the data, the stack, the heap, the arguments and the environment lie --
+ * and the exit code are for those who may read the process's memory; for
+ * anyone else, and for what is not tracked, they are 0, and the code's two 1,
+ * as the format has them. */
+static long stat_layout(task_t *t, char *buf, long cap, long p)
+{
+	struct user_image im = { 0 };
+	uint64_t start_brk = 0, gen;
+	int code = 0;
+	bool allowed;
+	task_t *mm = task_mm_owner(t);
+
+	if (!mm)
+		return p;
+	gen = proc_exec_gen(t);
+	allowed = proc_may_access(t, ACCESS_READ_MEM) == 0;
+	/* Whoever lists the processes does not wait for one that is changing
+	 * its mappings: then these are 0. */
+	if (t->privilege == TASK_USER && allowed &&
+	    mm_read_trylock(&mm->mmap_lock)) {
+		if (task_mm_owner(t) == mm) {
+			im = mm->image;
+			start_brk = mm->brk_start;
+		}
+		mm_read_unlock(&mm->mmap_lock);
+	}
+	if (allowed) {
+		int sig;
+
+		task_exit_status(t, &sig, &code); /* as wait() reports it */
+		code = sig ? sig & 0x7f : (code & 0xff) << 8;
+	}
+	/* An exec in between: an image the check was not about. */
+	if (proc_exec_gen(t) != gen) {
+		im = (struct user_image){ 0 };
+		start_brk = 0;
+		allowed = false;
+	}
+	if (t->privilege == TASK_USER && !allowed)
+		im.start_code = im.end_code = 1;
+	return pfs_printf(
+		buf, cap, p,
+		" 0 %llu %llu %llu 0 0 0 0 0 0 %d 0 0 17 %u 0 0 0 0 0 %llu %llu %llu %llu %llu %llu %llu %d\n",
+		(unsigned long long)im.start_code,
+		(unsigned long long)im.end_code,
+		(unsigned long long)im.start_stack,
+		allowed && t->state == TASK_BLOCKED, (unsigned)t->on_cpu,
+		(unsigned long long)im.start_data,
+		(unsigned long long)im.end_data, (unsigned long long)start_brk,
+		(unsigned long long)im.arg_start,
+		(unsigned long long)im.arg_end,
+		(unsigned long long)im.env_start,
+		(unsigned long long)im.env_end, code);
+}
+
 static long show_stat(struct pfs_node *n, char *buf, long cap)
 {
 	PROC_TASK(t) = proc_task((int)n->arg2);
 	uint64_t utime, stime, cutime, cstime;
+	long p;
 
 	if (!t)
 		return 0;
@@ -170,8 +233,8 @@ static long show_stat(struct pfs_node *n, char *buf, long cap)
 	task_proc_child_cputime(t, &cutime, &cstime);
 	/* utime, stime and starttime in clock ticks of sysconf(_SC_CLK_TCK),
 	 * as the format specifies -- not the timer's calibrated ticks. */
-	return pfs_printf(buf, cap, 0,
-			  "%d (%s) %s %d %d %d 0 -1 0 0 0 0 0 %llu %llu %llu %llu 20 0 %d 0 %llu 0 0\n",
+	p = pfs_printf(buf, cap, 0,
+			  "%d (%s) %s %d %d %d 0 -1 0 0 0 0 0 %llu %llu %llu %llu 20 0 %d 0 %llu 0 0",
 			  t->id, t->comm, state_letter(t), sched_get_ppid(t),
 			  t->pgid, t->sid,
 			  (unsigned long long)timer_us_to_user_hz(utime),
@@ -180,6 +243,34 @@ static long show_stat(struct pfs_node *n, char *buf, long cap)
 			  (unsigned long long)timer_us_to_user_hz(cstime),
 			  t->group_leader ? t->group_leader->nr_threads : 1,
 			  (unsigned long long)timer_ticks_to_user_hz(t->start_tick));
+	return stat_layout(t, buf, cap, p);
+}
+
+/* /proc/<pid>/wchan: where in the kernel the process sleeps, by name; "0"
+ * when it does not, or for those who may not read its memory. */
+static long show_wchan(struct pfs_node *n, char *buf, long cap)
+{
+	PROC_TASK(t) = proc_task((int)n->arg2);
+	char name[KSYM_NAME_LEN];
+	uint64_t at;
+
+	if (!t)
+		return 0;
+	at = t->state == TASK_BLOCKED ? t->wchan_rip : 0;
+	if (at && proc_may_access(t, ACCESS_READ_MEM) == 0 &&
+	    kallsyms_lookup(at, NULL, NULL, name))
+		return pfs_printf(buf, cap, 0, "%s", name);
+	return pfs_printf(buf, cap, 0, "0");
+}
+
+/* /proc/<pid>/personality: what personality(2) set. */
+static long show_personality(struct pfs_node *n, char *buf, long cap)
+{
+	PROC_TASK(t) = proc_task((int)n->arg2);
+
+	if (!t || proc_may_access(t, ACCESS_READ_MEM) != 0)
+		return 0;
+	return pfs_printf(buf, cap, 0, "%08x\n", t->personality);
 }
 
 static long show_status(struct pfs_node *n, char *buf, long cap)
@@ -317,8 +408,8 @@ static int maps_collect_files(task_t *t, struct maps_file_id *ids)
 	if (!mm)
 		return 0;
 	mm_owner_relock(t, &mm, false);
-	for (uint32_t i = 0; mm->mmap_regions && i < mm->mmap_capacity; i++) {
-		mmap_region_t *r = &mm->mmap_regions[i];
+	for (mmap_region_t *r = mm_region_first(mm); r;
+	     r = mm_region_next(mm, r)) {
 		int k;
 
 		if (!r->in_use || !r->file)
@@ -358,23 +449,25 @@ static long show_maps(struct pfs_node *n, char *buf, long cap)
 	/* Under the address space's lock: the table is reallocated -- moved
 	 * -- when it grows, and its records change, under the write side. */
 	mm_owner_relock(t, &mm, false);
-	if (!mm->mmap_regions) {
-		mm_read_unlock(&mm->mmap_lock);
-		goto out;
-	}
-	for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
-		mmap_region_t *r = &mm->mmap_regions[i];
+	for (mmap_region_t *r = mm_region_first(mm); r;
+	     r = mm_region_next(mm, r)) {
 		uint64_t dev = 0, ino = 0;
 
 		if (!r->in_use)
 			continue;
 		char path[160] = "";
 		const char *special =
-			r->device ? vdso_region_name(r->dev_obj, r->start) : NULL;
+			r->device ? vdso_region_name(r->dev_obj, r->offset) : NULL;
 		if (r->file && r->file->at_path)
 			ksnprintf(path, sizeof(path), "%s", r->file->at_path);
 		else if (special)
 			ksnprintf(path, sizeof(path), "%s", special);
+		else if (!r->file && r->start < mm->brk &&
+			 mm_region_end(r) > mm->brk_start)
+			ksnprintf(path, sizeof(path), "[heap]");
+		else if (!r->file && r->start <= mm->image.start_stack &&
+			 mm_region_end(r) > mm->image.start_stack)
+			ksnprintf(path, sizeof(path), "[stack]");
 		for (int k = 0; r->file && k < nids; k++) {
 			if (ids[k].f == r->file) {
 				dev = ids[k].dev;
@@ -413,25 +506,17 @@ out:
 static long show_statm(struct pfs_node *n, char *buf, long cap)
 {
 	PROC_TASK(t) = proc_task((int)n->arg2);
-	uint64_t size = 0, resident;
+	uint64_t size, resident;
 
 	if (!t || proc_may_access(t, ACCESS_READ) != 0)
 		return 0;
 	task_t *mm = task_mm_owner(t);
 	if (!mm)
 		return 0;
-	if (mm->brk > mm->brk_start)
-		size += mm->brk - mm->brk_start;
-	size += 2 * 1024 * 1024; /* user stack, the figure system.c assumes */
-	if (mm->mmap_regions) {
-		for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
-			if (mm->mmap_regions[i].in_use)
-				size += mm->mmap_regions[i].length;
-		}
-	}
 	/* The walk reads page-table pages, and the write side of mmap_lock
 	 * is what frees those (munmap, exit): hold the read side across it. */
 	mm_owner_relock(t, &mm, false);
+	size = mm->mmap_tree.bytes;
 	resident = mm_count_resident_pages(mm->pml4);
 	mm_read_unlock(&mm->mmap_lock);
 	return pfs_printf(buf, cap, 0, "%llu %llu 0 0 0 0 0\n",
@@ -469,7 +554,7 @@ extern int64_t ptrace_xfer_mem(task_t *mm, uint64_t addr, void *kbuf,
  * covers ("Cannot access memory at address 0x600").
  *
  * The kernel already recorded where the vector landed (task->auxv_addr /
- * auxv_len, set by elf_setup_stack) and already exposes it to PTRACE_GETAUXV.
+ * auxv_len, set at exec) and already exposes it to PTRACE_GETAUXV.
  * This is the same data by the name a debugger actually looks for. */
 static long show_auxv(struct pfs_node *n, uint64_t off, char *buf, long cap)
 {
@@ -812,16 +897,13 @@ static long show_smaps_rollup(struct pfs_node *n, char *buf, long cap)
 	if (!mm)
 		return 0;
 	mm_owner_relock(t, &mm, false);
-	if (mm->mmap_regions) {
-		for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
-			mmap_region_t *r = &mm->mmap_regions[i];
+	{
+		const mmap_region_t *top =
+			mm_region_slot(mm, mm->mmap_tree.root);
 
-			if (!r->in_use)
-				continue;
-			if (r->start < lo)
-				lo = r->start;
-			if (r->start + r->length > hi)
-				hi = r->start + r->length;
+		if (top) {
+			lo = top->t_lo;
+			hi = top->t_hi;
 		}
 	}
 	mm_rollup_count(mm, &ro);
@@ -877,17 +959,19 @@ static long show_smaps_rollup(struct pfs_node *n, char *buf, long cap)
 static long show_tid_stat(struct pfs_node *n, char *buf, long cap)
 {
 	PROC_TASK(t) = proc_task((int)n->arg2);
+	long p;
 
 	if (!t)
 		return 0;
-	return pfs_printf(buf, cap, 0,
-			  "%d (%s) %s %d %d %d 0 -1 0 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu 0 0\n",
+	p = pfs_printf(buf, cap, 0,
+			  "%d (%s) %s %d %d %d 0 -1 0 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu 0 0",
 			  t->id, t->comm, state_letter(t), sched_get_ppid(t),
 			  t->pgid, t->sid,
 			  (unsigned long long)timer_us_to_user_hz(t->utime_us),
 			  (unsigned long long)timer_us_to_user_hz(t->stime_us),
 			  t->group_leader ? t->group_leader->nr_threads : 1,
 			  (unsigned long long)timer_ticks_to_user_hz(t->start_tick));
+	return stat_layout(t, buf, cap, p);
 }
 
 /* The thread `tid' if it belongs to process `pid' (which is the id of its
@@ -1032,7 +1116,8 @@ static int pid_list(struct pfs_node *dir, unsigned *cursor, char *name,
 					     "fd",	  "statm", "loginuid",
 					     "sessionid", "mounts", "mountinfo",
 					     "task", "oom_score_adj",
-					     "smaps_rollup" };
+					     "smaps_rollup", "wchan",
+					     "personality" };
 	unsigned index = *cursor; /* a fixed set: its place is its key */
 
 	(void)dir;
@@ -1084,6 +1169,16 @@ static struct pfs_node *pid_lookup(struct pfs_node *dir, const char *name)
 		if (n) {
 			n->show = show_smaps_rollup;
 			n->mode = 0444;
+		}
+	} else if (kstrcmp(name, "wchan") == 0) {
+		n = pfs_node_new(dir->fs, dir, name, PFS_FILE);
+		if (n)
+			n->show = show_wchan;
+	} else if (kstrcmp(name, "personality") == 0) {
+		n = pfs_node_new(dir->fs, dir, name, PFS_FILE);
+		if (n) {
+			n->show = show_personality;
+			n->mode = 0400;
 		}
 	} else if (kstrcmp(name, "exe") == 0 || kstrcmp(name, "cwd") == 0) {
 		/* Where a process runs from and what it runs: private, like
@@ -1342,8 +1437,11 @@ static long show_cpuinfo(struct pfs_node *n, char *buf, long cap)
 	for (int i = 0; i < ncpu; i++) {
 		p = pfs_printf(buf, cap, p, "processor\t: %d\n", i);
 		p = pfs_printf(buf, cap, p, "vendor_id\t: %s\n", vendor);
-		p = pfs_printf(buf, cap, p, "cpu MHz\t\t: %llu\n",
-			       (unsigned long long)(lapic_get_tsc_freq() / 1000000ULL));
+		uint64_t khz = cpu_clock_khz((uint32_t)i,
+					     lapic_get_tsc_freq() / 1000ULL);
+		p = pfs_printf(buf, cap, p, "cpu MHz\t\t: %llu.%03u\n",
+			       (unsigned long long)(khz / 1000),
+			       (unsigned)(khz % 1000));
 		p = pfs_printf(buf, cap, p, "\n");
 	}
 	return p;
@@ -1447,8 +1545,85 @@ static long show_boot_cmdline(struct pfs_node *n, char *buf, long cap)
 	return p + 1;
 }
 
+/* A number under /proc/sys that root may set: `arg' is the variable, `arg2'
+ * its lowest value and, 32 bits up, its highest. */
+static long show_sys_int(struct pfs_node *n, char *buf, long cap)
+{
+	return pfs_printf(buf, cap, 0, "%d\n", __atomic_load_n((int *)n->arg, __ATOMIC_RELAXED));
+}
+
+static long store_sys_int(struct pfs_node *n, const char *buf, long len)
+{
+	int64_t lo = (int64_t)(n->arg2 & 0xffffffffU);
+	int64_t hi = (int64_t)(n->arg2 >> 32), v = 0;
+	long i = 0, digits;
+
+	/* The mode let root open it; the one who writes has to be root too. */
+	if (!capable())
+		return -EPERM;
+	while (i < len && (buf[i] == ' ' || buf[i] == '\t'))
+		i++;
+	for (digits = i; i < len && buf[i] >= '0' && buf[i] <= '9'; i++) {
+		v = v * 10 + (buf[i] - '0');
+		if (v > hi)
+			return -EINVAL;
+	}
+	if (i == digits || v < lo)
+		return -EINVAL;
+	for (; i < len; i++)
+		if (buf[i] != '\n' && buf[i] != ' ' && buf[i] != '\t' && buf[i])
+			return -EINVAL;
+	__atomic_store_n((int *)n->arg, (int)v, __ATOMIC_RELAXED);
+	return len;
+}
+
+static void add_sys_int(const char *path, int *var, uint32_t lo, uint32_t hi,
+			unsigned mode)
+{
+	struct pfs_node t;
+
+	kmemset(&t, 0, sizeof(t));
+	t.show = show_sys_int;
+	t.store = store_sys_int;
+	t.arg = var;
+	t.arg2 = (uint64_t)hi << 32 | lo;
+	t.mode = mode;
+	pfs_add_node(&g_procfs, path, PFS_FILE, &t);
+}
+
+/* /proc/kallsyms.  Everybody may read the names; the addresses are zeros for
+ * all but root (kernel_addresses_shown), and what counts is who opened it. */
+static long read_kallsyms(struct pfs_node *n, struct pfs_reader *r,
+			  uint64_t off, char *buf, long cap)
+{
+	int show = kernel_addresses_shown(r->root);
+	char part[512];
+	long done = 0;
+
+	(void)n;
+	while (done < cap) {
+		long want = cap - done;
+		long got = kallsyms_read(&r->place, off + (uint64_t)done, part,
+					 want < (long)sizeof(part) ?
+						 want :
+						 (long)sizeof(part),
+					 show);
+
+		if (!got)
+			break;
+		/* (the kernel's own buffer when it comes from sendfile) */
+		smap_disable();
+		mm_memcpy(buf + done, part, (size_t)got);
+		smap_enable();
+		done += got;
+	}
+	return done;
+}
+
 void procfs_init(void)
 {
+	struct pfs_node kallsyms;
+
 	pfs_init(&g_procfs, "/proc");
 	g_procfs.magic = 0x9fa0UL; /* PROC_SUPER_MAGIC */
 	pfs_set_dynamic(&g_procfs.root, root_list, root_lookup);
@@ -1462,6 +1637,18 @@ void procfs_init(void)
 		     show_sys_limit, NULL, INOTIFY_MAX_INSTANCES);
 	pfs_add_file(&g_procfs, "sys/fs/inotify/max_queued_events",
 		     show_sys_limit, NULL, INOTIFY_MAX_QUEUED);
+	/* Address randomisation (kernel/ke/elf_loader.c).  How much of it there
+	 * is, is for root alone to know. */
+	add_sys_int("sys/kernel/randomize_va_space", &g_randomize_va_space, 0,
+		    2, 0644);
+	add_sys_int("sys/vm/mmap_rnd_bits", &g_mmap_rnd_bits,
+		    LAYOUT_RND_BITS_MIN, LAYOUT_RND_BITS_MAX, 0600);
+	/* Who may see the kernel's addresses, and who may read its log. */
+	add_sys_int("sys/kernel/kptr_restrict", &g_kptr_restrict, 0, 2, 0644);
+	add_sys_int("sys/kernel/dmesg_restrict", &g_dmesg_restrict, 0, 1, 0644);
+	kmemset(&kallsyms, 0, sizeof(kallsyms));
+	kallsyms.read_from = read_kallsyms;
+	pfs_add_node(&g_procfs, "kallsyms", PFS_FILE, &kallsyms);
 	pfs_add_file(&g_procfs, "meminfo", show_meminfo, NULL, 0);
 	pfs_add_file(&g_procfs, "cpuinfo", show_cpuinfo, NULL, 0);
 	pfs_add_file(&g_procfs, "stat", show_cpu_times, NULL, 0);

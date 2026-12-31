@@ -24,11 +24,11 @@ DEPFLAGS = -MMD -MP
 WARN = -Wall -Wextra -Werror
 INCLUDES = -Iinclude -I../include -I../src
 
-CFLAGS = $(DEPFLAGS) $(WARN) -O2 -nostdlib -fno-builtin -ffreestanding \
+CFLAGS = $(DEPFLAGS) $(WARN) -O2 -g -nostdlib -fno-builtin -ffreestanding \
 	-fstack-protector-strong -mno-red-zone -fPIC -fno-tree-vectorize \
 	-fno-strict-aliasing $(INCLUDES) -I$(LIBC_DIR)/include
 
-LDFLAGS = -shared -nostdlib -Bsymbolic --hash-style=gnu -z defs \
+LDFLAGS = -shared -nostdlib -Bsymbolic --build-id=sha1 --hash-style=gnu -z defs \
 	-soname liblikepkg-client.so --version-script exports.map \
 	-L$(LIBC_DIR)
 
@@ -44,7 +44,7 @@ liblikepkg-client.a: $(OBJS)
 	rm -f $@
 	$(AR) rcs $@ $(OBJS)
 
-obj/%.o: %.c
+obj/%.o: %.c Makefile
 	@mkdir -p obj
 	$(CC) $(CFLAGS) -c $< -o $@
 

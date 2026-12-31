@@ -7,6 +7,7 @@
 #include <efipciio.h>
 
 #include "bootcommon.h"
+#include "kaslr.h"
 
 // ELF64 structures
 #define EI_NIDENT 16
@@ -53,7 +54,7 @@ typedef struct {
 typedef void (*kernel_entry_t)(void* boot_info);
 
 // Trampoline function type
-typedef void (*trampoline_func_t)(UINT64 kernel_entry, void* boot_info, UINT64 pml4_addr);
+typedef void (*trampoline_func_t)(UINT64 kernel_entry, void* boot_info, UINT64 pml4_addr, UINT64 enable_nx);
 
 // Framebuffer information structure
 typedef struct {
@@ -172,7 +173,41 @@ typedef struct {
     } efi_rt_regions[BOOT_EFI_RT_MAX];
     uint32_t bootmenu_entry;        // boot menu entry started (0-based), BOOT_MENU_NONE
     uint32_t efi_reserved;
+
+    // ---- Address randomisation (valid when kaslr_magic == BOOT_KASLR_MAGIC) ----
+    // Where the kernel and its regions are, randomised or not (boot/kaslr.h).
+    // An older bootloader leaves the magic as whatever followed its
+    // structure, never this value.
+    uint64_t kaslr_magic;           // BOOT_KASLR_MAGIC when the fields below are valid
+    uint32_t kaslr_size;            // bytes from kaslr_magic to the end of the block
+    uint32_t kaslr_flags;           // KASLR_F_*: what was done
+    uint64_t image_virt;            // the image's virtual base
+    uint64_t image_phys;            // its physical base; the window behind the image
+                                    // is contiguous with it only with KASLR_F_IMAGE_PHYS
+                                    // or KASLR_F_IMAGE_2M
+    uint64_t image_bytes;           // the window mapped at image_virt
+    uint64_t physmap_base;          // the direct map (direct_map_bytes long)
+    uint64_t vmalloc_base;
+    uint64_t vmalloc_bytes;
+    uint64_t pageref_base;
+    uint64_t pageref_bytes;
+    uint64_t pt_pool_phys;          // page-table pool for the kernel (not cleared), 0 = none
+    uint64_t pt_pool_bytes;
+    uint8_t  seed[64];              // random bytes for the kernel's generator
+    uint8_t  kernel_build_id[20];   // of the kernel file, zero without one
+    uint8_t  kaslr_pad[4];
 } boot_info_t;
+
+// The kernel's copy (kernel/mm/memory.h) is checked for the same offsets.
+_Static_assert(__builtin_offsetof(boot_info_t, bootmenu_entry) == 16128, "boot_info_t.bootmenu_entry moved");
+_Static_assert(__builtin_offsetof(boot_info_t, kaslr_magic) == 16136, "boot_info_t.kaslr_magic moved");
+_Static_assert(__builtin_offsetof(boot_info_t, image_virt) == 16152, "boot_info_t.image_virt moved");
+_Static_assert(__builtin_offsetof(boot_info_t, pt_pool_phys) == 16216, "boot_info_t.pt_pool_phys moved");
+_Static_assert(__builtin_offsetof(boot_info_t, seed) == 16232, "boot_info_t.seed moved");
+_Static_assert(__builtin_offsetof(boot_info_t, kernel_build_id) == 16296, "boot_info_t.kernel_build_id moved");
+_Static_assert(sizeof(boot_info_t) == 16320, "boot_info_t size changed");
+
+#define BOOT_KASLR_MAGIC 0x52534C414B534F4CULL /* "LOSKALSR" */
 
 #define BOOT_EFI_MAGIC 0x56524553544e5552ULL /* "RUNTSERV" */
 #define BOOT_MENU_NONE 0xffffffffu
@@ -237,6 +272,18 @@ static EFI_PHYSICAL_ADDRESS g_pdpt_physmap_addr = 0;
 #define PHYSMAP_MIN_PDS 16 // floor: keep <=16 GB MMIO/framebuffer covered
 static EFI_PHYSICAL_ADDRESS g_pd_physmap_addr[PHYSMAP_MAX_PDS] = {0};
 static UINTN g_num_physmap_pds = PHYSMAP_MIN_PDS; // GB of RAM the direct map covers
+// The second PDPT of a direct map that crosses into another PML4 slot
+static EFI_PHYSICAL_ADDRESS g_pdpt_physmap2_addr = 0;
+
+// Where the kernel and its regions go (kaslr_plan)
+static kaslr_t g_kaslr;
+
+// Where the kernel is may be shown only when it is where it always is.
+static BOOLEAN bl_places_known(void) {
+    return !(g_kaslr.flags & (KASLR_F_IMAGE_VIRT | KASLR_F_IMAGE_PHYS |
+                              KASLR_F_PHYSMAP | KASLR_F_VMALLOC |
+                              KASLR_F_PAGEREF));
+}
 
 // Trampoline address (will be allocated below kernel)
 static EFI_PHYSICAL_ADDRESS trampoline_addr = 0;
@@ -564,11 +611,8 @@ static EFI_PHYSICAL_ADDRESS allocate_page_table(void) {
 
 // Allocate all initial page tables from the pool
 static EFI_STATUS init_page_tables(void) {
-    // Size the direct map to actual RAM before the pool is allocated, so the
-    // pool is big enough to hold the physmap page directories.
-    detect_physmap_size();
-
-    // First allocate the pool
+    // First allocate the pool (detect_physmap_size() has made it big enough
+    // to hold the physmap page directories)
     EFI_STATUS status = init_page_table_pool();
     if (EFI_ERROR(status)) {
         return status;
@@ -601,6 +645,10 @@ static EFI_STATUS init_page_tables(void) {
     // Allocate physmap page tables
     g_pdpt_physmap_addr = allocate_page_table();
     if (!g_pdpt_physmap_addr) return EFI_OUT_OF_RESOURCES;
+    if (((g_kaslr.physmap_base >> 30) & 0x1FF) + g_num_physmap_pds > 512) {
+        g_pdpt_physmap2_addr = allocate_page_table();
+        if (!g_pdpt_physmap2_addr) return EFI_OUT_OF_RESOURCES;
+    }
 
     // Allocate one page directory per GB of direct map (g_num_physmap_pds,
     // sized to actual RAM by detect_physmap_size()).
@@ -689,7 +737,7 @@ static EFI_STATUS reserve_smp_trampoline(void) {
 }
 
 // External trampoline function from trampoline.S
-extern void trampoline_jump(UINT64 kernel_entry, void* boot_info, UINT64 pml4_addr);
+extern void trampoline_jump(UINT64 kernel_entry, void* boot_info, UINT64 pml4_addr, UINT64 enable_nx);
 
 // We need the end symbol to calculate the size
 extern char trampoline_jump_end[];
@@ -808,11 +856,12 @@ static void setup_higher_half_paging(UINT64 kernel_phys_addr, UINT64 kernel_size
 
     // Set up higher half mapping for kernel
     // KERNEL_OFFSET = 0xFFFFFFFF80000000
-    // Virtual address: KERNEL_OFFSET + KERNEL_START = 0xFFFFFFFF80000000
+    // Virtual address: KERNEL_OFFSET + KERNEL_START = 0xFFFFFFFF80000000,
+    // or where kaslr_plan() put the image in the 1 GB from there
     // Physical address: kernel_phys_addr
     
     // Calculate indices for higher half mapping
-    UINT64 kernel_virt = KERNEL_OFFSET + KERNEL_START;
+    UINT64 kernel_virt = g_kaslr.image_virt;
     UINT64 pml4_index = (kernel_virt >> 39) & 0x1FF;  // Should be 511
     UINT64 pdpt_index = (kernel_virt >> 30) & 0x1FF;  // Should be 256 for 0xFFFFFFFF80000000
     UINT64 pd_index = (kernel_virt >> 21) & 0x1FF;    // Should be 0
@@ -838,15 +887,27 @@ static void setup_higher_half_paging(UINT64 kernel_phys_addr, UINT64 kernel_size
     // ring grew, leaving the bitmap (placed at heap_end) unmapped.
     UINT64 min_virtual_size = 128 * 1024 * 1024; // 128 MB
     UINT64 total_pages_needed = min_virtual_size / 4096; // Convert to 4KB pages
+    BOOLEAN large_pages = (g_kaslr.flags & KASLR_F_IMAGE_2M) != 0;
     
-    Print(L"Mapping %lu MB (%lu pages) of virtual memory starting at 0x%lx...\r\n", 
-          min_virtual_size / (1024 * 1024), total_pages_needed, kernel_virt);
+    if (bl_places_known())
+        Print(L"Mapping %lu MB (%lu pages) of virtual memory starting at 0x%lx...\r\n", 
+              min_virtual_size / (1024 * 1024), total_pages_needed, kernel_virt);
     
+    // The window as one block, in 2 MB pages: nothing is left for the page
+    // tables below.
+    if (large_pages) {
+        for (UINT64 i = 0; i < min_virtual_size / 0x200000ULL; i++)
+            pd_high->entries[pd_index + i] =
+                (kernel_phys_addr + i * 0x200000ULL) | PAGE_RWX | PAGE_SIZE;
+        total_pages_needed = 0;
+    }
+
     // Calculate how many page tables we need
     // Each page table can map 512 pages (2MB of virtual memory)
     UINT64 page_tables_needed = (total_pages_needed + 511) / 512;
     
-    Print(L"Allocating %lu additional page tables for extended mapping...\r\n", page_tables_needed - 1);
+    if (!large_pages)
+        Print(L"Allocating %lu additional page tables for extended mapping...\r\n", page_tables_needed - 1);
     
     // First page table is already allocated at PT_HIGH_ADDRESS
     // Map what we can with the first page table
@@ -944,21 +1005,28 @@ static void setup_higher_half_paging(UINT64 kernel_phys_addr, UINT64 kernel_size
     }
     
     // ===================================================================
-    // Set up DIRECT MAP region at PHYS_MAP_BASE = 0xFFFF880000000000
+    // Set up DIRECT MAP region at PHYS_MAP_BASE = 0xFFFF880000000000, or
+    // at the 1 GB step kaslr_plan() chose
     // Maps physical memory 0 .. g_num_physmap_pds GB (sized to actual RAM by
-    // detect_physmap_size()) at virt 0xFFFF880000000000+, using 2MB pages.
+    // detect_physmap_size()) at virt g_kaslr.physmap_base+, using 2MB pages.
     // PML4 index 272 = (0xFFFF880000000000 >> 39) & 0x1FF
     // ===================================================================
     {
         page_table_t *pdpt_physmap = (page_table_t*)g_pdpt_physmap_addr;
+        UINTN pml4_first = (g_kaslr.physmap_base >> 39) & 0x1FF;
+        UINTN pdpt_first = (g_kaslr.physmap_base >> 30) & 0x1FF;
+        UINT64 nx = (g_kaslr.flags & KASLR_F_PHYSMAP_NX) ? PAGE_NX : 0;
 
         // Clear the PDPT for direct map
         for (int i = 0; i < 512; i++) {
             pdpt_physmap->entries[i] = 0;
         }
 
-        // Set up PML4 entry 272 to point to direct map PDPT
-        pml4->entries[272] = g_pdpt_physmap_addr | PAGE_RWX;
+        // Set up the PML4 entry (272 without randomisation) to point to
+        // direct map PDPT, and the next one when the map reaches into it
+        pml4->entries[pml4_first] = g_pdpt_physmap_addr | PAGE_RWX;
+        if (g_pdpt_physmap2_addr)
+            pml4->entries[pml4_first + 1] = g_pdpt_physmap2_addr | PAGE_RWX;
 
         // Map one 1GB region per allocated physmap PD.
         for (UINTN pdpt_i = 0; pdpt_i < g_num_physmap_pds; pdpt_i++) {
@@ -972,13 +1040,15 @@ static void setup_higher_half_paging(UINT64 kernel_phys_addr, UINT64 kernel_size
             }
 
             // Set PDPT entry to point to this page directory (supervisor-only, RWX)
-            pdpt_physmap->entries[pdpt_i] = pd_addr | PAGE_RWX;
+            if (pdpt_first + pdpt_i == 512)
+                pdpt_physmap = (page_table_t*)g_pdpt_physmap2_addr;
+            pdpt_physmap->entries[(pdpt_first + pdpt_i) & 0x1FF] = pd_addr | PAGE_RWX;
 
             // Map each 2MB page in this 1GB region
             for (int pd_i = 0; pd_i < 512; pd_i++) {
                 UINT64 phys_addr = (UINT64)pdpt_i * 0x40000000ULL + (UINT64)pd_i * 0x200000ULL;
                 // Use 2MB pages (PAGE_SIZE bit set), supervisor-only (no PAGE_USER)
-                pd->entries[pd_i] = phys_addr | PAGE_RWX | PAGE_SIZE;
+                pd->entries[pd_i] = phys_addr | PAGE_RWX | PAGE_SIZE | nx;
             }
         }
 
@@ -987,12 +1057,17 @@ static void setup_higher_half_paging(UINT64 kernel_phys_addr, UINT64 kernel_size
         g_boot_info.direct_map_bytes =
             (UINT64)g_num_physmap_pds * 0x40000000ULL;
 
-        Print(L"  Direct map: 0xFFFF880000000000 -> phys 0x0 (%lu GB, 2MB pages)\r\n",
-              (UINT64)g_num_physmap_pds);
+        if (bl_places_known())
+            Print(L"  Direct map: 0x%lx -> phys 0x0 (%lu GB, 2MB pages)\r\n",
+                  g_kaslr.physmap_base, (UINT64)g_num_physmap_pds);
     }
     
+    if (large_pages)
+        pages_mapped = min_virtual_size / 4096;
     Print(L"Higher half paging configured:\r\n");
     Print(L"  Identity mapped: 0x0 - 0x100000000 (4GB) [for boot only]\r\n");
+    if (!bl_places_known())
+        return;
     Print(L"  Kernel virtual: 0x%lx -> 0x%lx (%lu total pages mapped)\r\n", 
           kernel_virt, kernel_phys_addr, pages_mapped);
     Print(L"  Virtual memory covers: 0x%lx - 0x%lx (%lu MB)\r\n", 
@@ -1014,6 +1089,8 @@ static EFI_STATUS allocate_trampoline(UINT64 kernel_phys_addr) {
     // Allocate a page below the kernel's physical address
     // This ensures the trampoline is in low memory and identity-mapped
     EFI_PHYSICAL_ADDRESS max_addr = kernel_phys_addr - 1; // Just below kernel
+    if (max_addr >= BL_IDENTITY_LOW_END)
+        max_addr = BL_IDENTITY_LOW_END - 1; // the kernel may lie above 4 GB
     UINTN pages = 1; // One page for trampoline
     
     status = uefi_call_wrapper(BS->AllocatePages, 4, AllocateMaxAddress, 
@@ -1024,13 +1101,20 @@ static EFI_STATUS allocate_trampoline(UINT64 kernel_phys_addr) {
         status = uefi_call_wrapper(BS->AllocatePages, 4, AllocateMaxAddress, 
                                    EfiLoaderCode, pages, &max_addr);
         if (EFI_ERROR(status)) {
+            // Or anywhere in the identity map
+            max_addr = BL_IDENTITY_LOW_END - 1;
+            status = uefi_call_wrapper(BS->AllocatePages, 4, AllocateMaxAddress,
+                                       EfiLoaderCode, pages, &max_addr);
+        }
+        if (EFI_ERROR(status)) {
             Print(L"ERROR: Could not allocate trampoline memory: %r\r\n", status);
             return status;
         }
     }
     
     trampoline_addr = max_addr;
-    Print(L"Trampoline allocated at: 0x%lx\r\n", trampoline_addr);
+    if (bl_places_known())
+        Print(L"Trampoline allocated at: 0x%lx\r\n", trampoline_addr);
     
     // Copy trampoline function code to allocated memory
     uefi_call_wrapper(BS->CopyMem, 3, (VOID*)trampoline_addr, 
@@ -2126,6 +2210,66 @@ static void boot_menu(EFI_HANDLE image) {
         Print(L"Boot command line: %a\r\n", g_boot_info.cmdline);
 }
 
+/* Is `word' one of the words of the command line? */
+static BOOLEAN bl_cmdline_has(const char *word) {
+    const char *s = g_boot_info.cmdline;
+    UINTN len = 0;
+
+    while (word[len]) len++;
+    while (*s) {
+        const char *w;
+
+        while (*s == ' ') s++;
+        w = s;
+        while (*s && *s != ' ') s++;
+        if ((UINTN)(s - w) == len && len && bl_str_prefix(w, word))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* S typed while the kernel was read: started without address randomisation.
+ * Looks at what was typed, never waits. */
+static void bl_safe_mode_key(void) {
+    EFI_INPUT_KEY key;
+
+    for (int i = 0; i < 32; i++) {
+        if (EFI_ERROR(uefi_call_wrapper(ST->ConIn->ReadKeyStroke, 2,
+                                        ST->ConIn, &key)))
+            return;
+        if (key.UnicodeChar != L's' && key.UnicodeChar != L'S')
+            continue;
+        if (!bl_cmdline_has("nokaslr"))
+            bl_cmdline_append("nokaslr norandmaps pti=off "
+                              "randomize_kstack_offset=off");
+        Print(L"Safe mode: no address randomisation\r\n");
+        return;
+    }
+}
+
+/* What the kernel needs to know about the places chosen by kaslr_plan(). */
+static void bl_kaslr_info(UINT64 kernel_phys_addr) {
+    g_boot_info.kaslr_magic = BOOT_KASLR_MAGIC;
+    g_boot_info.kaslr_size = sizeof(boot_info_t) -
+                             __builtin_offsetof(boot_info_t, kaslr_magic);
+    g_boot_info.kaslr_flags = g_kaslr.flags;
+    g_boot_info.image_virt = g_kaslr.image_virt;
+    g_boot_info.image_phys = kernel_phys_addr;
+    g_boot_info.image_bytes = g_kaslr.image_bytes;
+    g_boot_info.physmap_base = g_kaslr.physmap_base;
+    g_boot_info.vmalloc_base = g_kaslr.vmalloc_base;
+    g_boot_info.vmalloc_bytes = g_kaslr.vmalloc_bytes;
+    g_boot_info.pageref_base = g_kaslr.pageref_base;
+    g_boot_info.pageref_bytes = g_kaslr.pageref_bytes;
+    g_boot_info.pt_pool_phys = g_kaslr.pt_pool_phys;
+    g_boot_info.pt_pool_bytes = g_kaslr.pt_pool_bytes;
+    bl_mem_copy(g_boot_info.seed, g_kaslr.seed, sizeof(g_boot_info.seed));
+    for (UINTN i = 0; i < sizeof(g_kaslr.seed); i++)
+        ((volatile UINT8 *)g_kaslr.seed)[i] = 0; // the kernel clears its own
+    bl_mem_copy(g_boot_info.kernel_build_id, g_kaslr.build_id,
+                sizeof(g_boot_info.kernel_build_id));
+}
+
 /* Memory the kernel may allocate from once boot services are gone: the
  * kernel treats all of these types alike (mm_is_usable_memory_type). */
 static int bl_mem_type_usable(UINT32 type) {
@@ -3013,6 +3157,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
      * disk).  This is the only supported path — there is no FAT fallback. */
     kernel_buffer = NULL;
     kernel_size = 0;
+    Print(L"Press S while the kernel is loading to start in safe mode.\r\n");
     status = try_load_file_ext4("/boot/kernel.elf", 0x10000000ULL, /* <256MB */
                                 &kernel_buffer, &kernel_size,
                                 L"Loading the kernel");
@@ -3048,6 +3193,15 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     // Get program headers
     program_headers = (Elf64_Phdr*)((UINT8*)kernel_buffer + elf_header->e_phoff);
     
+    bl_safe_mode_key();
+
+    // How much RAM the direct map covers, and from that the places of the
+    // image and of the kernel's regions.
+    detect_physmap_size();
+    kaslr_plan(&g_kaslr, kernel_buffer, kernel_size,
+               (UINT64)g_num_physmap_pds * 0x40000000ULL,
+               bl_cmdline_has("nokaslr"));
+
     // Track kernel physical location for paging setup
     EFI_PHYSICAL_ADDRESS kernel_phys_addr = 0;
     UINT64 kernel_size_total = 0;
@@ -3064,8 +3218,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             UINTN pages = (phdr->p_memsz + 4095) / 4096;
             EFI_PHYSICAL_ADDRESS segment_addr = 0;
             
-            status = uefi_call_wrapper(BS->AllocatePages, 4, AllocateAnyPages, 
-                                       EfiLoaderCode, pages, &segment_addr);
+            if (g_kaslr.image_phys) {
+                segment_addr = g_kaslr.image_phys; // already allocated
+                status = EFI_SUCCESS;
+            } else {
+                status = uefi_call_wrapper(BS->AllocatePages, 4, AllocateAnyPages, 
+                                           EfiLoaderCode, pages, &segment_addr);
+            }
             if (EFI_ERROR(status)) {
                 Print(L"ERROR: Could not allocate memory: %r\r\n", status);
                 uefi_call_wrapper(BS->FreePool, 1, kernel_buffer);
@@ -3081,7 +3240,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 kernel_phys_addr = segment_addr;
             }
             
-            Print(L"Allocated at physical address: 0x%lx\r\n", segment_addr);
+            if (bl_places_known())
+                Print(L"Allocated at physical address: 0x%lx\r\n", segment_addr);
             
             // Calculate total kernel size
             UINT64 segment_end = segment_addr + phdr->p_memsz;
@@ -3103,8 +3263,18 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         }
     }
     
-    Print(L"Kernel physical location: 0x%lx (total size: %ld bytes)\r\n", 
-          kernel_phys_addr, kernel_size_total);
+    // The image was allocated together with the window it is mapped in
+    // (early heap, page bitmap): that belongs to it, cleared.
+    if (g_kaslr.image_phys) {
+        uefi_call_wrapper(BS->SetMem, 3, (VOID*)(kernel_phys_addr + kernel_size_total),
+                          g_kaslr.image_bytes - kernel_size_total, 0);
+        kernel_size_total = g_kaslr.image_bytes;
+    }
+    kaslr_relocate((UINT8*)kernel_phys_addr, &g_kaslr);
+
+    if (bl_places_known())
+        Print(L"Kernel physical location: 0x%lx (total size: %ld bytes)\r\n", 
+              kernel_phys_addr, kernel_size_total);
     
     Print(L"Kernel loaded successfully!\r\n");
     Print(L"Setting up paging and exiting UEFI...\r\n");
@@ -3301,14 +3471,18 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
     
     setup_higher_half_paging(kernel_phys_addr, kernel_size_total);
+    bl_kaslr_info(kernel_phys_addr);
     
     // Read system time from UEFI BEFORE ExitBootServices
     // This is critical for platforms where CMOS RTC is not accessible after boot
     // (e.g., Intel Alder Lake with eSPI where I/O ports 0x70/0x71 return 0xFF)
     read_boot_time();
     
-    Print(L"About to exit boot services. Kernel entry: 0x%lx\r\n", elf_header->e_entry);
-    Print(L"Trampoline at: 0x%lx\r\n", trampoline_addr);
+    UINT64 kernel_entry = elf_header->e_entry + (g_kaslr.image_virt - KERNEL_OFFSET);
+    if (bl_places_known()) {
+        Print(L"About to exit boot services. Kernel entry: 0x%lx\r\n", kernel_entry);
+        Print(L"Trampoline at: 0x%lx\r\n", trampoline_addr);
+    }
 
     // The map as it is now, after every allocation above (the page tables,
     // the trampolines): its key is the one ExitBootServices checks, and it
@@ -3372,7 +3546,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     // - Load CR3 with our page tables  
     // - Jump to the kernel's higher half virtual address
     trampoline_func_t trampoline = (trampoline_func_t)trampoline_addr;
-    trampoline(elf_header->e_entry, &g_boot_info, g_pml4_addr);
+    trampoline(kernel_entry, &g_boot_info, g_pml4_addr,
+               (g_kaslr.flags & KASLR_F_PHYSMAP_NX) != 0);
     
     // Should never reach here
     return EFI_SUCCESS;

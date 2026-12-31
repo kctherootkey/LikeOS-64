@@ -51,6 +51,27 @@ KERNEL COMMAND LINE WORDS
               UEFI  variables  in /sys/firmware/efi/efivars (for firmware that
               misbehaves; boot entries cannot be changed then).
 
+       nokaslr
+              The boot loader starts the kernel at the addresses it was linked
+              for, instead of at new ones drawn at each start.
+
+       norandmaps
+              Programs get the same addresses at each start.
+
+       pti=on, pti=off, pti=auto
+              Whether user programs run with page tables that  leave  out  the
+              kernel; auto, the default, does so on processors that need it.
+
+       randomize_kstack_offset=off
+              The kernel stack begins at the same place in each system call.
+
+       To  find  out  whether  one  of these is the cause when LikeOS does not
+       start, press S while the kernel is being loaded: that switches  all  of
+       them  off  for this start.  To keep the words for every start, add them
+       to the end of the line with root= in \EFI\LIKEOS\cmdline.txt on the EFI
+       system partition; that line itself must stay.  The  file  is  not  read
+       when the firmware's boot entry has options of its own.
+
 EXAMPLE
        The file on the USB medium:
 

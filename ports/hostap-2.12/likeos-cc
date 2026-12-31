@@ -74,7 +74,7 @@ done
 
 exec gcc $COMPILE_FLAGS \
 	-nostdlib -pie \
-	-Wl,-T,"$LDS" -Wl,--build-id=none -Wl,--hash-style=gnu -Wl,-z,now -Wl,-z,relro \
+	-Wl,-T,"$LDS" -Wl,--build-id=sha1 -Wl,--hash-style=gnu -Wl,-z,now -Wl,-z,relro \
 	-Wl,-rpath,/lib -Wl,-dynamic-linker,/lib/ld-likeos.so \
 	-Wl,--sysroot="$HERE/build/no-host-libs" \
 	-Wl,-rpath-link,"$LIBC:$RTLD:$ROOT/build" \

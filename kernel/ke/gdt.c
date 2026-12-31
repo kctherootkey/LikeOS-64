@@ -4,6 +4,7 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/ke/interrupt.h>
+#include <kernel/mm/memory.h>
 #include <kernel/uapi/bug.h>
 
 // GDT structure
@@ -44,7 +45,8 @@ static void gdt_set_gate(int num, uint64_t base, uint64_t limit, uint8_t access,
 }
 
 // Set TSS entry (128-bit entry for 64-bit mode)
-static void gdt_set_tss(int num, uint64_t base, uint64_t limit)
+static void gdt_set_tss(struct gdt_entry *gdt, int num, uint64_t base,
+			uint64_t limit)
 {
 	BUG_ON(num < 0 ||
 	       num >= 7); /* TSS occupies two entries; must not overflow table */
@@ -75,6 +77,7 @@ static void gdt_set_tss(int num, uint64_t base, uint64_t limit)
 void gdt_init()
 {
 	BUILD_BUG_ON(sizeof(struct gdt_entry) != 8);
+	BUILD_BUG_ON(sizeof(gdt) != GDT_BYTES || 5 * 8 != GDT_TSS);
 	/* SYSRET requires: user_data at selector 0x18, user_code at 0x20 */
 	BUILD_BUG_ON(3 * 8 != 0x18); /* user data selector must be 0x18 */
 	BUILD_BUG_ON(4 * 8 != 0x20); /* user code selector must be 0x20 */
@@ -82,11 +85,14 @@ void gdt_init()
 		(sizeof(struct gdt_entry) * 8) - 1; // Updated for 8 entries
 	gdt_pointer.base = (uint64_t)&gdt;
 
+	/* The "accessed" bit is set in each of them: the processor would set
+	 * it, and the table may be read-only (gdt_copy). */
+
 	// Null descriptor
 	gdt_set_gate(0, 0, 0, 0, 0);
 
 	// Kernel code segment (selector 0x08)
-	gdt_set_gate(1, 0, 0xFFFFF, 0x9A,
+	gdt_set_gate(1, 0, 0xFFFFF, 0x9B,
 		     0xAF); // AF = Long mode, 4KB granularity
 
 	// Kernel data segment (selector 0x10)
@@ -100,7 +106,7 @@ void gdt_init()
 
 	// User code segment (selector 0x20) - 64-bit
 	// SYSRET: CS = STAR[63:48] + 16 | 3 = 0x10 + 16 | 3 = 0x23
-	gdt_set_gate(4, 0, 0xFFFFF, 0xFA, 0xAF);
+	gdt_set_gate(4, 0, 0xFFFFF, 0xFB, 0xAF);
 
 	// TSS entry - entries 5 and 6 (128-bit TSS descriptor)
 	gdt_set_gate(5, 0, 0, 0, 0); // Will be set up later
@@ -119,7 +125,7 @@ void gdt_init()
 void gdt_install_tss_real(uint64_t tss_base, uint64_t tss_size)
 {
 	// Set up TSS entry in GDT
-	gdt_set_tss(5, tss_base, tss_size);
+	gdt_set_tss(gdt, 5, tss_base, tss_size);
 
 	// Reload GDT with TSS
 	gdt_flush((uint64_t)&gdt_pointer);
@@ -128,6 +134,12 @@ void gdt_install_tss_real(uint64_t tss_base, uint64_t tss_size)
 	__asm__ volatile("ltr %0" : : "r"((uint16_t)0x28)); // 5 * 8 = 0x28
 
 	kprintf("TSS installed in GDT\n");
+}
+
+void gdt_copy(void *table, uint64_t tss_base)
+{
+	mm_memcpy(table, gdt, sizeof(gdt));
+	gdt_set_tss(table, 5, tss_base, sizeof(struct tss_entry) - 1);
 }
 
 // Get GDT pointer for AP initialization

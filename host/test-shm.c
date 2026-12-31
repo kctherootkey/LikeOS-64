@@ -5,6 +5,7 @@
  */
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,11 +32,17 @@ static long shmem_pages;
 #define kcalloc calloc
 #define kfree free
 #define mm_get_usable_pages() (1UL << 20)
-#define mm_free_physical_page(p) ((void)(p))
+#define mm_allocate_physical_page() ((uint64_t)calloc(1, PAGE_SIZE))
+#define mm_free_physical_page(p) free((void *)(p))
+#define phys_to_virt(p) ((void *)(p))
+#define mm_memset memset
+#define mm_memcpy memcpy
+#define sched_yield_in_kernel() ((void)0)
 #define mm_shmem_account(n) (shmem_pages += (n))
 
 unsigned long shm_max_pages(void);
 void shm_put(shm_object_t *obj);
+uint64_t shm_page_phys(shm_object_t *obj, unsigned long index);
 #include "table.inc"
 
 /* What ftruncate needs. */
@@ -51,6 +58,23 @@ typedef struct {
 	int type;
 	shm_object_t *shm;
 } devfs_file_t;
+/* The program's memory is below, the kernel's above. */
+static struct {
+	char user[65536];
+	unsigned char kernel[65536];
+} mem;
+static char *const user_mem = mem.user, *fault_at;
+#define TASK_SIZE ((uint64_t)mem.kernel)
+static int user_copy(void *to, const void *from, const char *user, size_t n)
+{
+	if (fault_at && user + n > fault_at)
+		return -EFAULT;
+	memcpy(to, from, n);
+	return 0;
+}
+#define copy_to_user(to, from, n) user_copy(to, from, (const char *)(to), n)
+#define copy_from_user(to, from, n) user_copy(to, from, (const char *)(from), n)
+#define devfs_shm_object(f) (((devfs_file_t *)(f)->fs_private)->shm)
 #include "truncate.inc"
 
 static int fails;
@@ -86,18 +110,92 @@ static shm_object_t *sealed_memfd(const char *name)
 	return o;
 }
 
+/* Reading, writing and changing the size at random, beside an array that shows
+ * what a file has to do. */
+static void test_rw(void)
+{
+	enum { MAX = 40000 };
+	static unsigned char model[MAX];
+	unsigned long size = 0;
+	shm_object_t *o = shm_create_get("rw", 0600);
+	devfs_file_t df = { DEVFS_TYPE_SHM, o };
+	vfs_file_t f = { &g_devfs_ops, &df };
+	unsigned char *kernel_mem = mem.kernel;
+
+	srand(1);
+	for (int i = 0; i < 200000; i++) {
+		unsigned long pos = (unsigned long)rand() % (MAX - 9000);
+		long n = rand() % 9000, r, want;
+		unsigned char *b = rand() % 4 ? (unsigned char *)user_mem :
+						kernel_mem;
+
+		switch (rand() % 8) {
+		case 0:
+			CHECK(size_to(o, pos) == ST_OK, "a size");
+			if (pos < size)
+				memset(model + pos, 0, size - pos);
+			size = pos;
+			break;
+		case 1:
+		case 2:
+			for (long k = 0; k < n; k++)
+				b[k] = (unsigned char)rand();
+			r = devfs_shm_rw(&f, b, n, pos, 1);
+			CHECK(r == n, "all is written");
+			memcpy(model + pos, b, (size_t)n);
+			if (n && pos + (unsigned long)n > size)
+				size = pos + (unsigned long)n;
+			break;
+		default:
+			want = pos >= size ? 0 :
+			       size - pos < (unsigned long)n ?
+					     (long)(size - pos) :
+					     n;
+			memset(b, 0xEE, (size_t)n + 1);
+			r = devfs_shm_rw(&f, b, n, pos, 0);
+			CHECK(r == want, "how much there is to read");
+			CHECK(!memcmp(b, model + pos, (size_t)want),
+			      "what is read");
+			CHECK(b[want] == 0xEE, "no more than that");
+		}
+		CHECK(o->size == size, "the size");
+		if (fails)
+			return;
+	}
+	/* Memory of the program that ends in the middle. */
+	CHECK(size_to(o, 0) == ST_OK, "empty");
+	fault_at = user_mem + 5000;
+	CHECK(devfs_shm_rw(&f, user_mem, 9000, 0, 1) == 4096 && o->size == 4096,
+	      "written as far as it goes");
+	CHECK(devfs_shm_rw(&f, user_mem + 4999, 2, 0, 0) == -EFAULT, "a fault");
+	fault_at = NULL;
+	/* The seals. */
+	o->seals = F_SEAL_GROW;
+	CHECK(devfs_shm_rw(&f, user_mem, 97, 4000, 1) == -EPERM, "no growing");
+	CHECK(devfs_shm_rw(&f, user_mem, 96, 4000, 1) == 96, "up to the end");
+	o->seals = F_SEAL_WRITE;
+	CHECK(devfs_shm_rw(&f, user_mem, 1, 0, 1) == -EPERM, "no writing");
+	CHECK(devfs_shm_rw(&f, user_mem, 9000, 0, 0) == 4096, "but reading");
+	o->seals = 0;
+	CHECK(devfs_shm_rw(&f, user_mem, 1, SHM_MAX_BYTES, 1) == -EFBIG,
+	      "too far");
+	shm_unlink_name("rw");
+	shm_put(o);
+	CHECK(shmem_pages == 0, "every page is given back");
+}
+
 int main(void)
 {
 	enum { N = 600 }; /* more than two chunks of descriptors */
-	static shm_object_t *mem[N], *named[N];
+	static shm_object_t *memfd[N], *named[N];
 	char nm[32];
 
 	for (int i = 0; i < N; i++) {
 		snprintf(nm, sizeof(nm), ".memfd.%d", i);
-		mem[i] = sealed_memfd(nm);
+		memfd[i] = sealed_memfd(nm);
 	}
 	for (int i = 0; i < N; i++)
-		shm_put(mem[i]);
+		shm_put(memfd[i]);
 
 	/* shm_open(), unlink, ftruncate: every slot is one a sealed memfd
 	 * had. */
@@ -107,7 +205,7 @@ int main(void)
 		snprintf(nm, sizeof(nm), "named.%d", i);
 		named[i] = shm_create_get(nm, 0600);
 		for (int k = 0; k < N && !reused; k++)
-			reused = named[i] == mem[k];
+			reused = named[i] == memfd[k];
 		CHECK(reused, "the slot is a reused one");
 		CHECK(named[i]->seals == 0 && !named[i]->sealable,
 		      "a new object has no seals");
@@ -120,6 +218,7 @@ int main(void)
 	}
 	for (int i = 0; i < N; i++)
 		shm_put(named[i]);
+	test_rw();
 	for (int i = 0; i < g_shm_nchunks; i++)
 		free(g_shm_chunks[i]);
 

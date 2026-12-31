@@ -985,10 +985,11 @@ pid_t waitpid(pid_t pid, int *status, int options)
 	return -1;
 }
 
+/* The break as brk() and sbrk() left it; NULL before the first of them. */
+static void *current_brk;
+
 void *sbrk(intptr_t increment)
 {
-	static void *current_brk = NULL;
-
 	if (current_brk == NULL) {
 		// Get initial brk
 		current_brk = (void *)syscall1(SYS_BRK, 0);
@@ -1001,7 +1002,7 @@ void *sbrk(intptr_t increment)
 	void *new_brk = (void *)((char *)current_brk + increment);
 	void *result = (void *)syscall1(SYS_BRK, (long)new_brk);
 
-	if (result == current_brk) {
+	if (result != new_brk) {
 		errno = ENOMEM;
 		return (void *)-1;
 	}
@@ -1018,6 +1019,7 @@ int brk(void *addr)
 		errno = ENOMEM;
 		return -1;
 	}
+	current_brk = result;
 	return 0;
 }
 

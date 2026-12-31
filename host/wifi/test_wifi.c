@@ -169,6 +169,15 @@ static void t_format(void)
 	T_EQ(guid_parse("8f0c6c9b-1a2b-4c3d-8e4f-001122334455", &g), 0);
 	T_ASSERT(fmt_eq("8f0c6c9b-1a2b-4c3d-8e4f-001122334455", "%pUl", &g));
 	T_EQ(g.b[0], 0x9b);
+	/* Addresses: never as they are, but for %px; no key here. */
+	T_ASSERT(fmt_eq("[(____ptrval____)] 0000000000000000!", "[%p] %pK!",
+			(void *)0x1234, (void *)0x1234));
+	T_ASSERT(fmt_eq("[0000000000001234][(null)]", "[%px][%p]",
+			(void *)0x1234, NULL));
+	T_ASSERT(fmt_eq("[    (null)][(null)    ]", "[%10p][%-10p]", NULL,
+			NULL));
+	T_ASSERT(fmt_eq("0x0000000000001234 0x0000000000001234!", "%pS %pSb!",
+			(void *)0x1234, (void *)0x1234));
 	n = wl_snprintf(small, sizeof(small), "%s", "hello world");
 	T_EQ(n, 11);
 	T_ASSERT(!kstrcmp(small, "hello"));

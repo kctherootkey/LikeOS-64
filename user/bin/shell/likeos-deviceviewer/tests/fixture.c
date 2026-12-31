@@ -278,7 +278,14 @@ static void cpuinfo(const char *root, int n, const char *model)
 		g_string_append_printf(s, "vendor_id\t: GenuineIntel\n");
 		if (model)
 			g_string_append_printf(s, "model name\t: %s\n", model);
-		g_string_append_printf(s, "cpu MHz\t\t: 2995\n\n");
+		g_string_append_printf(s, "cpu MHz\t\t: 2995.204\n\n");
+		if (model) {
+			char *p = g_strdup_printf(
+				"/sys/devices/system/cpu/cpu%d/cpufreq/"
+				"cpuinfo_max_freq", i);
+			fx_file(root, p, "4800000\n");
+			g_free(p);
+		}
 	}
 	fx_file(root, "/proc/cpuinfo", "%s", s->str);
 	g_string_free(s, TRUE);

@@ -13,6 +13,7 @@ extern int memcmp(const void *, const void *, unsigned long);
 extern void *calloc(unsigned long, unsigned long);
 
 uint64_t test_map_base;
+uint64_t test_pageref_base;
 uint64_t g_direct_map_bytes;
 
 /* The allocator clears every frame it hands out.  A frame nobody stored
@@ -54,8 +55,8 @@ void machine_init(uint64_t ram_pages, uint64_t busy)
 	free_index_init((uint64_t *)((uint8_t *)mm_state.physical_bitmap +
 				     mm_state.bitmap_size));
 	memset(mm_state.physical_bitmap, 0xff, mm_state.bitmap_size);
-	mm_state.page_refcounts =
-		calloc(mm_state.total_pages, sizeof(uint16_t));
+	test_pageref_base =
+		(uint64_t)calloc(mm_state.total_pages, sizeof(uint16_t));
 	g_low_pages = (dma_boundary_page() + 31) / 32 * 32;
 	g_low_free = 0;
 	for (uint64_t p = 0; p < mm_state.total_pages; p++) {

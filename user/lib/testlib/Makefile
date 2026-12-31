@@ -3,10 +3,10 @@
 CC = gcc
 LD = ld
 
-CFLAGS = -Wall -Wextra -O2 -nostdlib -fno-builtin -fstack-protector-strong \
+CFLAGS = -Wall -Wextra -O2 -g -nostdlib -fno-builtin -fstack-protector-strong \
          -mno-red-zone -ffreestanding -fPIC
 
-LDFLAGS = -shared -nostdlib -Bsymbolic --hash-style=gnu -soname libtestlib.so
+LDFLAGS = -shared -nostdlib -Bsymbolic --build-id=sha1 --hash-style=gnu -soname libtestlib.so
 
 SRC = testlib.c
 OBJ = testlib.o
@@ -17,7 +17,7 @@ all: $(OUT)
 $(OUT): $(OBJ)
 	$(LD) $(LDFLAGS) -o $@ $^
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

@@ -656,6 +656,7 @@ int chv_gpio_setup(struct chv_gpio *cg, const struct chv_community *comm,
 		   uint8_t *regs, uint64_t length)
 {
 	uint64_t fl;
+	int mask_lines;
 
 	if (!cg || !comm || !regs)
 		return -EINVAL;
@@ -692,8 +693,9 @@ int chv_gpio_setup(struct chv_gpio *cg, const struct chv_community *comm,
 	/* Nothing fires before a driver asks: mask every line the
 	 * community routes to its interrupt, leave the GPE-only lines on
 	 * -- except on the machines listed, whose mask stays as is. */
+	mask_lines = !dmi_first_match(chv_no_valid_mask);
 	spin_lock_irqsave(&g_chv_lock, &fl);
-	if (!dmi_first_match(chv_no_valid_mask))
+	if (mask_lines)
 		pinctrl_writel(~((1u << comm->nirqs) - 1u),
 			       cg->regs + CHV_INTMASK);
 	pinctrl_writel(0xffffu, cg->regs + CHV_INTSTAT);

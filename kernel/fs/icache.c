@@ -902,7 +902,7 @@ void icache_io_lock(ic_inode_t *inode)
 		}
 		task_t *cur = sched_current();
 		if (cur) {
-			cur->wait_channel = &inode->io_locked;
+			cur->wait_channel = (void *)&inode->io_locked;
 			task_set_blocked(cur);
 		}
 		spin_unlock_irqrestore(&inode->io_wait_lock, flags);
@@ -920,7 +920,7 @@ void icache_io_unlock(ic_inode_t *inode)
 		task_sleep_lock_dropped();
 	inode->io_locked = 0;
 	spin_unlock_irqrestore(&inode->io_wait_lock, flags);
-	sched_wake_channel(&inode->io_locked);
+	sched_wake_channel((void *)&inode->io_locked);
 }
 
 // ============================================================================

@@ -20,11 +20,11 @@ LIBC_DIR = ../libc
 
 # Userland flags plus -fPIC.  Symbols are hidden by default; the la_* API is
 # exported explicitly (LA_EXPORT), so internals never become ABI.
-CFLAGS = -Wall -Wextra -Werror -O2 -nostdlib -fno-builtin -ffreestanding \
+CFLAGS = -Wall -Wextra -Werror -O2 -g -nostdlib -fno-builtin -ffreestanding \
          -fstack-protector-strong -mno-red-zone -fPIC -fvisibility=hidden \
          -Iinclude -Isrc -I$(LIBC_DIR)/include
 
-LDFLAGS = -shared -nostdlib -Bsymbolic --hash-style=gnu -soname libaudio.so \
+LDFLAGS = -shared -nostdlib -Bsymbolic --build-id=sha1 --hash-style=gnu -soname libaudio.so \
           -L$(LIBC_DIR) -lc
 
 SRC = src/common.c src/stream.c src/control.c src/event.c src/capture.c
@@ -43,7 +43,7 @@ libaudio.a: $(OBJ)
 # Objects follow header changes (protocol structures are compiled in).
 $(OBJ): $(HDRS)
 
-src/%.o: src/%.c
+src/%.o: src/%.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # ---- host tests -------------------------------------------------------------

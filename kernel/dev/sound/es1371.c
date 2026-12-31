@@ -1717,10 +1717,9 @@ static void es_diag_streams(struct es_card *es, struct es_text *t)
 		if (ch->configured)
 			es_tprintf(t,
 				   ", %s %u Hz, buffer %u bytes, period %u "
-				   "frames, dma 0x%llx",
+				   "frames",
 				   es_mode_name(ch->mode), ch->rate,
-				   ch->buffer_bytes, ch->period_frames,
-				   (unsigned long long)ch->dma_phys);
+				   ch->buffer_bytes, ch->period_frames);
 		es_tprintf(t,
 			   "\n   position %u bytes, count %u/%u, %llu irqs, "
 			   "%llu starts\n",

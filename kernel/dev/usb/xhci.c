@@ -30,7 +30,11 @@
 #if XHCI_DEBUG
 #define xhci_dbg(fmt, ...) kprintf("[XHCI] " fmt, ##__VA_ARGS__)
 #else
-#define xhci_dbg(fmt, ...) ((void)0)
+#define xhci_dbg(fmt, ...)                                    \
+	do {                                                  \
+		if (0)                                        \
+			kprintf("[XHCI] " fmt, ##__VA_ARGS__); \
+	} while (0)
 #endif
 
 // Global controller instances
@@ -260,7 +264,6 @@ int xhci_ring_enqueue(xhci_ring_t *ring, uint64_t param, uint32_t status,
 		      uint32_t control)
 {
 	BUG_ON(ring == NULL);
-	static int wrap_count = 0;
 
 	// Check if we're at the link TRB
 	if (ring->enqueue >= XHCI_RING_SIZE - 1) {
@@ -1319,9 +1322,6 @@ static void xhci_setup_scratchpad(xhci_controller_t *ctrl)
 			"not enough memory for the controller's scratchpad; it may not work");
 		return;
 	}
-
-	uint64_t scratchpad_array_phys =
-		mm_get_physical_address((uint64_t)ctrl->scratchpad_array);
 
 	// Allocate pages for scratchpad (must be page-aligned for DMA)
 	for (uint16_t i = 0; i < ctrl->num_scratchpads; i++) {
@@ -3314,12 +3314,6 @@ static int xhci_control_transfer_one(xhci_controller_t *ctrl,
 	uint8_t slot = dev->slot_id;
 	uint8_t direction = (bmRequestType & USB_RT_D2H) ? 1 : 0;
 
-	// Determine number of TRBs we'll enqueue
-	int num_trbs = 2; // Setup + Status
-	if (wLength > 0 && data) {
-		num_trbs = 3; // Setup + Data + Status
-	}
-
 	// Setup TRB - NO IOC, chain to next
 	uint64_t setup_data =
 		(uint64_t)bmRequestType | ((uint64_t)bRequest << 8) |
@@ -3659,7 +3653,7 @@ int xhci_bulk_transfer_in(xhci_controller_t *ctrl, usb_device_t *dev, void *buf,
 	}
 
 	// Check transfer ring TRBs around enqueue
-	if (ring->trbs) {
+	{
 		int prev = (ring->enqueue > 0) ? ring->enqueue - 1 :
 						 XHCI_RING_SIZE - 2;
 		volatile xhci_trb_t *prev_trb = &ring->trbs[prev];

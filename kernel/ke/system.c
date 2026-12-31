@@ -11,8 +11,10 @@
 #include <kernel/hal/serial.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
+#include <kernel/mm/regions.h>
 #include <kernel/mm/rwsem.h>
 #include <kernel/ke/timer.h>
+#include <kernel/io/pointer.h>
 #include <kernel/io/tty.h>
 #include <kernel/ke/smp.h>
 #include <kernel/hal/acpi.h>
@@ -133,6 +135,7 @@ void system_storage_shutdown(int mode)
 int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd,
 		   uint64_t arg)
 {
+	(void)arg;
 	// Validate magic numbers
 	if ((uint32_t)magic1 != LINUX_REBOOT_MAGIC1)
 		return -EINVAL;
@@ -279,16 +282,13 @@ int64_t sys_getprocmaps(uint64_t pid, uint64_t info_ptr,
 		kinfo.brk = mm->brk;
 		kinfo.mmap_base = mm->mmap_base;
 		kinfo.capacity = mm->mmap_capacity;
-		/* The main stack is mapped straight into the page tables at
-		 * exec, not through the region table below, so it is reported
-		 * here or nowhere.  pthread_getattr_np() builds the main
-		 * thread's stack extent from exactly these two fields. */
+		/* pthread_getattr_np() builds the main thread's stack extent
+		 * from exactly these two fields. */
 		kinfo.stack_top = mm->user_stack_top;
 		kinfo.stack_size = mm->user_stack_size;
 
-		for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
-			mmap_region_t *r = &mm->mmap_regions[i];
-
+		for (mmap_region_t *r = mm_region_first(mm); r;
+		     r = mm_region_next(mm, r)) {
 			if (!r->in_use)
 				continue;
 			kinfo.n_regions++;
@@ -354,6 +354,7 @@ int64_t sys_getprocinfo(uint64_t buf_ptr, uint64_t max_count)
 	if (freq == 0)
 		freq = 100;
 
+	bool privileged = capable();
 	uint64_t flags;
 	int count = 0;
 
@@ -408,12 +409,10 @@ int64_t sys_getprocinfo(uint64_t buf_ptr, uint64_t max_count)
 		 * showing every user's processes is how a shared machine is
 		 * meant to work, and none of it is private.
 		 *
-		 * The command line, the environment, the working directory and
-		 * the kernel address a task is blocked at are NOT.  An
-		 * environment routinely carries passwords, tokens and session
-		 * keys; a command line carries arguments meant for one user;
-		 * wchan is a kernel text address, which is an oracle for the
-		 * kernel's layout.  Those follow the same rule as the address
+		 * The command line, the environment and the working directory
+		 * are NOT.  An environment routinely carries passwords, tokens
+		 * and session keys; a command line carries arguments meant for
+		 * one user.  Those follow the same rule as the address
 		 * space itself (sys_getprocmaps), so one user cannot take them
 		 * from another. */
 		int may_read = (task_may_access(t, ACCESS_READ) == 0);
@@ -454,11 +453,13 @@ int64_t sys_getprocinfo(uint64_t buf_ptr, uint64_t max_count)
 		p->utime_ticks = timer_us_to_user_hz(t->utime_us);
 		p->stime_ticks = timer_us_to_user_hz(t->stime_us);
 		/* Only meaningful while the task is actually asleep; a running
-		 * task's last blocking site would be a stale answer.  Withheld
-		 * from callers who may not read the process: it is a kernel
-		 * text address. */
-		p->wchan = (may_read && t->state == TASK_BLOCKED) ? t->wchan_rip :
-								    0;
+		 * task's last blocking site would be a stale answer.  For root
+		 * alone, whoever's process it is: it is a kernel text address
+		 * (/proc/<pid>/wchan has the name for everyone else). */
+		p->wchan = (kernel_addresses_shown(privileged) &&
+			    t->state == TASK_BLOCKED) ?
+				   t->wchan_rip :
+				   0;
 
 		// Real and effective credentials of the process.
 		p->uid = (int)t->cred.uid;
@@ -466,7 +467,7 @@ int64_t sys_getprocinfo(uint64_t buf_ptr, uint64_t max_count)
 		p->euid = (int)t->cred.euid;
 		p->egid = (int)t->cred.egid;
 
-		// VSZ: count pages mapped in user space (rough estimate)
+		// VSZ: all that is mapped in user space
 		p->vsz = 0;
 		p->rss = 0;
 		if (t->privilege == TASK_USER) {
@@ -478,16 +479,7 @@ int64_t sys_getprocinfo(uint64_t buf_ptr, uint64_t max_count)
 			 * and the two disagreed. */
 			task_t *mm = task_mm_owner(t);
 
-			// Estimate from brk and mmap
-			if (mm->brk > mm->brk_start)
-				p->vsz += (mm->brk - mm->brk_start);
-			// User stack (assume 2MB)
-			p->vsz += 2 * 1024 * 1024;
-			// mmap regions
-			for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
-				if (mm->mmap_regions[i].in_use)
-					p->vsz += mm->mmap_regions[i].length;
-			}
+			p->vsz = mm->mmap_tree.bytes;
 			/* RSS: the pages actually resident, counted from the
 			 * page tables -- not VSZ restated, which is what this
 			 * used to report.  A process that returns physical
@@ -637,8 +629,12 @@ int64_t sys_sysinfo(uint64_t info_ptr)
 // ============================================================================
 int64_t sys_klogctl(uint64_t type, uint64_t bufp, uint64_t len)
 {
-	/* Reading or clearing the kernel log is privileged (dmesg is root-only). */
-	if (!capable())
+	/* The kernel log is root's (dmesg_restrict); without that rule others
+	 * may look at it, but not take anything out of it. */
+	if (!capable() &&
+	    (__atomic_load_n(&g_dmesg_restrict, __ATOMIC_RELAXED) ||
+	     ((int)type != SYSLOG_ACTION_READ_ALL &&
+	      (int)type != SYSLOG_ACTION_SIZE_BUFFER)))
 		return -EPERM;
 	switch ((int)type) {
 	case SYSLOG_ACTION_READ:

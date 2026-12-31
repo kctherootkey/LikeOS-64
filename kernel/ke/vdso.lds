@@ -14,6 +14,9 @@ SECTIONS
 	PROVIDE_HIDDEN(vdso_vvar = . - 4096);
 	. = SIZEOF_HEADERS;
 
+	/* The build ID, by which the debug information of the image is found. */
+	.note		: { *(.note.gnu.build-id) }	:text	:note
+
 	.hash		: { *(.hash) }			:text
 	.gnu.hash	: { *(.gnu.hash) }
 	.dynsym		: { *(.dynsym) }
@@ -48,6 +51,7 @@ PHDRS
 {
 	text		PT_LOAD		FLAGS(5) FILEHDR PHDRS;	/* R_X */
 	dynamic		PT_DYNAMIC	FLAGS(4);		/* R__ */
+	note		PT_NOTE		FLAGS(4);		/* R__ */
 	eh_frame_hdr	PT_GNU_EH_FRAME;
 }
 

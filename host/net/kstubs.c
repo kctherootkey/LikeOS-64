@@ -646,7 +646,6 @@ static uint64_t test_wait_deadline_ns; /* hrtimer_wait_arm */
 uint64_t test_yields;
 
 volatile uint32_t g_smp_up_mode = 0;
-volatile int g_preempt_count = 0;
 
 void test_task_init(void)
 {

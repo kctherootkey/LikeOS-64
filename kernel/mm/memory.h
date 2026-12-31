@@ -15,11 +15,7 @@
 #define PAGES_PER_BITMAP_ENTRY 32 // 32 pages per uint32_t
 #define KERNEL_HEAP_SIZE 0x800000 // 8MB kernel heap size
 
-// User space virtual address constants
-#define USER_SPACE_START 0x0000000000400000ULL // 4MB - typical ELF load address
-#define USER_SPACE_END \
-	0x00007FFFFFFFFFFFULL // End of user space (canonical low half)
-#define USER_STACK_TOP 0x00007FFFFFF00000ULL // User stack top (grows down)
+// User space (its addresses: kernel/mm/layout.h)
 /* The main thread's stack: 8 MB, which is what RLIMIT_STACK defaults to on
  * the systems this software was written against, and therefore what its
  * libraries size themselves by.
@@ -42,10 +38,6 @@
  * only where a process actually recurses into it. */
 #define USER_STACK_SIZE (8 * 1024 * 1024)
 #define USER_STACK_EAGER_SIZE (2 * 1024 * 1024)
-/* Kept clear between the stack's lowest page and the highest mapping the
- * address-space search hands out (mmap_find_gap): a stray write below the
- * stack faults instead of landing in a library. */
-#define USER_STACK_GUARD (1 * 1024 * 1024)
 #define KERNEL_STACK_SIZE (16 * 1024) // 16KB kernel stack per task
 
 // Kernel space virtual address constants
@@ -54,9 +46,27 @@
 // Direct map region - maps ALL physical memory to a high virtual address
 // This is the conventional approach: no identity mapping after boot.
 // Physical address 0 maps to PHYS_MAP_BASE, phys addr X maps to PHYS_MAP_BASE + X
-// PML4 index 272 = 0xFFFF880000000000
-#define PHYS_MAP_BASE 0xFFFF880000000000ULL
-#define PHYS_MAP_PML4_INDEX 272 // (PHYS_MAP_BASE >> 39) & 0x1FF
+//
+// Where it begins is drawn by the boot loader at every start, which then
+// writes the address into each of the instructions made here (the symbols are
+// in kernel.lds): the base is a constant in the code and not a variable in
+// memory, so nothing has to be loaded for an address translation.  The asm
+// is not volatile and has no input: the compiler shares and moves it like any
+// other constant.
+#define KERNEL_REGION_BASE(symbol)                                     \
+	__extension__({                                                \
+		uint64_t __base;                                       \
+		__asm__("movabsq $" #symbol ", %0" : "=r"(__base));    \
+		__base;                                                \
+	})
+#define PHYS_MAP_BASE KERNEL_REGION_BASE(__physmap_base)
+/* Kernel stacks, device memory and everything else that is mapped for itself:
+ * kernel/mm/vmalloc.h.  How long the area is the boot loader says. */
+#define VMALLOC_BASE KERNEL_REGION_BASE(__vmalloc_base)
+#define VMALLOC_MIN_BYTES (1ULL << 40)
+#define VMALLOC_MAX_BYTES (32ULL << 40)
+/* How many references each page has. */
+#define PAGEREF_BASE KERNEL_REGION_BASE(__pageref_base)
 
 // Convert physical address to its direct-mapped virtual address
 static inline void *phys_to_virt(uint64_t phys_addr)
@@ -93,10 +103,11 @@ static inline bool is_direct_map_addr(uint64_t addr)
  * attempted on a value that is not a kernel address at all -- which is what
  * this answers, before any dereference.
  *
- * BOTH kernel ranges are accepted, and that is the point: allocated objects
- * lie in the direct map, static ones in the kernel image.  A predicate that
- * knows only about one of them quietly stops recognising the other's objects
- * -- a failure with no symptom at the point of the mistake.
+ * ALL kernel ranges are accepted, and that is the point: allocated objects
+ * lie in the direct map or in the vmalloc area, static ones in the kernel
+ * image.  A predicate that knows only about one of them quietly stops
+ * recognising the others' objects -- a failure with no symptom at the point
+ * of the mistake.
  */
 static inline bool kptr_plausible(uint64_t addr)
 {
@@ -104,7 +115,8 @@ static inline bool kptr_plausible(uint64_t addr)
 		return false; /* a tagged marker, not a pointer */
 	if (addr >= KERNEL_OFFSET)
 		return true; /* the kernel image */
-	return is_direct_map_addr(addr);
+	return is_direct_map_addr(addr) ||
+	       addr - VMALLOC_BASE < VMALLOC_MAX_BYTES;
 }
 
 // Check if a physical address is covered by the bootloader's direct map
@@ -375,7 +387,7 @@ typedef struct {
 	uint64_t
 		boot_epoch; // Unix epoch seconds at boot (from UEFI GetTime before ExitBootServices)
 	uint64_t
-		direct_map_bytes; // Bytes of physical RAM covered by the PML4[272] direct map (0 = legacy bootloader, assume 16 GB)
+		direct_map_bytes; // Bytes of physical RAM covered by the direct map (0 = legacy bootloader, assume 16 GB)
 	uint64_t smbios_magic; // BOOT_SMBIOS_MAGIC when the two fields below are valid
 	uint64_t smbios_address; // SMBIOS 2.x entry point ("_SM_") from UEFI, 0 = none
 	uint64_t smbios3_address; // SMBIOS 3.x entry point ("_SM3_") from UEFI, 0 = none
@@ -444,6 +456,26 @@ typedef struct {
 	} efi_rt_regions[BOOT_EFI_RT_MAX];
 	uint32_t bootmenu_entry; // boot menu entry started (0-based), BOOT_MENU_NONE
 	uint32_t efi_reserved;
+
+	/* ---- Address randomisation (valid when kaslr_magic == BOOT_KASLR_MAGIC) ----
+	 * Where the boot loader put the image and the regions of the kernel's
+	 * address space, moved or not, and what it prepared for them. */
+	uint64_t kaslr_magic; // BOOT_KASLR_MAGIC when the fields below are valid
+	uint32_t kaslr_size; // bytes from kaslr_magic to the end of the block
+	uint32_t kaslr_flags; // BOOT_KASLR_*: what was done
+	uint64_t image_virt;
+	uint64_t image_phys;
+	uint64_t image_bytes; // the window mapped at image_virt
+	uint64_t physmap_base;
+	uint64_t vmalloc_base;
+	uint64_t vmalloc_bytes;
+	uint64_t pageref_base;
+	uint64_t pageref_bytes;
+	uint64_t pt_pool_phys; // page-table pool (not cleared), 0 = none
+	uint64_t pt_pool_bytes;
+	uint8_t seed[64]; // random bytes; wiped after use
+	uint8_t kernel_build_id[20];
+	uint8_t kaslr_pad[4];
 } boot_info_t;
 
 /* The bootloader's copy of boot_info_t (boot/bootloader.c) is laid out to
@@ -460,7 +492,17 @@ _Static_assert(__builtin_offsetof(boot_info_t, efi_rt_regions) == 12032,
 	       "boot_info_t.efi_rt_regions moved");
 _Static_assert(__builtin_offsetof(boot_info_t, bootmenu_entry) == 16128,
 	       "boot_info_t.bootmenu_entry moved");
-_Static_assert(sizeof(boot_info_t) == 16136, "boot_info_t size changed");
+_Static_assert(__builtin_offsetof(boot_info_t, kaslr_magic) == 16136,
+	       "boot_info_t.kaslr_magic moved");
+_Static_assert(__builtin_offsetof(boot_info_t, image_virt) == 16152,
+	       "boot_info_t.image_virt moved");
+_Static_assert(__builtin_offsetof(boot_info_t, pt_pool_phys) == 16216,
+	       "boot_info_t.pt_pool_phys moved");
+_Static_assert(__builtin_offsetof(boot_info_t, seed) == 16232,
+	       "boot_info_t.seed moved");
+_Static_assert(__builtin_offsetof(boot_info_t, kernel_build_id) == 16296,
+	       "boot_info_t.kernel_build_id moved");
+_Static_assert(sizeof(boot_info_t) == 16320, "boot_info_t size changed");
 
 #define BOOT_EFI_MAGIC 0x56524553544e5552ULL /* "RUNTSERV" */
 #define BOOT_MENU_NONE 0xffffffffu // no boot menu was shown
@@ -468,6 +510,19 @@ _Static_assert(sizeof(boot_info_t) == 16136, "boot_info_t size changed");
 #define BOOT_SMBIOS_MAGIC 0x534d42494f53424cULL
 #define BOOT_DISPLAY_MAGIC 0x5953494459414c50ULL
 #define BOOT_ROOTID_MAGIC 0x44494f544f4f524cULL /* "LROOTOID" */
+#define BOOT_KASLR_MAGIC 0x52534C414B534F4CULL /* "LOSKALSR" */
+
+/* boot_info_t.kaslr_flags; each can be missing on its own. */
+#define BOOT_KASLR_IMAGE_VIRT 1u /* the image has another virtual address */
+#define BOOT_KASLR_IMAGE_PHYS 2u /* ... and another physical one */
+#define BOOT_KASLR_PHYSMAP 4u /* the direct map was moved */
+#define BOOT_KASLR_VMALLOC 8u /* the vmalloc area was moved */
+#define BOOT_KASLR_PAGEREF 16u /* the page array was moved */
+#define BOOT_KASLR_IMAGE_2M 32u /* the image is mapped in 2 MB pages */
+#define BOOT_KASLR_PT_POOL 64u /* pt_pool_phys is there */
+#define BOOT_KASLR_PHYSMAP_NX 128u /* the direct map is no-execute */
+#define BOOT_KASLR_ENTROPY (1u << 30) /* seed has a hardware source */
+#define BOOT_KASLR_OFF (1u << 31) /* switched off with "nokaslr" */
 
 // boot_info_t.loader_part_sig_type (the UEFI HD() device path SignatureType)
 #define BOOT_PART_SIG_NONE 0 // no partition identity (loader not on a partition)
@@ -564,6 +619,8 @@ bool mm_map_page_no_shootdown(uint64_t virtual_addr, uint64_t physical_addr,
 			      uint64_t flags);
 bool mm_map_page_in_address_space(uint64_t *pml4, uint64_t virtual_addr,
 				  uint64_t physical_addr, uint64_t flags);
+bool mm_set_page_in_address_space(uint64_t *pml4, uint64_t virtual_addr,
+				  uint64_t physical_addr, uint64_t flags);
 void mm_unmap_page(uint64_t virtual_addr);
 void mm_unmap_page_no_shootdown(uint64_t virtual_addr);
 void mm_unmap_page_in_address_space(uint64_t *pml4, uint64_t virtual_addr);
@@ -572,7 +629,6 @@ uint64_t mm_get_physical_address_from_pml4(uint64_t *pml4,
 					   uint64_t virtual_addr);
 bool mm_is_page_mapped(uint64_t virtual_addr);
 uint64_t mm_get_page_flags(uint64_t virtual_addr);
-bool mm_set_page_flags(uint64_t virtual_addr, uint64_t flags);
 
 // User Address Space Management
 uint64_t *mm_create_user_address_space(void);
@@ -640,19 +696,17 @@ bool mm_make_writable_in(uint64_t *pml4, uint64_t vaddr);
 uint64_t *mm_clone_address_space(uint64_t *src_pml4);
 
 // Clone with shared memory support (for MAP_SHARED regions)
-// Takes the caller's mmap region table directly and shares (rather than COWs)
-// every in-use MAP_SHARED range in it.  The table is read, never modified.
-// Passing it straight through avoids materialising a copy of the ranges on the
-// kernel stack, which does not scale with TASK_MAX_MMAP.
+// Shares (rather than COWs) every MAP_SHARED range in the region table of
+// `mm', the address space's owner.  The table is read, never modified.
 struct mmap_region;
+struct task;
 uint64_t *mm_clone_address_space_with_shared(uint64_t *src_pml4,
-					     const struct mmap_region *regions,
-					     int num_regions);
+					     struct task *mm);
 
 /* ---- batched unmap: flush first, free second ---------------------------
  *
- * Clearing a page-table entry ends the translation on the local CPU only.
- * Releasing the page before every other CPU has been told to forget it hands
+ * Clearing a page-table entry ends no translation that a CPU has cached.
+ * Releasing the page before every CPU has been told to forget it hands
  * a still-reachable page back to the allocator -- and freed pages are
  * poisoned, so the old owner starts reading 0xFEEDFACE out of its own memory.
  *
@@ -661,6 +715,7 @@ uint64_t *mm_clone_address_space_with_shared(uint64_t *src_pml4,
  * need this and which are already covered.
  */
 #define MM_TLB_GATHER_BATCH 64
+#define MM_TLB_GATHER_DEVICE 32
 struct mm_tlb_gather {
 	uint64_t pages[MM_TLB_GATHER_BATCH];
 	/* The virtual page each entry was mapped at, so a small batch can be
@@ -673,6 +728,7 @@ struct mm_tlb_gather {
 	 * translations are cached on other processors all the same, and a
 	 * flush with nothing to release must still invalidate them there. */
 	unsigned device_cleared;
+	uint64_t device_vaddrs[MM_TLB_GATHER_DEVICE]; /* the first ones */
 	/* Physical root of the address space being unmapped, so the flush can
 	 * ask which CPUs actually have it loaded instead of interrupting all
 	 * of them.  Zero means "unknown" and falls back to a broadcast. */
@@ -717,22 +773,21 @@ void mm_tlb_deferred_drain(void);
 struct task;
 /* Find the in-use region covering `addr`, or NULL. */
 struct mmap_region *mm_find_mmap_region(struct task *task, uint64_t addr);
-/* Claim a free, zeroed region slot (in_use stays false -- the caller sets it
- * once the mapping is fully built), or NULL when the table is full. */
+/* Claim a free, zeroed region slot (not in use: the caller fills it in and
+ * calls mm_region_insert() once the mapping is fully built), or NULL when the
+ * table is full. */
 struct mmap_region *mm_alloc_mmap_region(struct task *task);
 /* Where a mapping with no address of its own goes: the highest gap under the
  * ceiling that holds `length' bytes and overlaps no record, or 0 when there
  * is none.  Defined in kernel/mm/mmap.c; mremap's move uses the same choice.
  * Caller holds the address space's write lock. */
 uint64_t mmap_find_gap(struct task *cur, uint64_t length);
+bool meets_stack_guard(const struct task *cur, uint64_t start, uint64_t end);
 /* Tear down every mapping in [addr, addr+length): free the pages AND release
- * or trim the records covering them.  Returns 1 if anything was found.  Both
- * munmap and MAP_FIXED must use this -- freeing pages without releasing the
+ * or trim the records covering them.  Returns 1 if anything was found, and
+ * -ENOMEM, having changed nothing, when a record had to be cut in two and there
+ * was no memory for the second.  Both munmap and MAP_FIXED must use this -- freeing pages without releasing the
  * records leaks slots until every later mmap() fails with -ENOMEM. */
-/* Unmap and release [start, end) of a task's address space that has no
- * region record -- the heap between two program breaks.  Address-space write
- * lock held, interrupts on. */
-void mm_zap_range(struct task *task, uint64_t start, uint64_t end);
 int mm_unmap_range_and_regions(struct task *task, uint64_t addr,
 			       uint64_t length);
 /* Release the physical pages backing [addr, addr+length) but KEEP the mapping
@@ -740,9 +795,6 @@ int mm_unmap_range_and_regions(struct task *task, uint64_t addr,
  * allocator wants when it returns memory it may need again shortly -- unmapping
  * would punch a hole in the mapping and cost a region record each time. */
 void mm_dontneed_range(struct task *task, uint64_t addr, uint64_t length);
-/* Fold adjacent records that describe one continuous mapping back into one.
- * Without this, repeated split/remap cycles spend a record each time until the
- * table is full and every later mmap fails. */
 /* Region-table lifecycle.  The table is grown on demand rather than reserved,
  * so every task owns an allocation that has to be created, copied on fork and
  * released at teardown. */
@@ -753,11 +805,15 @@ bool mm_regions_clone(struct task *dst, const struct task *src);
  * this from fork: see the definition for why the two cannot be separated. */
 bool mm_regions_clone_ref(struct task *dst, struct task *src);
 bool mm_regions_clone_ref_of(struct task *dst, struct task *t);
-void mm_merge_mmap_regions(struct task *task);
 /* Coalesce one freshly installed region with the neighbours it abuts.  Call
  * after every successful mmap: without it the region table only ever grows,
  * because merging used to happen on munmap alone. */
 void mm_merge_region_neighbours(struct task *task, struct mmap_region *region);
+void mm_merge_regions_in(struct task *task, uint64_t start, uint64_t end);
+/* Make two records of the one that `addr' lies inside, the second starting
+ * there.  True as well when there is nothing to cut; false: no memory, and
+ * nothing has changed. */
+bool mm_region_split(struct task *task, uint64_t addr);
 /* Take / drop the references a region record holds (its file and, for a
  * mapping of a driver object, the object).  A new record copied from an
  * existing one must hold before it is published. */
@@ -824,7 +880,6 @@ void mm_rollup_count(struct task *mm, struct mm_rollup *ro);
  * Take a reference for every new mapping of a page, drop one for every mapping
  * removed.  mm_put_page() releases the page itself when the last reference
  * goes, so no caller has to decide whether a free is due. */
-void mm_init_page_refcounts(void);
 void mm_get_page(uint64_t physical_addr);
 void mm_put_page(uint64_t physical_addr);
 
@@ -898,15 +953,22 @@ uint64_t *mm_get_page_table(uint64_t virtual_addr, bool create);
 uint64_t *mm_get_page_table_from_pml4(uint64_t *pml4, uint64_t virtual_addr,
 				      bool create);
 void mm_flush_tlb(uint64_t virtual_addr);
+/* All of this CPU's, the global ones too. */
 void mm_flush_all_tlb(void);
+/* This CPU's translations of the running program. */
+void mm_flush_user_tlb(void);
+/* The kernel's own topmost table (physical address): what it is, and another
+ * one with the same content. */
+uint64_t mm_kernel_pml4(void);
+void mm_set_kernel_pml4(uint64_t phys);
 
-/* Kernel virtual window for device memory outside the direct map
- * (mm_map_mmio, mm_map_mmio_flags): above the kernel stack pool, inside
- * PML4[511], whose page-directory-pointer table every address space
- * shares, so a mapping made here is seen by all of them.  Nothing else
- * allocates from it; a request that no longer fits fails (returns 0). */
-#define MMIO_VIRT_BASE 0xFFFFFFFFA0000000ULL
-#define MMIO_VIRT_LIMIT 0xFFFFFFFFF0000000ULL /* 1.25 GB */
+/* The entry that maps `va' in the kernel's page tables, whatever its size, and
+ * in *size how much it maps.  NULL: nothing is mapped at `va', nor in the
+ * *size bytes around it. */
+uint64_t *mm_leaf_entry(uint64_t va, uint64_t *size);
+/* The place for an entry in the kernel's half (see there): kernel/mm/vmalloc.c
+ * and nobody else. */
+uint64_t *mm_kernel_entry(uint64_t va, bool large);
 
 // MMIO mapping for device BARs above the direct map
 // Maps 'num_pages' of device MMIO starting at 'phys_addr' into kernel virtual
@@ -927,10 +989,8 @@ uint64_t mm_map_mmio(uint64_t phys_addr, size_t num_pages);
 #define MM_MMIO_UC 0
 #define MM_MMIO_WC 1
 uint64_t mm_map_mmio_flags(uint64_t phys_addr, size_t num_pages, int attr);
-/* Undo a mapping made by mm_map_mmio_flags() outside the direct map: the
- * pages are unmapped and the virtual range is left unused (it is not
- * reclaimed; the bump allocator has no free).  A direct-map range is
- * returned to its write-back mapping. */
+/* Undo a mapping made by mm_map_mmio_flags() or mm_map_device_mmio(), all of
+ * it at once.  A direct-map range is returned to its write-back mapping. */
 void mm_unmap_mmio(uint64_t virt_addr, size_t num_pages);
 /* Physically contiguous pages whose base is a multiple of
  * `align_pages' * PAGE_SIZE (a power of two).  Same ownership rules as
@@ -1004,10 +1064,7 @@ void smap_enable(void); // Execute CLAC if SMAP is enabled
 // Each guarded stack slot layout (x86-64 stacks grow downward):
 //   [ slot_base + 0           .. slot_base + PAGE_SIZE - 1 ]  NOT PRESENT (guard)
 //   [ slot_base + PAGE_SIZE   .. slot_base + PAGE_SIZE + usable_size - 1 ]  usable
-//
-// 64 MB pool supports ~3200 fully-loaded 16 KB task stacks simultaneously.
-#define KSTACK_VIRT_BASE 0xFFFFFFFF90000000ULL
-#define KSTACK_VIRT_LIMIT 0xFFFFFFFF94000000ULL /* 64 MB pool              */
+// They lie in the vmalloc area: kernel/mm/vmalloc.c.
 
 // Allocate a kernel stack with a guard page below the usable area.
 // Returns a pointer to the first byte of the USABLE region (not the guard).
@@ -1015,16 +1072,13 @@ void smap_enable(void); // Execute CLAC if SMAP is enabled
 // Returns NULL on allocation failure.
 void *mm_alloc_guarded_kstack(size_t usable_size);
 
+/* Where the stack lies the boot processor starts the kernel on. */
+void mm_init_stack_bounds(uint64_t *base, uint64_t *size);
+
 // Free a kernel stack previously returned by mm_alloc_guarded_kstack().
 // stack_base must be exactly the pointer returned by mm_alloc_guarded_kstack()
 // and usable_size must match the value passed at allocation time.
 void mm_free_guarded_kstack(void *stack_base, size_t usable_size);
-
-// Mark a single 4 KB page as not-present (guard page).
-// If the page is currently covered by a 2 MB large mapping it is split into
-// 4 KB entries first so only the requested page is affected.
-// Safe to call from any context after mm_init() has returned.
-void mm_mark_guard_page(uint64_t virt_addr);
 
 // SYS_BRK - set program break
 /* ---- address-space syscalls -------------------------------------------

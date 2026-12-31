@@ -5,6 +5,7 @@
 #include <kernel/ke/hrtimer.h>
 #include <kernel/ke/signal.h>
 #include <kernel/ke/sched.h>
+#include <kernel/ke/posix_timers.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/ke/timer.h>
@@ -162,6 +163,19 @@ int64_t sys_timer_create(uint64_t clockid, uint64_t sevp_ptr,
 		sevp.sigev_signo = SIGALRM;
 	}
 
+	switch (sevp.sigev_notify) {
+	case SIGEV_SIGNAL:
+	case SIGEV_THREAD: /* (the library's; a signal, for the kernel) */
+	case SIGEV_THREAD_ID:
+		if (sevp.sigev_signo <= 0 || sevp.sigev_signo >= NSIG)
+			return -EINVAL;
+		break;
+	case SIGEV_NONE:
+		break;
+	default:
+		return -EINVAL;
+	}
+
 	/* SIGEV_THREAD_ID: the signal goes to one thread, which has to be a
 	 * thread of this process. */
 	if (sevp.sigev_notify == SIGEV_THREAD_ID) {
@@ -182,13 +196,14 @@ int64_t sys_timer_create(uint64_t clockid, uint64_t sevp_ptr,
 			return -EINVAL;
 	}
 
-	ktimer_t tid = timer_create_internal(cur, (clockid_t)clockid, &sevp);
-	if (tid < 0) {
-		return -EAGAIN;
-	}
+	ktimer_t tid;
+	int r = posix_timer_create(cur, (clockid_t)clockid,
+				   sevp_ptr ? &sevp : NULL, &tid);
+	if (r < 0)
+		return r;
 
 	if (copy_to_user((void *)timerid_ptr, &tid, sizeof(ktimer_t)) != 0) {
-		timer_delete_internal(tid);
+		posix_timer_delete(cur, tid);
 		return -EFAULT;
 	}
 
@@ -206,9 +221,9 @@ int64_t sys_timer_settime(uint64_t timerid, uint64_t flags,
 		return -EFAULT;
 	}
 
-	int ret = timer_settime_internal((ktimer_t)timerid, (int)flags,
-					 &new_value,
-					 old_value_ptr ? &old_value : NULL);
+	int ret = posix_timer_settime(sched_current(), (ktimer_t)timerid,
+				      (int)flags, &new_value,
+				      old_value_ptr ? &old_value : NULL);
 	if (ret < 0) {
 		return ret;
 	}
@@ -228,7 +243,8 @@ int64_t sys_timer_gettime(uint64_t timerid, uint64_t curr_value_ptr)
 {
 	struct k_itimerspec curr_value;
 
-	int ret = timer_gettime_internal((ktimer_t)timerid, &curr_value);
+	int ret = posix_timer_gettime(sched_current(), (ktimer_t)timerid,
+				      &curr_value);
 	if (ret < 0) {
 		return ret;
 	}
@@ -244,13 +260,13 @@ int64_t sys_timer_gettime(uint64_t timerid, uint64_t curr_value_ptr)
 // SYS_TIMER_GETOVERRUN - get timer overrun count
 int64_t sys_timer_getoverrun(uint64_t timerid)
 {
-	return timer_getoverrun_internal((ktimer_t)timerid);
+	return posix_timer_getoverrun(sched_current(), (ktimer_t)timerid);
 }
 
 // SYS_TIMER_DELETE - delete POSIX timer
 int64_t sys_timer_delete(uint64_t timerid)
 {
-	return timer_delete_internal((ktimer_t)timerid);
+	return posix_timer_delete(sched_current(), (ktimer_t)timerid);
 }
 
 /* Sleep on the high-resolution timer queue until an absolute monotonic

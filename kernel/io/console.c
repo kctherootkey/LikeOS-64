@@ -15,6 +15,8 @@
 #include <kernel/ke/sched.h> // For spinlock_t
 #include <kernel/io/sysfont.h> // For external PSF font loading
 #include <kernel/io/unicode.h> // For unicode_width() (cells per code point)
+#include <kernel/io/pointer.h> // For pointer_text()
+#include <kernel/ke/percpu.h> // For this_cpu_early()
 #include <kernel/ke/timer.h> // For timer_ticks() (flush rate-limiting)
 #include <kernel/uapi/bug.h>
 
@@ -26,6 +28,73 @@
 // ============================================================================
 // Console lock for thread-safe output
 static spinlock_t console_lock = SPINLOCK_INIT("console");
+static int klog_lock_is_mine(void);
+static void klog_break_lock(void);
+
+/* The processors that hold it or are about to, at their number + 1.  A
+ * warning, a BUG, an NMI or a machine check can strike inside the console's
+ * own code; what it prints must not wait for a lock that this very processor
+ * holds.  An NMI can come between any two instructions, so the mark is set
+ * before the lock is taken and stays until it is free again. */
+static volatile uint8_t console_lock_cpus[MAX_CPUS + 1];
+
+static uint32_t console_this_cpu(void)
+{
+	percpu_t *cpu = this_cpu_early();
+
+	return cpu ? cpu->cpu_id + 1 : 1;
+}
+
+static void console_lock_irqsave(uint64_t *flags)
+{
+	*flags = local_irq_save();
+	console_lock_cpus[console_this_cpu()] = 1;
+	spin_lock(&console_lock);
+}
+
+static void console_unlock_irqrestore(uint64_t flags)
+{
+	spin_unlock(&console_lock);
+	console_lock_cpus[console_this_cpu()] = 0;
+	local_irq_restore(flags);
+}
+
+/* With interrupts off, so that this task stays on the processor it asks
+ * about. */
+static int console_lock_is_mine(void)
+{
+	uint64_t flags;
+	int mine;
+
+	flags = local_irq_save();
+	mine = console_lock_cpus[console_this_cpu()];
+	local_irq_restore(flags);
+	return mine;
+}
+
+/* Free a lock this processor is marked for.  It may have been waiting for it
+ * still: another holder gets the time to finish. */
+static void console_break(spinlock_t *lock, volatile uint8_t *cpus)
+{
+	for (int i = 0; i < 100000 && !spin_trylock(lock); i++)
+		__asm__ volatile("pause");
+	spin_unlock(lock);
+	cpus[console_this_cpu()] = 0;
+}
+
+/* How often each processor has called console_hold_flush(). */
+static volatile uint8_t console_flush_held[MAX_CPUS + 1];
+
+/* The machine is about to stop: what this processor was in the middle of
+ * drawing does not matter any more, its last words do. */
+void console_break_lock(void)
+{
+	console_flush_held[console_this_cpu()] = 0;
+	if (console_lock_is_mine())
+		console_break(&console_lock, console_lock_cpus);
+	if (klog_lock_is_mine())
+		klog_break_lock();
+}
 
 // String buffer for ksprintf/ksnprintf
 typedef struct {
@@ -953,7 +1022,7 @@ void console_apply_sysfont(void)
 	}
 
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	// Update character dimensions from loaded font
 	char_width = sysfont_get_width();
@@ -984,7 +1053,7 @@ void console_apply_sysfont(void)
 	// Flush changes
 	fb_flush_dirty_regions();
 
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 
 	kprintf("Console: using system font (%ux%u)\n", char_width,
 		char_height);
@@ -1033,9 +1102,9 @@ void console_repaint(void)
 
 	if (!fb_info || !fb_info->framebuffer_base)
 		return;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 	console_repaint_locked();
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 
 	// Flush outside console_lock: the flush hook may reach code that logs.
 	fb_flush_dirty_regions();
@@ -1064,7 +1133,7 @@ int console_reinit_framebuffer(framebuffer_info_t *fb)
 			 fb->vertical_resolution == 0))
 		return -1;
 
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	g_fb_info_copy = *fb;
 	fb_info = &g_fb_info_copy;
@@ -1095,7 +1164,7 @@ int console_reinit_framebuffer(framebuffer_info_t *fb)
 
 	// Swap the double-buffer backend to the new front buffer/geometry
 	if (fb_reinit(fb_info) != 0) {
-		spin_unlock_irqrestore(&console_lock, flags);
+		console_unlock_irqrestore(flags);
 		WARN(1, "console: fb_reinit failed for %ux%u",
 		     fb->horizontal_resolution, fb->vertical_resolution);
 		return -1;
@@ -1109,7 +1178,7 @@ int console_reinit_framebuffer(framebuffer_info_t *fb)
 
 	console_repaint_locked();
 
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 
 	// Flush outside console_lock: the flush hook may reach code that logs.
 	fb_flush_dirty_regions();
@@ -1167,7 +1236,7 @@ void console_set_cursor_pos(uint32_t row, uint32_t col)
 	if (!fb_info)
 		return;
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	// Hide cursor at old position
 	if (cursor_enabled && cursor_shown) {
@@ -1192,7 +1261,7 @@ void console_set_cursor_pos(uint32_t row, uint32_t col)
 	// Ensure viewport is at bottom for subsequent output
 	g_sb.at_bottom = 1;
 
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 void console_get_cursor_pos(uint32_t *row, uint32_t *col)
@@ -1209,7 +1278,7 @@ void console_erase_display(int mode)
 	if (!fb_info || !fb_info->framebuffer_base)
 		return;
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	uint32_t sb_total_w = SCROLLBAR_DEFAULT_WIDTH + SCROLLBAR_MARGIN;
 	uint32_t text_w =
@@ -1258,7 +1327,7 @@ void console_erase_display(int mode)
 	console_flush_unless_batch();
 	g_sb.at_bottom = 1;
 
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 // Erase line: 0=from cursor to end, 1=from start to cursor, 2=entire line
@@ -1267,7 +1336,7 @@ void console_erase_line(int mode)
 	if (!fb_info || !fb_info->framebuffer_base)
 		return;
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	uint32_t sb_total_w = SCROLLBAR_DEFAULT_WIDTH + SCROLLBAR_MARGIN;
 	uint32_t text_w =
@@ -1311,7 +1380,7 @@ void console_erase_line(int mode)
 
 	console_flush_unless_batch();
 
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 /* ----------------------------------------------------------------------
@@ -1361,7 +1430,7 @@ void console_scroll_region_up(int n, int top, int bot)
 		n = region_rows;
 
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	uint32_t text_w = console_text_width_pixels();
 	if (cursor_enabled && cursor_shown)
@@ -1378,7 +1447,7 @@ void console_scroll_region_up(int n, int top, int bot)
 		     text_w, (uint32_t)n * CHAR_HEIGHT, bg_color);
 
 	console_flush_unless_batch();
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 /* Scroll a region down by N rows.
@@ -1400,7 +1469,7 @@ void console_scroll_region_down(int n, int top, int bot)
 		n = region_rows;
 
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	uint32_t text_w = console_text_width_pixels();
 	if (cursor_enabled && cursor_shown)
@@ -1416,7 +1485,7 @@ void console_scroll_region_down(int n, int top, int bot)
 		     (uint32_t)n * CHAR_HEIGHT, bg_color);
 
 	console_flush_unless_batch();
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 /* Insert N blank lines at and below the cursor row, scrolling
@@ -1452,7 +1521,7 @@ void console_insert_chars(int n)
 		n = (int)(max_cols - cursor_x);
 
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	uint32_t text_w = console_text_width_pixels();
 	if (cursor_enabled && cursor_shown)
@@ -1468,7 +1537,7 @@ void console_insert_chars(int n)
 	fb_fill_rect(x, y, shift, CHAR_HEIGHT, bg_color);
 
 	console_flush_unless_batch();
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 /* Delete N chars at the cursor: shift current-line tail left. */
@@ -1482,7 +1551,7 @@ void console_delete_chars(int n)
 		n = (int)(max_cols - cursor_x);
 
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	uint32_t text_w = console_text_width_pixels();
 	if (cursor_enabled && cursor_shown)
@@ -1501,7 +1570,7 @@ void console_delete_chars(int n)
 	}
 
 	console_flush_unless_batch();
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 /* Erase N chars starting at the cursor position, no shifting. */
@@ -1515,7 +1584,7 @@ void console_erase_chars(int n)
 		n = (int)(max_cols - cursor_x);
 
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	if (cursor_enabled && cursor_shown)
 		draw_cursor_at(cursor_last_x, cursor_last_y, 0);
@@ -1525,7 +1594,7 @@ void console_erase_chars(int n)
 	fb_fill_rect(x, y, (uint32_t)n * CHAR_WIDTH, CHAR_HEIGHT, bg_color);
 
 	console_flush_unless_batch();
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 void console_get_dimensions(uint32_t *rows, uint32_t *cols)
@@ -2049,10 +2118,10 @@ static void console_putchar_unlocked(char c)
 void console_putchar(char c)
 {
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 	console_putchar_unlocked(c);
 	fb_flush_dirty_regions();
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 // Batch version - processes one code point but defers the VRAM flush.
@@ -2060,7 +2129,7 @@ void console_putchar(char c)
 void console_putcp_batch(uint32_t cp)
 {
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 	/* Mark LF as a pure row-advance for the tty output path.  The kprintf
      * direct path (console_putcp_unlocked called without this flag) uses
      * ONLCR semantics (LF resets cursor_x).  The tty path handles cursor_x
@@ -2069,7 +2138,7 @@ void console_putcp_batch(uint32_t cp)
 		g_lf_no_cr = 1;
 	console_putcp_unlocked(cp);
 	g_lf_no_cr = 0;
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 // Flush deferred framebuffer changes to VRAM.
@@ -2110,7 +2179,7 @@ uint32_t console_get_sb_total(void)
 void console_restore_alt_screen(uint32_t saved_total)
 {
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 
 	// Hide cursor before touching the screen.
 	if (cursor_enabled && cursor_shown)
@@ -2169,7 +2238,7 @@ void console_restore_alt_screen(uint32_t saved_total)
 
 	console_render_view();
 	fb_flush_dirty_regions();
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 // End batch output mode: flushes any remaining dirty content unconditionally
@@ -2182,7 +2251,7 @@ void console_batch_end(void)
      * waiting up to 50 blink ticks. */
 	if (cursor_enabled && !cursor_shown && g_sb.at_bottom) {
 		uint64_t flags;
-		spin_lock_irqsave(&console_lock, &flags);
+		console_lock_irqsave(&flags);
 		if (cursor_enabled && !cursor_shown && g_sb.at_bottom) {
 			cursor_last_x = cursor_x;
 			cursor_last_y = cursor_y;
@@ -2190,7 +2259,7 @@ void console_batch_end(void)
 			draw_cursor_at(cursor_x, cursor_y, 1);
 			cursor_shown = 1;
 		}
-		spin_unlock_irqrestore(&console_lock, flags);
+		console_unlock_irqrestore(flags);
 	} else if (cursor_enabled && cursor_shown) {
 		/* Cursor is already shown.  Check if cursor_x/y moved since it was
          * last drawn (e.g. tmux sent 25h during the batch, then moved the
@@ -2198,7 +2267,7 @@ void console_batch_end(void)
          * re-draw at new position so cursor_saved_pixels always holds the
          * character pixels, not stale bar pixels. */
 		uint64_t flags;
-		spin_lock_irqsave(&console_lock, &flags);
+		console_lock_irqsave(&flags);
 		if (cursor_enabled && cursor_shown && g_sb.at_bottom &&
 		    (cursor_last_x != cursor_x || cursor_last_y != cursor_y)) {
 			draw_cursor_at(cursor_last_x, cursor_last_y, 0);
@@ -2210,7 +2279,7 @@ void console_batch_end(void)
 			draw_cursor_at(cursor_x, cursor_y, 1);
 			cursor_shown = 1;
 		}
-		spin_unlock_irqrestore(&console_lock, flags);
+		console_unlock_irqrestore(flags);
 	}
 	/* Repaint the scrollbar once for the whole burst (deferred from every
 	 * scrolled line), then perform the single VRAM flush for this write(). */
@@ -2226,13 +2295,13 @@ void console_puts(const char *str)
 		return;
 
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 	while (*str) {
 		console_putchar_unlocked(*str);
 		str++;
 	}
 	fb_flush_dirty_regions(); // Single flush for entire string
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 // Dummy scroll function for compatibility
@@ -2282,7 +2351,7 @@ void console_backspace(void)
 void console_cursor_enable(void)
 {
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 	/* If the cursor is already visible (e.g. drawn by console_batch_end),
      * hide it first before re-saving pixels.  Without this, draw_cursor_at
      * (show) would overwrite cursor_saved_pixels with the cursor-bar pixels
@@ -2305,13 +2374,13 @@ void console_cursor_enable(void)
 		draw_cursor_at(cursor_x, cursor_y, 1);
 		fb_flush_dirty_regions();
 	}
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 void console_cursor_disable(void)
 {
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 	if (cursor_enabled && cursor_shown) {
 		// Erase cursor at the position where it was last drawn
 		draw_cursor_at(cursor_last_x, cursor_last_y, 0);
@@ -2322,7 +2391,7 @@ void console_cursor_disable(void)
 	// Update tracking to current position
 	cursor_last_x = cursor_x;
 	cursor_last_y = cursor_y;
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 void console_cursor_update(void)
@@ -2332,9 +2401,9 @@ void console_cursor_update(void)
 		return;
 
 	uint64_t flags;
-	spin_lock_irqsave(&console_lock, &flags);
+	console_lock_irqsave(&flags);
 	if (!cursor_enabled || !g_sb.at_bottom) {
-		spin_unlock_irqrestore(&console_lock, flags);
+		console_unlock_irqrestore(flags);
 		return;
 	}
 
@@ -2350,7 +2419,7 @@ void console_cursor_update(void)
 		cursor_last_y = cursor_y;
 		cursor_shown = 0;
 		cursor_blink_ticks = 0;
-		spin_unlock_irqrestore(&console_lock, flags);
+		console_unlock_irqrestore(flags);
 		return;
 	}
 
@@ -2369,7 +2438,7 @@ void console_cursor_update(void)
 		draw_cursor_at(cursor_x, cursor_y, cursor_shown);
 		fb_flush_dirty_regions();
 	}
-	spin_unlock_irqrestore(&console_lock, flags);
+	console_unlock_irqrestore(flags);
 }
 
 // ================= Scrollback public APIs =================
@@ -2684,6 +2753,7 @@ typedef __builtin_va_list va_list;
 #define va_start(ap, last) __builtin_va_start(ap, last)
 #define va_arg(ap, type) __builtin_va_arg(ap, type)
 #define va_end(ap) __builtin_va_end(ap)
+#define va_copy(to, from) __builtin_va_copy(to, from)
 
 // Core printf implementation
 int kvprintf(const char *format, va_list args)
@@ -2714,7 +2784,6 @@ static int fmt_pad(string_buffer_t *sb, char c, int n)
 #define FMT_SPACE (1u << 3) // ' '
 #define FMT_ALT (1u << 4) // '#'
 #define FMT_UPPER (1u << 5) // %X
-#define FMT_PREFIX (1u << 6) // %p: "0x" even for 0
 
 // One integer conversion: the digits of `mag' in `base', with sign or
 // prefix, at least `precision' digits, in a field of `width'.
@@ -2742,8 +2811,7 @@ static int fmt_integer(string_buffer_t *sb, uint64_t mag, int negative,
 		prefix[np++] = '+';
 	else if (flags & FMT_SPACE)
 		prefix[np++] = ' ';
-	if (base == 16 && ((flags & FMT_PREFIX) ||
-			   ((flags & FMT_ALT) && nonzero))) {
+	if (base == 16 && (flags & FMT_ALT) && nonzero) {
 		prefix[np++] = '0';
 		prefix[np++] = (flags & FMT_UPPER) ? 'X' : 'x';
 	}
@@ -3015,9 +3083,19 @@ static int kvprintf_to_buffer(const char *format, va_list args,
 
 		case 'p': {
 			void *ptr = va_arg(args, void *);
-			count += fmt_integer(sb, (uint64_t)ptr, 0, 16,
-					     (flags & FMT_LEFT) | FMT_PREFIX,
-					     width, -1);
+			char text[KSYM_SYMBOL_LEN];
+			int len = 0;
+
+			format += pointer_text(text, format + 1, ptr);
+			while (text[len])
+				len++;
+			if (!(flags & FMT_LEFT))
+				count += fmt_pad(sb, ' ', width - len);
+			for (int i = 0; i < len; i++)
+				fmt_out(sb, text[i]);
+			count += len;
+			if (flags & FMT_LEFT)
+				count += fmt_pad(sb, ' ', width - len);
 			break;
 		}
 
@@ -3036,39 +3114,69 @@ static int kvprintf_to_buffer(const char *format, va_list args,
 	return count;
 }
 
-// Main printf function
-int kprintf(const char *format, ...)
+void console_hold_flush(void)
+{
+	console_flush_held[console_this_cpu()]++;
+}
+
+void console_release_flush(void)
+{
+	uint64_t flags;
+	uint32_t cpu = console_this_cpu();
+
+	/* (0: console_break_lock() was faster) */
+	if (!console_flush_held[cpu] || --console_flush_held[cpu] ||
+	    console_lock_is_mine())
+		return;
+	console_lock_irqsave(&flags);
+	fb_flush_dirty_regions();
+	console_unlock_irqrestore(flags);
+}
+
+// To the screen, the serial line and the kernel log
+int kvprintf_log(const char *format, va_list args)
 {
 	uint64_t flags;
 	char klog_tmp[1024];
-	int klog_len = 0;
-	int result;
+	string_buffer_t sb = { klog_tmp, sizeof(klog_tmp), 0 };
+	int result = 1;
+	va_list again;
 
-	spin_lock_irqsave(&console_lock, &flags);
+	va_copy(again, args);
 
-	va_list args;
-	va_start(args, format);
-	result = kvprintf(format, args);
-	va_end(args);
-
-	// Flush all dirty regions once after entire formatted string is written
-	fb_flush_dirty_regions();
-
-	spin_unlock_irqrestore(&console_lock, flags);
-
-	if (result > 0) {
-		va_list args2;
-		va_start(args2, format);
-		string_buffer_t sb2 = { klog_tmp, sizeof(klog_tmp), 0 };
-		kvprintf_to_buffer(format, args2, &sb2);
-		klog_tmp[sb2.pos] = '\0';
-		va_end(args2);
-
-		klog_len = (int)sb2.pos;
-		klog_append(klog_tmp, klog_len);
-		usbserial_log_write(klog_tmp, (uint32_t)klog_len);
+	/* From inside the console's own code there is only the log. */
+	if (!console_lock_is_mine()) {
+		console_lock_irqsave(&flags);
+		result = kvprintf(format, args);
+		// Flush all dirty regions once after entire formatted string
+		// is written
+		if (!console_flush_held[console_this_cpu()])
+			fb_flush_dirty_regions();
+		console_unlock_irqrestore(flags);
 	}
 
+	if (result > 0) {
+		kvprintf_to_buffer(format, again, &sb);
+		klog_tmp[sb.pos] = '\0';
+		if (!klog_lock_is_mine()) {
+			klog_append(klog_tmp, (int)sb.pos);
+			usbserial_log_write(klog_tmp, (uint32_t)sb.pos);
+		}
+	}
+	va_end(again);
+
+	return result;
+}
+
+// Main printf function
+int kprintf(const char *format, ...)
+{
+	va_list args;
+	int result;
+
+	va_start(args, format);
+	result = kvprintf_log(format, args);
+	va_end(args);
 	return result;
 }
 
@@ -3122,26 +3230,58 @@ int ksnprintf(char *buffer, size_t size, const char *format, ...)
 static char g_klog_buffer[KLOG_BUF_SIZE];
 static uint32_t g_klog_head = 0; // Next write position
 static uint32_t g_klog_count = 0; // Number of valid characters
+int g_dmesg_restrict = 1;
 static spinlock_t g_klog_lock = SPINLOCK_INIT("klog");
+static volatile uint8_t g_klog_lock_cpus[MAX_CPUS + 1]; // console_lock_cpus
+
+static void klog_lock_irqsave(uint64_t *flags)
+{
+	*flags = local_irq_save();
+	g_klog_lock_cpus[console_this_cpu()] = 1;
+	spin_lock(&g_klog_lock);
+}
+
+static void klog_unlock_irqrestore(uint64_t flags)
+{
+	spin_unlock(&g_klog_lock);
+	g_klog_lock_cpus[console_this_cpu()] = 0;
+	local_irq_restore(flags);
+}
+
+static int klog_lock_is_mine(void)
+{
+	uint64_t flags;
+	int mine;
+
+	flags = local_irq_save();
+	mine = g_klog_lock_cpus[console_this_cpu()];
+	local_irq_restore(flags);
+	return mine;
+}
+
+static void klog_break_lock(void)
+{
+	console_break(&g_klog_lock, g_klog_lock_cpus);
+}
 
 void klog_append(const char *str, int len)
 {
 	// Note: caller may already hold console_lock; klog_lock must be separate
 	uint64_t flags;
-	spin_lock_irqsave(&g_klog_lock, &flags);
+	klog_lock_irqsave(&flags);
 	for (int i = 0; i < len; i++) {
 		g_klog_buffer[g_klog_head] = str[i];
 		g_klog_head = (g_klog_head + 1) % KLOG_BUF_SIZE;
 		if (g_klog_count < KLOG_BUF_SIZE)
 			g_klog_count++;
 	}
-	spin_unlock_irqrestore(&g_klog_lock, flags);
+	klog_unlock_irqrestore(flags);
 }
 
 int klog_read(char *buf, int size)
 {
 	uint64_t flags;
-	spin_lock_irqsave(&g_klog_lock, &flags);
+	klog_lock_irqsave(&flags);
 	int count = (int)g_klog_count;
 	if (size < count)
 		count = size;
@@ -3159,14 +3299,14 @@ int klog_read(char *buf, int size)
 		buf[i] = g_klog_buffer[pos];
 		pos = (pos + 1) % KLOG_BUF_SIZE;
 	}
-	spin_unlock_irqrestore(&g_klog_lock, flags);
+	klog_unlock_irqrestore(flags);
 	return count;
 }
 
 int klog_read_clear(char *buf, int size)
 {
 	uint64_t flags;
-	spin_lock_irqsave(&g_klog_lock, &flags);
+	klog_lock_irqsave(&flags);
 	int count = (int)g_klog_count;
 	if (size < count)
 		count = size;
@@ -3184,17 +3324,17 @@ int klog_read_clear(char *buf, int size)
 	}
 	g_klog_count = 0;
 	g_klog_head = 0;
-	spin_unlock_irqrestore(&g_klog_lock, flags);
+	klog_unlock_irqrestore(flags);
 	return count;
 }
 
 void klog_clear(void)
 {
 	uint64_t flags;
-	spin_lock_irqsave(&g_klog_lock, &flags);
+	klog_lock_irqsave(&flags);
 	g_klog_count = 0;
 	g_klog_head = 0;
-	spin_unlock_irqrestore(&g_klog_lock, flags);
+	klog_unlock_irqrestore(flags);
 }
 
 int klog_size(void)

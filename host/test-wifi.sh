@@ -135,7 +135,7 @@ WLINC="-Ikernel/dev/nic/wireless/compat/include -Ikernel/net/net80211/include -I
 headers() {
 	KFLAGS="-O2 -fno-strict-aliasing -m64 -ffreestanding -nostdlib -nostdinc
 		-fno-builtin -mno-sse -mno-sse2 -mno-mmx -mno-80387 -mno-red-zone
-		-mcmodel=large -fno-pic -Wall -Wextra -Werror
+		-mcmodel=kernel -fno-pic -Wall -Wextra -Werror
 		-I. -Ikernel/hal/acpica/include -D__LIKEOS__ -D__LIKEOS_KERNEL__
 		-DACPI_USE_BUILTIN_STDARG $WLINC"
 	hdrs=$(cd kernel/dev/nic/wireless/compat/include && find wl -name '*.h' | sort)
@@ -158,7 +158,7 @@ unit() {
 		-Wno-unused-function -Wno-sign-compare $SAN $WLINC
 		-include host/wifi/prelude.h $*"
 	C=kernel/dev/nic/wireless/compat
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_page_pool.c kernel/hal/dma.c \
 		kernel/ke/firmware.c kernel/ke/workqueue.c host/kshim/kshim.c \
@@ -227,7 +227,7 @@ cfg() {
 		kernel/net/wireless/gen_regdb.c -lm
 	"$TMP/gen_regdb" $R/db.txt "$(cat $R/VERSION)" "$TMP/regdb_data.c"
 	C=kernel/dev/nic/wireless/compat
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c kernel/hal/dma.c kernel/ke/firmware.c \
 		kernel/ke/workqueue.c host/kshim/kshim.c host/wifi/hshim.c \
@@ -308,7 +308,7 @@ iwl() {
 	[ "$1" = "--" ] && shift
 	iwl_setup
 	C=kernel/dev/nic/wireless/compat
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_scatterlist.c kernel/hal/dma.c \
 		kernel/ke/firmware.c kernel/ke/workqueue.c host/kshim/kshim.c \
@@ -388,7 +388,7 @@ iwl_om() {
 	cmp -s "$TMP/iwl/regdb_data.c" "$O/regdb_data.c" ||
 		cp "$TMP/iwl/regdb_data.c" "$O/regdb_data.c"
 	C=kernel/dev/nic/wireless/compat
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_netns.c $C/wl_scatterlist.c \
 		$C/wl_page_pool.c kernel/hal/dma.c kernel/ke/firmware.c \
@@ -539,7 +539,7 @@ brcmf() {
 		kernel/net/wireless/gen_regdb.c -lm
 	"$O/gen_regdb" $R/db.txt "$(cat $R/VERSION)" "$O/regdb_data.c"
 	C=kernel/dev/nic/wireless/compat
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_scatterlist.c $C/wl_netdev.c \
 		kernel/hal/dma.c kernel/ke/firmware.c kernel/ke/workqueue.c \
@@ -598,7 +598,7 @@ n80211_build() {
 	"$TMP/gen_regdb" $R/db.txt "$(cat $R/VERSION)" "$TMP/regdb_data.c"
 	C=kernel/dev/nic/wireless/compat
 	rm -f "$TMP"/n_*.o
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c kernel/hal/dma.c kernel/ke/firmware.c \
 		kernel/ke/workqueue.c host/kshim/kshim.c host/wifi/hshim.c \
@@ -661,7 +661,7 @@ hwsim() {
 	"$O/gen_regdb" $R/db.txt "$(cat $R/VERSION)" "$O/regdb_data.c"
 	C=kernel/dev/nic/wireless/compat
 	H=kernel/dev/nic/wireless/hwsim
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_netns.c kernel/hal/dma.c \
 		kernel/ke/firmware.c kernel/ke/workqueue.c kernel/ke/ida.c \
@@ -748,7 +748,7 @@ mt76() {
 		kernel/net/wireless/gen_regdb.c -lm
 	"$O/gen_regdb" $R/db.txt "$(cat $R/VERSION)" "$O/regdb_data.c"
 	C=kernel/dev/nic/wireless/compat
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_netns.c $C/wl_scatterlist.c \
 		$C/wl_page_pool.c kernel/hal/dma.c \
@@ -846,7 +846,7 @@ rtw() {
 		kernel/net/wireless/gen_regdb.c -lm
 	"$O/gen_regdb" $R/db.txt "$(cat $R/VERSION)" "$O/regdb_data.c"
 	C=kernel/dev/nic/wireless/compat
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_netns.c $C/wl_scatterlist.c \
 		kernel/hal/dma.c kernel/ke/firmware.c kernel/ke/workqueue.c \
@@ -959,7 +959,7 @@ ath() {
 		kernel/net/wireless/gen_regdb.c -lm
 	"$O/gen_regdb" $R/db.txt "$(cat $R/VERSION)" "$O/regdb_data.c"
 	C=kernel/dev/nic/wireless/compat
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_netns.c $C/wl_scatterlist.c \
 		kernel/hal/dma.c kernel/ke/firmware.c kernel/ke/workqueue.c \
@@ -1092,7 +1092,7 @@ ath1x() {
 		kernel/net/wireless/gen_regdb.c -lm
 	"$O/gen_regdb" $R/db.txt "$(cat $R/VERSION)" "$O/regdb_data.c"
 	C=kernel/dev/nic/wireless/compat
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_netns.c $C/wl_scatterlist.c \
 		$C/wl_sock.c \
@@ -1226,7 +1226,7 @@ legacy() {
 		kernel/net/wireless/gen_regdb.c -lm
 	"$O/gen_regdb" $R/db.txt "$(cat $R/VERSION)" "$O/regdb_data.c"
 	C=$W/compat
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_netns.c $C/wl_scatterlist.c \
 		kernel/hal/dma.c kernel/ke/firmware.c kernel/ke/workqueue.c \
@@ -1329,7 +1329,7 @@ wpa() {
 	"$O/gen_regdb" $R/db.txt "$(cat $R/VERSION)" "$O/regdb_data.c"
 	C=kernel/dev/nic/wireless/compat
 	H=kernel/dev/nic/wireless/hwsim
-	for f in $C/wl_core.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
+	for f in $C/wl_core.c kernel/io/pointer.c host/ksyms/nosyms.c $C/wl_alloc.c kernel/mm/page_use.c $C/wl_device.c $C/wl_sched.c \
 		$C/wl_timer.c kernel/ke/rcu.c $C/wl_idr.c $C/wl_rhashtable.c \
 		$C/wl_bitmap.c $C/wl_crc.c $C/wl_netns.c kernel/hal/dma.c \
 		kernel/ke/firmware.c kernel/ke/workqueue.c kernel/ke/ida.c \

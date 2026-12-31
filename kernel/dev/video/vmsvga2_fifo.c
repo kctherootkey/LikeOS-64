@@ -786,7 +786,7 @@ static uint64_t svga_fifo_map(uint64_t phys, size_t pages)
 				return 0;
 		}
 		if (sched_is_smp())
-			smp_tlb_shootdown_sync();
+			smp_tlb_shootdown_kernel_sync();
 		kprintf("svga2: FIFO mapped write-back\n");
 		return virt + (phys & 0xFFFULL);
 	}

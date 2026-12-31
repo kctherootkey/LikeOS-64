@@ -21,11 +21,11 @@ LIBC_DIR = ../libc
 
 # Userland flags plus -fPIC.  Symbols are hidden by default; the nm_* API is
 # exported explicitly (NM_EXPORT), so internals never become ABI.
-CFLAGS = -Wall -Wextra -Werror -O2 -nostdlib -fno-builtin -ffreestanding \
+CFLAGS = -Wall -Wextra -Werror -O2 -g -nostdlib -fno-builtin -ffreestanding \
          -fstack-protector-strong -mno-red-zone -fPIC -fvisibility=hidden \
          -Iinclude -Isrc -I$(LIBC_DIR)/include
 
-LDFLAGS = -shared -nostdlib -Bsymbolic --hash-style=gnu -soname libnetmgr.so \
+LDFLAGS = -shared -nostdlib -Bsymbolic --build-id=sha1 --hash-style=gnu -soname libnetmgr.so \
           -L$(LIBC_DIR) -lc
 
 SRC = src/nmproto.c src/client.c
@@ -43,7 +43,7 @@ libnetmgr.a: $(OBJ)
 
 $(OBJ): $(HDRS)
 
-src/%.o: src/%.c
+src/%.o: src/%.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # ---- host tests -------------------------------------------------------------

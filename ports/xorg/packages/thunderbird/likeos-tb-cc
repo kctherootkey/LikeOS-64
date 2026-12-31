@@ -78,7 +78,7 @@ cxxlib=
 # shellcheck disable=SC2086 # lists
 exec "$llvm/bin/$driver" -fuse-ld=lld -nostdlib \
 	-Wno-unused-command-line-argument -Wl,--hash-style=gnu \
-	-Wl,--eh-frame-hdr $begin "$@" \
+	-Wl,--build-id=sha1 -Wl,--eh-frame-hdr $begin "$@" \
 	-L"$libc" -L"$rtld" -L"$sysroot/usr/lib" -L"$gcclib" \
 	$cxxlib -lc -l:ld-likeos.so -lgcc_eh -lgcc \
 	"$rt/clang_rt.crtend.o" "$libc/crtn.o"

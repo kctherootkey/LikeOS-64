@@ -27,7 +27,7 @@ SQLITE_DIR = $(PORTS)/xorg/gtk3/sqlite-autoconf-3530400
 DEPFLAGS = -MMD -MP
 WARN = -Wall -Wextra -Werror
 
-CFLAGS = $(DEPFLAGS) $(WARN) -O2 -nostdlib -fno-builtin -ffreestanding \
+CFLAGS = $(DEPFLAGS) $(WARN) -O2 -g -nostdlib -fno-builtin -ffreestanding \
 	-fstack-protector-strong -mno-red-zone -fPIC -fvisibility=hidden \
 	-fno-tree-vectorize -fno-strict-aliasing \
 	-Iinclude -Isrc -I$(LIBC_DIR)/include \
@@ -45,7 +45,7 @@ liblikepkg.a: $(OBJS)
 	rm -f $@
 	$(AR) rcs $@ $(OBJS)
 
-src/%.o: src/%.c
+src/%.o: src/%.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # ---- the build machine -------------------------------------------------------

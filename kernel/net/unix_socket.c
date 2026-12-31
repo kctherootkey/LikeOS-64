@@ -778,7 +778,7 @@ int unix_bind(unix_socket_t *us, const struct sockaddr_un *addr,
 			if (mr == ST_ROFS)
 				return -EROFS;
 			if (mr == ST_UNSUPPORTED)
-				return 0; /* fs cannot hold nodes: name still bound */
+				return -EPERM; /* fs cannot hold sockets */
 			return -EIO;
 		}
 		us->has_node = 1;

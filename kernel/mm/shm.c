@@ -283,9 +283,34 @@ int shm_unlink_name(const char *name)
 	return 0;
 }
 
-int shm_set_size(shm_object_t *obj, unsigned long size)
+/* What a resize is for: */
+enum shm_resize {
+	SHM_SET, /* the object is to have this size */
+	SHM_ROOM, /* only room for that many bytes, the size stays */
+};
+
+/* The bytes from `from' to `to' read as zeros from now on: they were behind the
+ * end of the object, whose pages stay when it gets smaller. */
+static void shm_zero(shm_object_t *obj, unsigned long from, unsigned long to)
+{
+	while (from < to) {
+		unsigned long off = from % PAGE_SIZE;
+		unsigned long n = PAGE_SIZE - off;
+		uint64_t phys = shm_page_phys(obj, from / PAGE_SIZE);
+
+		if (n > to - from)
+			n = to - from;
+		if (phys)
+			mm_memset((uint8_t *)phys_to_virt(phys) + off, 0, n);
+		from += n;
+	}
+}
+
+static int shm_resize(shm_object_t *obj, unsigned long size,
+		      enum shm_resize what)
 {
 	unsigned long want, have, i;
+	unsigned long was;
 	uint64_t *np = NULL, *old_pages = NULL;
 	uint64_t f;
 	int rc = 0;
@@ -303,9 +328,10 @@ int shm_set_size(shm_object_t *obj, unsigned long size)
 		spin_unlock_irqrestore(&g_shm_lock, f);
 		return -EINVAL;
 	}
-	if (obj->resizing) {
+	while (obj->resizing) { /* somebody else's turn: soon over */
 		spin_unlock_irqrestore(&g_shm_lock, f);
-		return -EBUSY;
+		sched_yield_in_kernel();
+		spin_lock_irqsave(&g_shm_lock, &f);
 	}
 	/* Shrinking only changes the reported length; the pages stay put until
 	 * the object is destroyed.
@@ -317,9 +343,18 @@ int shm_set_size(shm_object_t *obj, unsigned long size)
 	 * the tail.  Holding the memory until the object goes costs a little
 	 * space in a case nothing does on purpose, and is always safe. */
 	if (want <= obj->npages) {
+		was = obj->size;
+		if (what == SHM_ROOM || size >= was) {
+			if (what == SHM_SET)
+				obj->size = size;
+			spin_unlock_irqrestore(&g_shm_lock, f);
+			return 0;
+		}
 		obj->size = size;
+		obj->resizing = 1;
 		spin_unlock_irqrestore(&g_shm_lock, f);
-		return 0;
+		shm_zero(obj, size, was);
+		goto out;
 	}
 	obj->resizing = 1;
 	have = obj->npages;
@@ -351,7 +386,8 @@ int shm_set_size(shm_object_t *obj, unsigned long size)
 	old_pages = obj->pages;
 	obj->pages = np;
 	obj->npages = want;
-	obj->size = size;
+	if (what == SHM_SET)
+		obj->size = size;
 	obj->resizing = 0;
 	spin_unlock_irqrestore(&g_shm_lock, f);
 	if (old_pages)
@@ -363,6 +399,26 @@ out:
 	obj->resizing = 0;
 	spin_unlock_irqrestore(&g_shm_lock, f);
 	return rc;
+}
+
+int shm_set_size(shm_object_t *obj, unsigned long size)
+{
+	return shm_resize(obj, size, SHM_SET);
+}
+
+int shm_reserve(shm_object_t *obj, unsigned long bytes)
+{
+	return shm_resize(obj, bytes, SHM_ROOM);
+}
+
+void shm_written_to(shm_object_t *obj, unsigned long end)
+{
+	uint64_t f;
+
+	spin_lock_irqsave(&g_shm_lock, &f);
+	if (end > obj->size && end <= obj->npages * PAGE_SIZE)
+		obj->size = end;
+	spin_unlock_irqrestore(&g_shm_lock, f);
 }
 
 uint64_t shm_page_phys(shm_object_t *obj, unsigned long index)

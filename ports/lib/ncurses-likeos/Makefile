@@ -25,7 +25,7 @@ curses.pic.o: curses.c curses.h ncurses.h term.h
 	$(CC) $(CFLAGS) -c curses.c -o curses.pic.o
 
 $(TARGET): $(OBJ)
-	$(LD) -shared -nostdlib -Bsymbolic-functions --hash-style=gnu \
+	$(LD) -shared -nostdlib -Bsymbolic-functions --build-id=sha1 --hash-style=gnu \
 	    -soname ncurses.so -o $@ $^
 
 clean:

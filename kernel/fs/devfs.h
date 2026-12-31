@@ -44,6 +44,8 @@ int devfs_is_fb0(vfs_file_t *f);
 int devfs_is_zero(vfs_file_t *f);
 /* POSIX shared memory object behind a /dev/shm handle, or NULL. */
 struct shm_object *devfs_shm_object(vfs_file_t *f);
+/* read() or write() of such an object at `pos'. */
+long devfs_shm_rw(vfs_file_t *f, void *buf, long bytes, uint64_t pos, int write);
 /* memfd seals: add==0 reads into *out, add!=0 ORs seals in. */
 int devfs_shm_seals(vfs_file_t *f, int add, unsigned seals, unsigned *out);
 /* A handle on a shared memory object itself, for one no name reaches any

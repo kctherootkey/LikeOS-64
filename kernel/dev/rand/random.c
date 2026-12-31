@@ -9,6 +9,8 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/dev/rand/random.h>
+#include <kernel/dev/rand/hwrand.h>
+#include <kernel/io/pointer.h>
 #include <kernel/ke/timer.h>
 #include <kernel/io/console.h>
 #include <kernel/ke/sched.h> // spinlock_t
@@ -88,10 +90,11 @@ typedef struct {
 	int seeded; // Has been initially seeded
 	uint64_t last_tsc; // Last TSC value for jitter measurement
 	uint64_t reseed_count; // Number of reseeds
+	unsigned mix_pos; // Where in the key the next input is mixed in
 	spinlock_t lock;
 } entropy_pool_t;
 
-static entropy_pool_t g_pool;
+static entropy_pool_t g_pool = { .lock = SPINLOCK_INIT("entropy") };
 
 // Read TSC (Time Stamp Counter)
 static inline uint64_t rdtsc(void)
@@ -101,12 +104,13 @@ static inline uint64_t rdtsc(void)
 	return ((uint64_t)hi << 32) | lo;
 }
 
-// Mix data into entropy pool by XOR-folding into key
+// Mix data into entropy pool by XOR-folding into key, each input behind the
+// one before
 static void pool_mix(const uint8_t *data, size_t len)
 {
 	uint8_t *key_bytes = (uint8_t *)g_pool.key;
 	for (size_t i = 0; i < len; i++) {
-		key_bytes[i % 32] ^= data[i];
+		key_bytes[g_pool.mix_pos++ % 32] ^= data[i];
 	}
 }
 
@@ -135,6 +139,23 @@ static void pool_rekey(void)
 		g_pool.nonce[i] = output[8 + i];
 	g_pool.counter++;
 	g_pool.reseed_count++;
+}
+
+// Take in data that is worth more than a sample: 32 bytes at a time, with the
+// key replaced after each, so that no part of it can cancel another
+static void pool_absorb(const uint8_t *data, size_t len)
+{
+	uint8_t *key_bytes = (uint8_t *)g_pool.key;
+
+	while (len) {
+		size_t n = len < 32 ? len : 32;
+
+		for (size_t i = 0; i < n; i++)
+			key_bytes[i] ^= data[i];
+		pool_rekey();
+		data += n;
+		len -= n;
+	}
 }
 
 // Generate random bytes from the pool
@@ -174,44 +195,75 @@ static void pool_generate(uint8_t *buf, size_t len)
 // Public API
 // ============================================================================
 
+void random_add_seed(const void *data, size_t len, unsigned bits)
+{
+	uint64_t flags;
+
+	spin_lock_irqsave(&g_pool.lock, &flags);
+	pool_absorb((const uint8_t *)data, len);
+	g_pool.entropy_bits += (int)(bits > 4096 ? 4096 : bits);
+	if (g_pool.entropy_bits > 4096)
+		g_pool.entropy_bits = 4096;
+	spin_unlock_irqrestore(&g_pool.lock, flags);
+}
+
+/* How often an instruction that has nothing to give is asked again. */
+#define HW_RANDOM_RETRIES 100
+#define HW_RANDOM_WORDS 8
+
+/* HW_RANDOM_WORDS words from the processor.  False when it cannot, or when
+ * what it gives is not random: 0, all ones, or the same value twice in a row
+ * do not come up by chance. */
+static bool hw_random_words(enum hw_random which, uint64_t *w)
+{
+	if (!hw_random_present(which))
+		return false;
+	for (int i = 0; i < HW_RANDOM_WORDS; i++) {
+		int tries = 0;
+
+		while (!hw_random_try(which, &w[i])) {
+			if (++tries >= HW_RANDOM_RETRIES)
+				return false;
+			__asm__ volatile("pause");
+		}
+		if (w[i] == 0 || w[i] == ~0ULL || (i && w[i] == w[i - 1]))
+			return false;
+	}
+	return true;
+}
+
 void random_init(void)
 {
-	// Zero-initialize pool
-	for (int i = 0; i < 8; i++)
-		g_pool.key[i] = 0;
-	g_pool.counter = 0;
-	g_pool.nonce[0] = 0;
-	g_pool.nonce[1] = 0;
-	g_pool.nonce[2] = 0;
-	g_pool.entropy_bits = 0;
-	g_pool.seeded = 0;
-	g_pool.last_tsc = 0;
-	g_pool.reseed_count = 0;
-	g_pool.lock = (spinlock_t)SPINLOCK_INIT("entropy");
+	uint64_t w[HW_RANDOM_WORDS];
+	const char *from = "timing only";
 
-	// Initial seeding from TSC and boot time
-	uint64_t tsc = rdtsc();
-	pool_mix((const uint8_t *)&tsc, sizeof(tsc));
+	if (g_pool.seeded)
+		return;
 
-	uint64_t epoch = timer_get_epoch();
-	pool_mix((const uint8_t *)&epoch, sizeof(epoch));
+	/* Timing first.  It is worth something, but nobody knows how much, so
+	 * nothing is counted for it: a machine without the instructions below
+	 * starts all the same, and /dev/random waits for the interrupts. */
+	for (int round = 0; round < 16; round++) {
+		for (int i = 0; i < HW_RANDOM_WORDS; i++)
+			w[i] = hw_jitter_sample();
+		random_add_seed(w, sizeof(w), 0);
+	}
+	if (hw_random_words(HW_RDSEED, w)) {
+		random_add_seed(w, sizeof(w), 256);
+		from = "RDSEED";
+	} else if (hw_random_words(HW_RDRAND, w)) {
+		random_add_seed(w, sizeof(w), 256);
+		from = "RDRAND";
+	}
+	for (int i = 0; i < HW_RANDOM_WORDS; i++)
+		__atomic_store_n(&w[i], 0, __ATOMIC_RELAXED);
 
-	uint64_t ticks = timer_ticks();
-	pool_mix((const uint8_t *)&ticks, sizeof(ticks));
+	g_pool.last_tsc = rdtsc();
+	__atomic_store_n(&g_pool.seeded, 1, __ATOMIC_RELEASE);
 
-	// Mix TSC again for more bits
-	tsc = rdtsc();
-	pool_mix((const uint8_t *)&tsc, sizeof(tsc));
+	pointer_hash_init(); /* %p */
 
-	// Re-key with initial entropy
-	pool_rekey();
-
-	// Mark as seeded with initial entropy estimate
-	g_pool.entropy_bits = 64;
-	g_pool.seeded = 1;
-	g_pool.last_tsc = tsc;
-
-	kprintf("RANDOM: ChaCha20 CSPRNG initialized\n");
+	kprintf("RANDOM: ChaCha20 CSPRNG initialized (%s)\n", from);
 }
 
 void random_add_entropy(const void *data, size_t len)
@@ -438,7 +490,7 @@ uint64_t siphash_2_4(const uint8_t key[16], const void *data, size_t len)
 // GS is live (marked __no_stack_protector).
 //
 // Priority:
-//   1. ChaCha20 CSPRNG output (after random_init / net_init)
+//   1. ChaCha20 CSPRNG output (after random_init)
 //   2. RDRAND (if CPUID leaf 1 ECX[30] set; avoids #UD on qemu64)
 //   3. RDTSC + address-of-local for ASLR-derived entropy
 //
@@ -448,7 +500,7 @@ __no_stack_protector uint64_t generate_stack_canary(void)
 {
 	uint64_t canary = 0;
 
-	/* Primary: ChaCha20 CSPRNG (available after random_init in net_init).
+	/* Primary: ChaCha20 CSPRNG (available after random_init).
      * Caller must have GS valid when taking this path (APs do, BSP doesn't
      * reach here until after percpu_init which sets up GS first). */
 	if (g_pool.seeded) {

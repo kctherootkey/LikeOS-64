@@ -2,7 +2,8 @@
  * ld-likeos.so  —  LikeOS Runtime Dynamic Linker
  *
  * Self-contained (no libc dependency).  The kernel loads this as the ELF
- * interpreter (PT_INTERP) at a fixed high address (0x7F0000000000).
+ * interpreter (PT_INTERP) at an address of its choice, another one at each
+ * exec; nothing here may assume where the loader, the program or a library is.
  *
  * _start (in rtld_entry.S) finds our load base, applies R_X86_64_RELATIVE
  * self-relocations, then calls _dl_main() which:
@@ -3086,14 +3087,6 @@ static void rtld_setup_pltgot(dso_t *d)
 /*  Load a shared library from disk                                   */
 /* ================================================================== */
 
-/* Where the next library goes: upward from just above the loader, so that
- * libraries stay together and clear of the kernel's own top-down placement.
- * Only a starting point -- see rtld_reserve. */
-#ifndef RTLD_LIB_BASE
-#define RTLD_LIB_BASE 0x7F0001000000ULL
-#endif
-static uint64_t g_lib_mmap_base = RTLD_LIB_BASE;
-
 /* The lowest address at or above `x' that is congruent to `res' modulo the
  * power of two `align'. */
 static uint64_t rtld_align_to(uint64_t x, uint64_t align, uint64_t res)
@@ -3113,38 +3106,21 @@ static uint64_t rtld_align_to(uint64_t x, uint64_t align, uint64_t res)
  * of `align', or a segment asking for more than page alignment -- data the
  * code expects at a 64 KiB or 2 MiB boundary -- would not get it.
  *
- * MAP_FIXED_NOREPLACE, never plain MAP_FIXED, at the preferred address: the
- * range may already hold a mapping the program made -- a large PROT_NONE
- * reservation for a JIT cage or an allocator pool reaches into this area --
- * and plain MAP_FIXED would silently replace it.  If the preferred range is
- * taken, the kernel picks a free one instead.  0 if there is no room. */
+ * The kernel picks the place, so the libraries are where its random choice for
+ * this process puts them, and never on top of anything the program mapped.
+ * For page alignment that is one call; for more, the range is asked for with
+ * room to slide up to the alignment, and the slack at both ends is given
+ * back.  0 if there is no room. */
 static uint64_t rtld_reserve(uint64_t span, uint64_t align, uint64_t lo)
 {
 	const int fl = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-	uint64_t res, want, extra;
+	uint64_t res, extra;
 	long r;
 
 	if (align < g_page_size || (align & (align - 1)))
 		align = g_page_size;
 	res = lo & (align - 1);
 	extra = align - g_page_size;
-	want = rtld_align_to(g_lib_mmap_base, align, res);
-
-	r = rtld_mmap_raw((void *)want, span, PROT_NONE,
-			  fl | MAP_FIXED_NOREPLACE, -1, 0);
-	if (r == (long)want) {
-		g_lib_mmap_base = rtld_page_round(want + span);
-		return (uint64_t)r;
-	}
-	if (r > 0 || r < -4095) {
-		/* Placed elsewhere (a kernel that takes the address as a
-		 * hint): usable as it is when suitably aligned. */
-		if ((((uint64_t)r) & (align - 1)) == res)
-			return (uint64_t)r;
-		rtld_munmap((void *)r, span);
-	}
-	/* Anywhere the kernel likes, with room to slide up to the alignment;
-	 * the slack at both ends is given back. */
 	r = rtld_mmap_raw(NULL, span + extra, PROT_NONE, fl, -1, 0);
 	if (r < 0 && r > -4096)
 		return 0;
@@ -3250,10 +3226,7 @@ static void rtld_load_commit(void)
 /* Undo everything since rtld_load_begin.  Every object marked `loading' came
  * from this load, and the TLS module ids and static TLS space handed out
  * since were all handed to them -- the loader lock is held throughout and no
- * constructor has run -- so those go back too.  The library address range
- * (g_lib_mmap_base) is left where it is: there is plenty of it, and handing
- * an unmapped stretch back to MAP_FIXED placement is not worth the risk of
- * something else having been mapped there meanwhile. */
+ * constructor has run -- so those go back too. */
 static void rtld_load_abort(void)
 {
 	g_load_active = 0;
@@ -5298,6 +5271,14 @@ uint64_t _dl_main(uint64_t *sp, uint64_t own_base)
 	rtld->reloc_started = 1;
 	rtld->relocated = 1;
 	rtld->initialized = 1;
+	/* _start has relocated us; the region is made read-only with that of
+	 * the other objects, once start-up is through with relocating. */
+	for (int i = 0; i < eh->e_phnum; i++)
+		if (ph[i].p_type == PT_GNU_RELRO) {
+			rtld->relro_start = own_base + ph[i].p_vaddr;
+			rtld->relro_len = ph[i].p_memsz;
+			break;
+		}
 	rtld_parse_dynamic(rtld);
 	rtld->live = 1;
 	g_rtld_dso = rtld;

@@ -226,5 +226,6 @@
 #define __NR_splice                   451
 #define __NR_tee                      452
 #define __NR_vmsplice                 453
+#define __NR_personality              454
 
 #endif /* _ASM_UNISTD_H */

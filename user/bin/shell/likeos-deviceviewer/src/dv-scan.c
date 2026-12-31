@@ -1582,6 +1582,8 @@ static void add_cpu(Ctx *c, int n, const char *model, const char *vendor_id,
 	char *id = g_strdup_printf("cpu:%d", n);
 	DvDevice *d = add_device(c, dv_device_new(id, DV_BUS_CPU,
 						  DV_CAT_PROCESSORS));
+	char *path, *text;
+	double khz;
 
 	g_free(id);
 	if (model && *model)
@@ -1597,8 +1599,19 @@ static void add_cpu(Ctx *c, int n, const char *model, const char *vendor_id,
 	dv_set(&d->note, "The LikeOS kernel runs programs on this processor.");
 	dv_prop_addf(d, "Processor number", "%d", n);
 	dv_prop_add(d, "Maker's ID", vendor_id);
-	if (mhz && *mhz)
-		dv_prop_addf(d, "Clock", "%s MHz", mhz);
+	id = g_strdup_printf("/sys/devices/system/cpu/cpu%d/cpufreq/"
+			     "cpuinfo_max_freq", n);
+	path = rpath(c, id);
+	text = read_all(path, 64, NULL);
+	khz = text ? g_ascii_strtod(text, NULL) : 0;
+	if (khz > 0)
+		dv_prop_addf(d, "Maximum clock", "%.2f GHz", khz / 1e6);
+	if (mhz && g_ascii_strtod(mhz, NULL) > 0)
+		dv_prop_addf(d, "Current clock", "%.2f GHz",
+			     g_ascii_strtod(mhz, NULL) / 1e3);
+	g_free(text);
+	g_free(path);
+	g_free(id);
 	if ((guint)n < c->cpu_paths->len)
 		dv_prop_add(d, "Firmware path",
 			    g_ptr_array_index(c->cpu_paths, (guint)n));

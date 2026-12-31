@@ -13,6 +13,8 @@
 #                                  -q  without the crash sweep
 #                                  -v  the kernel log to stderr
 #                                  -k  keep the images of a failed case
+#                                  -j N  processes at a time (default three
+#                                  quarters of the processors)
 #                                  -n N  the crash sweep only at write N
 #                                  case: run only the cases whose names
 #                                  contain one of these words
@@ -37,7 +39,8 @@ CC=${HOSTCC:-cc}
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
 KFLAGS="-std=gnu11 -O1 -g -fno-strict-aliasing -m64 -ffreestanding
 	-nostdlib -nostdinc -fno-builtin -isystem $($CC -print-file-name=include)
-	-I. -Ikernel/hal/acpica/include -D__LIKEOS__ -D__LIKEOS_KERNEL__
+	-I. -include host/ext4-resize/prelude.h
+	-Ikernel/hal/acpica/include -D__LIKEOS__ -D__LIKEOS_KERNEL__
 	-U__linux__ -mno-red-zone -Wall -Wextra -Werror -Wno-unused-parameter
 	-Wno-sign-compare -Wno-discarded-qualifiers
 	-Wno-missing-field-initializers $SAN"
@@ -46,10 +49,11 @@ HFLAGS="-std=gnu11 -O1 -g -D_GNU_SOURCE -Wall -Wextra -Werror
 
 KSRCS="$(ls kernel/fs/ext4/*.c) kernel/fs/pagecache.c kernel/fs/icache.c
        kernel/fs/dcache.c kernel/fs/pathbuf.c host/ext4-resize/kglue.c"
-HDRS="$(ls kernel/fs/ext4/*.h kernel/fs/*.h) host/ext4-resize/kglue.h"
+HDRS="$(ls kernel/fs/ext4/*.h kernel/*/*.h kernel/dev/block/*.h)
+      host/ext4-resize/kglue.h host/ext4-resize/prelude.h"
 
-# Rebuild an object when its source or any header of the filesystem layer
-# is newer.
+# Rebuild an object when its source or any header the kernel shares is
+# newer: objects that disagree about a structure hang or crash.
 newest_hdr=$(ls -t $HDRS | head -1)
 objs=""
 todo=""
@@ -73,17 +77,23 @@ fi
 # shellcheck disable=SC2086
 $CC $HFLAGS host/ext4-resize/test_resize.c $objs -o "$BIN" || exit 1
 
+$CC -O2 -Wall -Wextra -Werror -shared -fPIC host/ext4-resize/nosync.c \
+	-o "$D/nosync.so" || exit 1
+
 if [ "${1:-}" = "--build" ]; then
 	echo "$BIN"
 	exit 0
 fi
 
-nice -n 19 "$BIN" -w "$D/work" "$@"
+# Two of eight processors stay free; the priority is the box's.
+jobs=$(($(nproc) * 3 / 4))
+[ "$jobs" -ge 1 ] || jobs=1
+NOSYNC_LIB="$D/nosync.so" "$BIN" -j "$jobs" -w "$D/work" "$@"
 rc=$?
 # -k keeps the images of a failed case for a look; nothing else is left.
 case " $* " in
 *" -k "*) ;;
 *) rm -f "$D"/work/*.img ;;
 esac
-rm -f "$D/work/tool.log"
+rm -f "$D"/work/tool.*.log
 exit $rc

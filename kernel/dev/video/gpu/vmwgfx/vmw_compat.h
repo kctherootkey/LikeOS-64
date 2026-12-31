@@ -74,12 +74,6 @@
 #define PTR_ERR_OR_ZERO(ptr) (IS_ERR(ptr) ? (int)PTR_ERR(ptr) : 0)
 #endif
 
-/* ---- compile-time checks ---------------------------------------------- */
-
-#ifndef BUILD_BUG_ON
-#define BUILD_BUG_ON(cond) _Static_assert(!(cond), "BUILD_BUG_ON(" #cond ")")
-#endif
-
 /* ---- page arithmetic --------------------------------------------------- */
 
 #ifndef VMW_PAGE_SHIFT

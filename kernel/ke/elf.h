@@ -18,6 +18,7 @@
 #define EXEC_STACK_BLOCK_MAX (1024 * 1024)
 
 #include <kernel/uapi/types.h>
+#include <kernel/mm/layout.h>
 #include <kernel/ke/cred.h> /* cred_t (AT_SECURE / AT_*ID reporting) */
 
 // ELF Magic
@@ -356,9 +357,10 @@ struct vfs_file;
 // ELF loader result structure
 typedef struct {
 	uint64_t entry_point; // Program entry point
-	uint64_t brk_start; // End of loaded segments (heap start)
+	uint64_t brk_start; // Heap start
 	uint64_t load_base; // Lowest virtual address loaded
 	uint64_t load_end; // Highest virtual address + 1
+	uint64_t bias; // What was added to the file's addresses
 	uint64_t phdr_addr; // Address of loaded program headers in memory
 	uint16_t phnum; // Number of program headers
 	uint16_t phentsize; // Size of each program header entry
@@ -368,21 +370,26 @@ typedef struct {
 	int has_interp; // Whether PT_INTERP was found
 	int is_dynamic; // Whether this is ET_DYN
 
-	/* Demand paging: page ranges the loader deliberately left unmapped.
+	uint64_t auxv_addr; // The auxiliary vector on the new stack
+	uint64_t auxv_len;
+	struct user_image image; // The parts' places, for /proc
+
+	/* The page ranges of the image.  Most of them the loader left
+	 * unmapped (demand paging); only writable file data is there already.
 	 * file_idx == 0: anonymous (BSS) — zero-filled on first touch.
 	 * file_idx == 1: backed by backing[0] (the executable) at file_off.
 	 * file_idx == 2: backed by backing[1] (the interpreter) at file_off.
 	 * The caller registers these as lazy regions on the task (taking a
 	 * vfs reference per file-backed region) and then closes backing[].
 	 * The fault handler zero-fills / pages-in on first touch. */
-#define ELF_MAX_LAZY_REGIONS 16
+#define ELF_MAX_LAZY_REGIONS 24
 /* The largest program or interpreter file exec accepts (elf_loader.c). */
 #define ELF_MAX_FILE_SIZE (4ULL << 30)
 	struct {
 		uint64_t start;
 		uint64_t length;
-		uint64_t prot; // PROT_* protection
 		uint64_t file_off; // file offset of first page (file-backed)
+		uint8_t prot; // PROT_* protection
 		uint8_t file_idx; // 0 = anon, 1/2 = backing[idx-1]
 	} lazy_regions[ELF_MAX_LAZY_REGIONS];
 	int num_lazy_regions;
@@ -394,22 +401,22 @@ typedef struct {
 // Returns 0 on success, negative error code on failure
 int elf_validate(const void *data, size_t size);
 
-// Load a static ELF64 executable into user address space
-// Parameters:
-//   elf_data: Pointer to ELF file data in memory
-//   elf_size: Size of ELF file
-//   pml4: User page table to map pages into
-//   result: Output structure with entry point and memory layout
-// Returns 0 on success, negative error code on failure
-int elf_load_user(const void *elf_data, size_t elf_size, uint64_t *pml4,
-		  elf_load_result_t *result);
-
-/* Demand-paged variant: reads only ehdr+phdrs from `file`; non-writable
- * segments become file-backed lazy regions tagged `file_idx` in
- * result->lazy_regions.  base_override: ~0ULL = auto. */
+/* Load a program (file_idx 1) or the loader it asks for (2) into `pml4', at
+ * the place the layout `l' gives it.  Reads only the headers and the writable
+ * data of `file'; the rest is paged in on first touch, from the regions
+ * recorded in result->lazy_regions.  `beside' is what is in the address space
+ * already (NULL: nothing).  Refuses an image that would lie on another part of
+ * the layout. */
 int elf_load_user_file(struct vfs_file *file, uint64_t *pml4,
-		       uint64_t base_override, int file_idx,
+		       const struct user_layout *l, int file_idx,
+		       const elf_load_result_t *beside,
 		       elf_load_result_t *result);
+
+/* /proc/sys/kernel/randomize_va_space: 0 nothing is random, 1 everything but
+ * the heap's distance from the program, 2 all.  And
+ * /proc/sys/vm/mmap_rnd_bits. */
+extern int g_randomize_va_space;
+extern int g_mmap_rnd_bits;
 
 // Execute an ELF file from the filesystem
 // Parameters:
@@ -421,7 +428,8 @@ int elf_load_user_file(struct vfs_file *file, uint64_t *pml4,
 int elf_exec(const char *path, char *const argv[], char *const envp[],
 	     struct task **out_task);
 
-// Execute ELF file, replacing current task's memory (for execve semantics)
+// Execute an ELF file the caller has opened, replacing the current task's
+// memory (for execve semantics)
 // Returns: entry point address on success, 0 on failure
 // On success, *out_stack_ptr is set to the new user stack pointer
 //
@@ -431,17 +439,15 @@ int elf_exec(const char *path, char *const argv[], char *const envp[],
 // applied after the image has been replaced successfully, so a failed exec
 // cannot leave a process privileged in its old image -- so the caller passes
 // the pending credentials here.  NULL means no transition is pending.
-uint64_t elf_exec_replace(const char *path, char *const argv[],
-			  char *const envp[], uint64_t *out_stack_ptr,
-			  const cred_t *newcred);
-
-// The same, for a program the caller has already opened: the image is loaded
-// from exactly that handle, so what was checked about the open file (its
+//
+// `persona' is the personality(2) the new image runs with, committed with it.
+//
+// The image is loaded from exactly that handle, so what was checked about the open file (its
 // set-id bits, owner, mount flags, permissions) is what runs.  The handle is
 // consumed whatever the outcome -- kept as the image's backing on success,
 // closed on failure.
 uint64_t elf_exec_replace_file(struct vfs_file *file, char *const argv[],
 			       char *const envp[], uint64_t *out_stack_ptr,
-			       const cred_t *newcred);
+			       const cred_t *newcred, uint32_t persona);
 
 #endif // _KERNEL_ELF_H_

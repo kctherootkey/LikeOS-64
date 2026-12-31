@@ -319,7 +319,8 @@ int vmw_connector_init(struct vmw_device *v, int unit)
 	uint32_t w, h;
 	int rc = 0;
 
-	if (!du || (uint32_t)unit >= v->drm.nconn)
+	if (!du || (uint32_t)unit >= VMW_MAX_HEADS ||
+	    (uint32_t)unit >= v->drm.nconn)
 		return -EINVAL;
 	vmw_connector_state_bind(v);
 	c = &v->drm.conn[unit];

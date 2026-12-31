@@ -111,7 +111,7 @@ cmd-parse.c cmd-parse.h: cmd-parse.y
 	yacc -d -o cmd-parse.c cmd-parse.y
 
 $(TMUX): $(OBJS)
-	$(LD) -pie --no-dynamic-linker -nostdlib --hash-style=gnu \
+	$(LD) -pie --no-dynamic-linker -nostdlib --build-id=sha1 --hash-style=gnu \
 	    -T $(USER_LDS) -e _start \
 	    -dynamic-linker /lib/ld-likeos.so \
 	    -o $@ $(LIBC_DIR)/crt1.o $(OBJS) $(LIBS)

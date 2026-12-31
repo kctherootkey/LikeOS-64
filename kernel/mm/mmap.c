@@ -15,267 +15,92 @@
 #include <kernel/fs/icache.h>
 #include <kernel/net/net.h>
 #include <kernel/fs/file.h>
+#include <kernel/mm/layout.h>
+#include <kernel/mm/regions.h>
 #include <kernel/mm/reserve.h>
 
 /* The mmap region table lives in the mm layer: mm_find_mmap_region(),
  * mm_alloc_mmap_region() and mm_unmap_range_and_regions() (kernel/mm/memory.c,
  * declared in kernel/mm/memory.h). */
 
-/* ---- mmap address selection: BEGIN (host/test-mmap-gap.sh cuts from here) ----
- *
- * Where a mapping that names no address of its own is placed.
- *
- * This used to be a cursor: mmap_base started 4 MB under the stack and every
- * such mapping moved it down by its own length, for good -- munmap never
- * moved it back up, and nothing looked at what was already there.  The
- * loader places every shared library with MAP_FIXED, bottom-up from
- * 0x7f0000000000, so the two allocators grew towards each other with no
- * fence between them.  A process that maps and unmaps a few megabytes per
- * frame (a graphics driver's per-submission scratch) spends address space
- * at that rate, and an hour in the cursor is inside the libraries: the next
- * mapping is recorded ON TOP of a library's text or data, two records
- * describe the same pages, and when the scratch is unmapped the library's
- * pages go with it.  What is left re-faults as zeros -- a GOT slot that
- * reads 0, text that executes as zeros -- long after and nowhere near the
- * cause.
- *
- * So the address comes from the region table instead: the highest gap
- * below the ceiling that holds `length' bytes and overlaps no record.
- * Top-down first fit, the conventional layout, so a freed range is reused
- * and the area never marches anywhere.  The floor keeps the 4 MB margin
- * above the heap the cursor had.
- *
- * The table is not sorted, so each step is one walk for the lowest start
- * among the records overlapping the candidate, and the candidate then moves
- * to just below it.  Every step lowers `end', so it terminates; the common
- * case -- the top gap is free, which is what unmapping the previous frame's
- * scratch leaves behind -- is a single walk.  Pure over its arguments so
- * the build host can check it. */
-/* `max_steps' bounds the walks (0 = no bound); when the bound is what ended
- * the search, *gave_up is set and the answer is 0 without meaning "no room". */
-static uint64_t mmap_gap_search_steps(const mmap_region_t *regions, uint32_t n,
-				      uint64_t ceiling, uint64_t floor,
-				      uint64_t length, uint32_t max_steps,
-				      int *gave_up)
-{
-	uint64_t end = ceiling;
-	uint32_t steps = 0;
-
-	if (gave_up)
-		*gave_up = 0;
-	if (length == 0 || ceiling < floor)
-		return 0;
-	while (end >= floor && end - floor >= length) {
-		if (max_steps && steps++ >= max_steps) {
-			if (gave_up)
-				*gave_up = 1;
-			return 0;
-		}
-		uint64_t start = end - length;
-		uint64_t block = 0;
-		int blocked = 0;
-
-		for (uint32_t i = 0; i < n; i++) {
-			const mmap_region_t *r = &regions[i];
-
-			if (!r->in_use || r->length == 0)
-				continue;
-			if (r->start < end && start < r->start + r->length) {
-				if (!blocked || r->start < block)
-					block = r->start;
-				blocked = 1;
-			}
-		}
-		if (!blocked)
-			return start;
-		/* Everything from `block' up to `end' is spoken for. */
-		end = block & ~(uint64_t)(PAGE_SIZE - 1);
-	}
-	return 0;
-}
-
-static uint64_t mmap_gap_search(const mmap_region_t *regions, uint32_t n,
-				uint64_t ceiling, uint64_t floor,
-				uint64_t length)
-{
-	return mmap_gap_search_steps(regions, n, ceiling, floor, length, 0,
-				     NULL);
-}
-
-/* Is [start, end) clear of every record?  One walk. */
-static int mmap_gap_window_free(const mmap_region_t *regions, uint32_t n,
-				uint64_t start, uint64_t end)
-{
-	for (uint32_t i = 0; i < n; i++) {
-		const mmap_region_t *r = &regions[i];
-
-		if (!r->in_use || r->length == 0)
-			continue;
-		if (r->start < end && start < r->start + r->length)
-			return 0;
-	}
-	return 1;
-}
-
-/* The answer mmap_gap_search() gives, from ONE ordered pass.
- *
- * The search above takes a walk of the whole table for every record it has
- * to step past, and what it steps past is everything mapped above the first
- * gap that fits.  That is the square of the table for a process whose
- * mappings do not coalesce -- and a graphics client's do not: every buffer
- * the GL library has mapped is a device record of its own, thousands of them
- * in a display server or a browser, packed under the ceiling with holes too
- * small for the next request.  Measured on the build host with this very
- * code, unoptimised as the kernel is built: about 10 ms for one 64 KB mmap
- * against 4000 such records, 90 ms against 10000, 1.8 s against 40000 --
- * each under the address-space write lock, which every page fault of every
- * thread of that process waits on.  The cursor this replaced was constant
- * time, so nothing had shown it.  The same tables through the pass below:
- * 0.5 ms, 1.5 ms and 9 ms.
- *
- * Here the records that can matter (those starting below the ceiling) are
- * put in descending address order first, and the candidate's top then only
- * ever moves down across them: n log n for the order, n for the pass.
- * `order' is the caller's scratch, room for n slot numbers.
- *
- * Records never overlap one another, which is what lets the pass trust that
- * nothing sorted after a record reaches above it.  The caller does not rely
- * on that: it checks the window it is handed back (mmap_gap_window_free)
- * and falls back to the search above if the table ever says otherwise. */
-static uint64_t mmap_gap_search_sorted(const mmap_region_t *regions, uint32_t n,
-				       uint64_t ceiling, uint64_t floor,
-				       uint64_t length, uint16_t *order)
-{
-	static const uint32_t gaps[] = { 19930, 8858, 3937, 1750, 701, 301,
-					 132,	57,   23,   10,	  4,   1 };
-	uint64_t end = ceiling;
-	uint32_t m = 0;
-
-	if (length == 0 || ceiling < floor || !order)
-		return 0;
-	for (uint32_t i = 0; i < n; i++) {
-		const mmap_region_t *r = &regions[i];
-
-		/* A record starting at or above the ceiling blocks no window
-		 * below it. */
-		if (!r->in_use || r->length == 0 || r->start >= ceiling)
-			continue;
-		order[m++] = (uint16_t)i;
-	}
-	/* Shell sort, highest start first: no recursion, no second buffer. */
-	for (unsigned g = 0; g < sizeof(gaps) / sizeof(gaps[0]); g++) {
-		uint32_t gap = gaps[g];
-
-		for (uint32_t i = gap; i < m; i++) {
-			uint16_t key = order[i];
-			uint64_t key_start = regions[key].start;
-			uint32_t j = i;
-
-			while (j >= gap &&
-			       regions[order[j - gap]].start < key_start) {
-				order[j] = order[j - gap];
-				j -= gap;
-			}
-			order[j] = key;
-		}
-	}
-	for (uint32_t k = 0; k < m; k++) {
-		const mmap_region_t *r = &regions[order[k]];
-
-		if (end < floor || end - floor < length)
-			return 0;
-		/* The highest record not yet passed ends at or below the
-		 * window: nothing lower can reach into it either. */
-		if (r->start + r->length <= end - length)
-			return end - length;
-		if (r->start < end)
-			end = r->start & ~(uint64_t)(PAGE_SIZE - 1);
-	}
-	if (end < floor || end - floor < length)
-		return 0;
-	return end - length;
-}
-/* ---- mmap address selection: END ---- */
-
-/* The search above, over this address space: bounded by mmap_hwm like every
- * other lookup (nothing above it is in use), the ceiling a guard below the
- * stack's LOWEST page, the floor 4 MB above the heap and never below the
- * first 64 KB.  Shared with mremap's move, which had a second copy of the
- * cursor and the same fault.
- *
- * The ceiling used to be a fixed 4 MB under the stack top, from the days
- * of a 2 MB stack.  The stack is 8 MB now, most of it a lazy region
- * (memory.h, USER_STACK_SIZE): a ceiling inside it would hand a library
- * the addresses a deep recursion is about to grow into. */
-#define MMAP_GAP_PLAIN_STEPS 4
-
+/* Where a mapping that names no address of its own goes: the highest gap
+ * below the ceiling that holds it, so that a range given back is used again
+ * and the area never marches anywhere.  The ceiling is exec's random choice
+ * (kernel/mm/layout.h); below the program itself there is room as well, for
+ * when everything above it is taken.  mremap's move asks here too. */
 uint64_t mmap_find_gap(task_t *cur, uint64_t length)
 {
-	/* A task built by the kernel rather than exec has no stack top or
-	 * size on record (sched.c leaves them 0); the conventional ones
-	 * serve. */
-	uint64_t top =
-		cur->user_stack_top ? cur->user_stack_top : USER_STACK_TOP;
-	uint64_t stack =
-		cur->user_stack_size ? cur->user_stack_size : USER_STACK_SIZE;
-	uint64_t ceiling = top - stack - USER_STACK_GUARD;
-	uint64_t floor = cur->brk + (4 * 1024 * 1024);
-	uint32_t n = cur->mmap_hwm;
+	return mm_region_gap_below(cur, cur->mmap_ceiling, USER_ADDR_MIN,
+				   length);
+}
 
-	if (floor < 0x10000)
-		floor = 0x10000;
-	if (n > cur->mmap_capacity)
-		n = cur->mmap_capacity;
+/* MAP_32BIT: the same below 2 GB, for code whose jumps and pointers have 32
+ * bits. */
+static uint64_t mmap_find_gap_low(task_t *cur, uint64_t length)
+{
+	uint64_t ceiling = LAYOUT_LOW_END - cur->mmap_low_offset;
 
-	const mmap_region_t *tab = cur->mmap_regions;
-	uint64_t hint = cur->mmap_gap_hint;
-	uint64_t got = 0;
+	return mm_region_gap_below(cur, ceiling, LAYOUT_LOW_START, length);
+}
 
-	/* First the place most likely to be free, for the price of one walk:
-	 * right under the last placement, or the top of the range munmap gave
-	 * back last (mm_unmap_range_and_regions raises the hint to it).  That
-	 * is where a client that maps and unmaps buffers as it draws finds
-	 * its next address nearly every time.  The window is CHECKED, never
-	 * assumed -- the hint is only a place to look first. */
-	if (hint && !(hint & (PAGE_SIZE - 1)) && hint <= ceiling &&
-	    hint >= floor && hint - floor >= length &&
-	    mmap_gap_window_free(tab, n, hint - length, hint))
-		got = hint - length;
+/* Would [start, end) reach into the range kept clear below the stack? */
+bool meets_stack_guard(const task_t *cur, uint64_t start, uint64_t end)
+{
+	uint64_t low = cur->user_stack_top - cur->user_stack_size;
 
-	/* Otherwise the highest gap that fits.  A few steps of the plain
-	 * search first: when the space under the ceiling is free, or nearly,
-	 * that is the whole answer for a walk or two, cheaper than putting
-	 * the table in order.  Past that it is the ordered pass, whose cost
-	 * does not depend on how much is mapped above the gap. */
-	int gave_up = 0;
+	return cur->user_stack_top && start < low && end > low - LAYOUT_GUARD;
+}
 
-	if (!got)
-		got = mmap_gap_search_steps(tab, n, ceiling, floor, length,
-					    MMAP_GAP_PLAIN_STEPS, &gave_up);
-	if (!got && gave_up && n) {
-		uint16_t *order;
+/* The address a program asks for without MAP_FIXED: taken if it is free, else
+ * the kernel chooses (0). */
+static uint64_t mmap_hint(task_t *cur, uint64_t addr, uint64_t length,
+			  uint64_t flags)
+{
+	addr = layout_page_down(addr);
+	if (addr && addr < USER_ADDR_MIN)
+		addr = USER_ADDR_MIN;
+	if (!user_range_valid(addr, length) ||
+	    ((flags & MAP_32BIT) && addr + length > LAYOUT_LOW_END) ||
+	    !mm_range_is_free(cur, addr, addr + length) ||
+	    meets_stack_guard(cur, addr, addr + length))
+		return 0;
+	return addr;
+}
 
-		BUILD_BUG_ON(TASK_MAX_MMAP > 0xFFFF);
-		order = (uint16_t *)kalloc((size_t)n * sizeof(uint16_t));
-		if (order) {
-			got = mmap_gap_search_sorted(tab, n, ceiling, floor,
-						     length, order);
-			kfree(order);
-			/* Trusted only as far as the table bears it out. */
-			if (got && !mmap_gap_window_free(tab, n, got,
-							 got + length)) {
-				WARN_ON_ONCE(1);
-				got = 0;
-			}
-		}
+/* The heap grows from `from' to `to', both page-aligned, unless something is
+ * in the way.  No pages yet: they are zero-filled at the first touch. */
+static bool brk_grow(task_t *cur, uint64_t from, uint64_t to)
+{
+	const uint64_t prot = PROT_READ | PROT_WRITE;
+	const uint64_t flags = MAP_PRIVATE | MAP_ANONYMOUS;
+	mmap_region_t *r;
+
+	/* A page stays free behind it, so that running over the end of the
+	 * heap faults. */
+	if (!mm_range_is_free(cur, from, to + PAGE_SIZE) ||
+	    meets_stack_guard(cur, from, to + PAGE_SIZE))
+		return false;
+
+	/* The usual case: the heap's record is made longer. */
+	r = from > cur->brk_start ? mm_find_mmap_region(cur, from - 1) : NULL;
+	if (r && r->prot == prot && r->flags == flags && r->lazy && !r->file &&
+	    !r->device && !r->no_write) {
+		mm_region_resize(cur, r, r->start, to - r->start);
+		return true;
 	}
-	/* No scratch memory, or a table the ordered pass could not make
-	 * sense of: the plain search to the end, slow but self-contained. */
-	if (!got && gave_up)
-		got = mmap_gap_search(tab, n, ceiling, floor, length);
-	if (got)
-		cur->mmap_gap_hint = got;
-	return got;
+
+	r = mm_alloc_mmap_region(cur);
+	if (!r)
+		return false;
+	r->start = from;
+	r->length = to - from;
+	r->prot = prot;
+	r->flags = flags;
+	r->fd = -1;
+	r->lazy = true;
+	mm_region_insert(cur, r);
+	mm_merge_region_neighbours(cur, r);
+	return true;
 }
 
 static int64_t sys_brk_locked(uint64_t new_brk)
@@ -297,30 +122,21 @@ static int64_t sys_brk_locked(uint64_t new_brk)
 		return (int64_t)cur->brk; // Can't shrink below start
 	}
 
-	// Don't let heap grow into stack area
-	if (new_brk >= cur->user_stack_top - (2 * 1024 * 1024)) {
-		return (int64_t)cur->brk; // Would collide with stack
+	if (new_brk > TASK_SIZE - PAGE_SIZE) {
+		return (int64_t)cur->brk; // Past the end of the address space
 	}
 
-	/* Growing the heap: demand-paged -- no pages are allocated here.  The
-	 * page-fault handler zero-fills anything in [brk_start, brk) on first
-	 * touch, so growing the break is just bookkeeping.
-	 *
-	 * Shrinking gives the pages back: a break moved down is an unmap of
-	 * what lay above it.  It used to keep them mapped, which made the
-	 * C library's heap trim -- sbrk(-n), the only way the main arena
-	 * returns memory -- free nothing at all: a browser's memory monitor
-	 * trimmed and trimmed while the system sat at 92-94 % in use. */
-	uint64_t old_brk = cur->brk;
+	/* The heap is a mapping like any other: moving the break up makes its
+	 * region longer, as far as nothing else lies in the way, and moving it
+	 * down is an unmap of what lay above it. */
+	uint64_t from = PAGE_ALIGN(cur->brk);
+	uint64_t to = PAGE_ALIGN(new_brk);
 
+	if (to > from && !brk_grow(cur, from, to))
+		return (int64_t)cur->brk;
+	if (to < from && mm_unmap_range_and_regions(cur, to, from - to) < 0)
+		return (int64_t)cur->brk;
 	cur->brk = new_brk;
-	if (new_brk < old_brk) {
-		uint64_t from = PAGE_ALIGN(new_brk);
-		uint64_t to = PAGE_ALIGN(old_brk);
-
-		if (to > from)
-			mm_zap_range(cur, from, to);
-	}
 	return (int64_t)new_brk;
 }
 
@@ -481,9 +297,10 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 		goto out;
 	}
 
-	// Security: Prevent integer overflow when aligning length
-	if (length > 0x7FFFFFFFFFFFFFF0ULL) {
-		return -ENOMEM; // Would overflow during PAGE_ALIGN
+	// Security: Larger than the address space (or an overflow in PAGE_ALIGN)
+	if (length > TASK_SIZE) {
+		ret = -ENOMEM;
+		goto out;
 	}
 
 	// Round up length to page size
@@ -558,6 +375,14 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 		shared_ro = really_shared && !file_may_write(backing);
 	}
 
+	/* A fixed range ends where the program's part of the address space
+	 * does. */
+	if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) &&
+	    (addr >= TASK_SIZE || length > TASK_SIZE - addr)) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
 	// Determine virtual address
 	uint64_t vaddr;
 	if (flags & MAP_FIXED_NOREPLACE) {
@@ -569,16 +394,9 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 			ret = -EINVAL;
 			goto out;
 		}
-		for (uint32_t i = 0; i < cur->mmap_capacity; i++) {
-			mmap_region_t *r = &cur->mmap_regions[i];
-
-			if (!r->in_use)
-				continue;
-			if (addr < r->start + r->length &&
-			    r->start < addr + length) {
-				ret = -EEXIST;
-				goto out;
-			}
+		if (!mm_range_is_free(cur, addr, addr + length)) {
+			ret = -EEXIST;
+			goto out;
 		}
 		flags |= MAP_FIXED;
 	}
@@ -602,9 +420,16 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 		 * every DSO segment this way.  It also stops a stale record
 		 * from shadowing the new mapping in mm_find_mmap_region(), which
 		 * would report the old file and protection for these pages. */
-		mm_unmap_range_and_regions(cur, vaddr, length);
+		if (mm_unmap_range_and_regions(cur, vaddr, length) < 0) {
+			ret = -ENOMEM;
+			goto out;
+		}
 	} else {
-		vaddr = mmap_find_gap(cur, length);
+		vaddr = mmap_hint(cur, addr, length, flags);
+		if (!vaddr)
+			vaddr = (flags & MAP_32BIT) ?
+					mmap_find_gap_low(cur, length) :
+					mmap_find_gap(cur, length);
 		if (!vaddr) {
 			ret = -ENOMEM;
 			goto out;
@@ -749,7 +574,7 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 			region->dev_dirty = NULL;
 			region->dev_fault = shm_fault_page;
 			region->dev_pte_extra = 0;
-			region->in_use = true;
+			mm_region_insert(cur, region);
 			ret = (int64_t)vaddr;
 			goto out;
 		}
@@ -789,7 +614,7 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 		region->no_write = shared_ro;
 		region->device = true;
 		region->device_phys = dev_phys;
-		region->in_use = true;
+		mm_region_insert(cur, region);
 		mm_merge_region_neighbours(cur, region);
 		ret = (int64_t)vaddr;
 		goto out;
@@ -846,7 +671,7 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 				region->dev_dirty = NULL;
 				region->dev_fault = dm.fault;
 				region->dev_pte_extra = dm.pte_extra;
-				region->in_use = true;
+				mm_region_insert(cur, region);
 				ret = (int64_t)vaddr;
 				goto out;
 			}
@@ -892,7 +717,7 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 			region->dev_dirty = dm.dirty_ops;
 			region->dev_fault = NULL;
 			region->dev_pte_extra = dm.pte_extra;
-			region->in_use = true;
+			mm_region_insert(cur, region);
 			/* The driver handed over its own reference above, so
 			 * this record takes no dev_get -- but it is still a
 			 * record, and the tracker counts records. */
@@ -937,7 +762,7 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 		 * back like the eager one below */
 		region->wb_file = (flags & MAP_SHARED) && pre && pre->wb &&
 				  pre->wb == backing;
-		region->in_use = true;
+		mm_region_insert(cur, region);
 		mm_merge_region_neighbours(cur, region);
 		ret = (int64_t)vaddr;
 		goto out;
@@ -1022,7 +847,7 @@ static int64_t mmap_locked(uint64_t addr, uint64_t length, uint64_t prot,
 		region->file = backing;
 		region->wb_file = true;
 	}
-	region->in_use = true;
+	mm_region_insert(cur, region);
 	mm_merge_region_neighbours(cur, region);
 
 	ret = (int64_t)vaddr;
@@ -1115,11 +940,17 @@ static int64_t sys_munmap_locked(uint64_t addr, uint64_t length)
 		return -EINVAL;
 	}
 
+	if (addr >= TASK_SIZE || length > TASK_SIZE - addr) {
+		return -EINVAL;
+	}
+
 	length = PAGE_ALIGN(length);
 
 	/* Handles the common case of a single munmap call covering multiple
 	 * contiguous MAP_FIXED regions (e.g. the full span of a DSO). */
-	return mm_unmap_range_and_regions(cur, addr, length) ? 0 : -EINVAL;
+	int found = mm_unmap_range_and_regions(cur, addr, length);
+
+	return found < 0 ? found : found ? 0 : -EINVAL;
 }
 
 int64_t sys_munmap(uint64_t addr, uint64_t length)

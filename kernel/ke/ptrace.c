@@ -595,6 +595,7 @@ static int64_t ptrace_set_tf(task_t *t, bool on)
 		t->syscall_rflags |= 0x100ULL;
 	else
 		t->syscall_rflags &= ~0x100ULL;
+	t->ptrace_step = on;
 	return 0;
 }
 
@@ -657,12 +658,8 @@ int64_t ptrace_xfer_mem(task_t *mm, uint64_t addr, void *kbuf,
 
 		/* The PAGE TABLES are the authority on what is mapped here.
 		 *
-		 * A region record is not, and must not be treated as one: this
-		 * kernel creates them only for lazily-mapped ranges and for
-		 * mmap(), so an eagerly-loaded ELF segment has none and neither
-		 * does the stack.  Requiring a region refused most of a normal
-		 * process's memory -- every global it had already touched
-		 * included -- while reporting it as a bad address. */
+		 * A region record is not, and must not be treated as one: it
+		 * says what may be mapped, not what is. */
 		/* Materialise the page first if it is only lazily mapped.
 		 *
 		 * A tracee stopped at its exec boundary has touched almost
@@ -707,9 +704,7 @@ int64_t ptrace_xfer_mem(task_t *mm, uint64_t addr, void *kbuf,
 			 * mapping stays refused, which is what keeps a write
 			 * out of a shared file-backed page.
 			 *
-			 * With no region the address belongs to the image or
-			 * the stack, both private to this process, and the COW
-			 * break below keeps it that way. */
+			 * The COW break below keeps the write private. */
 			mmap_region_t *r = mm_find_mmap_region(mm, addr);
 
 			if (r && !(r->prot & PROT_WRITE) &&
@@ -1256,8 +1251,8 @@ int64_t sys_ptrace(uint64_t request, uint64_t pid, uint64_t addr,
 	 */
 	case PT_GETAUXV: {
 		/* The vector belongs to the exec'd IMAGE, which means the
-		 * thread-group leader: elf_setup_stack records it on the task
-		 * that called execve and on no other.  A debugger, though,
+		 * thread-group leader: exec records it on that task and on no
+		 * other.  A debugger, though,
 		 * names whichever LWP it is currently stopped on -- attach to
 		 * a browser and that is some worker thread, never the leader
 		 * -- and this used to read THAT task's fields: zero, reported

@@ -88,7 +88,7 @@ extern int test_preempt_depth; /* raised preemption gates (RCU readers) */
 static inline void spinlock_init(spinlock_t *l, const char *name)
 {
 	l->locked = 0;
-	l->owner_cpu = 0xFFFFFFFF;
+	l->owner = 0xFFFFFFFF;
 	l->name = name;
 }
 
@@ -98,7 +98,7 @@ static inline void spin_lock(spinlock_t *l)
 		test_fatal("spin_lock of a lock already held (deadlock)",
 			   l->name);
 	l->locked = 1;
-	l->owner_cpu = 0;
+	l->owner = 0;
 	test_spins_held++;
 }
 
@@ -116,7 +116,7 @@ static inline int spin_trylock(spinlock_t *l)
 	}
 	test_trylock_fails = 0;
 	l->locked = 1;
-	l->owner_cpu = 0;
+	l->owner = 0;
 	test_spins_held++;
 	return 1;
 }
@@ -125,7 +125,7 @@ static inline void spin_unlock(spinlock_t *l)
 {
 	if (!l->locked)
 		test_fatal("spin_unlock of a lock that is not held", l->name);
-	l->owner_cpu = 0xFFFFFFFF;
+	l->owner = 0xFFFFFFFF;
 	l->locked = 0;
 	test_spins_held--;
 }

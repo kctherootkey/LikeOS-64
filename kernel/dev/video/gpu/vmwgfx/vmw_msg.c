@@ -148,10 +148,12 @@ static uint32_t vmw_hypercall_hb_out(const struct rpc_channel *channel,
 	uint64_t rbp = channel->cookie_high;
 
 	__asm__ __volatile__("push %%rbp\n\t"
-			     "mov %[bp], %%rbp\n\t"
+			     "771:\tmov %[bp], %%rbp\n\t"
 			     "cld\n\t"
 			     "rep outsb\n\t"
-			     "pop %%rbp"
+			     "pop %%rbp\n"
+			     "772:\n\t"
+			     ORC_PUSHED_BP("771b", "772b", 8)
 			     : "+a"(eax), "+b"(ebx), "+c"(ecx), "+d"(edx),
 			       "+S"(rsi), "+D"(rdi)
 			     : [bp] "r"(rbp)
@@ -171,10 +173,12 @@ static uint32_t vmw_hypercall_hb_in(const struct rpc_channel *channel,
 	uint64_t rbp = channel->cookie_low;
 
 	__asm__ __volatile__("push %%rbp\n\t"
-			     "mov %[bp], %%rbp\n\t"
+			     "771:\tmov %[bp], %%rbp\n\t"
 			     "cld\n\t"
 			     "rep insb\n\t"
-			     "pop %%rbp"
+			     "pop %%rbp\n"
+			     "772:\n\t"
+			     ORC_PUSHED_BP("771b", "772b", 8)
 			     : "+a"(eax), "+b"(ebx), "+c"(ecx), "+d"(edx),
 			       "+S"(rsi), "+D"(rdi)
 			     : [bp] "r"(rbp)

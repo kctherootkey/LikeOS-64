@@ -81,9 +81,10 @@ void kg_mark_allocs(const char *msg);
 long kg_marked_allocs(void);
 /* In the window of a resize under the metadata lock (rs_quiesce on). */
 int kg_resize_window(kg_mount *m);
-/* Journal block buffers held beyond what the batch keeps (`batch' of
- * them, or as many as are in use). */
-long kg_journal_spare(kg_mount *m, unsigned batch);
+/* Journal block buffers held beyond what ordinary operations keep: `running'
+ * for the running transaction and `batch' for the batch, or as many as are in
+ * use. */
+long kg_journal_spare(kg_mount *m, unsigned running, unsigned batch);
 /* Mark the instance as in the middle of a resize (or not). */
 void kg_set_resizing(kg_mount *m, int on);
 

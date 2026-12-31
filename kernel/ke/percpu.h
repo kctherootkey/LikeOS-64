@@ -9,12 +9,13 @@
 #include <kernel/uapi/types.h>
 #include <kernel/ke/sched.h>
 #include <kernel/ke/interrupt.h>
+#include <kernel/ke/preempt.h>
 
 // Maximum CPUs supported
 #define MAX_CPUS 64
 
-// Per-CPU data area size (must be page-aligned for easy allocation)
-#define PERCPU_SIZE 4096
+// Per-CPU data area size: whole pages, made in kernel/ke/cpu_area.c
+#define PERCPU_SIZE 8192
 
 // ============================================================================
 // Per-CPU Data Structure
@@ -24,12 +25,12 @@ struct percpu {
 	// Self-pointer for quick access (GS:0 == &this_percpu)
 	struct percpu *self; // GS:0
 
-	// Syscall scratch area — accessed from assembly via GS: prefix.
-	// MUST remain at FIXED offsets; NASM constants in syscall.asm depend on this.
-	uint64_t
-		syscall_kernel_rsp; // GS:8   — kernel RSP for current user task
-	uint64_t
-		syscall_user_rsp; // GS:16  — scratch: saves user RSP on syscall entry
+	/* Each system call begins its part of the kernel stack some bytes
+	 * lower than the last one: a random number that changes with every
+	 * call, and which of its bits are used (none: switched off with
+	 * "randomize_kstack_offset=off"). */
+	uint64_t syscall_stack_random; // GS:8
+	uint64_t syscall_stack_mask; // GS:16
 
 	// Per-CPU syscall context (for signal delivery, fork, etc.)
 	// These replace the global syscall_saved_user_* variables.
@@ -87,6 +88,10 @@ struct percpu {
 	 * interrupts are still off. */
 	uint64_t syscall_user_frame; // GS:176
 
+	uint64_t syscall_kernel_rsp; // GS:184 — stack of the current user task
+	uint64_t entry_user_cr3; // GS:192 — for a CPU whose programs run on page
+				 // tables of their own
+
 	// CPU identification
 	uint32_t cpu_id; // Logical CPU index (0 = BSP)
 	uint32_t apic_id; // LAPIC APIC ID
@@ -101,7 +106,8 @@ struct percpu {
 	// non-zero, an interrupt's exit never switches this CPU to another task.
 	volatile int preempt_count;
 
-	// Nested interrupt count
+	// Nested interrupt count; an NMI adds NMI_NESTING.  The two are read
+	// as one 64-bit word (kernel/ke/preempt.h).
 	volatile int interrupt_nesting;
 
 	// When this CPU's timer last charged CPU time (timer_get_precise_us);
@@ -131,14 +137,8 @@ struct percpu {
 	uint64_t interrupts;
 	uint64_t timer_ticks;
 
-	// Per-CPU kernel stack (for interrupt/exception handling)
+	// Per-CPU kernel stack, for a CPU that runs no user task
 	uint64_t kernel_stack_top;
-
-	// Per-CPU TSS
-	struct tss_entry *tss;
-
-	// Per-CPU GDT pointer (if using per-CPU GDT) - optional
-	// struct gdt_entry* gdt;
 
 	// Deferred zombie: task to queue for reaping AFTER ctx_switch_asm.
 	// We must not queue the zombie before the context switch because another
@@ -177,9 +177,21 @@ struct percpu {
 	volatile uint64_t mmu_active_pml4; /* in this CPU's CR3 now      */
 	volatile uint64_t mmu_incoming_pml4; /* about to be loaded, or 0   */
 
-	// Padding to ensure page alignment and cache line separation
-	uint8_t padding[PERCPU_SIZE - 356]; // +64 sigreturn block, +16 mmu slots, +24 CPU time
-} __attribute__((aligned(64)));
+	/* Spinlocks the running task holds, counted with DEBUG=1 only. */
+	int debug_spins_held;
+
+	/* The second page: all that is used on the way in from user mode
+	 * before anything else of the kernel.  The processor reads the task
+	 * state segment there, through a read-only mapping of its own
+	 * (cpu_area.h).
+	 *
+	 * On some CPUs a program can find out what is in this page: nothing
+	 * else belongs here. */
+	uint64_t syscall_user_rsp
+		__attribute__((aligned(4096))); // GS:4096 — scratch
+	uint64_t entry_scratch; // GS:4104 — one register, on the way in or out
+	struct tss_entry tss __attribute__((aligned(16)));
+} __attribute__((aligned(4096)));
 
 typedef struct percpu percpu_t;
 
@@ -187,10 +199,24 @@ typedef struct percpu percpu_t;
 // These MUST match the %define constants in syscall.asm
 _Static_assert(__builtin_offsetof(percpu_t, self) == 0,
 	       "percpu: self must be at offset 0");
-_Static_assert(__builtin_offsetof(percpu_t, syscall_kernel_rsp) == 8,
-	       "percpu: syscall_kernel_rsp must be at offset 8");
-_Static_assert(__builtin_offsetof(percpu_t, syscall_user_rsp) == 16,
-	       "percpu: syscall_user_rsp must be at offset 16");
+_Static_assert(__builtin_offsetof(percpu_t, syscall_stack_random) == 8,
+	       "percpu: syscall_stack_random must be at offset 8");
+_Static_assert(__builtin_offsetof(percpu_t, syscall_stack_mask) == 16,
+	       "percpu: syscall_stack_mask must be at offset 16");
+_Static_assert(__builtin_offsetof(percpu_t, syscall_user_rsp) == 4096,
+	       "percpu: syscall_user_rsp must be at offset 4096");
+_Static_assert(__builtin_offsetof(percpu_t, entry_scratch) == 4104,
+	       "percpu: entry_scratch must be at offset 4104");
+_Static_assert(__builtin_offsetof(percpu_t, tss) +
+			       __builtin_offsetof(struct tss_entry, rsp0) ==
+		       4116,
+	       "percpu: tss.rsp0 must be at offset 4116");
+_Static_assert(__builtin_offsetof(percpu_t, syscall_kernel_rsp) == 184,
+	       "percpu: syscall_kernel_rsp must be at offset 184");
+_Static_assert(__builtin_offsetof(percpu_t, entry_user_cr3) == 192,
+	       "percpu: entry_user_cr3 must be at offset 192");
+_Static_assert(sizeof(percpu_t) == PERCPU_SIZE,
+	       "percpu: only two pages are mapped");
 _Static_assert(__builtin_offsetof(percpu_t, syscall_saved_user_rip) == 24,
 	       "percpu: syscall_saved_user_rip must be at offset 24");
 _Static_assert(__builtin_offsetof(percpu_t, syscall_saved_user_rflags) == 32,
@@ -214,6 +240,14 @@ _Static_assert(__builtin_offsetof(percpu_t, syscall_signal_pending) == 96,
 _Static_assert(
 	__builtin_offsetof(percpu_t, stack_canary) == 104,
 	"percpu: stack_canary must be at GS:104 for -mstack-protector-guard-offset=104");
+
+/* preempt.h reads the two counters as one word. */
+_Static_assert(__builtin_offsetof(percpu_t, preempt_count) ==
+		       PERCPU_PREEMPT_COUNT_OFFSET,
+	       "percpu: preempt_count is not where preempt.h expects it");
+_Static_assert(__builtin_offsetof(percpu_t, interrupt_nesting) ==
+		       PERCPU_IRQ_NESTING_OFFSET,
+	       "percpu: interrupt_nesting is not where preempt.h expects it");
 
 /* The sigreturn register block.  The assembly addresses these by offset, so a
  * field inserted above would silently restore the wrong register. */
@@ -313,9 +347,9 @@ static inline void set_current(task_t *task)
 // scheduler.  Sections nest.
 //
 // Users: the UEFI runtime-service call (kernel/hal/efi.c), which must not be
-// switched away from while CR3 holds the firmware's page table.  (The older
-// preempt_disable() in sched.h counts in a single global that nothing raises
-// and the scheduler never consulted; it is unrelated to this gate.)
+// switched away from while CR3 holds the firmware's page table; the read side
+// of RCU (kernel/ke/rcu.h); the spinlocks of the wireless drivers.  What code
+// may ask about the count is in kernel/ke/preempt.h.
 
 // Disable preemption on this CPU
 static inline void percpu_preempt_disable(void)
@@ -413,9 +447,6 @@ void percpu_init(void);
 
 // Initialize per-CPU data for the current CPU (called by each CPU)
 void percpu_init_cpu(uint32_t cpu_id, uint32_t apic_id);
-
-// Allocate per-CPU area for a new CPU (returns virtual address)
-percpu_t *percpu_alloc(uint32_t cpu_id);
 
 // Get percpu data for a specific CPU
 percpu_t *percpu_get(uint32_t cpu_id);

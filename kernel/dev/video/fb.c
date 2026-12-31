@@ -140,27 +140,11 @@ uint32_t detect_cpu_features(void)
 	uint32_t features = 0;
 	uint32_t eax, ebx, ecx, edx;
 
-	// Check for CPUID availability
-	__asm__ volatile("pushfq\n\t"
-			 "pop %%rax\n\t"
-			 "mov %%rax, %%rbx\n\t"
-			 "xor $0x200000, %%eax\n\t"
-			 "push %%rax\n\t"
-			 "popfq\n\t"
-			 "pushfq\n\t"
-			 "pop %%rax\n\t"
-			 "cmp %%rax, %%rbx\n\t"
-			 "je cpuid_not_supported\n\t"
-			 "mov $1, %%eax\n\t"
-			 "jmp cpuid_supported\n\t"
-			 "cpuid_not_supported:\n\t"
-			 "mov $0, %%eax\n\t"
-			 "cpuid_supported:\n\t"
-			 : "=a"(eax)
-			 :
-			 : "rbx", "memory");
+	// Check for CPUID availability: the ID bit of RFLAGS can be changed
+	uint64_t rflags = arch_save_flags();
 
-	if (!eax) {
+	arch_restore_flags(rflags ^ 0x200000);
+	if (arch_save_flags() == rflags) {
 		kprintf("CPUID not supported\n");
 		return 0;
 	}
@@ -1462,12 +1446,8 @@ int configure_write_combining_mtrr(uint64_t fb_base, uint64_t fb_size)
 	// Re-enable MTRRs
 	write_msr(MSR_MTRRdefType, mtrr_def_type | (1ULL << 11));
 	// Flush caches and TLB
-	__asm__ volatile("wbinvd\n\t"
-			 "mov %%cr3, %%rax\n\t"
-			 "mov %%rax, %%cr3"
-			 :
-			 :
-			 : "rax", "memory");
+	__asm__ volatile("wbinvd" ::: "memory");
+	mm_flush_all_tlb();
 #if BOOT_DEBUG
 	kprintf("    MTRR %d configured successfully\n", mtrr_index);
 #endif
@@ -1550,15 +1530,13 @@ void fb_pat_program_wc_this_cpu(void)
 	__asm__ volatile(
 		"mov %0, %%cr0" ::"r"(cr0 | (1ULL << 30))); // Set CD bit
 	__asm__ volatile("wbinvd" ::: "memory");
-	__asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::
-				 : "rax", "memory");
+	mm_flush_all_tlb();
 
 	write_msr(MSR_IA32_PAT, pat_msr);
 
 	__asm__ volatile("wbinvd" ::: "memory");
 	__asm__ volatile("mov %0, %%cr0" ::"r"(cr0)); // Restore CR0
-	__asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::
-				 : "rax", "memory");
+	mm_flush_all_tlb();
 }
 
 int configure_pat_write_combining(uint64_t fb_phys_base, uint64_t fb_size)
@@ -1570,7 +1548,7 @@ int configure_pat_write_combining(uint64_t fb_phys_base, uint64_t fb_size)
 	fb_pat_program_wc_this_cpu();
 
 	// Step 2: Set PWT bit on direct-map page table entries for the framebuffer
-	// The direct map uses 2MB pages: PML4[272] -> PDPT -> PD
+	// The direct map uses 2MB pages: PML4 -> PDPT -> PD
 	// For 2MB PDEs: bit 3 = PWT, bit 4 = PCD, bit 12 = PAT
 	// PAT entry index = PAT*4 + PCD*2 + PWT*1
 	// We want PAT entry 1: PWT=1, PCD=0, PAT=0
@@ -1580,15 +1558,6 @@ int configure_pat_write_combining(uint64_t fb_phys_base, uint64_t fb_size)
 	uint64_t pml4_phys = cr3 & PTE_ADDR_MASK;
 	uint64_t *pml4 = (uint64_t *)phys_to_virt(pml4_phys);
 
-	// PML4 entry 272 = PHYS_MAP_BASE direct map
-	uint64_t pml4e = pml4[272];
-	if (!(pml4e & PAGE_PRESENT)) {
-		return -1;
-	}
-
-	uint64_t pdpt_phys = pml4e & PTE_ADDR_MASK;
-	uint64_t *pdpt = (uint64_t *)phys_to_virt(pdpt_phys);
-
 	// Calculate 2MB-aligned range covering the framebuffer
 	uint64_t start_2mb = fb_phys_base & ~0x1FFFFFULL;
 	uint64_t end_2mb =
@@ -1596,14 +1565,21 @@ int configure_pat_write_combining(uint64_t fb_phys_base, uint64_t fb_size)
 	uint32_t pages_modified = 0;
 
 	for (uint64_t addr = start_2mb; addr < end_2mb; addr += 0x200000ULL) {
-		uint32_t pdpt_idx = (addr >> 30) & 0x1FF;
-		uint32_t pd_idx = (addr >> 21) & 0x1FF;
+		uint64_t va = (uint64_t)phys_to_virt(addr);
+		uint32_t pdpt_idx = (va >> 30) & 0x1FF;
+		uint32_t pd_idx = (va >> 21) & 0x1FF;
 
-		// Beyond the direct map the index would wrap onto RAM's entries;
+		// Beyond the direct map there is nothing of it to change;
 		// such a framebuffer has a write-combining mapping of its own.
 		if (!is_phys_in_direct_map(addr))
 			continue;
 
+		uint64_t pml4e = pml4[(va >> 39) & 0x1FF];
+		if (!(pml4e & PAGE_PRESENT))
+			continue;
+
+		uint64_t *pdpt =
+			(uint64_t *)phys_to_virt(pml4e & PTE_ADDR_MASK);
 		uint64_t pdpte = pdpt[pdpt_idx];
 		if (!(pdpte & PAGE_PRESENT))
 			continue;

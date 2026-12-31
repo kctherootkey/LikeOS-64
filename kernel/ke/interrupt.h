@@ -125,11 +125,11 @@ void irq_enable(uint8_t irq);
 void irq_disable(uint8_t irq);
 void pic_send_eoi(uint8_t irq);
 void idt_debug_entry(uint8_t num);
-void tss_init(void);
+void traps_init_early(void);
 void gdt_install_tss(void);
 
 // Exception handlers
-void exception_handler(uint64_t *regs);
+int exception_handler(uint64_t *regs);
 
 /* Crash report for a process raising a core-dumping signal on itself
  * (abort()); called from sys_kill in the sender's syscall. */
@@ -142,6 +142,8 @@ void report_userspace_self_signal(struct task *sender, int signum,
 void report_userspace_bad_frame(struct task *t, int signum,
 				uint64_t fault_addr, uint64_t *regs);
 void kernel_oops(const char *reason, uint64_t *regs);
+/* The interrupt or IST stack of any processor `sp' belongs to; 0 if none. */
+int interrupt_stack_bounds(uint64_t sp, uint64_t *lo, uint64_t *hi);
 __attribute__((noreturn, format(printf, 1, 2))) void panic(const char *fmt,
 							   ...);
 
@@ -187,13 +189,21 @@ extern void isr31(void);
 // TSS management for user mode
 void tss_set_kernel_stack(uint64_t stack_top);
 
-/* Where this CPU's NMI, double fault and machine check find its per-CPU data
- * (isr_ist_stub in interrupt.asm). */
-void ist_set_percpu(uint32_t cpu_id, void *percpu);
 uint64_t tss_get_kernel_stack(void);
 
-// Per-CPU TSS initialization for Application Processors
-void tss_init_ap(uint32_t cpu_id);
+/* The stacks for a double fault, an NMI and a machine check.  Each begins
+ * below its topmost 16 bytes, which hold the address of the CPU's per-CPU
+ * data: isr_ist_stub in interrupt.asm. */
+#define IST_STACK_SIZE 8192
+#define IST_STACK_START (IST_STACK_SIZE - 16)
+
+/* For the area of a processor (cpu_area.h): the interrupt descriptor table, a
+ * page of its own in the kernel image, and a copy of the segment descriptor
+ * table with this task state segment. */
+const void *interrupts_idt(void);
+void gdt_copy(void *table, uint64_t tss_base);
+#define GDT_BYTES 64
+#define GDT_TSS 0x28
 
 // Get IDT and GDT descriptors for AP initialization
 void *interrupts_get_idt_descriptor(void);

@@ -537,6 +537,8 @@ typedef struct pending_signal {
 	int sig;
 	siginfo_t info;
 	struct pending_signal *next;
+	/* The entry is this timer's own (posix_timers.c); NULL: kalloc'd. */
+	struct posix_timer *timer;
 } pending_signal_t;
 
 // Task signal state (embedded in task_t)
@@ -606,22 +608,6 @@ typedef struct task_signal_state {
 		signal_frame_depth;
 } task_signal_state_t;
 
-// Kernel POSIX timer
-#define MAX_POSIX_TIMERS 32
-
-typedef struct kernel_timer {
-	int in_use;
-	ktimer_t timerid;
-	clockid_t clockid;
-	struct k_sigevent sevp;
-	struct k_itimerspec spec;
-	uint64_t next_tick; // Next expiration in ticks
-	uint64_t interval_ticks; // Interval in ticks
-	int overrun;
-	int owner_pid;
-	int owner_tgid; // the creator's process: its timers end with its image
-} kernel_timer_t;
-
 // Forward declaration
 struct task;
 
@@ -662,9 +648,6 @@ struct wait_queue_head *signalfd_task_wq(struct task *task);
 /* The process's queue (sigfd_proc_wq) on its leader `ldr', likewise. */
 struct wait_queue_head *signalfd_proc_wq(struct task *ldr);
 void signal_reset_on_exec(struct task *task);
-/* Delete every POSIX timer of `task's process: a successful exec does not keep
- * them (alarm() and the interval timers do survive). */
-void signal_exec_drop_timers(struct task *task);
 void signal_fork_copy(struct task *child, struct task *parent);
 /* The same for a clone that SHARES its creator's handlers (CLONE_SIGHAND,
  * which CLONE_THREAD implies): the dispositions and the blocked mask stay,
@@ -679,6 +662,9 @@ void signal_free_queue(struct task *task);
 /* Queue `sig' on the thread `task' (a signal sent to the THREAD: tgkill(), a
  * fault, a SIGKILL ending it) and wake it if it does not block it. */
 int signal_send(struct task *task, int sig, siginfo_t *info);
+/* With the queue entry *node, its siginfo filled in: nothing is allocated.
+ * *node is NULL afterwards when the signal was queued with it. */
+int signal_send_node(struct task *task, int sig, pending_signal_t **node);
 int signal_send_group(int pgid, int sig, siginfo_t *info);
 /* The signals a stop or a continue `incoming' cancels, into *flush: the
  * stops for SIGCONT, SIGCONT for a stop.  0 for any other signal. */

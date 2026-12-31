@@ -6,21 +6,30 @@
 //
 // Provided facilities:
 //
-//   BUG()                     Unconditional fatal kernel BUG (ud2 trap).
+//   BUG()                     Unconditional fatal kernel BUG.
 //   BUG_ON(cond)              Fatal if cond is true.
 //   WARN_ON(cond)             Print warning and continue; evaluates to cond.
 //   WARN(cond, fmt, ...)      Warn with a custom message; evaluates to cond.
 //   WARN_ON_ONCE(cond)        Like WARN_ON but fires at most once per site.
+//   WARN_ONCE(cond, fmt, ...) Like WARN but fires at most once per site.
 //   WARN_RATELIMIT(cond, ...) Rate-limited warning (≤ 10 per call site).
+//   WARN_TAINT, WARN_TAINT_ONCE   WARN and WARN_ONCE (the kind of taint is
+//                             not kept: every warning taints the kernel).
 //   VM_BUG_ON(cond)           MM-specific fatal assertion (DEBUG builds only).
 //   VM_WARN_ON(cond)          MM-specific non-fatal warning (DEBUG only).
-//   BUILD_BUG_ON(cond)        Compile-time assertion.
-//   lockdep_assert_held(lk)   Assert spinlock is held (DEBUG only).
-//   might_sleep()             Assert sleeping is legal here (DEBUG only).
-//   irqs_disabled()           True when local IRQ-enable flag is clear.
+//   BUILD_BUG_ON(cond)        Compile-time assertion, and its relatives.
+//   lockdep_assert_held(lk)   Assert a lock is held (DEBUG only).
+//   might_sleep(), in_atomic(), ...   kernel/ke/preempt.h
 //   refcount_t                Hardened reference-counter type.
 //   refcount_set/read/inc/dec_and_test/inc_not_zero  Refcount operations.
 //   likely(x) / unlikely(x)  Branch-prediction hints.
+//
+// How BUG and WARN work: the site is a comparison and, out of the way, the
+// two-byte instruction UD2.  It raises an exception that no correct code
+// raises; the handler (kernel/ke/bug.c) finds the site in a table with its
+// file, line and condition, prints them with the registers as they were and
+// the calls that led there, and for a warning goes on behind the UD2.  A
+// warning with a message prints that first, by an ordinary call.
 //
 // Copyright (C) 2026 The LikeOS Project
 
@@ -29,6 +38,7 @@
 
 #include <kernel/uapi/types.h>
 #include <kernel/io/console.h> /* kprintf() */
+#include <kernel/ke/preempt.h> /* irqs_disabled(), might_sleep() */
 
 // panic() is declared in interrupt.h; forward-declared here so bug.h can be
 // included without dragging in the full interrupt header.
@@ -44,70 +54,189 @@ extern void panic(const char *fmt, ...)
 #endif
 
 // ============================================================================
-// BUG() / BUG_ON() — unrecoverable kernel bugs
+// The table of BUG and WARN sites
 //
-// Prints location information, then raises an invalid-opcode fault (ud2) so
-// the CPU generates a #UD exception that is immediately visible in any
-// debugger or serial log.  __builtin_unreachable() tells the compiler that
-// control never continues past this point.
+// The three addresses are distances from the field itself, so nothing has to
+// be corrected when the kernel is loaded somewhere else.
 // ============================================================================
-#define BUG()                                                            \
-	do {                                                             \
-		kprintf("BUG: kernel BUG at %s:%d in %s()!\n", __FILE__, \
-			__LINE__, __func__);                             \
-		__asm__ volatile("ud2");                                 \
-		__builtin_unreachable();                                 \
+struct bug_entry {
+	int32_t addr; /* the UD2 */
+	int32_t file;
+	int32_t cond; /* the condition as text, "" when there is none */
+	uint16_t line;
+	volatile uint16_t flags;
+};
+
+#define BUGFLAG_WARNING (1u << 0)
+#define BUGFLAG_ONCE (1u << 1) /* report it the first time only */
+#define BUGFLAG_DONE (1u << 2) /* ... which was */
+#define BUGFLAG_PRINTED (1u << 3) /* __warn_printk() has begun the report */
+
+/* Handles the UD2 of a site at regs' RIP: 1 when it was a warning, reported
+ * if it had to be, and RIP now stands behind it; 0 when the exception has to
+ * be treated as fatal.  `regs' is the frame of kernel/ke/interrupt.asm. */
+int handle_bug_trap(uint64_t *regs);
+
+/* The beginning of a warning's report, with its message. */
+void __warn_printk(const char *fmt, ...)
+	__attribute__((cold, format(printf, 1, 2)));
+/* Prints the calls that led here. */
+void dump_stack(void);
+/* Counts a site's warnings: 0 once there have been enough. */
+int __warn_ratelimit(int *count) __attribute__((cold));
+
+/* ---- the parts of a crash report (kernel/ke/bug.c) ---- */
+
+/* Between these two no other processor prints a report, and the caller stays
+ * on this one (interrupts off, or percpu_preempt_disable()).  A report that
+ * another processor is at is waited for, but not for ever; if it was the last
+ * one of this machine, report_begin() does not return.  They nest. */
+void report_begin(void);
+void report_end(void);
+/* The same for a report of a machine that goes on: it waits only so long as
+ * the other processors can do without this one, and then comes among the
+ * lines of somebody else's. */
+void report_begin_warning(void);
+/* The last report is complete: nobody else prints one, and the other
+ * processors are stopped, for which they get a moment. */
+void report_stop_others(void);
+/* Are they to stop?  For the NMI handler, which gets those that have their
+ * interrupts off. */
+int report_stopping(void);
+/* This processor stops for good. */
+void report_halt(void) __attribute__((noreturn));
+/* The number of this processor, 0 when it cannot be told. */
+uint32_t report_cpu(void);
+/* Who: "CPU: 1 PID: 44 Comm: cat Not tainted". */
+void report_who(void);
+/* Which kernel: its build ID, and with `moved' how far it was moved from the
+ * address it was linked for.  Only a machine that stops says that. */
+void report_kernel(int moved);
+/* The registers of an interrupted instruction (the frame of
+ * kernel/ke/interrupt.asm), and the control registers as they are now. */
+void report_registers(const uint64_t *regs);
+/* The line of the BUG() these registers are from, if they are. */
+void report_bug(const uint64_t *regs);
+
+/* A kernel image, and the test of all this, has the exception handler. */
+#if defined(__LIKEOS_KERNEL_IMAGE__) || defined(BUG_USES_TRAP)
+
+/* `inline': a long text, but two bytes of code. */
+#define __BUG_TRAP(text, bugflags)                                         \
+	__asm__ __volatile__ __inline__(                                   \
+		"1:\tud2\n"                                                \
+		"\t.pushsection __bug_table, \"aw\"\n"                     \
+		"\t.long 1b - .\n"                                        \
+		"\t.long %c0 - .\n"                                       \
+		"\t.long %c1 - .\n"                                       \
+		"\t.short %c2, %c3\n"                                      \
+		"\t.popsection"                                            \
+		:                                                          \
+		: "i"(__FILE__), "i"(text), "i"(__LINE__), "i"(bugflags))
+
+#define __BUG_TEXT(text)                                                   \
+	do {                                                               \
+		__BUG_TRAP(text, 0);                                       \
+		__builtin_unreachable();                                   \
+	} while (0)
+#define __WARN_TEXT(text, bugflags)                                        \
+	__BUG_TRAP(text, BUGFLAG_WARNING | (bugflags))
+/* The message first, by a call to a cold function: that also moves the whole
+ * branch out of the function's hot part. */
+#define __WARN_PRINTF(fmt, ...)                                            \
+	do {                                                               \
+		__warn_printk(fmt, ##__VA_ARGS__);                         \
+		__BUG_TRAP("", BUGFLAG_WARNING | BUGFLAG_PRINTED);         \
 	} while (0)
 
-#define BUG_ON(cond)                                                            \
-	do {                                                                    \
-		if (unlikely(cond)) {                                           \
-			kprintf("BUG: condition (%s) true at %s:%d in %s()!\n", \
-				#cond, __FILE__, __LINE__, __func__);           \
-			__asm__ volatile("ud2");                                \
-			__builtin_unreachable();                                \
-		}                                                               \
+#define WARN_ON_ONCE(cond)                                                 \
+	({                                                                 \
+		int __ret_once = !!(cond);                                 \
+		if (unlikely(__ret_once))                                  \
+			__WARN_TEXT(#cond, BUGFLAG_ONCE);                  \
+		unlikely(__ret_once);                                      \
+	})
+
+#else /* kernel code in a host test: plain messages */
+
+#define __BUG_TEXT(text)                                                   \
+	do {                                                               \
+		kprintf("BUG: kernel BUG at %s:%d in %s()! %s\n",          \
+			__FILE__, __LINE__, __func__, (text));             \
+		__asm__ volatile("ud2");                                   \
+		__builtin_unreachable();                                   \
+	} while (0)
+#define __WARN_TEXT(text, bugflags)                                        \
+	kprintf("WARNING: at %s:%d %s(): %s\n", __FILE__, __LINE__,        \
+		__func__, (text))
+#define __WARN_PRINTF(fmt, ...)                                            \
+	kprintf("WARNING: at %s:%d %s(): " fmt "\n", __FILE__, __LINE__,   \
+		__func__, ##__VA_ARGS__)
+
+#define WARN_ON_ONCE(cond)                                                 \
+	({                                                                 \
+		static unsigned char __warned_once;                        \
+		int __ret_once = !!(cond);                                 \
+		if (unlikely(__ret_once) &&                                \
+		    !__atomic_exchange_n(&__warned_once, 1,                \
+					 __ATOMIC_RELAXED))                \
+			__WARN_TEXT(#cond, 0);                             \
+		unlikely(__ret_once);                                      \
+	})
+
+#define __warn_ratelimit(count)                                            \
+	(__atomic_fetch_add((count), 1, __ATOMIC_RELAXED) < 10)
+
+#endif
+
+// ============================================================================
+// BUG() / BUG_ON() — unrecoverable kernel bugs: the machine stops
+// ============================================================================
+#define BUG() __BUG_TEXT("")
+
+#define BUG_ON(cond)                                                       \
+	do {                                                               \
+		if (unlikely(cond))                                        \
+			__BUG_TEXT(#cond);                                 \
 	} while (0)
 
 // ============================================================================
 // WARN_ON / WARN — non-fatal warnings, execution continues
 //
-// Both macros evaluate to the boolean value of the condition so that callers
+// All of them evaluate to the boolean value of the condition so that callers
 // can write:
 //     if (WARN_ON(ptr == NULL)) return -EINVAL;
 // ============================================================================
-#define WARN_ON(cond)                                                 \
-	({                                                            \
-		int __ret_warn_on = !!(cond);                         \
-		if (unlikely(__ret_warn_on))                          \
-			kprintf("WARNING: at %s:%d %s()\n", __FILE__, \
-				__LINE__, __func__);                  \
-		__ret_warn_on;                                        \
+#define WARN_ON(cond)                                                      \
+	({                                                                 \
+		int __ret_warn_on = !!(cond);                              \
+		if (unlikely(__ret_warn_on))                               \
+			__WARN_TEXT(#cond, 0);                             \
+		unlikely(__ret_warn_on);                                   \
 	})
 
-#define WARN(cond, fmt, ...)                                                   \
-	({                                                                     \
-		int __ret_warn = !!(cond);                                     \
-		if (unlikely(__ret_warn))                                      \
-			kprintf("WARNING: at %s:%d %s(): " fmt "\n", __FILE__, \
-				__LINE__, __func__, ##__VA_ARGS__);            \
-		__ret_warn;                                                    \
+#define WARN(cond, fmt, ...)                                               \
+	({                                                                 \
+		int __ret_warn = !!(cond);                                 \
+		if (unlikely(__ret_warn))                                  \
+			__WARN_PRINTF(fmt, ##__VA_ARGS__);                 \
+		unlikely(__ret_warn);                                      \
 	})
 
-// ============================================================================
-// WARN_ON_ONCE — fire at most once per call site (silences log spam)
-// ============================================================================
-#define WARN_ON_ONCE(cond)                                                   \
-	({                                                                   \
-		static int __warned_once = 0;                                \
-		int __ret_once = !!(cond);                                   \
-		if (unlikely(__ret_once && !__warned_once)) {                \
-			__warned_once = 1;                                   \
-			kprintf("WARNING (once): at %s:%d %s()\n", __FILE__, \
-				__LINE__, __func__);                         \
-		}                                                            \
-		__ret_once;                                                  \
+#define WARN_ONCE(cond, fmt, ...)                                          \
+	({                                                                 \
+		static unsigned char __warned;                             \
+		int __ret_wo = !!(cond);                                   \
+		if (unlikely(__ret_wo) &&                                  \
+		    !__atomic_load_n(&__warned, __ATOMIC_RELAXED) &&       \
+		    !__atomic_exchange_n(&__warned, 1, __ATOMIC_RELAXED))  \
+			__WARN_PRINTF(fmt, ##__VA_ARGS__);                 \
+		unlikely(__ret_wo);                                        \
 	})
+
+#define WARN_TAINT(cond, taint, fmt, ...) WARN(cond, fmt, ##__VA_ARGS__)
+#define WARN_TAINT_ONCE(cond, taint, fmt, ...)                             \
+	WARN_ONCE(cond, fmt, ##__VA_ARGS__)
 
 // ============================================================================
 // WARN_RATELIMIT — rate-limited warning (at most 10 messages per call site)
@@ -115,24 +244,15 @@ extern void panic(const char *fmt, ...)
 // Useful in hot paths (interrupt handlers, network RX) where a single bad
 // condition can generate thousands of log lines per second.
 // ============================================================================
-#define WARN_RATELIMIT(cond, fmt, ...)                                                                \
-	({                                                                                            \
-		int __ret_rl = !!(cond);                                                              \
-		if (unlikely(__ret_rl)) {                                                             \
-			static int __rl_count = 0;                                                    \
-			if (__rl_count < 10) {                                                        \
-				++__rl_count;                                                         \
-				kprintf("WARNING (ratelimit %d/10): at %s:%d %s(): " fmt              \
-					"\n",                                                         \
-					__rl_count, __FILE__, __LINE__,                               \
-					__func__, ##__VA_ARGS__);                                     \
-				if (__rl_count == 10)                                                 \
-					kprintf("WARNING (ratelimit): further occurrences suppressed" \
-						" at %s:%d\n",                                        \
-						__FILE__, __LINE__);                                  \
-			}                                                                             \
-		}                                                                                     \
-		__ret_rl;                                                                             \
+#define WARN_RATELIMIT(cond, fmt, ...)                                     \
+	({                                                                 \
+		int __ret_rl = !!(cond);                                   \
+		if (unlikely(__ret_rl)) {                                  \
+			static int __rl_count;                             \
+			if (__warn_ratelimit(&__rl_count))                 \
+				__WARN_PRINTF(fmt, ##__VA_ARGS__);         \
+		}                                                          \
+		unlikely(__ret_rl);                                        \
 	})
 
 // ============================================================================
@@ -165,54 +285,38 @@ extern void panic(const char *fmt, ...)
 // ============================================================================
 #define BUILD_BUG_ON(cond) \
 	_Static_assert(!(cond), "BUILD_BUG_ON failed: " #cond)
+#define BUILD_BUG_ON_MSG(cond, msg) _Static_assert(!(cond), msg)
+#define BUILD_BUG_ON_NOT_POWER_OF_2(n) \
+	BUILD_BUG_ON((n) == 0 || (((n) & ((n) - 1)) != 0))
+#define BUILD_BUG() BUILD_BUG_ON(1)
+/* The same inside an expression, with the value 0. */
+#define BUILD_BUG_ON_ZERO(e) ((int)(sizeof(struct { int : (-!!(e)); })))
 
 // ============================================================================
-// irqs_disabled() — query the local CPU's interrupt-enable flag
-// ============================================================================
-static inline int irqs_disabled(void)
-{
-	uint64_t flags;
-	__asm__ volatile("pushfq; popq %0" : "=r"(flags)::"memory");
-	return !(flags & (1ULL << 9)); /* bit 9 = EFLAGS.IF */
-}
-
-// ============================================================================
-// might_sleep() — assert that sleeping is legal at this point (DEBUG only)
+// lockdep_assert_held() — assert that a lock is currently held (DEBUG)
 //
-// Catches blocking operations called from atomic context (IRQs disabled).
-// ============================================================================
-#ifdef DEBUG
-/* Defined in ke/stack_guard.c: prints the warning AND the caller chain that
- * reached the sleeping primitive, which is the only part that identifies the
- * offender.  Declared here rather than in sched.h to keep bug.h free-standing. */
-extern void bug_report_atomic_sleep(const char *file, int line,
-				    const char *func);
-#define might_sleep()                                                        \
-	do {                                                                 \
-		if (unlikely(irqs_disabled()))                               \
-			bug_report_atomic_sleep(__FILE__, __LINE__,          \
-						__func__);                   \
-	} while (0)
-#else
-#define might_sleep() \
-	do {          \
-	} while (0)
-#endif
-
-// ============================================================================
-// lockdep_assert_held() — assert that a spinlock is currently held (DEBUG)
+// Works on everything with a member `locked': spinlocks, mutexes, the
+// sleeping locks of the filesystems.  For a spinlock the holder has to be
+// this very task as well.
 //
 // The spinlock_t type must be in scope at each call site; this header does
 // not include sched.h to avoid circular-include issues.  All callers that
 // use spinlocks already include sched.h.
 // ============================================================================
 #ifdef DEBUG
-#define lockdep_assert_held(lock)                                                          \
-	do {                                                                               \
-		if (unlikely(!((lock)->locked)))                                           \
-			kprintf("WARNING: lockdep_assert_held(%s) FAILED at %s:%d %s()\n", \
-				#lock, __FILE__, __LINE__, __func__);                      \
-	} while (0)
+#ifdef __LIKEOS_KERNEL_IMAGE__
+struct spinlock;
+int spin_debug_held_by_me(const volatile struct spinlock *lock);
+#define __lock_is_held(lock)                                               \
+	_Generic((lock),                                                   \
+		 struct spinlock *: spin_debug_held_by_me(                 \
+			 (const volatile void *)(lock)),                   \
+		 default: (lock)->locked != 0)
+#else
+#define __lock_is_held(lock) ((lock)->locked != 0)
+#endif
+#define lockdep_assert_held(lock)                                          \
+	((void)WARN(!__lock_is_held(lock), "%s is not held", #lock))
 #else
 #define lockdep_assert_held(lock) \
 	do {                      \

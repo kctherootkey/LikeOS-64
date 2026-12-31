@@ -81,6 +81,9 @@ OPTIONS
               decode facility and level to readable strings
 
 NOTES
+       Only root may read or clear the kernel log.  When root has written
+       0 to /proc/sys/kernel/dmesg_restrict, every user may read it.
+
        Default behavior shows kernel-only messages.  The default buffer
        size is 256KB.  -H implies reltime display.
 

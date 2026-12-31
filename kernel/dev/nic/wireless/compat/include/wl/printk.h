@@ -54,8 +54,6 @@ void wl_dev_printk(const char *level, const struct device *dev,
 		   const char *fmt, ...) __printf(3, 4);
 void wl_netdev_printk(const char *level, const struct net_device *dev,
 		      const char *fmt, ...) __printf(3, 4);
-void wl_dump_stack(void);
-#define dump_stack() wl_dump_stack()
 
 /* Never printed, always type-checked. */
 #define no_printk(fmt, ...)                                              \
@@ -233,20 +231,12 @@ int net_ratelimit(void);
 #define net_info_ratelimited(fmt, ...) pr_info_ratelimited(fmt, ##__VA_ARGS__)
 #define net_dbg_ratelimited(fmt, ...) pr_debug(fmt, ##__VA_ARGS__)
 
-/* ---- warnings with a message (bug.h has WARN, WARN_ON, WARN_ON_ONCE) ---- */
-#define WARN_ONCE(cond, fmt, ...)                                        \
-	({                                                               \
-		static bool __warned;                                    \
-		int __ret_wo = !!(cond);                                 \
-		if (unlikely(__ret_wo && !__warned)) {                   \
-			__warned = 1;                                    \
-			WARN(1, fmt, ##__VA_ARGS__);                     \
-		}                                                        \
-		__ret_wo;                                                \
-	})
+/* ---- warnings ---- */
+/* All of them are the core's (kernel/uapi/bug.h).  Only the message goes
+ * through this layer's formatter, for its %p extensions. */
+void wl_warn_printk(const char *fmt, ...) __printf(1, 2) __cold;
+#define __warn_printk(fmt, ...) wl_warn_printk(fmt, ##__VA_ARGS__)
 #define WARN_ON_SMP(x) WARN_ON(x)
-#define WARN_TAINT(cond, taint, fmt, ...) WARN(cond, fmt, ##__VA_ARGS__)
-#define WARN_TAINT_ONCE(cond, taint, fmt, ...) WARN_ONCE(cond, fmt, ##__VA_ARGS__)
 #define TAINT_FIRMWARE_WORKAROUND 11
 #define add_taint(flag, lockdep) ((void)0)
 #define LOCKDEP_STILL_OK 0

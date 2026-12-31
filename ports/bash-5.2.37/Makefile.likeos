@@ -104,7 +104,7 @@ RL_OBJ = lib/readline/readline.o lib/readline/funmap.o lib/readline/keymaps.o \
 
 OBJECTS = $(TOP_OBJ) $(BUILTINS_OBJ) $(GLOB_OBJ) $(TILDE_OBJ) $(SH_OBJ) $(RL_OBJ)
 
-LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --build-id=sha1 --hash-style=gnu \
           -z now \
           -rpath /lib -dynamic-linker /lib/ld-likeos.so \
           -L$(LIBC_DIR) -L$(RTLD_DIR) -L$(NCURSES_DIR)

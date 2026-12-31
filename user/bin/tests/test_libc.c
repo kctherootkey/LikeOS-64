@@ -7680,7 +7680,12 @@ static void test_ptrace_hwwatchpoint(void)
 
 	/* Arm a write watchpoint on a user address, four bytes wide.
 	 * DR7: L0 enabled (bit 0), RW0=01 (write), LEN0=11 (4 bytes). */
-	unsigned long watched = 0x400000; /* in the tracee's text mapping */
+	struct ptrace_regs regs;
+	memset(&regs, 0, sizeof(regs));
+	rc = ptrace(PTRACE_GETREGS, pid, &regs, 0);
+	test_result("GETREGS on a fresh image names an instruction",
+		    rc == 0 && regs.rip != 0);
+	unsigned long watched = regs.rip & ~7UL; /* in the tracee's text */
 	for (int i = 0; i < 8; i++)
 		db.dr[i] = 0;
 	db.dr[0] = watched;
@@ -8436,6 +8441,104 @@ static void test_user_gs_base(void)
 	test_result("a signal handler at an impossible address: SIGSEGV",
 		    pid > 0 && waitpid(pid, &st, 0) == pid &&
 			    WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+}
+
+/* SGDT, SIDT, SMSW, SLDT and STR tell a program where the kernel's tables are.
+ * A processor with UMIP refuses them; the kernel then gives an answer that is
+ * always the same, and the program goes on.  Without UMIP they just work. */
+struct table_answer {
+	unsigned char gdt[10], idt[10];
+	unsigned long msw, ldt, tr;
+	unsigned short msw_mem;
+};
+
+static void ask_tables(struct table_answer *t)
+{
+	memset(t, 0x5A, sizeof(*t));
+	__asm__ volatile("sgdt %0" : "=m"(t->gdt));
+	__asm__ volatile("sidt %0" : "=m"(t->idt));
+	__asm__ volatile("smsw %0" : "=r"(t->msw));
+	__asm__ volatile("smsw %0" : "=m"(t->msw_mem));
+	__asm__ volatile("sldt %k0" : "=r"(t->ldt));
+	__asm__ volatile("str %k0" : "=r"(t->tr));
+}
+
+static void *table_fault_at;
+
+static void table_fault(int sig, siginfo_t *si, void *ctx)
+{
+	(void)ctx;
+	_exit(sig == SIGSEGV && si->si_addr == table_fault_at ? 0 : 2);
+}
+
+static void test_table_instructions(void)
+{
+	unsigned int a = 7, b = 0, c = 0, d = 0;
+	struct table_answer one, two;
+	unsigned long gdt, idt;
+	int st = 0, umip = 0;
+	char *page;
+	pid_t pid;
+
+	printf("\n[TEST] SGDT, SIDT, SMSW, SLDT, STR in a program\n");
+
+	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+			 : "a"(0), "c"(0));
+	if (a >= 7) {
+		__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+				 : "a"(7), "c"(0));
+		umip = c >> 2 & 1;
+	}
+	ask_tables(&one);
+	ask_tables(&two);
+	test_result("the program goes on behind them", 1);
+	memcpy(&gdt, one.gdt + 2, sizeof(gdt));
+	memcpy(&idt, one.idt + 2, sizeof(idt));
+	printf("  UMIP %s: GDT 0x%lx, IDT 0x%lx, CR0 0x%lx, LDT 0x%lx, TR 0x%lx\n",
+	       umip ? "on" : "not there", gdt, idt, one.msw, one.ldt, one.tr);
+	test_result("protected mode and paging, as SMSW has it",
+		    (one.msw & 0x80000001UL) == 0x80000001UL &&
+			    one.msw_mem == (one.msw & 0xFFFF));
+	if (!umip)
+		return;
+	test_result("they give the same answer twice",
+		    memcmp(&one, &two, sizeof(one)) == 0);
+	test_result("SGDT and SIDT tell no real address",
+		    gdt == 0xFFFFFFFFFFFE0000UL && idt == 0xFFFFFFFFFFFF0000UL &&
+			    !one.gdt[0] && !one.gdt[1] && !one.idt[0] &&
+			    !one.idt[1]);
+	test_result("SMSW, SLDT and STR give constants",
+		    one.msw == 0x80050033UL && !one.ldt && one.tr == 0x28);
+
+	/* The answer goes where the program itself could write. */
+	page = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (page == MAP_FAILED) {
+		test_fail("SIDT: no memory");
+		return;
+	}
+	mprotect(page + 4096, 4096, PROT_READ);
+	for (int i = 0; i < 2; i++) {
+		char *to = i ? page + 4096 - 4 : NULL;
+
+		pid = fork();
+		if (pid == 0) {
+			struct sigaction sa;
+
+			memset(&sa, 0, sizeof(sa));
+			sa.sa_sigaction = table_fault;
+			sa.sa_flags = SA_SIGINFO;
+			sigaction(SIGSEGV, &sa, NULL);
+			table_fault_at = i ? page + 4096 : NULL;
+			__asm__ volatile("sidt (%0)" : : "r"(to) : "memory");
+			_exit(1);
+		}
+		test_result(i ? "SIDT across the edge of a read-only page: SIGSEGV there" :
+				"SIDT to address 0: SIGSEGV there",
+			    pid > 0 && waitpid(pid, &st, 0) == pid &&
+				    WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	}
+	munmap(page, 8192);
 }
 
 static void test_ptrace_regs_and_mem(void)
@@ -20398,6 +20501,42 @@ static void *afd_writer(void *arg)
 	return NULL;
 }
 
+/* read(), write() and lseek() on a memfd of 16384 bytes that starts with
+ * "shared"; it is the same afterwards. */
+static void test_memfd_io(int mfd)
+{
+	char b[16] = "", *m;
+	int fl = fcntl(mfd, F_GETFL), ok;
+	struct stat st;
+
+	test_result("a memfd is read with pread()",
+		    pread(mfd, b, 7, 0) == 7 && strcmp(b, "shared") == 0);
+	test_result("pwrite() across a page boundary",
+		    pwrite(mfd, "0123456789", 10, 4091) == 10);
+	m = mmap(NULL, 8192, PROT_READ, MAP_SHARED, mfd, 0);
+	test_result("... and a mapping sees it",
+		    m != MAP_FAILED && memcmp(m + 4091, "0123456789", 10) == 0);
+	if (m != MAP_FAILED)
+		munmap(m, 8192);
+	ok = lseek(mfd, 4093, SEEK_SET) == 4093 && read(mfd, b, 4) == 4 &&
+	     memcmp(b, "2345", 4) == 0 && lseek(mfd, 0, SEEK_CUR) == 4097;
+	test_result("lseek() and read() move the position", ok);
+	test_result("SEEK_END, and reading there is the end",
+		    lseek(mfd, 0, SEEK_END) == 16384 && read(mfd, b, 4) == 0);
+	test_result("write() at the end makes it longer",
+		    write(mfd, "end", 3) == 3 && fstat(mfd, &st) == 0 &&
+			    st.st_size == 16387);
+	lseek(mfd, 0, SEEK_SET);
+	fcntl(mfd, F_SETFL, fl | O_APPEND);
+	ok = write(mfd, "app", 3) == 3 && pread(mfd, b, 6, 16384) == 6 &&
+	     memcmp(b, "endapp", 6) == 0;
+	fcntl(mfd, F_SETFL, fl);
+	test_result("O_APPEND writes at the end", ok);
+	errno = 0;
+	test_result("a bad buffer is EFAULT",
+		    pwrite(mfd, (const void *)8, 4, 0) == -1 && errno == EFAULT);
+}
+
 static void test_anonfd(void)
 {
 	printf("\n[TEST] eventfd / timerfd / signalfd / memfd\n");
@@ -20524,7 +20663,11 @@ static void test_anonfd(void)
 		test_result("shrinking a SHRINK-sealed memfd fails",
 			    ftruncate(mfd, 4096) < 0);
 		test_result("growing it still works", ftruncate(mfd, 16384) == 0);
+		test_memfd_io(mfd);
 		fcntl(mfd, F_ADD_SEALS, F_SEAL_WRITE);
+		errno = 0;
+		test_result("write() to a WRITE-sealed memfd is EPERM",
+			    pwrite(mfd, "x", 1, 0) == -1 && errno == EPERM);
 		errno = 0;
 		void *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
 		test_result("writable mapping of a WRITE-sealed memfd is EPERM",
@@ -29805,6 +29948,229 @@ static void tt_notify(sigval_t v)
 	sem_post(&tt_sem);
 }
 
+/* ---- the timers of timer_create() ---- */
+
+static volatile sig_atomic_t pt_calls, pt_code, pt_value;
+
+static void pt_handler(int sig, siginfo_t *info, void *uc)
+{
+	(void)sig;
+	(void)uc;
+	pt_calls++;
+	pt_code = info->si_code;
+	pt_value = info->si_int;
+}
+
+static struct itimerspec pt_time(long value_ms, long interval_ms)
+{
+	struct itimerspec v = {
+		{ interval_ms / 1000, interval_ms % 1000 * 1000000 },
+		{ value_ms / 1000, value_ms % 1000 * 1000000 }
+	};
+
+	return v;
+}
+
+static void test_posix_timers(void)
+{
+	struct sigaction sa, old;
+	struct sigevent sev;
+	struct itimerspec v, was;
+	struct timespec wait = { 2, 0 }, none = { 0, 0 }, now;
+	siginfo_t info;
+	sigset_t set, oldset;
+	timer_t t, t2;
+	int st = -1, n, fd;
+	pid_t pid;
+
+	printf("\n--- timer_create: signals, overruns, clocks ---\n");
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = pt_handler;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGUSR2, &sa, &old);
+	memset(&sev, 0, sizeof(sev));
+	sev.sigev_notify = SIGEV_SIGNAL;
+	sev.sigev_signo = SIGUSR2;
+	sev.sigev_value.sival_int = 4242;
+	if (timer_create(CLOCK_MONOTONIC, &sev, &t) != 0) {
+		test_fail("timer_create(CLOCK_MONOTONIC)");
+		sigaction(SIGUSR2, &old, NULL);
+		return;
+	}
+
+	/* Once. */
+	pt_calls = 0;
+	v = pt_time(30, 0);
+	timer_settime(t, 0, &v, NULL);
+	n = timer_gettime(t, &was) == 0 && was.it_value.tv_sec == 0 &&
+	    was.it_value.tv_nsec > 0 && was.it_value.tv_nsec <= 30000000;
+	test_result("timer_gettime tells what is left", n);
+	for (int i = 0; i < 200 && !pt_calls; i++)
+		usleep(5000);
+	usleep(80000);
+	test_result("a one-shot timer sends its signal once", pt_calls == 1);
+	test_result("... with SI_TIMER and its value",
+		    pt_code == SI_TIMER && pt_value == 4242);
+	test_result("... and is not armed afterwards",
+		    timer_gettime(t, &was) == 0 && was.it_value.tv_sec == 0 &&
+			    was.it_value.tv_nsec == 0);
+
+	/* Nobody takes the signal: one is queued, the rest is counted. */
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &set, &oldset);
+	v = pt_time(10, 10);
+	timer_settime(t, 0, &v, NULL);
+	usleep(205000);
+	n = sigtimedwait(&set, &info, &wait);
+	test_result("a blocked timer signal waits for sigtimedwait()",
+		    n == SIGUSR2 && info.si_code == SI_TIMER);
+	n = timer_getoverrun(t);
+	printf("  overruns in 205 ms at 10 ms: %d\n", n);
+	test_result("timer_getoverrun counts what was missed",
+		    n >= 19 && n < 1000);
+	v = pt_time(0, 0);
+	timer_settime(t, 0, &v, &was);
+	test_result("timer_settime returns the interval that was",
+		    was.it_interval.tv_nsec == 10000000);
+	while (sigtimedwait(&set, &info, &none) > 0)
+		;
+	usleep(50000);
+	test_result("a disarmed timer sends nothing",
+		    sigtimedwait(&set, &info, &none) == -1);
+
+	/* Read from a signalfd. */
+	fd = signalfd(-1, &set, 0);
+	v = pt_time(5, 0);
+	timer_settime(t, 0, &v, NULL);
+	{
+		struct signalfd_siginfo ssi;
+		struct pollfd pf = { fd, POLLIN, 0 };
+
+		memset(&ssi, 0, sizeof(ssi));
+		n = poll(&pf, 1, 2000) == 1 &&
+		    read(fd, &ssi, sizeof(ssi)) == (ssize_t)sizeof(ssi);
+		test_result("a signalfd describes the timer's signal",
+			    n && ssi.ssi_code == SI_TIMER && ssi.ssi_int == 4242 &&
+				    ssi.ssi_overrun == 0);
+	}
+	close(fd);
+
+	/* A time of day, and one that is over. */
+	if (timer_create(CLOCK_REALTIME, &sev, &t2) == 0) {
+		clock_gettime(CLOCK_REALTIME, &now);
+		v = pt_time(0, 0);
+		v.it_value = now;
+		v.it_value.tv_nsec += 50000000;
+		if (v.it_value.tv_nsec >= 1000000000) {
+			v.it_value.tv_nsec -= 1000000000;
+			v.it_value.tv_sec++;
+		}
+		timer_settime(t2, TIMER_ABSTIME, &v, NULL);
+		n = sigtimedwait(&set, &info, &wait);
+		clock_gettime(CLOCK_REALTIME, &now);
+		test_result("TIMER_ABSTIME on CLOCK_REALTIME, not early",
+			    n == SIGUSR2 &&
+				    (now.tv_sec > v.it_value.tv_sec ||
+				     (now.tv_sec == v.it_value.tv_sec &&
+				      now.tv_nsec >= v.it_value.tv_nsec)));
+		v.it_value.tv_sec = 1;
+		timer_settime(t2, TIMER_ABSTIME, &v, NULL);
+		test_result("... and at once for a time that is over",
+			    sigtimedwait(&set, &info, &wait) == SIGUSR2);
+		timer_delete(t2);
+	} else {
+		test_fail("timer_create(CLOCK_REALTIME)");
+	}
+
+	/* Processor time. */
+	if (timer_create(CLOCK_PROCESS_CPUTIME_ID, &sev, &t2) == 0) {
+		struct timespec from, to;
+
+		v = pt_time(60, 0);
+		timer_settime(t2, 0, &v, NULL);
+		usleep(150000);
+		n = sigtimedwait(&set, &info, &none) == -1;
+		clock_gettime(CLOCK_MONOTONIC, &from);
+		do
+			clock_gettime(CLOCK_MONOTONIC, &to);
+		while (sigtimedwait(&set, &info, &none) == -1 &&
+		       to.tv_sec - from.tv_sec < 5);
+		test_result("a timer on processor time does not count sleep",
+			    n && to.tv_sec - from.tv_sec < 5);
+		timer_delete(t2);
+	} else {
+		test_fail("timer_create(CLOCK_PROCESS_CPUTIME_ID)");
+	}
+
+	/* What is refused, and what a child has. */
+	errno = 0;
+	test_result("timer_create on no clock is EINVAL",
+		    timer_create((clockid_t)77, &sev, &t2) == -1 &&
+			    errno == EINVAL);
+	v = pt_time(1, 0);
+	v.it_value.tv_nsec = 1000000000;
+	errno = 0;
+	test_result("timer_settime with 10^9 nanoseconds is EINVAL",
+		    timer_settime(t, 0, &v, NULL) == -1 && errno == EINVAL);
+	v = pt_time(20, 0);
+	timer_settime(t, 0, &v, NULL);
+	pid = fork();
+	if (pid == 0) {
+		struct itimerspec mine;
+		struct timespec w = { 0, 100000000 };
+
+		_exit((timer_gettime(t, &mine) == -1 && errno == EINVAL ? 0 : 1) |
+		      (sigtimedwait(&set, &info, &w) == -1 ? 0 : 2));
+	}
+	waitpid(pid, &st, 0);
+	test_result("a child does not have its parent's timers",
+		    WIFEXITED(st) && WEXITSTATUS(st) == 0);
+	test_result("... and the parent keeps them",
+		    sigtimedwait(&set, &info, &wait) == SIGUSR2);
+	test_result("timer_delete", timer_delete(t) == 0);
+	errno = 0;
+	test_result("... and then it is gone",
+		    timer_delete(t) == -1 && errno == EINVAL);
+	while (sigtimedwait(&set, &info, &none) > 0)
+		;
+	sigprocmask(SIG_SETMASK, &oldset, NULL);
+	sigaction(SIGUSR2, &old, NULL);
+}
+
+/* A socket's name in /dev, as syslog has one. */
+static void test_dev_socket(void)
+{
+	struct sockaddr_un un = { .sun_family = AF_UNIX };
+	int a, b, ok;
+	struct stat st;
+	char c = 0;
+
+	if (geteuid() != 0) {
+		printf("  (a socket in /dev skipped: not root)\n");
+		return;
+	}
+	snprintf(un.sun_path, sizeof(un.sun_path), "/dev/testlibc-%d", getpid());
+	a = socket(AF_UNIX, SOCK_DGRAM, 0);
+	b = socket(AF_UNIX, SOCK_DGRAM, 0);
+	ok = bind(a, (struct sockaddr *)&un, sizeof(un)) == 0;
+	test_result("bind() makes a socket in /dev",
+		    ok && lstat(un.sun_path, &st) == 0 && S_ISSOCK(st.st_mode));
+	test_result("... that can be sent to",
+		    ok && sendto(b, "x", 1, 0, (struct sockaddr *)&un,
+				 sizeof(un)) == 1 &&
+			    recv(a, &c, 1, MSG_DONTWAIT) == 1 && c == 'x');
+	errno = 0;
+	test_result("... and open() of it is ENXIO",
+		    ok && open(un.sun_path, O_RDWR) == -1 && errno == ENXIO);
+	test_result("... and unlink() removes it",
+		    unlink(un.sun_path) == 0 && lstat(un.sun_path, &st) == -1);
+	close(a);
+	close(b);
+}
+
 /* Pipe O_NONBLOCK on write, timer_create(SIGEV_THREAD), tcdrain/tcflush/
  * tcsendbreak, sem_open, shmat on a segment marked for removal. */
 static void test_posix_gaps(void)
@@ -30975,10 +31341,19 @@ static void test_libc_gaps(void)
 			    quotactl(QCMD(Q_GETQUOTA, 0), "/", 0, NULL) == -1 &&
 			    errno == ENOSYS && fanotify_init(0, 0) == -1 &&
 			    errno == ENOSYS);
+	/* Setting one is test_aslr()'s; a kernel without the call has the
+	 * native one only. */
 	errno = 0;
-	test_result("personality: native query, others EINVAL",
-		    personality(0xffffffffUL) == PER_LINUX &&
-			    personality(PER_LINUX32) == -1 && errno == EINVAL);
+	if (syscall(SYS_personality, 0xffffffffUL) == -1 && errno == ENOSYS) {
+		errno = 0;
+		test_result("personality: native query, others EINVAL",
+			    personality(0xffffffffUL) == PER_LINUX &&
+				    personality(PER_LINUX32) == -1 &&
+				    errno == EINVAL);
+	} else {
+		test_result("personality: the query answers the native type",
+			    (personality(0xffffffffUL) & PER_MASK) == PER_LINUX);
+	}
 	test_result("setfsuid/setfsgid change nothing",
 		    setfsuid(4321) == (int)geteuid() &&
 			    setfsgid(4321) == (int)getegid() &&
@@ -31974,6 +32349,8 @@ static void test_browser_platform(void)
 	test_fd_names_dev_inodes_setfl();
 	test_net_mreqn_ethtool();
 	test_shm_ipc_info();
+	test_posix_timers();
+	test_dev_socket();
 	test_posix_gaps();
 	test_passcred();
 	test_proc_self_exe();
@@ -31982,6 +32359,1848 @@ static void test_browser_platform(void)
 	test_syscall_write_readonly_page();
 	test_libc_gaps();
 	test_sandbox_headers();
+}
+
+/* ======================================================================
+ * Address space layout: every program start gets another one, fork and
+ * threads keep it, and none of it can be used to reach the kernel's half
+ *
+ * Needs a kernel that has /proc/sys/kernel/randomize_va_space.  Where a
+ * program finds itself is asked of the program: testlibc runs itself as
+ * "testlibc __aslr", which writes one struct aslr_probe to stdout.
+ * ====================================================================== */
+#define ASLR_SYSCTL "/proc/sys/kernel/randomize_va_space"
+#define ASLR_BITS_SYSCTL "/proc/sys/vm/mmap_rnd_bits"
+#define ASLR_MAGIC 0x41534c5250524f42UL
+#define ASLR_RUNS 64
+#define ASLR_OTHER_UID 1000
+
+enum {
+	AS_MAIN,   /* the program's image */
+	AS_LDSO,   /* the loader */
+	AS_LIBC,   /* the C library */
+	AS_LIB2,   /* another library (libpam) */
+	AS_VDSO,
+	AS_VVAR,   /* the clock data page beside it */
+	AS_BRK,    /* where the heap starts */
+	AS_STACK,  /* the stack pointer at entry */
+	/* From here on: made by the probe itself, new in every process. */
+	AS_MMAP,   /* mmap(NULL) */
+	AS_TSTACK, /* a thread's stack */
+	AS_MALLOC, /* a malloc() block that is a mapping of its own */
+	AS_N,
+	AS_NKEPT = AS_MMAP /* those a fork or a thread shares */
+};
+
+static const char *const aslr_names[AS_N] = {
+	"program image", "ld.so", "libc", "second library", "vDSO", "vvar",
+	"heap", "stack", "mmap(NULL)", "thread stack", "large malloc block",
+};
+
+/* Of the page number's bits, how many must differ between the runs: two less
+ * than are random by default (28 in the program and all mappings, 22 in the
+ * stack, 18 in the distance of the heap from the program). */
+static const int aslr_min_bits[AS_N] = { 26, 26, 26, 26, 24, 24,
+					 16, 20, 26, 26, 26 };
+
+/* Areas with a random place each: whoever knows the one must not know the
+ * other.  Compared are the lower 22 bits of the distance in pages, as many as
+ * the area with the least of them has, so that a random number shared by the
+ * two is found also if one of them takes only a part of it.  The libraries
+ * and ld.so do stand at fixed distances from each other. */
+#define ASLR_APART_BITS 22
+static const struct {
+	int a, b, min_bits;
+} aslr_apart[] = {
+	{ AS_MAIN, AS_LIBC, 20 }, { AS_STACK, AS_LIBC, 20 },
+	{ AS_STACK, AS_MAIN, 20 }, { AS_VDSO, AS_LIBC, 8 },
+	{ AS_VDSO, AS_STACK, 8 },
+};
+
+#define ASLR_MAPS_SORTED 0x01  /* in order, nothing overlaps */
+#define ASLR_MAPS_NAMED 0x02   /* [heap], and one [stack] [vdso] [vvar] */
+#define ASLR_MAPS_COMPLETE 0x04 /* every address above lies in its mapping */
+#define ASLR_MAPS_USER 0x08    /* nothing in the kernel's half */
+#define ASLR_MAPS_WRITABLE 0x10 /* .data and used stack are there, too */
+#define ASLR_MAPS_TAKEN 0x20   /* no new mapping fits over any of it */
+#define ASLR_MAPS_ALL 0x3f
+
+/* A variable in the part of the program that is a private copy of the file. */
+static volatile int aslr_data = 1;
+#define ASLR_STACK_USED (1UL << 20)
+
+struct aslr_probe {
+	unsigned long magic;
+	unsigned long a[AS_N];
+	unsigned long prog_end; /* behind the program's last segment */
+	int persona;
+	int maps; /* ASLR_MAPS_ */
+	int clock_ok;
+};
+
+struct aslr_map {
+	unsigned long start, end;
+	char name[80];
+};
+static struct aslr_map aslr_maps[2048];
+
+/* The whole of a /proc file; NULL if it cannot be read.  free() it. */
+static char *aslr_slurp(const char *path)
+{
+	size_t cap = 65536, len = 0;
+	char *b = malloc(cap);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t r = -1;
+
+	while (b && fd >= 0 && (r = read(fd, b + len, cap - len - 1)) > 0) {
+		len += (size_t)r;
+		if (cap - len < 4096) {
+			char *n = realloc(b, cap *= 2);
+
+			if (!n)
+				break;
+			b = n;
+		}
+	}
+	if (fd >= 0)
+		close(fd);
+	if (r < 0) {
+		free(b);
+		return NULL;
+	}
+	b[len] = '\0';
+	return b;
+}
+
+/* /proc/self/maps into aslr_maps; the number of mappings. */
+static int aslr_read_maps(void)
+{
+	char *b = aslr_slurp("/proc/self/maps");
+	int n = 0;
+
+	for (char *l = b; l && *l && n < 2048;) {
+		struct aslr_map *m = &aslr_maps[n];
+		char *nl = strchr(l, '\n');
+
+		if (nl)
+			*nl = '\0';
+		m->name[0] = '\0';
+		if (sscanf(l, "%lx-%lx %*s %*s %*s %*s %79[^\n]", &m->start,
+			   &m->end, m->name) >= 2)
+			n++;
+		l = nl ? nl + 1 : NULL;
+	}
+	free(b);
+	return n;
+}
+
+static const struct aslr_map *aslr_map_named(int n, const char *name)
+{
+	for (int i = 0; i < n; i++)
+		if (strcmp(aslr_maps[i].name, name) == 0)
+			return &aslr_maps[i];
+	return NULL;
+}
+
+/* Is `addr' in a mapping, one whose name contains `name'? */
+static int aslr_mapped(int n, unsigned long addr, const char *name)
+{
+	for (int i = 0; i < n; i++)
+		if (addr >= aslr_maps[i].start && addr < aslr_maps[i].end)
+			return strstr(aslr_maps[i].name, name) != NULL;
+	return 0;
+}
+
+static unsigned long aslr_lib_base(const void *fn)
+{
+	Dl_info info;
+
+	memset(&info, 0, sizeof(info));
+	return dladdr(fn, &info) ? (unsigned long)info.dli_fbase : 0;
+}
+
+/* The clock through the vDSO and through the kernel. */
+static int aslr_clock_ok(void)
+{
+	struct timespec a, k, b;
+
+	for (int i = 0; i < 20; i++) {
+		if (clock_gettime(CLOCK_MONOTONIC, &a) != 0 ||
+		    syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &k) != 0 ||
+		    clock_gettime(CLOCK_MONOTONIC, &b) != 0)
+			return 0;
+		long long ta = a.tv_sec * 1000000000LL + a.tv_nsec;
+		long long tk = k.tv_sec * 1000000000LL + k.tv_nsec;
+		long long tb = b.tv_sec * 1000000000LL + b.tv_nsec;
+		if (!(ta <= tk && tk <= tb))
+			return 0;
+	}
+	return 1;
+}
+
+/* Use more than ASLR_STACK_USED of the stack, once. */
+static void __attribute__((noinline)) aslr_use_stack(void)
+{
+	volatile char room[ASLR_STACK_USED + 4096];
+
+	room[0] = 1;
+	(void)room[0];
+}
+
+/* Is the page at `addr' in use for the kernel, too: does it refuse to put a
+ * mapping there that must not replace anything? */
+static int aslr_taken(unsigned long addr)
+{
+	void *page = (void *)(addr & ~4095UL);
+	void *m = mmap(page, 4096, PROT_NONE,
+		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+
+	if (m == MAP_FAILED)
+		return errno == EEXIST;
+	if (m != page)
+		munmap(m, 4096);
+	return 0;
+}
+
+/* A thread's stack, and what the thread sees of the maps. */
+static void *aslr_thread(void *arg)
+{
+	unsigned long *at = arg;
+	volatile char here = 1;
+
+	*at = (unsigned long)&here & ~4095UL;
+	return NULL;
+}
+
+/* Fill `p' in for the calling process, whose main thread has called
+ * aslr_use_stack().  `argv' is main()'s: it begins right above the stack
+ * pointer the kernel started the program with. */
+static void aslr_probe_self(struct aslr_probe *p, char **argv)
+{
+	const Elf64_Phdr *ph = (const Elf64_Phdr *)getauxval(AT_PHDR);
+	unsigned long phnum = getauxval(AT_PHNUM), bias = 0;
+	const struct aslr_map *m;
+	pthread_t t;
+
+	memset(p, 0, sizeof(*p));
+	p->magic = ASLR_MAGIC;
+	p->persona = personality(0xffffffffUL);
+	p->clock_ok = aslr_clock_ok();
+	for (unsigned long i = 0; ph && i < phnum; i++)
+		if (ph[i].p_type == PT_PHDR)
+			bias = (unsigned long)ph - ph[i].p_vaddr;
+	for (unsigned long i = 0; ph && i < phnum; i++) {
+		unsigned long e = bias + ph[i].p_vaddr + ph[i].p_memsz;
+
+		if (ph[i].p_type == PT_LOAD && e > p->prog_end)
+			p->prog_end = e;
+	}
+	p->prog_end = (p->prog_end + 4095) & ~4095UL;
+
+	p->a[AS_MAIN] = (unsigned long)ph & ~4095UL;
+	p->a[AS_LDSO] = getauxval(AT_BASE);
+	p->a[AS_LIBC] = aslr_lib_base((const void *)strtoul);
+	p->a[AS_LIB2] = aslr_lib_base((const void *)pam_start);
+	p->a[AS_VDSO] = getauxval(AT_SYSINFO_EHDR);
+	p->a[AS_STACK] = (unsigned long)(argv - 1);
+
+	void *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	void *big = malloc(4UL << 20);
+	void *small = malloc(64); /* so that there is a heap to be named */
+
+	p->a[AS_MMAP] = map == MAP_FAILED ? 0 : (unsigned long)map;
+	p->a[AS_MALLOC] = (unsigned long)big & ~4095UL;
+	if (pthread_create(&t, NULL, aslr_thread, &p->a[AS_TSTACK]) == 0)
+		pthread_join(t, NULL);
+
+	int n = aslr_read_maps();
+	int ok = n > 0, named = 1, user = 1;
+	static const char *const names[] = { "[heap]", "[stack]", "[vdso]",
+					     "[vvar]" };
+
+	for (int i = 0; i < n; i++) {
+		if (aslr_maps[i].start >= aslr_maps[i].end ||
+		    (i && aslr_maps[i].start < aslr_maps[i - 1].end))
+			ok = 0;
+		/* (a kernel may show a fixed page up there, never readable) */
+		if (aslr_maps[i].end > 0x800000000000UL &&
+		    strcmp(aslr_maps[i].name, "[vsyscall]") != 0)
+			user = 0;
+	}
+	for (size_t k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
+		int seen = 0;
+
+		for (int i = 0; i < n; i++)
+			seen += strcmp(aslr_maps[i].name, names[k]) == 0;
+		/* A heap grown after a fork may be shown in two pieces. */
+		if (k == 0 ? seen < 1 : seen != 1)
+			named = 0;
+	}
+	m = aslr_map_named(n, "[vvar]");
+	p->a[AS_VVAR] = m ? m->start : 0;
+	m = aslr_map_named(n, "[heap]");
+	p->a[AS_BRK] = m ? m->start : 0;
+	p->maps = (ok ? ASLR_MAPS_SORTED : 0) | (named ? ASLR_MAPS_NAMED : 0) |
+		  (user ? ASLR_MAPS_USER : 0);
+	if (aslr_mapped(n, p->a[AS_MAIN], "/") &&
+	    aslr_mapped(n, p->prog_end - 1, "") &&
+	    aslr_mapped(n, p->a[AS_LDSO], "ld-likeos.so") &&
+	    aslr_mapped(n, p->a[AS_LIBC], "libc.so") &&
+	    aslr_mapped(n, p->a[AS_LIB2], "libpam") &&
+	    aslr_mapped(n, p->a[AS_VDSO], "[vdso]") &&
+	    aslr_mapped(n, p->a[AS_STACK], "[stack]") &&
+	    aslr_mapped(n, (unsigned long)small, "[heap]") &&
+	    aslr_mapped(n, p->a[AS_MMAP], "") &&
+	    aslr_mapped(n, p->a[AS_MALLOC], "") &&
+	    aslr_mapped(n, p->a[AS_TSTACK], ""))
+		p->maps |= ASLR_MAPS_COMPLETE;
+
+	unsigned long data = (unsigned long)&aslr_data;
+	unsigned long ld_data = (unsigned long)dlsym(RTLD_DEFAULT, "_r_debug");
+	unsigned long deep = p->a[AS_STACK] - ASLR_STACK_USED;
+
+	if (aslr_mapped(n, data, "/") &&
+	    aslr_mapped(n, ld_data, "ld-likeos.so") &&
+	    aslr_mapped(n, deep, "[stack]"))
+		p->maps |= ASLR_MAPS_WRITABLE;
+	int taken = aslr_taken(data) && aslr_taken(ld_data) && aslr_taken(deep);
+
+	for (int i = 0; i < AS_N; i++)
+		taken = taken && aslr_taken(p->a[i]);
+	if (taken && aslr_data == 1)
+		p->maps |= ASLR_MAPS_TAKEN;
+	if (map != MAP_FAILED)
+		munmap(map, 4096);
+	free(small);
+	free(big);
+}
+
+/* The hidden mode "testlibc __aslr". */
+static int aslr_probe_main(char **argv)
+{
+	struct aslr_probe p;
+
+	aslr_use_stack();
+	aslr_probe_self(&p, argv);
+	return write(1, &p, sizeof(p)) == (ssize_t)sizeof(p) ? 0 : 1;
+}
+
+#define ASLR_VIA_SHELL 1
+#define ASLR_RUN_TIMEOUT_MS 10000
+
+/* Run the program `path' (testlibc or a copy of it) as a probe, with
+ * ADDR_NO_RANDOMIZE set or cleared, as user `uid' unless that is -1.  0 if it
+ * reported in time. */
+static int aslr_run(const char *path, int fixed, int uid, int how,
+		    struct aslr_probe *out)
+{
+	int fd[2], st = 0;
+	size_t got = 0;
+	ssize_t r = 0;
+
+	memset(out, 0, sizeof(*out));
+	if (pipe(fd) != 0)
+		return -1;
+	pid_t pid = fork();
+	if (pid == 0) {
+		unsigned long pers = (unsigned long)personality(0xffffffffUL);
+
+		pers &= ~(unsigned long)ADDR_NO_RANDOMIZE;
+		if (fixed)
+			pers |= ADDR_NO_RANDOMIZE;
+		dup2(fd[1], 1);
+		close(fd[0]);
+		if (fd[1] != 1)
+			close(fd[1]);
+		if (uid != -1 && (setgid((gid_t)uid) != 0 ||
+				  setuid((uid_t)uid) != 0))
+			_exit(120);
+		if (personality(pers) < 0)
+			_exit(121);
+		/* The shell starts it as a child of its own ("; exit" keeps it
+		 * from replacing itself). */
+		if (how == ASLR_VIA_SHELL)
+			execl("/bin/sh", "sh", "-c", "\"$0\" __aslr; exit $?",
+			      path, (char *)NULL);
+		else
+			execl(path, "testlibc", "__aslr", (char *)NULL);
+		_exit(122);
+	}
+	close(fd[1]);
+	/* Up to the end of the file, which is the end of the program. */
+	while (pid > 0) {
+		struct pollfd pfd = { .fd = fd[0], .events = POLLIN };
+		char more;
+		int ready = poll(&pfd, 1, ASLR_RUN_TIMEOUT_MS);
+
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready <= 0) {
+			printf("  a probe does not come to its end, killed\n");
+			kill(pid, SIGKILL);
+			got = 0;
+			break;
+		}
+		r = got < sizeof(*out) ?
+			    read(fd[0], (char *)out + got, sizeof(*out) - got) :
+			    read(fd[0], &more, 1);
+		if (r <= 0)
+			break;
+		got += (size_t)r;
+	}
+	close(fd[0]);
+	if (pid < 0 || waitpid(pid, &st, 0) != pid)
+		return -1;
+	return got == sizeof(*out) && out->magic == ASLR_MAGIC &&
+			       WIFEXITED(st) && WEXITSTATUS(st) == 0 ?
+		       0 :
+		       -1;
+}
+
+static int aslr_bits(unsigned long v)
+{
+	int n = 0;
+
+	for (; v; v &= v - 1)
+		n++;
+	return n;
+}
+
+/* The two runs agree on everything from the first to before `upto'. */
+static int aslr_same(const struct aslr_probe *a, const struct aslr_probe *b,
+		     int upto)
+{
+	for (int i = 0; i < upto; i++)
+		if (!a->a[i] || a->a[i] != b->a[i])
+			return 0;
+	return 1;
+}
+
+/* In how many bits of the page number the runs differ in `area'; *range is
+ * how far apart the lowest and the highest page are. */
+static int aslr_vary(const struct aslr_probe *r, int n, int area,
+		     unsigned long *range)
+{
+	unsigned long lo = ~0UL, hi = 0, vary = 0;
+
+	for (int i = 0; i < n; i++) {
+		unsigned long page = r[i].a[area] >> 12;
+
+		vary |= page ^ (r[0].a[area] >> 12);
+		lo = page < lo ? page : lo;
+		hi = page > hi ? page : hi;
+	}
+	*range = n ? hi - lo : 0;
+	return aslr_bits(vary);
+}
+
+/* The signals that end testlibc from outside, held back while there is
+ * something to clean up.  One that is ignored is left alone: once blocked it
+ * would be received all the same. */
+static void aslr_end_signals(sigset_t *set)
+{
+	static const int ends[] = { SIGINT, SIGTERM, SIGHUP };
+
+	sigemptyset(set);
+	for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+		struct sigaction sa;
+
+		if (sigaction(ends[i], NULL, &sa) == 0 &&
+		    sa.sa_handler != SIG_IGN)
+			sigaddset(set, ends[i]);
+	}
+}
+
+/* Run fn(arg) in a child.  The caller has blocked aslr_end_signals(), `old'
+ * is the mask from before.  When one of them arrives the child is ended and
+ * the signal returned: the caller cleans up, restores the mask and raises it
+ * again.  Otherwise 0. */
+static int aslr_in_child(void (*fn)(void *), void *arg, const sigset_t *old)
+{
+	const struct timespec tick = { 0, 20000000 };
+	sigset_t set;
+	int sig = 0;
+
+	aslr_end_signals(&set);
+	fflush(stdout);
+	pid_t pid = fork();
+	if (pid == 0) {
+		sigprocmask(SIG_SETMASK, old, NULL);
+		fn(arg);
+		fflush(stdout);
+		_exit(0);
+	}
+	while (pid > 0 && waitpid(pid, NULL, WNOHANG) == 0) {
+		sig = sigtimedwait(&set, NULL, &tick);
+		if (sig > 0) {
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+			break;
+		}
+	}
+	return sig > 0 ? sig : 0;
+}
+
+/* The content of a small setting as a number; -1 if it cannot be read. */
+static int aslr_get(const char *path)
+{
+	char *b = aslr_slurp(path);
+	int v = b && b[0] >= '0' && b[0] <= '9' ? atoi(b) : -1;
+
+	free(b);
+	return v;
+}
+
+/* Write a setting; 0 or the error. */
+static int aslr_set(const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC), e = 0;
+
+	if (fd < 0)
+		return errno;
+	if (write(fd, val, strlen(val)) != (ssize_t)strlen(val))
+		e = errno ? errno : EIO;
+	close(fd);
+	return e;
+}
+
+static void aslr_test_runs(const char *self)
+{
+	static struct aslr_probe r[ASLR_RUNS];
+	int ran = 0, maps = ASLR_MAPS_ALL, clocks = 1, aligned = 1;
+	unsigned long low = 0;
+	char name[96];
+
+	for (int i = 0; i < ASLR_RUNS; i++)
+		if (aslr_run(self, 0, -1, 0, &r[ran]) == 0)
+			ran++;
+	snprintf(name, sizeof(name), "%d starts report their addresses",
+		 ASLR_RUNS);
+	test_result(name, ran == ASLR_RUNS);
+	if (ran < 2)
+		return;
+	for (int i = 0; i < ran; i++) {
+		maps &= r[i].maps;
+		clocks &= r[i].clock_ok;
+		if (!r[i].a[AS_STACK] || (r[i].a[AS_STACK] & 15))
+			aligned = 0;
+		low |= (r[i].a[AS_STACK] ^ r[0].a[AS_STACK]) & 0xff0;
+	}
+	/* Two of the runs may have the same address by chance (2^28 places, 2016
+	 * pairs), two pairs of them do not. */
+	for (int k = 0; k < AS_N; k++) {
+		unsigned long vary = 0;
+		int same = 0, missing = 0;
+
+		for (int i = 0; i < ran; i++) {
+			unsigned long v = r[i].a[k];
+
+			missing += v == 0;
+			for (int j = 0; j < i; j++)
+				same += r[j].a[k] == v;
+			/* Of the heap, its own distance from the program. */
+			if (k == AS_BRK)
+				vary |= (v - r[i].prog_end) ^
+					(r[0].a[k] - r[0].prog_end);
+			else
+				vary |= v ^ r[0].a[k];
+		}
+		int bits = aslr_bits(vary >> 12);
+
+		snprintf(name, sizeof(name),
+			 "%s: another address each time, %d bits of it vary",
+			 aslr_names[k], bits);
+		test_result(name, !missing && same <= 1 &&
+					  bits >= aslr_min_bits[k]);
+	}
+	for (size_t k = 0; k < sizeof(aslr_apart) / sizeof(aslr_apart[0]); k++) {
+		int a = aslr_apart[k].a, b = aslr_apart[k].b;
+		unsigned long vary = 0;
+
+		for (int i = 0; i < ran; i++)
+			vary |= ((r[i].a[a] >> 12) - (r[i].a[b] >> 12)) ^
+				((r[0].a[a] >> 12) - (r[0].a[b] >> 12));
+		int bits = aslr_bits(vary & ((1UL << ASLR_APART_BITS) - 1));
+
+		snprintf(name, sizeof(name),
+			 "%s and %s move independently, %d of %d bits vary",
+			 aslr_names[a], aslr_names[b], bits, ASLR_APART_BITS);
+		test_result(name, bits >= aslr_apart[k].min_bits);
+	}
+	test_result("the stack is 16-byte aligned at entry", aligned);
+	test_result("and its place inside the page varies",
+		    aslr_bits(low) >= 6);
+	test_result("/proc/self/maps is in order and nothing overlaps",
+		    maps & ASLR_MAPS_SORTED);
+	test_result("it names [heap], [stack], [vdso] and [vvar]",
+		    maps & ASLR_MAPS_NAMED);
+	test_result("every address used lies in a mapping of the right name",
+		    maps & ASLR_MAPS_COMPLETE);
+	test_result("and none in the kernel's half", maps & ASLR_MAPS_USER);
+	test_result("so do the data of the program and of ld.so, and used stack",
+		    maps & ASLR_MAPS_WRITABLE);
+	test_result("MAP_FIXED_NOREPLACE over any of these gives EEXIST",
+		    maps & ASLR_MAPS_TAKEN);
+	test_result("vDSO clocks agree with the kernel at every place", clocks);
+}
+
+struct aslr_thread_arg {
+	struct aslr_probe p;
+	char **argv;
+};
+
+static void *aslr_probe_thread(void *arg)
+{
+	struct aslr_thread_arg *a = arg;
+
+	aslr_probe_self(&a->p, a->argv);
+	return NULL;
+}
+
+/* A forked child and a thread have the addresses of the process. */
+static void aslr_test_kept(char **argv)
+{
+	static struct aslr_probe mine, child;
+	static struct aslr_thread_arg ta;
+	int fd[2], st = 0;
+	pthread_t t;
+
+	aslr_use_stack();
+	aslr_probe_self(&mine, argv);
+	if (pipe(fd) == 0) {
+		pid_t pid = fork();
+
+		if (pid == 0) {
+			aslr_probe_self(&child, argv);
+			_exit(write(fd[1], &child, sizeof(child)) ==
+					      (ssize_t)sizeof(child) ?
+				      0 :
+				      1);
+		}
+		close(fd[1]);
+		if (read(fd[0], &child, sizeof(child)) !=
+		    (ssize_t)sizeof(child))
+			memset(&child, 0, sizeof(child));
+		close(fd[0]);
+		if (pid > 0)
+			waitpid(pid, &st, 0);
+	}
+	test_result("fork keeps the addresses", aslr_same(&mine, &child, AS_NKEPT));
+	test_result("the child's vDSO clocks work", child.clock_ok);
+	if (child.maps != ASLR_MAPS_ALL)
+		printf("  maps: 0x%x before the fork, 0x%x in the child\n",
+		       (unsigned)mine.maps, (unsigned)child.maps);
+	test_result("the child's maps are complete", child.maps == ASLR_MAPS_ALL);
+	ta.argv = argv;
+	if (pthread_create(&t, NULL, aslr_probe_thread, &ta) == 0)
+		pthread_join(t, NULL);
+	test_result("a thread sees the same addresses",
+		    aslr_same(&mine, &ta.p, AS_NKEPT));
+}
+
+/* A copy of testlibc started by an ordinary user, with ADDR_NO_RANDOMIZE:
+ * twice set-user-ID, then without that bit. */
+struct aslr_suid {
+	const char *path;
+	struct aslr_probe a, b, plain;
+	int ok, plain_ok;
+};
+
+static void aslr_run_suid(void *arg)
+{
+	struct aslr_suid *s = arg;
+
+	s->ok = aslr_run(s->path, 1, ASLR_OTHER_UID, 0, &s->a) == 0 &&
+		aslr_run(s->path, 1, ASLR_OTHER_UID, 0, &s->b) == 0;
+	s->plain_ok = chmod(s->path, 0755) == 0 &&
+		      aslr_run(s->path, 1, ASLR_OTHER_UID, 0, &s->plain) == 0;
+}
+
+/* personality(ADDR_NO_RANDOMIZE). */
+static void aslr_test_personality(const char *self)
+{
+	static struct aslr_probe a, b;
+	int st = 0;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		int old = personality(0xffffffffUL);
+		unsigned long with = (unsigned long)old | ADDR_NO_RANDOMIZE;
+		int bad = 0;
+
+		if (old < 0 || personality(with) != old)
+			bad |= 1;
+		if (personality(0xffffffffUL) != (int)with)
+			bad |= 2;
+		if (personality((unsigned long)old) != (int)with ||
+		    personality(0xffffffffUL) != old)
+			bad |= 4;
+		_exit(bad);
+	}
+	test_result("personality sets, queries and returns the previous one",
+		    pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+			    WEXITSTATUS(st) == 0);
+	int ok = aslr_run(self, 1, -1, 0, &a) == 0 &&
+		 aslr_run(self, 1, -1, 0, &b) == 0;
+	test_result("ADDR_NO_RANDOMIZE survives an exec",
+		    ok && (a.persona & ADDR_NO_RANDOMIZE));
+	test_result("two starts with it have the same addresses",
+		    ok && aslr_same(&a, &b, AS_N));
+	test_result("and the heap right behind the program",
+		    ok && a.a[AS_BRK] == a.prog_end);
+	ok = aslr_run(self, 1, -1, ASLR_VIA_SHELL, &b) == 0;
+	/* (the shell adds to the environment, which lies on the stack) */
+	test_result("a program started by a program started with it, too",
+		    ok && (b.persona & ADDR_NO_RANDOMIZE) &&
+			    aslr_same(&a, &b, AS_STACK));
+
+	if (geteuid() != 0) {
+		printf("  (set-user-ID case skipped: not running as root)\n");
+		return;
+	}
+	struct aslr_suid *s = mmap(NULL, sizeof(*s), PROT_READ | PROT_WRITE,
+				   MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	char suid[] = "/tmp/aslr_suid.XXXXXX";
+	sigset_t set, old;
+	int fd, copied, sig = 0;
+
+	if (s == MAP_FAILED) {
+		test_fail("aslr: mmap");
+		return;
+	}
+	aslr_end_signals(&set);
+	sigprocmask(SIG_BLOCK, &set, &old);
+	fd = mkstemp(suid);
+	if (fd >= 0)
+		close(fd);
+	copied = fd >= 0 && copy_file(self, suid, 04755) == 0;
+	s->path = suid;
+	if (copied)
+		sig = aslr_in_child(aslr_run_suid, s, &old);
+	if (fd >= 0)
+		unlink(suid);
+	sigprocmask(SIG_SETMASK, &old, NULL);
+	if (sig)
+		raise(sig);
+	if (!copied) {
+		test_fail("aslr: cannot make a set-user-ID copy");
+	} else {
+		test_result("a set-user-ID program drops ADDR_NO_RANDOMIZE",
+			    s->ok && !(s->a.persona & ADDR_NO_RANDOMIZE) &&
+				    !(s->b.persona & ADDR_NO_RANDOMIZE));
+		if (aslr_get(ASLR_SYSCTL) != 0)
+			test_result("and gets random addresses all the same",
+				    s->ok && s->a.a[AS_MAIN] != s->b.a[AS_MAIN] &&
+					    s->a.a[AS_LIBC] != s->b.a[AS_LIBC] &&
+					    s->a.a[AS_STACK] != s->b.a[AS_STACK]);
+		else
+			test_result("and gets the same ones, as every program now",
+				    s->ok && aslr_same(&s->a, &s->b, AS_N));
+		test_result("without the bit the same program keeps it",
+			    s->plain_ok &&
+				    (s->plain.persona & ADDR_NO_RANDOMIZE));
+	}
+	munmap(s, sizeof(*s));
+}
+
+/* What the programs started with other settings report. */
+#define ASLR_BIT_RUNS 16
+struct aslr_settings {
+	const char *self;
+	int taken, n32, n28, one_ok, none_ok;
+	struct aslr_probe at32[ASLR_BIT_RUNS], at28[ASLR_BIT_RUNS];
+	struct aslr_probe one[2], none[2];
+};
+
+static int aslr_change(const char *path, const char *val)
+{
+	return aslr_set(path, val) == 0 && aslr_get(path) == atoi(val);
+}
+
+static void aslr_run_settings(void *arg)
+{
+	struct aslr_settings *s = arg;
+
+	/* (randomize_va_space may be 0 at the moment) */
+	s->taken = aslr_change(ASLR_SYSCTL, "2\n") &&
+		   aslr_change(ASLR_BITS_SYSCTL, "32\n");
+	for (int i = 0; s->taken && i < ASLR_BIT_RUNS; i++)
+		s->n32 += aslr_run(s->self, 0, -1, 0, &s->at32[i]) == 0;
+	s->taken = s->taken && aslr_change(ASLR_BITS_SYSCTL, "28\n");
+	for (int i = 0; s->taken && i < ASLR_BIT_RUNS; i++)
+		s->n28 += aslr_run(s->self, 0, -1, 0, &s->at28[i]) == 0;
+	s->one_ok = aslr_change(ASLR_SYSCTL, "1\n") &&
+		    aslr_run(s->self, 0, -1, 0, &s->one[0]) == 0 &&
+		    aslr_run(s->self, 0, -1, 0, &s->one[1]) == 0;
+	s->none_ok = aslr_change(ASLR_SYSCTL, "0\n") &&
+		     aslr_run(s->self, 0, -1, 0, &s->none[0]) == 0 &&
+		     aslr_run(s->self, 0, -1, 0, &s->none[1]) == 0;
+}
+
+/* mmap_rnd_bits: with 32 of them 30 or more differ in 16 starts, with 28
+ * 26 or more, and then all places lie within 2^28 pages (compared like this
+ * and not bit by bit, as the borrow of a subtraction may run through the
+ * upper ones).  That three bits stay the same by chance happens once in
+ * 10^10 times. */
+static void aslr_test_bits(const struct aslr_settings *s)
+{
+	static const int areas[] = { AS_MAIN, AS_LDSO, AS_LIBC, AS_MMAP };
+	char name[96];
+
+	for (size_t k = 0; k < sizeof(areas) / sizeof(areas[0]); k++) {
+		unsigned long range;
+		int bits = aslr_vary(s->at32, s->n32, areas[k], &range);
+
+		snprintf(name, sizeof(name), "32: %d bits of %s vary", bits,
+			 aslr_names[areas[k]]);
+		test_result(name, s->n32 == ASLR_BIT_RUNS && bits >= 30);
+		bits = aslr_vary(s->at28, s->n28, areas[k], &range);
+		snprintf(name, sizeof(name),
+			 "28: %d bits of %s vary, the upper ones do not", bits,
+			 aslr_names[areas[k]]);
+		/* (a library or two may have been placed elsewhere) */
+		test_result(name, s->n28 == ASLR_BIT_RUNS && bits >= 26 &&
+					  range < (1UL << 28) + (1UL << 16));
+	}
+}
+
+/* The two settings: who may read and write them, and what they do. */
+static void aslr_test_sysctls(const char *self)
+{
+	int was = aslr_get(ASLR_SYSCTL);
+	char old[16];
+	int st = 0;
+
+	test_result("randomize_va_space is 0, 1 or 2", was >= 0 && was <= 2);
+	if (geteuid() != 0) {
+		test_result("only root may write it",
+			    aslr_set(ASLR_SYSCTL, "0\n") == EACCES);
+		printf("  (its values and mmap_rnd_bits skipped: not running as root)\n");
+		return;
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (setgid(ASLR_OTHER_UID) != 0 || setuid(ASLR_OTHER_UID) != 0)
+			_exit(1);
+		if (aslr_get(ASLR_SYSCTL) != was)
+			_exit(2);
+		if (aslr_set(ASLR_SYSCTL, "0\n") != EACCES)
+			_exit(3);
+		if (aslr_set(ASLR_BITS_SYSCTL, "28\n") != EACCES)
+			_exit(4);
+		_exit(0);
+	}
+	test_result("a user may read it, and write neither setting",
+		    pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+			    WEXITSTATUS(st) == 0);
+	test_result("a value that is no number is refused",
+		    aslr_set(ASLR_SYSCTL, "on\n") == EINVAL &&
+			    aslr_get(ASLR_SYSCTL) == was);
+
+	int bits = aslr_get(ASLR_BITS_SYSCTL);
+	test_result("mmap_rnd_bits is 28 to 32", bits >= 28 && bits <= 32);
+	test_result("27 and 33 are refused",
+		    aslr_set(ASLR_BITS_SYSCTL, "27\n") == EINVAL &&
+			    aslr_set(ASLR_BITS_SYSCTL, "33\n") == EINVAL &&
+			    aslr_get(ASLR_BITS_SYSCTL) == bits);
+	if (g_stress) {
+		printf("  (--stress: changing the settings skipped, other runs depend on them)\n");
+		return;
+	}
+	/* A child changes them, so that they are put back whatever ends it. */
+	struct aslr_settings *s = mmap(NULL, sizeof(*s), PROT_READ | PROT_WRITE,
+				       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	sigset_t set, mask;
+	if (s == MAP_FAILED) {
+		test_fail("aslr: mmap");
+		return;
+	}
+	s->self = self;
+	aslr_end_signals(&set);
+	sigprocmask(SIG_BLOCK, &set, &mask);
+	int sig = aslr_in_child(aslr_run_settings, s, &mask);
+	snprintf(old, sizeof(old), "%d\n", bits);
+	int bits_back = aslr_change(ASLR_BITS_SYSCTL, old);
+	snprintf(old, sizeof(old), "%d\n", was);
+	int back = aslr_change(ASLR_SYSCTL, old);
+	sigprocmask(SIG_SETMASK, &mask, NULL);
+	if (sig)
+		raise(sig);
+	test_result("mmap_rnd_bits put back", bits_back);
+	test_result("randomize_va_space put back", back);
+	test_result("mmap_rnd_bits: 32 and 28 are taken", s->taken);
+	aslr_test_bits(s);
+	const struct aslr_probe *a = &s->one[0], *b = &s->one[1];
+	test_result("1: the heap starts right behind the program",
+		    s->one_ok && a->a[AS_BRK] == a->prog_end &&
+			    b->a[AS_BRK] == b->prog_end);
+	test_result("1: everything else is random",
+		    s->one_ok && a->a[AS_MAIN] != b->a[AS_MAIN] &&
+			    a->a[AS_LDSO] != b->a[AS_LDSO] &&
+			    a->a[AS_STACK] != b->a[AS_STACK] &&
+			    a->a[AS_VDSO] != b->a[AS_VDSO]);
+	test_result("0: every start has the same addresses",
+		    s->none_ok && aslr_same(&s->none[0], &s->none[1], AS_N));
+	munmap(s, sizeof(*s));
+}
+
+/* The error of a call that was refused for its address; 0 if it was not. */
+static int aslr_refused(int failed)
+{
+	return failed &&
+	       (errno == EINVAL || errno == ENOMEM || errno == EFAULT);
+}
+
+static volatile long aslr_segv_said;
+static volatile int aslr_segv_good;
+
+static void aslr_segv(int sig, siginfo_t *si, void *ctx)
+{
+	greg_t *g = ((ucontext_t *)ctx)->uc_mcontext.gregs;
+
+	(void)sig;
+	aslr_segv_said = (long)si->si_code << 32 | (g[REG_ERR] & 0xffffffff);
+	g[REG_RAX] = (greg_t)(uintptr_t)&aslr_segv_good;
+}
+
+/* What the kernel tells a program that reads at `addr'. */
+static long aslr_segv_at(unsigned long addr)
+{
+	aslr_segv_said = 0;
+	__asm__ volatile("movl (%%rax), %%eax" : "+a"(addr) : : "memory");
+	return aslr_segv_said;
+}
+
+/* Reading the kernel's memory fails, and in the same way whether there is
+ * any: otherwise a program could look for the kernel. */
+static void aslr_test_kernel_probe(void)
+{
+	struct sigaction sa, old;
+	long first;
+	int same = 1;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_sigaction = aslr_segv;
+	sa.sa_flags = SA_SIGINFO;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGSEGV, &sa, &old);
+	first = aslr_segv_at(0xffffffff80000000UL);
+	for (unsigned long a = 0xffffffff80000000UL; a < 0xffffffffc0000000UL;
+	     a += 2UL << 20)
+		same &= aslr_segv_at(a) == first;
+	for (unsigned long a = 0xffff800000000000UL; a < 0xffffff8000000000UL;
+	     a += 1UL << 39)
+		same &= aslr_segv_at(a) == first;
+	sigaction(SIGSEGV, &old, NULL);
+	test_result("reading the kernel's memory gives SEGV_MAPERR",
+		    first >> 32 == SEGV_MAPERR);
+	test_result("the fault does not tell where the kernel is", same);
+}
+
+/* Addresses no program can have. */
+static void aslr_test_kernel_half(void)
+{
+	static const unsigned long bad[] = {
+		0x7ffffffff000UL, /* the last page below the boundary */
+		0x800000000000UL, /* no address at all */
+		0xffff800000000000UL, 0xffff880000000000UL,
+		0xffffc90000000000UL, 0xffffffff80000000UL,
+		0xfffffffffffff000UL,
+	};
+	static const struct {
+		const char *name;
+		int flags;
+	} kinds[] = {
+		{ "MAP_PRIVATE|MAP_FIXED", MAP_PRIVATE | MAP_FIXED },
+		{ "MAP_PRIVATE|MAP_FIXED_NOREPLACE",
+		  MAP_PRIVATE | MAP_FIXED_NOREPLACE },
+		{ "MAP_SHARED|MAP_FIXED", MAP_SHARED | MAP_FIXED },
+	};
+	const int rw = PROT_READ | PROT_WRITE;
+	const int nbad = sizeof(bad) / sizeof(bad[0]);
+	char name[96];
+	char *own = mmap(NULL, 2 * 4096, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	if (own == MAP_FAILED) {
+		test_fail("aslr: mmap");
+		return;
+	}
+	own[0] = 42;
+	for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+		int ok = 1;
+
+		/* On the screen before, in case the kernel does not survive. */
+		printf("  %s on the kernel's half...\n", kinds[k].name);
+		fflush(stdout);
+		for (int i = 0; i < nbad; i++) {
+			void *m = mmap((void *)bad[i], 4096, rw,
+				       kinds[k].flags | MAP_ANONYMOUS, -1, 0);
+			ok &= aslr_refused(m == MAP_FAILED);
+		}
+		/* From the last pages of the program's half across the end. */
+		void *m = mmap((void *)0x7fffffffe000UL, 4 * 4096, rw,
+			       kinds[k].flags | MAP_ANONYMOUS, -1, 0);
+		ok &= aslr_refused(m == MAP_FAILED);
+		snprintf(name, sizeof(name), "%s there is refused",
+			 kinds[k].name);
+		test_result(name, ok);
+	}
+	int un = 1, pr = 1, re = 1, ma = 1;
+	printf("  munmap, mprotect, mremap, madvise on the kernel's half...\n");
+	fflush(stdout);
+	for (int i = 0; i < nbad; i++) {
+		void *a = (void *)bad[i];
+
+		un &= aslr_refused(munmap(a, 4096) == -1);
+		pr &= aslr_refused(mprotect(a, 4096, rw) == -1);
+		ma &= aslr_refused(madvise(a, 4096, MADV_DONTNEED) == -1);
+		re &= aslr_refused(mremap(a, 4096, 8192, MREMAP_MAYMOVE) ==
+				   MAP_FAILED);
+		re &= aslr_refused(mremap(own, 4096, 4096,
+					  MREMAP_MAYMOVE | MREMAP_FIXED,
+					  a) == MAP_FAILED);
+	}
+	un &= aslr_refused(munmap((void *)0x7fffffffe000UL, 4 * 4096) == -1);
+	test_result("munmap there is refused", un);
+	test_result("mprotect there is refused", pr);
+	test_result("mremap from and to there is refused", re);
+	test_result("madvise there is refused", ma);
+	test_result("the mapping it was tried with is untouched", own[0] == 42);
+	/* A mere wish for such an address is not an error. */
+	void *h = mmap((void *)0xffff880000000000UL, 4096, rw,
+		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	test_result("as a hint it is ignored",
+		    h != MAP_FAILED && (unsigned long)h < 0x7ffffffff000UL);
+	if (h != MAP_FAILED)
+		munmap(h, 4096);
+	munmap(own, 2 * 4096);
+}
+
+/* The heap and a mapping in its way; exit status: the check that failed. */
+static int aslr_brk_child(void)
+{
+	const unsigned long pg = 4096;
+	char *base = (char *)(((unsigned long)sbrk(0) + pg - 1) & ~(pg - 1));
+	char *wall = mmap(base + 64 * pg, 4 * pg, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+			  0);
+	char *top = base + 32 * pg;
+
+	if (wall != base + 64 * pg)
+		return 1;
+	memset(wall, 0x77, 4 * pg);
+	if (brk(top) != 0)
+		return 2;
+	memset(base, 0x11, 32 * pg);
+	errno = 0;
+	if (brk(wall + 2 * pg) != -1 || errno != ENOMEM)
+		return 3;
+	errno = 0;
+	if (brk(wall + 1024 * pg) != -1 || errno != ENOMEM)
+		return 4;
+	errno = 0;
+	if (sbrk(256 * 4096) != (void *)-1 || errno != ENOMEM)
+		return 5;
+	if ((char *)syscall(SYS_brk, wall + 2 * pg) != top ||
+	    (char *)syscall(SYS_brk, 0) != top || (char *)sbrk(0) != top)
+		return 6;
+	for (unsigned long i = 0; i < 4 * pg; i++)
+		if (wall[i] != 0x77)
+			return 7;
+	errno = 0;
+	if (mmap(base, pg, PROT_READ,
+		 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+		 0) != MAP_FAILED || errno != EEXIST)
+		return 8;
+	/* malloc goes on without the heap. */
+	for (int i = 0; i < 64; i++) {
+		char *b = malloc(100000);
+
+		if (!b)
+			return 9;
+		memset(b, i, 100000);
+	}
+	return wall[0] == 0x77 && wall[4 * pg - 1] == 0x77 ? 0 : 10;
+}
+
+static void aslr_test_places(void)
+{
+	const int rw = PROT_READ | PROT_WRITE, pa = MAP_PRIVATE | MAP_ANONYMOUS;
+	int st = 0;
+	pid_t pid = fork();
+
+	if (pid == 0)
+		_exit(aslr_brk_child());
+	if (pid > 0)
+		waitpid(pid, &st, 0);
+	if (pid > 0 && WIFEXITED(st) && WEXITSTATUS(st))
+		printf("  brk: check %d failed\n", WEXITSTATUS(st));
+	test_result("brk stops at a mapping in its way with ENOMEM",
+		    pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+	void *low[16];
+	int ok = 1;
+	for (int i = 0; i < 16; i++) {
+		low[i] = mmap(NULL, 1 << 20, rw, pa | MAP_32BIT, -1, 0);
+		if (low[i] == MAP_FAILED ||
+		    (unsigned long)low[i] + (1 << 20) > 0x80000000UL)
+			ok = 0;
+		else
+			memset(low[i], i, 4096);
+	}
+	for (int i = 0; i < 16; i++)
+		if (low[i] != MAP_FAILED) {
+			ok &= *(char *)low[i] == i;
+			munmap(low[i], 1 << 20);
+		}
+	test_result("MAP_32BIT places below 2 GB", ok);
+
+	/* A stretch that is free, as nothing else runs here. */
+	size_t len = 64UL << 20;
+	char *r = mmap(NULL, len, PROT_NONE, pa | MAP_NORESERVE, -1, 0);
+	if (r == MAP_FAILED || munmap(r, len) != 0) {
+		test_fail("aslr: no stretch of addresses");
+		return;
+	}
+	char *want = r + len / 2;
+	char *a = mmap(want, 8192, rw, pa, -1, 0);
+	test_result("a hint that is free is honoured", a == want);
+	if (a == MAP_FAILED)
+		return;
+	a[0] = 9;
+	char *b = mmap(a, 8192, rw, pa, -1, 0);
+	test_result("one that is taken is not, and nothing is replaced",
+		    b != MAP_FAILED && b != a && a[0] == 9 &&
+			    (b + 8192 <= a || b >= a + 8192));
+	if (b != MAP_FAILED)
+		munmap(b, 8192);
+	munmap(a, 8192);
+}
+
+/* The number of field `n' (from 1) of a /proc/PID/stat line. */
+static unsigned long aslr_stat_field(const char *line, int n)
+{
+	const char *p = strrchr(line, ')');
+
+	for (int k = 2; p && k < n; k++)
+		p = strchr(p + 1, ' ');
+	return p ? strtoul(p + 1, NULL, 10) : 0;
+}
+
+/* What user `uid' gets to see of process `pid's addresses. */
+static int aslr_can_see(int uid, pid_t pid)
+{
+	/* start_code, end_code, start_stack, kstkesp, kstkeip, start_data,
+	 * end_data, start_brk, arg_start, arg_end, env_start, env_end */
+	static const int fields[] = { 26, 27, 28, 29, 30, 45,
+				      46, 47, 48, 49, 50, 51 };
+	int st = 0;
+	pid_t c = fork();
+
+	if (c == 0) {
+		char path[64];
+		int seen = 0;
+		char *b;
+
+		if (setgid((gid_t)uid) != 0 || setuid((uid_t)uid) != 0)
+			_exit(128);
+		snprintf(path, sizeof(path), "/proc/%d/maps", (int)pid);
+		b = aslr_slurp(path);
+		if (b && *b)
+			seen |= 1;
+		free(b);
+		snprintf(path, sizeof(path), "/proc/%d/auxv", (int)pid);
+		b = aslr_slurp(path);
+		if (b && *(unsigned long *)b)
+			seen |= 2;
+		free(b);
+		snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+		b = aslr_slurp(path);
+		if (!b)
+			_exit(64);
+		for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+			if (aslr_stat_field(b, fields[i]) > 1)
+				seen |= 4;
+		free(b);
+		procmapinfo_t info;
+		if (getprocmaps((int)pid, &info, NULL, 0) >= 0 &&
+		    (info.brk_start || info.mmap_base || info.stack_top))
+			seen |= 8;
+		_exit(seen);
+	}
+	if (c < 0 || waitpid(c, &st, 0) != c || !WIFEXITED(st))
+		return -1;
+	return WEXITSTATUS(st);
+}
+
+static void aslr_test_private(void)
+{
+	int fd[2];
+
+	if (geteuid() != 0) {
+		printf("  (other users' processes skipped: not running as root)\n");
+		return;
+	}
+	if (pipe2(fd, O_CLOEXEC) != 0)
+		return;
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (setgid(ASLR_OTHER_UID) != 0 || setuid(ASLR_OTHER_UID) != 0)
+			_exit(1);
+		execl("/bin/sleep", "sleep", "60", (char *)NULL);
+		_exit(1);
+	}
+	/* The exec closes the pipe. */
+	char ch;
+	close(fd[1]);
+	(void)read(fd[0], &ch, 1);
+	close(fd[0]);
+	int own = aslr_can_see(ASLR_OTHER_UID, pid);
+	int other = aslr_can_see(ASLR_OTHER_UID + 1, pid);
+	test_result("a user sees the addresses of their own process",
+		    own == (1 | 2 | 4 | 8));
+	test_result("not another user's maps", other >= 0 && !(other & 1));
+	test_result("nor its auxiliary vector", other >= 0 && !(other & 2));
+	test_result("nor the addresses in its stat line", other >= 0 && !(other & 4));
+	test_result("nor through getprocmaps()", other >= 0 && !(other & 8));
+	if (pid > 0) {
+		kill(pid, SIGKILL);
+		waitpid(pid, NULL, 0);
+	}
+}
+
+/* ---- kernel addresses in /proc ---- */
+
+static int aslr_scanned, aslr_leaks;
+
+/* Is the word at `p' (length n) a kernel address, written in hexadecimal
+ * with all its digits, or in decimal? */
+static int aslr_is_kernel_word(const char *p, size_t n)
+{
+	char w[24];
+	unsigned long v;
+
+	if (n > 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+		p += 2;
+		n -= 2;
+	}
+	if (n != 16 && n != 20)
+		return 0;
+	memcpy(w, p, n);
+	w[n] = '\0';
+	if (n == 20 && strspn(w, "0123456789") != n)
+		return 0;
+	errno = 0;
+	v = strtoul(w, NULL, n == 16 ? 16 : 10);
+	/* Above that are small negative numbers and "no limit". */
+	return errno == 0 && v >= 0xffff800000000000UL &&
+	       v < 0xfffffffffffff000UL;
+}
+
+static void aslr_scan_file(const char *path)
+{
+	static char b[256 * 1024];
+	size_t len = 0;
+	ssize_t r;
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd < 0)
+		return;
+	while (len < sizeof(b) - 1 &&
+	       (r = read(fd, b + len, sizeof(b) - 1 - len)) > 0)
+		len += (size_t)r;
+	close(fd);
+	b[len] = '\0';
+	aslr_scanned++;
+	for (char *l = b, *nl; *l; l = nl) {
+		size_t n;
+
+		nl = l + strcspn(l, "\n");
+		if (*nl)
+			*nl++ = '\0';
+		/* Bit masks, and the page some kernels show there. */
+		if (strncmp(l, "Sig", 3) == 0 || strncmp(l, "Shd", 3) == 0 ||
+		    strncmp(l, "Cap", 3) == 0 || strstr(l, "[vsyscall]"))
+			continue;
+		for (char *p = l; *p; p += n) {
+			n = strspn(p, "0123456789abcdefABCDEFxX");
+			if (n && aslr_is_kernel_word(p, n)) {
+				if (aslr_leaks++ < 5)
+					printf("  %s: %.60s\n", path, l);
+				break;
+			}
+			n += strcspn(p + n, "0123456789abcdefABCDEFxX");
+		}
+	}
+}
+
+static void aslr_scan_dir(const char *dir, int depth)
+{
+	/* Endless, blocking, another view of what is read anyway, or limits
+	 * that are "none" less a few megabytes. */
+	static const char *const leave[] = {
+		"kmsg",	   "kcore",	 "mem",	       "pagemap",
+		"task",	   "fd",	 "fdinfo",     "map_files",
+		"cwd",	   "root",	 "exe",	       "clear_refs",
+		"trace",   "trace_pipe", "smaps",      "sysrq-trigger",
+		"kpageflags", "kpagecount", "kpagecgroup", "ns",
+		"shmall",  "shmmax",
+	};
+	char path[512];
+	struct dirent *e;
+	DIR *d = opendir(dir);
+
+	while (d && (e = readdir(d))) {
+		struct stat st;
+		size_t i;
+
+		if (e->d_name[0] == '.')
+			continue;
+		/* Of the processes the first one and this one. */
+		if (depth == 0 && e->d_name[0] >= '0' && e->d_name[0] <= '9' &&
+		    strcmp(e->d_name, "1") != 0 && atoi(e->d_name) != getpid())
+			continue;
+		for (i = 0; i < sizeof(leave) / sizeof(leave[0]); i++)
+			if (strcmp(e->d_name, leave[i]) == 0)
+				break;
+		if (i < sizeof(leave) / sizeof(leave[0]))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+		if (lstat(path, &st) != 0)
+			continue;
+		if (S_ISDIR(st.st_mode) && depth < 5)
+			aslr_scan_dir(path, depth + 1);
+		else if (S_ISREG(st.st_mode))
+			aslr_scan_file(path);
+	}
+	if (d)
+		closedir(d);
+}
+
+static void aslr_test_kernel_addresses(void)
+{
+	int st = 0;
+
+	fflush(stdout);
+	pid_t pid = fork();
+	if (pid == 0) {
+		int bad = 0, max = 1024;
+
+		if (geteuid() == 0 && (setgid(ASLR_OTHER_UID) != 0 ||
+				       setuid(ASLR_OTHER_UID) != 0))
+			_exit(16);
+		aslr_scan_dir("/proc", 0);
+		aslr_scan_dir("/sys", 1);
+		if (aslr_scanned < 10)
+			bad |= 1;
+		if (aslr_leaks)
+			bad |= 2;
+		procinfo_t *pi = malloc((size_t)max * sizeof(*pi));
+		int n = pi ? getprocinfo(pi, max) : -1;
+		if (n <= 0)
+			bad |= 4;
+		for (int i = 0; i < n; i++)
+			if (pi[i].wchan >= 0xffff800000000000UL)
+				bad |= 8;
+		fflush(stdout);
+		_exit(bad);
+	}
+	int r = pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ?
+			WEXITSTATUS(st) :
+			16;
+	test_result("a user can read files in /proc and /sys", !(r & 17));
+	test_result("no kernel address in any of them", !(r & 18));
+	test_result("nor in the wchan of getprocinfo()", !(r & 28));
+}
+
+/* ---- who may see addresses, and the kernel's log ---- */
+
+#define KPTR_SYSCTL "/proc/sys/kernel/kptr_restrict"
+#define DMESG_SYSCTL "/proc/sys/kernel/dmesg_restrict"
+#define KALLSYMS "/proc/kallsyms"
+
+static int aslr_become_user(void)
+{
+	return geteuid() != 0 ||
+	       (setgroups(0, NULL) == 0 && setgid(ASLR_OTHER_UID) == 0 &&
+		setuid(ASLR_OTHER_UID) == 0);
+}
+
+/* What the text of /proc/kallsyms is: 0 all addresses are zeros, 1 they are
+ * the kernel's, -1 it is not as it should be. */
+static int aslr_symbols_kind(const char *b)
+{
+	int lines = 0, zeros = 0, high = 0, known = 0;
+
+	while (b && *b) {
+		size_t n = strcspn(b, "\n");
+		char *end;
+
+		if (n < 20 || b[n] != '\n' || b[16] != ' ' || b[18] != ' ')
+			return -1;
+		unsigned long v = strtoul(b, &end, 16);
+		if (end != b + 16)
+			return -1;
+		zeros += v == 0;
+		high += v >= 0xffff800000000000UL;
+		known += n == 26 && memcmp(b + 19, "kprintf", 7) == 0;
+		lines++;
+		b += n + 1;
+	}
+	if (lines < 1000 || !known)
+		return -1;
+	return zeros == lines ? 0 : high == lines ? 1 : -1;
+}
+
+static int aslr_symbols(void)
+{
+	char *b = aslr_slurp(KALLSYMS);
+	int kind = aslr_symbols_kind(b);
+
+	free(b);
+	return kind;
+}
+
+/* The same bytes come whatever the pieces it is read in, and from any place. */
+static int aslr_symbols_pieces(void)
+{
+	char *all = aslr_slurp(KALLSYMS), part[700];
+	size_t len = all ? strlen(all) : 0, at = 0;
+	int fd = open(KALLSYMS, O_RDONLY | O_CLOEXEC), ok = len > 0 && fd >= 0;
+	unsigned seed = 1;
+
+	while (ok) {
+		size_t want = 1 + rand_r(&seed) % sizeof(part);
+		ssize_t r = read(fd, part, want);
+
+		if (r <= 0) {
+			ok = r == 0 && at == len;
+			break;
+		}
+		ok = at + (size_t)r <= len && !memcmp(all + at, part, (size_t)r);
+		at += (size_t)r;
+	}
+	for (int i = 0; ok && i < 50; i++) {
+		size_t from = (size_t)rand_r(&seed) % len;
+		ssize_t r = pread(fd, part, sizeof(part), (off_t)from);
+
+		ok = r > 0 && from + (size_t)r <= len &&
+		     !memcmp(all + from, part, (size_t)r);
+	}
+	if (fd >= 0)
+		close(fd);
+	free(all);
+	return ok;
+}
+
+/* Which of the log's operations are refused with EPERM: 1 its size, 2 to
+ * read it, 4 to read what is new, 8 to clear it.  (Only for one who must not
+ * clear it.) */
+static int aslr_log_refused(void)
+{
+	static char b[256];
+	int no = 0;
+
+	no |= (klogctl(SYSLOG_ACTION_SIZE_BUFFER, NULL, 0) < 0 &&
+	       errno == EPERM) << 0;
+	no |= (klogctl(SYSLOG_ACTION_READ_ALL, b, sizeof(b)) < 0 &&
+	       errno == EPERM) << 1;
+	no |= (klogctl(SYSLOG_ACTION_READ, b, sizeof(b)) < 0 &&
+	       errno == EPERM) << 2;
+	no |= (klogctl(SYSLOG_ACTION_CLEAR, NULL, 0) < 0 && errno == EPERM) << 3;
+	return no;
+}
+
+struct aslr_rights {
+	int user_symbols, user_log, user_kmsg, user_write, user_debug;
+	int set[3], root_symbols[3], user_at[3];
+	int log_set, log_open;
+	int handed_symbols, handed_write;
+};
+
+/* Run fn(r) as an ordinary user, in a process of its own. */
+static int aslr_as_user(void (*fn)(struct aslr_rights *),
+			struct aslr_rights *r)
+{
+	int st = 0;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		if (!aslr_become_user())
+			_exit(1);
+		fn(r);
+		_exit(0);
+	}
+	return pid > 0 && waitpid(pid, &st, 0) == pid && st == 0;
+}
+
+static void aslr_user_default(struct aslr_rights *r)
+{
+	DIR *d;
+
+	r->user_symbols = aslr_symbols();
+	r->user_log = aslr_log_refused();
+	r->user_kmsg = open("/dev/kmsg", O_RDONLY | O_CLOEXEC) < 0 ? errno : 0;
+	r->user_write = aslr_set(KPTR_SYSCTL, "0\n") == EACCES &&
+			aslr_set(DMESG_SYSCTL, "0\n") == EACCES;
+	/* what the drivers show of their insides */
+	d = opendir("/sys/kernel/debug");
+	r->user_debug = d ? 0 : errno;
+}
+
+static int aslr_user_level;
+
+static void aslr_user_symbols(struct aslr_rights *r)
+{
+	r->user_at[aslr_user_level] = aslr_symbols();
+}
+
+static void aslr_user_log(struct aslr_rights *r)
+{
+	r->log_open = aslr_log_refused();
+}
+
+/* With what root opened, but no longer root. */
+static void aslr_run_handed(struct aslr_rights *r)
+{
+	int st = 0;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		int sym = open(KALLSYMS, O_RDONLY);
+		int set = open(KPTR_SYSCTL, O_WRONLY);
+		char b[17] = "";
+
+		if (sym < 0 || set < 0 || !aslr_become_user())
+			_exit(1);
+		r->handed_symbols = read(sym, b, 16) == 16 &&
+				    strtoul(b, NULL, 16) != 0;
+		r->handed_write = write(set, "0\n", 2) < 0 ? errno : 0;
+		_exit(0);
+	}
+	if (pid > 0)
+		waitpid(pid, &st, 0);
+}
+
+static void aslr_run_rights(void *arg)
+{
+	static const char *const level[] = { "0\n", "1\n", "2\n" };
+	struct aslr_rights *r = arg;
+
+	for (int i = 0; i < 3; i++) {
+		r->set[i] = aslr_change(KPTR_SYSCTL, level[i]);
+		r->root_symbols[i] = aslr_symbols();
+		aslr_user_level = i;
+		aslr_as_user(aslr_user_symbols, r);
+	}
+	aslr_change(KPTR_SYSCTL, "1\n");
+	aslr_run_handed(r);
+	r->log_set = aslr_change(DMESG_SYSCTL, "0\n") &&
+		     aslr_as_user(aslr_user_log, r);
+}
+
+static void aslr_test_rights(void)
+{
+	int kptr = aslr_get(KPTR_SYSCTL), log = aslr_get(DMESG_SYSCTL);
+	struct aslr_rights *r = mmap(NULL, sizeof(*r), PROT_READ | PROT_WRITE,
+				     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	sigset_t set, mask;
+	char old[16];
+
+	if (r == MAP_FAILED) {
+		test_fail("aslr: mmap");
+		return;
+	}
+	memset(r, -1, sizeof(*r));
+	test_result("kptr_restrict is 1", kptr == 1);
+	test_result("dmesg_restrict is 1", log == 1);
+	fflush(stdout);
+	int ran = aslr_as_user(aslr_user_default, r);
+	test_result("a user may write neither", ran && r->user_write == 1);
+	test_result("a user sees the kernel's symbols without addresses",
+		    ran && r->user_symbols == 0);
+	if (log == 1)
+		test_result("a user is refused the kernel log",
+			    ran && r->user_log == 15);
+	test_result("and /dev/kmsg", ran && r->user_kmsg == EACCES);
+	test_result("and /sys/kernel/debug", ran && r->user_debug == EACCES);
+	test_result("/proc/kallsyms is the same read in pieces",
+		    aslr_symbols_pieces());
+	if (geteuid() != 0 || g_stress || kptr < 0 || log < 0) {
+		printf("  (the values of the two settings skipped: %s)\n",
+		       g_stress ? "--stress" : "not running as root");
+		munmap(r, sizeof(*r));
+		return;
+	}
+	test_result("values they do not have are refused",
+		    aslr_set(KPTR_SYSCTL, "3\n") == EINVAL &&
+			    aslr_set(KPTR_SYSCTL, "-1\n") == EINVAL &&
+			    aslr_set(DMESG_SYSCTL, "2\n") == EINVAL &&
+			    aslr_get(KPTR_SYSCTL) == kptr &&
+			    aslr_get(DMESG_SYSCTL) == log);
+	/* A child changes them, so that they are put back whatever ends it. */
+	aslr_end_signals(&set);
+	sigprocmask(SIG_BLOCK, &set, &mask);
+	int sig = aslr_in_child(aslr_run_rights, r, &mask);
+	snprintf(old, sizeof(old), "%d\n", kptr);
+	int back = aslr_change(KPTR_SYSCTL, old);
+	snprintf(old, sizeof(old), "%d\n", log);
+	back &= aslr_change(DMESG_SYSCTL, old);
+	sigprocmask(SIG_SETMASK, &mask, NULL);
+	if (sig)
+		raise(sig);
+	test_result("both settings put back", back);
+	for (int i = 0; i < 3; i++) {
+		char name[96];
+
+		snprintf(name, sizeof(name),
+			 "kptr_restrict %d: root sees %s, a user none", i,
+			 i < 2 ? "addresses" : "none");
+		test_result(name, r->set[i] == 1 &&
+					  r->root_symbols[i] == (i < 2) &&
+					  r->user_at[i] == 0);
+	}
+	test_result("what counts is who opened /proc/kallsyms",
+		    r->handed_symbols == 1);
+	test_result("but who writes the setting, not who opened it",
+		    r->handed_write == EPERM);
+	test_result("dmesg_restrict 0: a user may read the log, not clear it",
+		    r->log_set == 1 && r->log_open == 12);
+	munmap(r, sizeof(*r));
+}
+
+/* A stream has no sender's address to give; what comes instead must not be
+ * what lay in the kernel's memory. */
+static void aslr_test_no_address(void)
+{
+	struct sockaddr_in at = { .sin_family = AF_INET }, from;
+	socklen_t len = sizeof(at);
+	int l = socket(AF_INET, SOCK_STREAM, 0);
+	int c = socket(AF_INET, SOCK_STREAM, 0), s = -1, n = 0, same = 0;
+	char b;
+
+	at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(l, (struct sockaddr *)&at, sizeof(at)) == 0 &&
+	    listen(l, 1) == 0 &&
+	    getsockname(l, (struct sockaddr *)&at, &len) == 0 &&
+	    connect(c, (struct sockaddr *)&at, sizeof(at)) == 0)
+		s = accept(l, NULL, NULL);
+	memset(&from, 0, sizeof(from));
+	len = sizeof(from);
+	if (s >= 0 && send(s, "x", 1, 0) == 1 &&
+	    recvfrom(c, &b, 1, 0, (struct sockaddr *)&from, &len) == 1) {
+		const unsigned char *p = (const unsigned char *)&from;
+
+		for (size_t i = 0; i < sizeof(from); i++)
+			n += p[i] != 0;
+		same = 1;
+	}
+	test_result("recvfrom() on a stream gives no address, and no rubbish",
+		    same && n == 0);
+	close(s);
+	close(c);
+	close(l);
+}
+
+static void aslr_test_many_starts(const char *self)
+{
+	static const char *const cxx = "/usr/local/bin/cxxprobe";
+	int probe = access(cxx, X_OK) != 0;
+	int runs = g_stress ? 50 : 200, good = 0;
+	char name[96];
+
+	for (int i = 0; i < runs; i++) {
+		int st = -1;
+		pid_t pid = fork();
+
+		if (pid == 0) {
+			int nul = open("/dev/null", O_WRONLY);
+
+			dup2(nul, 1);
+			if (probe)
+				execl(self, "testlibc", "__aslr", (char *)NULL);
+			else
+				execl(cxx, "cxxprobe", (char *)NULL);
+			_exit(127);
+		}
+		if (pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+		    WEXITSTATUS(st) == 0)
+			good++;
+	}
+	snprintf(name, sizeof(name), "%d starts of %s all succeed (%d)", runs,
+		 probe ? "testlibc" : "a C++ program", good);
+	test_result(name, good == runs);
+}
+
+static void test_aslr(char **argv)
+{
+	char self[512];
+	ssize_t n;
+
+	printf("\n[TEST] Address space layout randomisation\n");
+	if (access(ASLR_SYSCTL, F_OK) != 0) {
+		printf("  (skipped: this kernel has no " ASLR_SYSCTL ")\n");
+		return;
+	}
+	n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+	if (n <= 0) {
+		test_fail("aslr: readlink(/proc/self/exe)");
+		return;
+	}
+	self[n] = '\0';
+	if (aslr_get(ASLR_SYSCTL) == 2)
+		aslr_test_runs(self);
+	else
+		printf("  (random addresses skipped: " ASLR_SYSCTL " is not 2)\n");
+	aslr_test_kept(argv);
+	aslr_test_personality(self);
+	aslr_test_sysctls(self);
+	aslr_test_kernel_half();
+	aslr_test_kernel_probe();
+	aslr_test_places();
+	aslr_test_private();
+	aslr_test_kernel_addresses();
+	aslr_test_rights();
+	aslr_test_no_address();
+	aslr_test_many_starts(self);
+}
+
+/* On processors with the Meltdown fault a program runs on page tables without
+ * the kernel in them, and every way into the kernel changes them. */
+static unsigned short ept_ss __attribute__((aligned(8)));
+static volatile sig_atomic_t ept_traps;
+
+static volatile sig_atomic_t ept_in_handler;
+
+static void ept_trap(int sig)
+{
+	unsigned long flags;
+
+	(void)sig;
+	__asm__ volatile("pushfq\n\tpopq %0" : "=r"(flags));
+	ept_in_handler |= (flags & 0x100) != 0;
+	ept_traps++;
+}
+
+/* getppid(), right after an instruction that puts off a trap by one more. */
+static __attribute__((noinline)) long ept_ss_getppid(void)
+{
+	long ret;
+
+	__asm__ volatile("movw %1, %%ss\n\tsyscall"
+			 : "=a"(ret)
+			 : "m"(ept_ss), "a"((long)SYS_getppid)
+			 : "rcx", "r11", "memory");
+	return ret;
+}
+
+static void test_entry_paths(void)
+{
+	static const char *const texts[] = { "Not affected\n",
+					     "Mitigation: PTI\n",
+					     "Vulnerable\n" };
+	struct sigaction sa, old;
+	char text[64] = "";
+	int fd, known = 0, good = 1, st = 0, stops = 0;
+	pid_t pid, me = getpid(), parent = getppid();
+
+	printf("\n[TEST] Ways into the kernel\n");
+	fd = open("/sys/devices/system/cpu/vulnerabilities/meltdown", O_RDONLY);
+	if (fd >= 0) {
+		ssize_t n = read(fd, text, sizeof(text) - 1);
+
+		text[n > 0 ? n : 0] = '\0';
+		close(fd);
+	}
+	for (size_t i = 0; i < sizeof(texts) / sizeof(texts[0]); i++)
+		known |= strcmp(text, texts[i]) == 0;
+	printf("  Meltdown: %s", known ? text : "?\n");
+	test_result("vulnerabilities/meltdown has one of the usual texts",
+		    known);
+
+	__asm__ volatile("movw %%ss, %0" : "=m"(ept_ss));
+
+	/* A program that steps through its own system calls. */
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = ept_trap;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGTRAP, &sa, &old);
+	ept_traps = 0;
+	__asm__ volatile("lea -128(%%rsp), %%rsp\n\tpushfq\n\t"
+			 "orq $0x100, (%%rsp)\n\tpopfq\n\t"
+			 "lea 128(%%rsp), %%rsp"
+			 : : : "cc", "memory");
+	for (int i = 0; i < 20; i++)
+		good &= ept_ss_getppid() == parent;
+	__asm__ volatile("lea -128(%%rsp), %%rsp\n\tpushfq\n\t"
+			 "andq $~0x100, (%%rsp)\n\tpopfq\n\t"
+			 "lea 128(%%rsp), %%rsp"
+			 : : : "cc", "memory");
+	sigaction(SIGTRAP, &old, NULL);
+	test_result("system calls of a program that traps at every instruction",
+		    good && ept_traps > 20);
+	test_result("... and its handler is not stepped through",
+		    !ept_in_handler);
+
+	/* A fault cannot be put off: blocked or not, it ends the program. */
+	pid = fork();
+	if (pid == 0) {
+		sigset_t set;
+
+		sigemptyset(&set);
+		sigaddset(&set, SIGSEGV);
+		sigprocmask(SIG_BLOCK, &set, NULL);
+		signal(SIGSEGV, ept_trap);
+		__asm__ volatile("movl $1, (%0)" : : "r"(8UL) : "memory");
+		_exit(0);
+	}
+	st = 0;
+	waitpid(pid, &st, 0);
+	test_result("a fault whose signal is blocked ends the program",
+		    WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+
+	/* A watchpoint that strikes when the kernel has just been entered. */
+	pid = fork();
+	if (pid == 0) {
+		int right = 1;
+
+		if (ptrace(PTRACE_TRACEME, 0, NULL, 0) != 0)
+			_exit(42);
+		raise(SIGSTOP);
+		for (int i = 0; i < 200; i++)
+			right &= ept_ss_getppid() == me;
+		_exit(right ? 7 : 8);
+	}
+	if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st)) {
+		test_fail("ways into the kernel: no child to trace");
+		if (pid > 0) {
+			kill(pid, SIGKILL);
+			waitpid(pid, &st, 0);
+		}
+		return;
+	}
+	{
+		struct ptrace_dbregs db;
+
+		memset(&db, 0, sizeof(db));
+		db.dr[0] = (unsigned long)&ept_ss;
+		/* on, for reading and writing, two bytes */
+		db.dr[7] = 1UL | 0x3UL << 16 | 0x1UL << 18;
+		good = ptrace(PTRACE_SETDBREGS, pid, &db, 0) == 0;
+	}
+	/* (whether such a trap is reported is up to the kernel) */
+	while (ptrace(PTRACE_CONT, pid, NULL, 0) == 0 &&
+	       waitpid(pid, &st, 0) == pid && WIFSTOPPED(st) && stops < 1000) {
+		good &= WSTOPSIG(st) == SIGTRAP;
+		stops++;
+	}
+	if (WIFSTOPPED(st)) {
+		kill(pid, SIGKILL);
+		waitpid(pid, &st, 0);
+	}
+	test_result("a watchpoint put off into the kernel does no harm",
+		    good && WIFEXITED(st) && WEXITSTATUS(st) == 7);
 }
 
 int main(int argc, char **argv)
@@ -32012,6 +34231,9 @@ int main(int argc, char **argv)
 			printf("%s=%s\n", en, ev);
 		return 0;
 	}
+	/* And the one that reports where the program finds itself. */
+	if (argc > 1 && strcmp(argv[1], "__aslr") == 0)
+		return aslr_probe_main(argv);
 
 	/* --stress, anywhere on the line: leave out what draws to the screen or
 	 * changes the display mode (see g_stress).  Taken out of argv so the
@@ -36100,12 +38322,16 @@ int main(int argc, char **argv)
 		    boundary_mmap == MAP_FAILED);
 
 	// Test: MAP_FIXED at valid address (>= 64KB) should succeed
-	// Use a high address that's unlikely to conflict
+	// Over a mapping of our own: no address is known to be free
+	void *own_place = mmap(NULL, 4096, PROT_READ,
+			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	void *valid_fixed =
-		mmap((void *)0x10000000, 4096, PROT_READ | PROT_WRITE,
-		     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-	test_result("mmap(MAP_FIXED, addr=0x10000000) succeeds",
-		    valid_fixed != MAP_FAILED);
+		own_place == MAP_FAILED ?
+			MAP_FAILED :
+			mmap(own_place, 4096, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	test_result("mmap(MAP_FIXED) at a valid address succeeds",
+		    valid_fixed != MAP_FAILED && valid_fixed == own_place);
 
 	/* Failure paths must report WHY.  Every one of these used to come back
 	 * as EPERM because the kernel returned MAP_FAILED (-1) for all of them
@@ -37723,6 +39949,7 @@ int main(int argc, char **argv)
 	}
 
 	test_user_gs_base();
+	test_table_instructions();
 
 	printf("\n[TEST] Fork thread group isolation\n");
 	{
@@ -39637,10 +41864,11 @@ int main(int argc, char **argv)
 		ret = statfs("/bin/sh", &sfs);
 		test_result("statfs(\"/bin/sh\") succeeds", ret == 0);
 
-		/* statfs on /dev should fail with ENOSYS */
+		/* /dev is kept in memory */
 		ret = statfs("/dev", &sfs);
-		test_result("statfs(\"/dev\") fails", ret == -1);
-		test_result("statfs(\"/dev\") errno==ENOSYS", errno == ENOSYS);
+		test_result("statfs(\"/dev\") succeeds", ret == 0);
+		test_result("statfs(\"/dev\") f_type is TMPFS_MAGIC",
+			    ret == 0 && sfs.f_type == 0x01021994);
 
 		/* fstatfs on an open file */
 		int fd = open("/bin/sh", 0);
@@ -49312,6 +51540,8 @@ network_skip:;
 	test_ucontext();
 	test_xsave();
 	test_mmap_large();
+	test_aslr(argv);
+	test_entry_paths();
 	test_futex_bitset();
 	test_clock_nanosleep();
 	test_sigsuspend_delivery();

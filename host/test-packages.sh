@@ -34,6 +34,7 @@ unset SOURCE_DATE_EPOCH
 tree=${1:-build/ext4_staging}
 T=$PWD/tmp/test-packages
 export LIKEPKG_SIGNING_DIR="$T/key" PYTHONDONTWRITEBYTECODE=1
+export LIKEOS_SYMBOLS="$T/symbols"
 compile=ports/xorg/.hosttools/bin/glib-compile-schemas
 [ -d "$tree/lib" ] || { echo "no staging tree $tree" >&2; exit 1; }
 
@@ -78,6 +79,7 @@ for p in $apps $libs; do
 		--public-key "$T/keys/likeos.pub" \
 		--system-libs build/xorg-sysroot/usr/lib build
 done
+rm -rf "$T/symbols"
 python3 host/lpkg-build.py index "$T/out" --public-key "$T/keys/likeos.pub"
 python3 host/lpkg-build.py system "$T/system.json" >/dev/null
 

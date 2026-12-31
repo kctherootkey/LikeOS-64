@@ -19,7 +19,7 @@ CFLAGS = -Wall -Wextra -O2 -nostdlib -fno-builtin -fstack-protector-strong \
          -Wno-unused-parameter \
          -Wno-sign-compare
 
-LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --build-id=sha1 --hash-style=gnu \
           -z now \
           -rpath /lib -dynamic-linker /lib/ld-likeos.so \
           -L$(LIBC_DIR) -L$(RTLD_DIR)

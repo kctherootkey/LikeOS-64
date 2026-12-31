@@ -48,8 +48,9 @@
  *       one thread left in its trace stop when the exec kills it.
  *
  *   /proc/self/task is counted only where it exists.  The clear_child_tid
- *   check needs the new image at the old addresses (no address space
- *   randomisation); it is reported as skipped otherwise.
+ *   check needs the new image at the old addresses, so the program first
+ *   turns address space randomisation off for itself and starts over; the
+ *   check is reported as skipped where that is not possible.
  */
 
 #define _GNU_SOURCE
@@ -65,6 +66,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/personality.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1308,6 +1310,21 @@ static const char *find_self(const char *a0, char *buf, size_t n)
 	return NULL;
 }
 
+/* Start over without address space randomisation, unless it is off already
+ * or cannot be turned off. */
+static void fixed_layout(char **argv)
+{
+	int p = personality(0xffffffffUL);
+
+	if (p < 0 || (p & ADDR_NO_RANDOMIZE))
+		return;
+	if (personality((unsigned long)p | ADDR_NO_RANDOMIZE) < 0 ||
+	    !(personality(0xffffffffUL) & ADDR_NO_RANDOMIZE))
+		return;
+	execv(g_argv0, argv);
+	(void)personality((unsigned long)p);
+}
+
 int main(int argc, char **argv)
 {
 	static char self[4096];
@@ -1328,6 +1345,7 @@ int main(int argc, char **argv)
 		       argv[0]);
 		return 1;
 	}
+	fixed_layout(argv);
 	snprintf(g_lockpath, sizeof(g_lockpath), "/tmp/exectest.%d",
 		 (int)getpid());
 	signal(SIGALRM, watchdog);

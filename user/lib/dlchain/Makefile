@@ -13,10 +13,10 @@
 CC = gcc
 LD = ld
 
-CFLAGS = -Wall -Wextra -O2 -nostdlib -fno-builtin -fstack-protector-strong \
+CFLAGS = -Wall -Wextra -O2 -g -nostdlib -fno-builtin -fstack-protector-strong \
          -mno-red-zone -ffreestanding -fPIC
 
-LDFLAGS_COMMON = -shared -nostdlib --hash-style=gnu
+LDFLAGS_COMMON = -shared -nostdlib --build-id=sha1 --hash-style=gnu
 
 all: libdlbase.so libdlchain.so
 
@@ -29,7 +29,7 @@ libdlchain.so: dlchain.o libdlbase.so
 	$(LD) $(LDFLAGS_COMMON) -soname libdlchain.so -L. -rpath /lib \
 		-o $@ dlchain.o -l:libdlbase.so
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

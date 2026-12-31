@@ -2,6 +2,9 @@
 ;
 ; Copyright (C) 2026 The LikeOS Project
 
+%include "kernel/ke/orc.inc"
+%include "kernel/ke/pti.inc"
+
 BITS 64
 SECTION .text
 
@@ -10,9 +13,8 @@ extern return_to_user
 global syscall_entry
 
 ; Per-CPU offsets into percpu_t (must match struct percpu in percpu.h)
-; These fields are right after the self-pointer at GS:0.
-%define PERCPU_SYSCALL_KRSP         8    ; percpu_t::syscall_kernel_rsp
-%define PERCPU_SYSCALL_URSP         16   ; percpu_t::syscall_user_rsp
+%define PERCPU_STACK_RANDOM         8    ; percpu_t::syscall_stack_random
+%define PERCPU_STACK_MASK           16   ; percpu_t::syscall_stack_mask
 %define PERCPU_SAVED_USER_RIP       24   ; percpu_t::syscall_saved_user_rip
 %define PERCPU_SAVED_USER_RFLAGS    32   ; percpu_t::syscall_saved_user_rflags
 %define PERCPU_SAVED_USER_RBP       40   ; percpu_t::syscall_saved_user_rbp
@@ -34,6 +36,9 @@ global syscall_entry
 %define PERCPU_SAVED_USER_R10       160
 %define PERCPU_SAVED_USER_R11       168
 %define PERCPU_SYSCALL_FRAME        176  ; percpu_t::syscall_user_frame
+%define PERCPU_SYSCALL_KRSP         184  ; percpu_t::syscall_kernel_rsp
+; The second page: all that is touched before anything else of the kernel.
+%define PERCPU_SYSCALL_URSP         4096 ; percpu_t::syscall_user_rsp
 ; Selectors for the IRETQ frame, matching the ones sched.c builds for a new
 ; task (CS 0x23, SS 0x1B).
 %define USER_CS_SEL                 0x23
@@ -89,15 +94,28 @@ global syscall_signal_pending
 syscall_signal_pending:
     dq 0
 
-SECTION .text
+SECTION .entry.text progbits alloc exec nowrite align=16
+
+; The same for programs with page tables of their own: the task's stack is
+; there only once the kernel's are loaded.
+global syscall_entry_pti
+syscall_entry_pti:
+    ORC_END
+    swapgs
+    mov [gs:PERCPU_SYSCALL_URSP], rsp
+    TO_KERNEL_CR3 rsp
+    mov rsp, [gs:PERCPU_SYSCALL_KRSP]
+    jmp syscall_entry.on_stack
 
 syscall_entry:
+    ORC_END                                     ; the caller is the program
     ; The program's GS base out, the per-CPU data in; undone right before each
     ; return to user mode (the rule is explained in interrupt.asm).
     swapgs
     mov [gs:PERCPU_SYSCALL_URSP], rsp
     ; Use per-CPU kernel stack (set by context switch on this CPU)
     mov rsp, [gs:PERCPU_SYSCALL_KRSP]
+.on_stack:
     ; DF=0 for kernel C code.  SYSCALL clears only the RFLAGS bits named in
     ; the FMASK MSR, and DF is not among them -- so a syscall issued while the
     ; caller had DF=1 (mid-`std`, e.g. a backward memmove) would run the whole
@@ -160,6 +178,14 @@ syscall_entry:
     mov [gs:PERCPU_SYSCALL_FRAME], rbp
 
     and rsp, ~0xF
+    ; What the call puts on the stack lies elsewhere each time.  The number
+    ; goes on from call to call, and every tick adds to it (timer.c).
+    imul rax, [gs:PERCPU_STACK_RANDOM], 0x5851F42D
+    add rax, 0x14057B7F
+    mov [gs:PERCPU_STACK_RANDOM], rax
+    shr rax, 32
+    and rax, [gs:PERCPU_STACK_MASK]
+    sub rsp, rax
     ; Pass the user's 6th syscall argument (original r9, saved at [rbp+40] per
     ; the stack layout documented in the return path) as the 7th C argument on
     ; the stack.  Needed for mmap's `offset`; the register shuffle above only
@@ -226,6 +252,7 @@ syscall_entry:
     pop rbx
     pop rax
 
+    PTI_SITE pti_sysret
     pop rcx
     pop r11
     pop rsp
@@ -312,6 +339,7 @@ syscall_entry:
     xor r9, r9
     xor r10, r10
 
+    PTI_SITE pti_signal_sysret
     swapgs
     o64 sysret
 
@@ -389,7 +417,43 @@ syscall_entry:
 ; IRET trampoline for user mode entry
 global user_mode_iret_trampoline
 user_mode_iret_trampoline:
+    ; what the switch to this task left in the registers is the kernel's
+    xor eax, eax
+    xor ecx, ecx
+    xor edx, edx
+    xor esi, esi
+    xor edi, edi
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r11d, r11d
     jmp return_to_user
+
+; With page tables of their own for programs, the end of the two ways out by
+; SYSRET.  RIP, RFLAGS and RSP of the program are still on the stack here, and
+; RCX and R11 are free, but not after the last of them is loaded: RIP waits on
+; the page that both have.
+pti_sysret:
+    ORC_END
+    GET_USER_CR3 rcx
+    pop r11
+    mov [gs:PERCPU_ENTRY_SCRATCH], r11
+    pop r11
+    pop rsp
+    mov cr3, rcx
+    mov rcx, [gs:PERCPU_ENTRY_SCRATCH]
+    swapgs
+    o64 sysret
+
+pti_signal_sysret:
+    ORC_END
+    GET_USER_CR3 rax
+    mov cr3, rax
+    xor eax, eax
+    swapgs
+    o64 sysret
+
+SECTION .text
 
 ; Fork child return trampoline
 ; Stack layout when we get here (from RSP upward):
@@ -400,6 +464,7 @@ user_mode_iret_trampoline:
 global fork_child_return
 extern sched_after_fork_child
 fork_child_return:
+    ORC_END
     ; We just arrived from ctx_switch_asm (fresh fork/clone child, never
     ; scheduled before).  The scheduling function set in_context_switch = 1
     ; before ctx_switch_asm but the normal post-switch cleanup was never
@@ -464,13 +529,21 @@ fork_child_return:
 ; inherited IF=0 when it happened to be started from sched_preempt.
 global ctx_switch_asm
 ctx_switch_asm:
+    ORC_CALL 8
     pushfq
+    ORC_CALL 16
     push rbp
+    ORC_CALL_BP 24, 24
     push rbx
+    ORC_CALL_BP 32, 24
     push r12
+    ORC_CALL_BP 40, 24
     push r13
+    ORC_CALL_BP 48, 24
     push r14
+    ORC_CALL_BP 56, 24
     push r15
+    ORC_CALL_BP 64, 24
 
     ; Leave the old stack BEFORE publishing where it was left.  The
     ; reaper (sched_remove_task) treats a published sp as "this task is
@@ -484,11 +557,18 @@ ctx_switch_asm:
     mov [rdi], rax
 
     pop r15
+    ORC_CALL_BP 56, 24
     pop r14
+    ORC_CALL_BP 48, 24
     pop r13
+    ORC_CALL_BP 40, 24
     pop r12
+    ORC_CALL_BP 32, 24
     pop rbx
+    ORC_CALL_BP 24, 24
     pop rbp
+    ORC_CALL 16
     popfq
+    ORC_CALL 8
 
     ret

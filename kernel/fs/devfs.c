@@ -54,7 +54,7 @@ typedef struct {
 	tty_t *tty;
 	int pty_id;
 	unsigned dir_pos;
-	uint64_t fpos; // byte position (framebuffer device)
+	uint64_t fpos; // byte position (framebuffer device, DEVFS_TYPE_SHM)
 	int evdev_id; // input device unit (DEVFS_TYPE_EVDEV)
 	/* The descriptor's own event queue on that unit: every open of an
 	 * event node is a separate client that receives every event. */
@@ -116,6 +116,8 @@ static int devfs_vop_mkdir(vfs_mount_t *m, const char *path, unsigned int mode);
 static int devfs_vop_rmdir(vfs_mount_t *m, const char *path);
 static int devfs_vop_symlink(vfs_mount_t *m, const char *target,
 			     const char *linkpath);
+static int devfs_vop_mknod(vfs_mount_t *m, const char *path, unsigned int mode,
+			   uint64_t dev);
 
 static int is_path(const char *path, const char *match)
 {
@@ -255,10 +257,11 @@ int devfs_init(void)
 	g_devfs_ops.truncate = devfs_truncate;
 	g_devfs_ops.unlink = devfs_vop_unlink;
 	g_devfs_ops.rename = NULL;
-	/* Root's directories and symbolic links (devfs_user_create). */
+	/* Root's directories, links and sockets (devfs_user_create). */
 	g_devfs_ops.mkdir = devfs_vop_mkdir;
 	g_devfs_ops.rmdir = devfs_vop_rmdir;
 	g_devfs_ops.symlink = devfs_vop_symlink;
+	g_devfs_ops.mknod = devfs_vop_mknod;
 	g_devfs_ops.chdir = devfs_vop_chdir;
 	g_devfs_ops.close = devfs_close;
 	g_devfs_ops.permission = devfs_vop_permission;
@@ -318,7 +321,7 @@ struct devfs_node_snap {
 	struct devfs_node *node;
 	const struct device_ops *ops;
 	uint32_t mode, uid, gid, major, minor;
-	int is_dir, is_link, is_blk;
+	int is_dir, is_link, is_blk, is_sock;
 	uint64_t ctime;
 	char path[DEVFS_NODE_PATH_MAX];
 };
@@ -344,6 +347,7 @@ static void devfs_snap_fill(struct devfs_node_snap *s, struct devfs_node *n)
 	s->is_dir = n->is_dir;
 	s->is_link = n->is_link;
 	s->is_blk = n->is_blk;
+	s->is_sock = n->is_sock;
 	s->ctime = n->ctime;
 	kstrncpy(s->path, n->path, sizeof(s->path));
 	s->path[sizeof(s->path) - 1] = 0;
@@ -495,7 +499,7 @@ static int devfs_register_common(struct devfs_node *node, int is_dir)
 
 	if (!node || node->path[0] != '/' || !is_prefix(node->path, "/dev/"))
 		return -EINVAL;
-	if (!is_dir && !node->is_link && !node->ops)
+	if (!is_dir && !node->is_link && !node->is_sock && !node->ops)
 		return -EINVAL;
 	if (node->is_link && !node->link[0])
 		return -EINVAL;
@@ -735,6 +739,7 @@ static int devfs_node_child(const char *dir, unsigned index, char *name,
 			*dtype = n->is_dir ? 4 /* DT_DIR */ :
 				 n->is_link ? 10 /* DT_LNK */ :
 				 n->is_blk ? 6 /* DT_BLK */ :
+				 n->is_sock ? 12 /* DT_SOCK */ :
 					     2 /* DT_CHR */;
 			rc = 1;
 			break;
@@ -1208,6 +1213,8 @@ static int devfs_open_impl(const char *path, int flags, unsigned int cmode,
 				r = devfs_open_device(sn, flags, out, cur);
 			else
 				devfs_node_release(sn->node);
+			if (sn->is_sock)
+				r = ST_NXIO;
 		}
 		kfree(sn);
 		return r;
@@ -1481,7 +1488,9 @@ static int devfs_stat_node(const char *path, struct kstat *st)
 			kfree(sn);
 			return ST_NOT_FOUND;
 		}
-		st->st_mode = (sn->is_blk ? S_IFBLK : S_IFCHR) |
+		st->st_mode = (sn->is_blk  ? S_IFBLK :
+			       sn->is_sock ? S_IFSOCK :
+					     S_IFCHR) |
 			      (sn->mode & 07777);
 		st->st_blksize = 4096;
 		st->st_uid = sn->uid;
@@ -1553,7 +1562,7 @@ int devfs_path_for_rdev(int is_blk, uint64_t rdev, char *out, size_t cap)
 	spin_lock_irqsave(&g_nodes_lock, &fl);
 	for (int i = 0; i < DEVFS_MAX_NODES; i++) {
 		struct devfs_node *n = g_nodes[i];
-		if (!n || n->is_dir || n->is_link)
+		if (!n || n->is_dir || n->is_link || n->is_sock)
 			continue;
 		if (!!n->is_blk != !!is_blk || n->major != ma || n->minor != mi)
 			continue;
@@ -1590,6 +1599,72 @@ int devfs_chdir(const char *path)
 			return ST_OK;
 	}
 	return ST_NOT_FOUND;
+}
+
+/* read() and write() of a shared memory object (a memfd, a file in /dev/shm) at
+ * `pos', which are a regular file's.  Bytes moved, or an error when none was.
+ * `buf' is the program's memory, or the kernel's (splice). */
+long devfs_shm_rw(vfs_file_t *f, void *buf, long bytes, uint64_t pos, int write)
+{
+	shm_object_t *o = devfs_shm_object(f);
+	bool user = (uint64_t)buf < TASK_SIZE;
+	uint64_t end;
+	long done = 0;
+
+	if (!o || bytes < 0)
+		return -EINVAL;
+	if (bytes == 0)
+		return 0;
+	if (write) {
+		if (o->seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))
+			return -EPERM;
+		if (pos >= SHM_MAX_BYTES)
+			return -EFBIG;
+		if ((uint64_t)bytes > SHM_MAX_BYTES - pos)
+			bytes = (long)(SHM_MAX_BYTES - pos);
+		end = pos + (uint64_t)bytes;
+		if (end > o->size) {
+			int r;
+
+			if (o->seals & F_SEAL_GROW)
+				return -EPERM;
+			r = shm_reserve(o, end);
+			if (r)
+				return r == -ENOMEM ? -ENOSPC : r;
+		}
+	} else {
+		end = __atomic_load_n(&o->size, __ATOMIC_ACQUIRE);
+		if (pos >= end)
+			return 0;
+		if (end - pos > (uint64_t)bytes)
+			end = pos + (uint64_t)bytes;
+	}
+	while (pos < end) {
+		uint64_t off = pos % PAGE_SIZE, phys;
+		size_t n = PAGE_SIZE - off;
+		uint8_t *at, *with = (uint8_t *)buf + done;
+		int r = 0;
+
+		if (n > end - pos)
+			n = (size_t)(end - pos);
+		phys = shm_fault_page(o, pos / PAGE_SIZE);
+		if (!phys)
+			return done ? done : -ENOSPC;
+		at = (uint8_t *)phys_to_virt(phys) + off;
+		if (!user)
+			mm_memcpy(write ? at : with, write ? with : at, n);
+		else if (write)
+			r = copy_from_user(at, with, n);
+		else
+			r = copy_to_user(with, at, n);
+		if (r)
+			return done ? done : -EFAULT;
+		pos += n;
+		done += (long)n;
+		if (write)
+			shm_written_to(o, pos);
+	}
+	return done;
 }
 
 long devfs_read(vfs_file_t *f, void *buf, long bytes)
@@ -1653,6 +1728,13 @@ long devfs_read(vfs_file_t *f, void *buf, long bytes)
 	if (df->type == DEVFS_TYPE_EVDEV) {
 		return evdev_read(df->evdev_client, buf, bytes, nonblock);
 	}
+	if (df->type == DEVFS_TYPE_SHM) {
+		long r = devfs_shm_rw(f, buf, bytes, df->fpos, 0);
+
+		if (r > 0)
+			df->fpos += (uint64_t)r;
+		return r;
+	}
 	return -EINVAL;
 }
 
@@ -1703,11 +1785,20 @@ long devfs_write(vfs_file_t *f, const void *buf, long bytes)
 	}
 	if (df->type == DEVFS_TYPE_EVDEV)
 		return evdev_write(df->evdev_client, buf, bytes);
+	if (df->type == DEVFS_TYPE_SHM && df->shm) {
+		uint64_t pos = (f->flags & O_APPEND) ? df->shm->size : df->fpos;
+		long r = devfs_shm_rw(f, (void *)buf, bytes, pos, 1);
+
+		if (r > 0)
+			df->fpos = pos + (uint64_t)r;
+		return r;
+	}
 	return -EINVAL;
 }
 
 // Seek support for the framebuffer device (needed for pread/pwrite-style
-// access; all other device nodes are stream-like and reject seeking).
+// access) and shared memory objects; all other device nodes are stream-like
+// and reject seeking.
 long devfs_seek(vfs_file_t *f, long offset, int whence)
 {
 	devfs_file_t *df;
@@ -1723,9 +1814,12 @@ long devfs_seek(vfs_file_t *f, long offset, int whence)
 			return -ESPIPE;
 		return ops->seek(f, offset, whence);
 	}
-	if (!df || df->type != DEVFS_TYPE_FB0)
+	if (df && df->type == DEVFS_TYPE_SHM && df->shm)
+		size = df->shm->size;
+	else if (df && df->type == DEVFS_TYPE_FB0)
+		fbdev_get_phys(&size);
+	else
 		return -EINVAL;
-	fbdev_get_phys(&size);
 	switch (whence) {
 	case 0: // SEEK_SET
 		newpos = offset;
@@ -1790,7 +1884,7 @@ static unsigned devfs_dent(const char *dir, char *out, unsigned out_size,
 
 	if (ksnprintf(path, sizeof(path), "%s/%s", dir, name) <
 	    (int)sizeof(path)) {
-		if (is_prefix(path, "/dev/fd/"))
+		if (devfs_fd_alias_target(path) >= 0)
 			ino = devfs_name_ino(path); /* as lstat of the link */
 		else if (devfs_lstat(path, &st) == ST_OK && st.st_ino)
 			ino = st.st_ino;
@@ -2309,6 +2403,7 @@ static int devfs_user_path(const char *path, char *out, size_t cap)
 	return ok > 0 ? ST_OK : ok < 0 ? ST_PERM : ST_NOT_FOUND;
 }
 
+/* A directory, a link to `target', or (neither) the name of a socket. */
 static int devfs_user_create(const char *path, unsigned mode, int is_dir,
 			     const char *target)
 {
@@ -2339,7 +2434,8 @@ static int devfs_user_create(const char *path, unsigned mode, int is_dir,
 		}
 		mm_memcpy(u->node.link, target, tl + 1);
 	}
-	u->node.mode = is_dir ? (mode & 07777) : 0777;
+	u->node.mode = target ? 0777 : (mode & 07777);
+	u->node.is_sock = !is_dir && !target;
 	u->node.uid = c ? c->fsuid : 0;
 	u->node.gid = c ? c->fsgid : 0;
 	mutex_lock(&g_user_mutex);
@@ -2351,8 +2447,10 @@ static int devfs_user_create(const char *path, unsigned mode, int is_dir,
 	}
 	if (is_dir)
 		r = device_register_dir(&u->node);
-	else
+	else if (target)
 		r = device_register_link(&u->node);
+	else
+		r = device_register(&u->node);
 	if (r) {
 		mutex_unlock(&g_user_mutex);
 		kfree(u);
@@ -2378,6 +2476,17 @@ static int devfs_vop_symlink(vfs_mount_t *m, const char *target,
 	if (!target)
 		return ST_INVALID;
 	return devfs_user_create(linkpath, 0, 0, target);
+}
+
+/* The name of a local socket.  Device nodes are the drivers' to make. */
+static int devfs_vop_mknod(vfs_mount_t *m, const char *path, unsigned int mode,
+			   uint64_t dev)
+{
+	(void)m;
+	(void)dev;
+	if (!S_ISSOCK(mode))
+		return ST_UNSUPPORTED;
+	return devfs_user_create(path, mode, 0, NULL);
 }
 
 /* Does a registered node live below directory `dir'? */

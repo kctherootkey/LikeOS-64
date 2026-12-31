@@ -125,9 +125,10 @@ typedef struct {
 } pthread_condattr_t;
 
 // Read-write lock
-// State encoding: 0 = unlocked, >0 = reader count, -1 = write-locked
+// State encoding: 0 = unlocked, >0 = reader count, <0 = write-locked;
+// bit 30 = threads may be asleep on it
 typedef struct {
-    volatile int state;             // 0=unlocked, >0=readers, -1=writer
+    volatile int state;             // 0=unlocked, >0=readers, <0=writer
     volatile int waiters_readers;   // Pending readers
     volatile int waiters_writers;   // Pending writers
     volatile int writer_tid;        // Writer thread ID

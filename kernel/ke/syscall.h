@@ -320,6 +320,12 @@ typedef struct procmapinfo {
 #define SYS_SPLICE 451 /* (fd_in, off_in*, fd_out, off_out*, len, flags) */
 #define SYS_TEE 452 /* (fd_in, fd_out, len, flags) */
 #define SYS_VMSPLICE 453 /* (fd, iov*, nr_segs, flags) */
+#define SYS_PERSONALITY 454 /* (persona) */
+/* personality(): the flag that turns address randomisation off for the
+ * programs executed from now on, and the flags a set-ID program does not take
+ * over from its caller.  Mirrored in user/lib/libc/include/sys/personality.h. */
+#define ADDR_NO_RANDOMIZE 0x0040000
+#define PER_CLEAR_ON_SETID (0x0400000 | ADDR_NO_RANDOMIZE | 0x0200000 | 0x0100000)
 #define MS_ASYNC 1
 #define MS_INVALIDATE 2
 #define MS_SYNC 4
@@ -557,6 +563,7 @@ typedef struct k_flock {
 #define MAP_PRIVATE 0x02
 #define MAP_FIXED 0x10
 #define MAP_ANONYMOUS 0x20
+#define MAP_32BIT 0x40 /* an address below 2 GB */
 #define MAP_ANON MAP_ANONYMOUS
 /* Pre-fault the whole range at mmap time instead of on first touch.  Only a
  * hint elsewhere; here it is honoured, because a caller asking for it is

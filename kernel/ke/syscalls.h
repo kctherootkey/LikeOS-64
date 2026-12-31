@@ -17,6 +17,7 @@ int64_t sys_accept4(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 int64_t sys_access(uint64_t pathname, uint64_t mode);
 int64_t sys_alarm(uint64_t seconds);
 int64_t sys_arch_prctl(uint64_t code, uint64_t addr);
+int64_t sys_personality(uint64_t persona);
 int64_t sys_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
 		  uint64_t arg4, uint64_t arg5);
 int64_t sys_bind(uint64_t a1, uint64_t a2, uint64_t a3);

@@ -30,7 +30,7 @@ GCCLIB=$(dirname "$(gcc -print-libgcc-file-name)")
 
 exec "$CLANG" --target=x86_64-unknown-linux-gnu -fuse-ld=lld \
 	-nostdlib -pie -Wl,-T,"$LDS" \
-	-Wl,--hash-style=gnu -Wl,-z,now -Wl,-z,relro -Wl,--eh-frame-hdr \
+	-Wl,--build-id=sha1 -Wl,--hash-style=gnu -Wl,-z,now -Wl,-z,relro -Wl,--eh-frame-hdr \
 	-Wl,-rpath,/lib \
 	"$LIBC/crt1.o" "$@" \
 	-L"$LIBC" -L"$RTLD" -L"$GCCLIB" \

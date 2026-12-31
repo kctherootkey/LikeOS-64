@@ -160,6 +160,17 @@ int kprintf(const char *format, ...);
 int ksprintf(char *buffer, const char *format, ...);
 int ksnprintf(char *buffer, size_t size, const char *format, ...);
 int kvprintf(const char *format, va_list args);
+/* kprintf() with its arguments in a list. */
+int kvprintf_log(const char *format, va_list args);
+/* Before a crash report: gives back the console if this processor was using
+ * it. */
+void console_break_lock(void);
+
+// Between these two, what this CPU prints is drawn but not brought to the
+// screen: that takes longer than the text itself, and a report has many
+// lines.  The second one does it, once.  They nest; the caller stays on its CPU.
+void console_hold_flush(void);
+void console_release_flush(void);
 int kvsnprintf(char *buffer, size_t size, const char *format, va_list args);
 
 // String utility functions
@@ -211,5 +222,7 @@ int klog_read(char *buf, int size);
 int klog_read_clear(char *buf, int size);
 void klog_clear(void);
 int klog_size(void);
+/* The log is for root alone (/proc/sys/kernel/dmesg_restrict). */
+extern int g_dmesg_restrict;
 
 #endif // _KERNEL_CONSOLE_H_

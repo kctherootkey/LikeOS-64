@@ -5,6 +5,7 @@
 #include <kernel/ke/sched.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
+#include <kernel/mm/layout.h>
 #include <kernel/mm/rwsem.h>
 #include <kernel/fs/icache.h>
 #include <kernel/ke/uaccess.h> /* copy_to_user for the mincore vector */
@@ -31,7 +32,7 @@ static int64_t sys_madvise_locked(uint64_t addr, uint64_t length,
 		return -EINVAL; /* the address must be page aligned */
 	if (length == 0)
 		return 0;
-	if (addr >= 0x0000800000000000ULL || addr + length < addr)
+	if (addr >= TASK_SIZE || length > TASK_SIZE - addr)
 		return -EINVAL;
 
 	switch (advice) {
@@ -127,7 +128,7 @@ int64_t sys_mincore(uint64_t addr, uint64_t length, uint64_t vec)
 		return -EFAULT;
 	if (addr & (PAGE_SIZE - 1))
 		return -EINVAL;
-	if (addr >= 0x0000800000000000ULL || addr + length < addr)
+	if (addr >= TASK_SIZE || length > TASK_SIZE - addr)
 		return -ENOMEM;
 	if (length == 0)
 		return 0;

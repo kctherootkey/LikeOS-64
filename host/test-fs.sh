@@ -59,6 +59,7 @@ KSRC="$DSRC kernel/fs/pagecache.c kernel/fs/icache.c
       kernel/fs/dcache.c kernel/fs/pathbuf.c kernel/ke/task_path.c
       kernel/ke/mutex.c kernel/ke/waitq.c
       kernel/ke/completion.c kernel/mm/rwsem.c kernel/ke/cred.c
+      kernel/io/pointer.c host/ksyms/nosyms.c
       ${TESTFS_EXTRA:-}"
 SAN="-fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 DBG="-DDEBUG=1"
@@ -72,7 +73,7 @@ HFLAGS="-std=gnu11 -O1 -g -Wall -Wextra -Werror $SAN"
 
 needs_build() {
 	[ -x "$BIN" ] || return 0
-	[ -n "$(find kernel host/test-fs-prelude.h host/test-fs-stubs.c \
+	[ -n "$(find kernel host/ksyms/nosyms.c host/test-fs-prelude.h host/test-fs-stubs.c \
 		host/test-fs-main.c host/test-fs-bdev.c host/test-fs.sh \
 		host/fsimg/kfmt.awk -newer "$BIN" \( -name '*.[ch]' -o \
 		-name '*.sh' -o -name '*.awk' \) -print -quit 2>/dev/null)" ]
@@ -90,6 +91,7 @@ build() {
 	# the kernel's formatter, out of console.c
 	{
 		echo '#include <kernel/io/console.h>'
+		echo '#include <kernel/io/pointer.h>'
 		echo '#define SIZE_MAX ((size_t)-1)'
 		echo 'static void console_putchar_unlocked(char c) { (void)c; }'
 		echo '#define va_start(ap, last) __builtin_va_start(ap, last)'

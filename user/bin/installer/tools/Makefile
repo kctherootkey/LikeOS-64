@@ -17,14 +17,14 @@ LIBGPT_DIR = ../../../lib/libgpt
 DEPFLAGS = -MMD -MP
 
 CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
-	-Werror=misleading-indentation -O2 -nostdlib -fno-builtin \
+	-Werror=misleading-indentation -O2 -g -nostdlib -fno-builtin \
 	-fstack-protector-strong -mno-red-zone -ffreestanding -fPIE \
 	-I$(LIBC_DIR)/include -I$(LIBGPT_DIR)/include \
 	-fno-tree-vectorize -fno-strict-aliasing
 
 LDSCRIPT = ../../user_dyn.lds
 
-LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --build-id=sha1 --hash-style=gnu \
 	-z now -z relro --eh-frame-hdr \
 	-rpath /lib -dynamic-linker /lib/ld-likeos.so \
 	-L$(LIBC_DIR) -L$(RTLD_DIR)
@@ -51,10 +51,10 @@ likeos-gpt: $(CRT1) likeos-gpt.o $(LIBGPT_DIR)/libgpt.a $(LDSCRIPT)
 likeos-efiboot: $(CRT1) likeos-efiboot.o efi_loadopt.o $(LIBGPT_DIR)/libgpt.a $(LDSCRIPT)
 	$(LD) $(LDFLAGS) $(CRT1) likeos-efiboot.o efi_loadopt.o $(LIBGPT_DIR)/libgpt.a $(LIBS) -o $@
 
-efi_loadopt.o: $(BOOT_DIR)/efi_loadopt.c
+efi_loadopt.o: $(BOOT_DIR)/efi_loadopt.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

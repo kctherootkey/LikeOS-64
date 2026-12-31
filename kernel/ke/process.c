@@ -306,6 +306,22 @@ int64_t sys_set_tid_address(uint64_t tidptr)
 #define PR_GET_DUMPABLE 3
 #define PR_SET_DUMPABLE 4
 
+/* SYS_PERSONALITY - set what the caller's later programs are executed with
+ * (ADDR_NO_RANDOMIZE; the other flags are kept and have no effect), and
+ * return the value before.  0xffffffff only asks. */
+int64_t sys_personality(uint64_t persona)
+{
+	task_t *cur = sched_current();
+	uint32_t old;
+
+	if (!cur)
+		return -ESRCH;
+	old = cur->personality;
+	if ((uint32_t)persona != 0xffffffffU)
+		cur->personality = (uint32_t)persona;
+	return (int64_t)old;
+}
+
 /* SYS_PRCTL - process control.  The kernel side covers the dumpable state:
  * a process that dropped privileges with setuid() is not dumpable
  * (cred_drop_dumpable_on_change), and asks to be traceable by its new owner

@@ -14,7 +14,7 @@ LIBC_DIR = ../libc
 DEPFLAGS = -MMD -MP
 
 CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
-	-Werror=misleading-indentation -O2 -nostdlib -fno-builtin \
+	-Werror=misleading-indentation -O2 -g -nostdlib -fno-builtin \
 	-fstack-protector-strong -mno-red-zone -ffreestanding -fPIC \
 	-fno-tree-vectorize -fno-strict-aliasing \
 	-Iinclude -I. -I$(LIBC_DIR)/include
@@ -29,7 +29,7 @@ $(OUT): $(OBJ)
 	rm -f $@
 	$(AR) rcs $@ $(OBJ)
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

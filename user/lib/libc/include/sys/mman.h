@@ -36,6 +36,8 @@ extern "C" {
 #define MAP_NORESERVE   0x4000
 /* Fault the whole range in at mmap time (honoured, not merely accepted). */
 #define MAP_POPULATE    0x8000
+/* Place the mapping below 2 GB. */
+#define MAP_32BIT       0x40
 /* Advisory: the mapping is a thread stack. */
 #define MAP_STACK       0x20000
 /* MAP_FIXED that fails with EEXIST rather than replace an existing mapping. */

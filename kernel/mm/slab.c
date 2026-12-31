@@ -525,7 +525,7 @@ void slab_free(void *ptr)
 	/* A stack address, a static object, or a pointer that never was one. */
 	if (!is_direct_map_addr((uint64_t)ptr)) {
 		void *ra = __builtin_return_address(0);
-		kprintf("SLAB: Invalid free - ptr %p not a heap address (caller=%p)\n",
+		kprintf("SLAB: Invalid free - ptr %p not a heap address (caller=%pS)\n",
 			ptr, ra);
 		return;
 	}
@@ -564,7 +564,7 @@ void slab_free(void *ptr)
 	// Validate slab
 	if (slab->magic != SLAB_MAGIC) {
 		void *ra = __builtin_return_address(0);
-		kprintf("SLAB: Invalid free - bad magic 0x%x at %p (ptr=%p, caller=%p)\n",
+		kprintf("SLAB: Invalid free - bad magic 0x%x at %p (ptr=%p, caller=%pS)\n",
 			slab->magic, slab, ptr, ra);
 		return;
 	}
@@ -601,9 +601,9 @@ void slab_free(void *ptr)
 #pragma GCC diagnostic ignored "-Wframe-address"
 		void *ra = __builtin_return_address(1);
 #pragma GCC diagnostic pop
-		WARN(1, "SLAB: Double free at %p (caller=%p via=%p size=%u)", ptr,
+		WARN(1, "SLAB: Double free at %p (caller=%pS via=%pS size=%u)", ptr,
 		     ra, via, (unsigned)cache->object_size);
-		kprintf("SLAB: Double free detected at %p (caller=%p via=%p size=%u)\n",
+		kprintf("SLAB: Double free detected at %p (caller=%pS via=%pS size=%u)\n",
 			ptr, ra, via, (unsigned)cache->object_size);
 		return;
 	}

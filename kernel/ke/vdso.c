@@ -24,6 +24,7 @@ extern const uint8_t vdso_image_end[];
 
 /* The image may hold at most this many pages. */
 #define VDSO_MAX_PAGES 8
+_Static_assert((VDSO_MAX_PAGES + 1) * 4096 <= LAYOUT_VDSO_MAX, "vDSO window");
 
 _Static_assert(VDSO_SYS_GETTIMEOFDAY == SYS_GETTIMEOFDAY, "vDSO syscall");
 _Static_assert(VDSO_SYS_TIME == SYS_TIME, "vDSO syscall");
@@ -149,11 +150,11 @@ static uint64_t vdso_fault_page(void *obj, uint64_t index)
 	return 0;
 }
 
-const char *vdso_region_name(const void *dev_obj, uint64_t start)
+const char *vdso_region_name(const void *dev_obj, uint64_t offset)
 {
 	if (dev_obj != &g_vdso_obj)
 		return NULL;
-	if (start == VDSO_VVAR_VA)
+	if (offset == 0)
 		return "[vvar]";
 	return "[vdso]";
 }
@@ -163,38 +164,31 @@ const char *vdso_region_name(const void *dev_obj, uint64_t start)
 static int vdso_add_region(task_t *t, uint64_t va, uint64_t len, uint64_t prot,
 			   uint64_t first)
 {
-	if (task_register_lazy_region(t, va, len, prot, NULL, 0) != 0)
-		return -1;
-	for (uint32_t i = 0; i < t->mmap_capacity; i++) {
-		mmap_region_t *r = &t->mmap_regions[i];
+	mmap_region_t *r = task_register_lazy_region(t, va, len, prot, NULL, 0);
 
-		if (!r->in_use || r->start != va || r->length != len ||
-		    !r->lazy || r->file)
-			continue;
-		r->flags = MAP_PRIVATE;
-		r->offset = first * PAGE_SIZE;
-		r->device = true;
-		r->device_phys = 0;
-		r->dev_obj = &g_vdso_obj;
-		r->dev_get = NULL;
-		r->dev_put = NULL;
-		r->dev_dirty = NULL;
-		r->dev_fault = vdso_fault_page;
-		r->dev_pte_extra = 0;
-		r->no_write = true;
-		return 0;
-	}
-	WARN_ON_ONCE(1); /* the record just made is not there */
-	return -1;
+	if (!r)
+		return -1;
+	r->flags = MAP_PRIVATE;
+	r->offset = first * PAGE_SIZE;
+	r->device = true;
+	r->device_phys = 0;
+	r->dev_obj = &g_vdso_obj;
+	r->dev_get = NULL;
+	r->dev_put = NULL;
+	r->dev_dirty = NULL;
+	r->dev_fault = vdso_fault_page;
+	r->dev_pte_extra = 0;
+	r->no_write = true;
+	return 0;
 }
 
-int vdso_map(task_t *t)
+int vdso_map(task_t *t, uint64_t va)
 {
 	if (!t || !vdso_available())
 		return -1;
-	if (vdso_add_region(t, VDSO_VVAR_VA, PAGE_SIZE, PROT_READ, 0) != 0)
+	if (vdso_add_region(t, va, PAGE_SIZE, PROT_READ, 0) != 0)
 		return -1;
-	return vdso_add_region(t, VDSO_IMAGE_VA,
+	return vdso_add_region(t, va + PAGE_SIZE,
 			       (uint64_t)g_image_pages * PAGE_SIZE,
 			       PROT_READ | PROT_EXEC, 1);
 }

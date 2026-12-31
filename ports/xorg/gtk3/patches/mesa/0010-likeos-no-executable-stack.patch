@@ -1,0 +1,51 @@
+Mark the BLAKE3 assembler files as not needing an executable stack on LikeOS.
+
+The linker gives a library a stack that is executable as soon as one of its
+objects does not say that it can do without.  These four are the only ones in
+libgallium that do not: they say it only for the system named in the
+condition.  They are plain hash rounds and run nothing on the stack.
+
+diff -ur a/src/util/blake3/blake3_avx2_x86-64_unix.S b/src/util/blake3/blake3_avx2_x86-64_unix.S
+--- a/src/util/blake3/blake3_avx2_x86-64_unix.S
++++ b/src/util/blake3/blake3_avx2_x86-64_unix.S
+@@ -1,6 +1,6 @@
+ #include "mesa_blake3_visibility.h"
+ 
+-#if defined(__ELF__) && defined(__linux__)
++#if defined(__ELF__) && (defined(__linux__) || defined(__LIKEOS__))
+ .section .note.GNU-stack,"",%progbits
+ #endif
+ 
+diff -ur a/src/util/blake3/blake3_avx512_x86-64_unix.S b/src/util/blake3/blake3_avx512_x86-64_unix.S
+--- a/src/util/blake3/blake3_avx512_x86-64_unix.S
++++ b/src/util/blake3/blake3_avx512_x86-64_unix.S
+@@ -1,6 +1,6 @@
+ #include "mesa_blake3_visibility.h"
+ 
+-#if defined(__ELF__) && defined(__linux__)
++#if defined(__ELF__) && (defined(__linux__) || defined(__LIKEOS__))
+ .section .note.GNU-stack,"",%progbits
+ #endif
+ 
+diff -ur a/src/util/blake3/blake3_sse2_x86-64_unix.S b/src/util/blake3/blake3_sse2_x86-64_unix.S
+--- a/src/util/blake3/blake3_sse2_x86-64_unix.S
++++ b/src/util/blake3/blake3_sse2_x86-64_unix.S
+@@ -1,6 +1,6 @@
+ #include "mesa_blake3_visibility.h"
+ 
+-#if defined(__ELF__) && defined(__linux__)
++#if defined(__ELF__) && (defined(__linux__) || defined(__LIKEOS__))
+ .section .note.GNU-stack,"",%progbits
+ #endif
+ 
+diff -ur a/src/util/blake3/blake3_sse41_x86-64_unix.S b/src/util/blake3/blake3_sse41_x86-64_unix.S
+--- a/src/util/blake3/blake3_sse41_x86-64_unix.S
++++ b/src/util/blake3/blake3_sse41_x86-64_unix.S
+@@ -1,6 +1,6 @@
+ #include "mesa_blake3_visibility.h"
+ 
+-#if defined(__ELF__) && defined(__linux__)
++#if defined(__ELF__) && (defined(__linux__) || defined(__LIKEOS__))
+ .section .note.GNU-stack,"",%progbits
+ #endif
+ 

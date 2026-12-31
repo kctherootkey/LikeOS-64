@@ -2882,8 +2882,9 @@ static int nl80211_get_reg_dump(sk_buff_t *skb, struct netlink_callback *cb)
 	struct cfg80211_registered_device *rdev;
 	int err, reg_idx, start = (int)cb->args[2];
 
-	rcu_read_lock();
+	/* The mutex first: it can sleep, a read section cannot. */
 	rtnl_lock();
+	rcu_read_lock();
 	if (start == 0) {
 		regdom = get_cfg80211_regdom();
 		if (regdom) {
@@ -2911,8 +2912,8 @@ static int nl80211_get_reg_dump(sk_buff_t *skb, struct netlink_callback *cb)
 	}
 out_err:
 	cb->args[2] = reg_idx;
-	rtnl_unlock();
 	rcu_read_unlock();
+	rtnl_unlock();
 	return (int)skb->len;
 }
 

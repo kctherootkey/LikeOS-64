@@ -21,14 +21,22 @@
  * RWLock state encoding:
  *   state > 0  : number of active readers
  *   state == 0 : unlocked
- *   state == -1: write-locked
+ *   state < 0  : write-locked
+ *   RWLOCK_WAITERS is set in addition while a thread may be asleep on the
+ *   state.
+ *
+ * The unlock that frees the lock takes the bit away together with the lock
+ * and wakes the sleepers only if it was set: without waiters no lock and no
+ * unlock enters the kernel.  It must not look at the lock afterwards; another
+ * thread may already have destroyed it and given the memory back.
  *
  * Waiters are tracked separately and use futex for blocking.
  * We use a simple writer-preference policy to prevent writer starvation.
  */
 
 #define RWLOCK_UNLOCKED 0
-#define RWLOCK_WRITELOCKED (-1)
+#define RWLOCK_WRITELOCKED ((int)0x80000000)
+#define RWLOCK_WAITERS 0x40000000
 
 // Atomic operations
 static inline int __atomic_cas(volatile int *ptr, int old_val, int new_val)
@@ -44,6 +52,25 @@ static inline int __atomic_add(volatile int *ptr, int val)
 static inline int __atomic_sub(volatile int *ptr, int val)
 {
 	return __sync_fetch_and_sub(ptr, val);
+}
+
+/* Announces a sleeper on the state, which was just read as *state.  False:
+ * the state is a different one by now and has to be looked at again. */
+static inline int rwlock_announce(pthread_rwlock_t *rwlock, int *state)
+{
+	int old = *state;
+
+	*state = old | RWLOCK_WAITERS;
+	return old == *state || __atomic_cas(&rwlock->state, old, *state) == old;
+}
+
+/* Wakes the readers which defer to a waiting writer, after the number of
+ * those writers went down.  The lock is held here or still in use. */
+static inline void rwlock_wake_readers(pthread_rwlock_t *rwlock)
+{
+	if (rwlock->waiters_readers)
+		__pt_futex_wake(&rwlock->waiters_writers, 0x7FFFFFFF,
+				rwlock->pshared);
 }
 
 // RWLock Attributes
@@ -137,6 +164,8 @@ int pthread_rwlock_rdlock(pthread_rwlock_t *rwlock)
 			}
 			continue; // CAS failed, retry
 		}
+		if (state < 0 && !rwlock_announce(rwlock, &state))
+			continue;
 
 		// Need to wait -- on the word the decision was actually made
 		// on, which is not always the state.
@@ -202,6 +231,8 @@ int pthread_rwlock_timedrdlock(pthread_rwlock_t *rwlock,
 			}
 			continue;
 		}
+		if (state < 0 && !rwlock_announce(rwlock, &state))
+			continue;
 
 		__atomic_add(&rwlock->waiters_readers, 1);
 
@@ -232,6 +263,9 @@ int pthread_rwlock_wrlock(pthread_rwlock_t *rwlock)
 	if (!rwlock)
 		return EINVAL;
 
+	if (pthread_rwlock_trywrlock(rwlock) == 0)
+		return 0;
+
 	pid_t tid = __pthread_tid();
 
 	// Indicate we're waiting to write (gives us priority over new readers)
@@ -253,14 +287,15 @@ int pthread_rwlock_wrlock(pthread_rwlock_t *rwlock)
 				 * lock is write-held at this point, so a woken
 				 * reader goes straight back to sleep -- on the
 				 * state, where the unlock will find it. */
-				__pt_futex_wake(&rwlock->waiters_writers,
-						0x7FFFFFFF, rwlock->pshared);
+				rwlock_wake_readers(rwlock);
 				return 0;
 			}
 			continue;
 		}
 
 		// Wait
+		if (!rwlock_announce(rwlock, &state))
+			continue;
 		__pt_futex_wait(&rwlock->state, state, rwlock->pshared);
 	}
 }
@@ -286,6 +321,8 @@ int pthread_rwlock_timedwrlock(pthread_rwlock_t *rwlock,
 		return EINVAL;
 	if (!abstime)
 		return pthread_rwlock_wrlock(rwlock);
+	if (pthread_rwlock_trywrlock(rwlock) == 0)
+		return 0;
 
 	pid_t tid = __pthread_tid();
 
@@ -306,13 +343,14 @@ int pthread_rwlock_timedwrlock(pthread_rwlock_t *rwlock,
 				 * lock is write-held at this point, so a woken
 				 * reader goes straight back to sleep -- on the
 				 * state, where the unlock will find it. */
-				__pt_futex_wake(&rwlock->waiters_writers,
-						0x7FFFFFFF, rwlock->pshared);
+				rwlock_wake_readers(rwlock);
 				return 0;
 			}
 			continue;
 		}
 
+		if (!rwlock_announce(rwlock, &state))
+			continue;
 		int ret = __futex_wait_deadline(&rwlock->state, state, abstime,
 						CLOCK_REALTIME,
 						rwlock->pshared);
@@ -324,8 +362,7 @@ int pthread_rwlock_timedwrlock(pthread_rwlock_t *rwlock,
 			/* Giving up is also a change to the count readers are
 			 * deferring to -- and here it can be the LAST writer,
 			 * leaving readers asleep with nothing to release. */
-			__pt_futex_wake(&rwlock->waiters_writers, 0x7FFFFFFF,
-					rwlock->pshared);
+			rwlock_wake_readers(rwlock);
 			return err;
 		}
 	}
@@ -336,28 +373,33 @@ int pthread_rwlock_unlock(pthread_rwlock_t *rwlock)
 	if (!rwlock)
 		return EINVAL;
 
+	int pshared = rwlock->pshared;
 	int state = rwlock->state;
+	int left, seen;
 
-	if (state == RWLOCK_WRITELOCKED) {
-		// Writer unlocking
+	if (state < 0)
 		rwlock->writer_tid = 0;
-		rwlock->state = RWLOCK_UNLOCKED;
 
-		// Wake all waiters (both readers and writers can try to acquire)
-		__pt_futex_wake(&rwlock->state, 0x7FFFFFFF, rwlock->pshared);
-	} else if (state > 0) {
-		// Reader unlocking
-		int new_state = __atomic_sub(&rwlock->state, 1);
+	while (1) {
+		if (state == RWLOCK_UNLOCKED)
+			return EPERM; // Not locked
 
-		// If we were the last reader, wake waiting writers
-		if (new_state == 1) { // Was 1, now 0
-			__pt_futex_wake(&rwlock->state, 0x7FFFFFFF,
-					rwlock->pshared);
-		}
-	} else {
-		// Not locked
-		return EPERM;
+		// The writer and the last reader free the lock, and the bit
+		// goes with it; any other reader leaves it for the last one.
+		if (state < 0 || (state & ~RWLOCK_WAITERS) == 1)
+			left = RWLOCK_UNLOCKED;
+		else
+			left = state - 1;
+
+		seen = __atomic_cas(&rwlock->state, state, left);
+		if (seen == state)
+			break;
+		state = seen;
 	}
+
+	// Wake all waiters (both readers and writers can try to acquire)
+	if (left == RWLOCK_UNLOCKED && (state & RWLOCK_WAITERS))
+		__pt_futex_wake(&rwlock->state, 0x7FFFFFFF, pshared);
 
 	return 0;
 }

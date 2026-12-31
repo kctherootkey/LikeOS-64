@@ -48,7 +48,7 @@ sed -e 's/movq    \$318, %rax/movq    $158, %rax/' $R/rtld_entry.S \
     > $T/rtld/rtld_entry.S
 RCF="-Wall -Wextra -Werror -O2 -fPIC -fno-builtin -fstack-protector-strong \
  -nostdlib -nostdinc -ffreestanding -mno-red-zone -mcmodel=small \
- -fvisibility=hidden -DRTLD_LIB_BASE=0x200000000000ULL"
+ -fvisibility=hidden"
 (cd $T/rtld &&
  run cc $RCF -c -o rtld.o rtld.c &&
  run cc $RCF -c -o rtld_stack_chk.o rtld_stack_chk.c &&

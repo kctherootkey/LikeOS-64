@@ -1,0 +1,68 @@
+Mark the assembler files as not needing an executable stack on LikeOS.
+
+The linker gives a library a stack that is executable as soon as one of its
+objects does not say that it can do without.  Compiled C says so by itself,
+hand-written assembler has to say it in the source.  These files do, but
+only for the systems named in the condition, and so every program that uses
+libffi asked for an executable stack.
+
+Nothing here runs code on the stack: ffi_call() only builds arguments there,
+and closures come from memory ffi_closure_alloc() maps.
+
+diff -ur a/src/x86/sysv_intel.S b/src/x86/sysv_intel.S
+--- a/src/x86/sysv_intel.S
++++ b/src/x86/sysv_intel.S
+@@ -992,7 +992,7 @@
+ #endif /* ifndef _MSC_VER */
+ #endif /* ifndef __x86_64__ */
+ 
+-#if defined __ELF__ && (defined __linux__ || defined __FreeBSD__)
++#if defined __ELF__ && (defined __linux__ || defined __FreeBSD__ || defined __LIKEOS__)
+ 	.section	.note.GNU-stack,"",@progbits
+ #endif
+ #endif
+diff -ur a/src/x86/sysv.S b/src/x86/sysv.S
+--- a/src/x86/sysv.S
++++ b/src/x86/sysv.S
+@@ -1269,6 +1269,6 @@
+ 
+ #endif /* ifdef __i386__ */
+ 
+-#if defined __ELF__ && (defined __linux__ || defined __FreeBSD__)
++#if defined __ELF__ && (defined __linux__ || defined __FreeBSD__ || defined __LIKEOS__)
+ 	.section	.note.GNU-stack,"",@progbits
+ #endif
+diff -ur a/src/x86/unix64.S b/src/x86/unix64.S
+--- a/src/x86/unix64.S
++++ b/src/x86/unix64.S
+@@ -873,6 +873,6 @@
+ #endif
+ 
+ #endif /* __x86_64__ */
+-#if defined __ELF__ && (defined __linux__ || defined __FreeBSD__)
++#if defined __ELF__ && (defined __linux__ || defined __FreeBSD__ || defined __LIKEOS__)
+ 	.section	.note.GNU-stack,"",@progbits
+ #endif
+diff -ur a/src/x86/win64_intel.S b/src/x86/win64_intel.S
+--- a/src/x86/win64_intel.S
++++ b/src/x86/win64_intel.S
+@@ -237,7 +237,7 @@
+ 	cfi_endproc
+ 	C(ffi_closure_win64) endp
+ 
+-#if defined __ELF__ && (defined __linux__ || defined __FreeBSD__)
++#if defined __ELF__ && (defined __linux__ || defined __FreeBSD__ || defined __LIKEOS__)
+ 	.section	.note.GNU-stack,"",@progbits
+ #endif
+ _text ends
+diff -ur a/src/x86/win64.S b/src/x86/win64.S
+--- a/src/x86/win64.S
++++ b/src/x86/win64.S
+@@ -255,6 +255,6 @@
+ #endif
+ #endif /* __x86_64__ */
+ 
+-#if defined __ELF__ && (defined __linux__ || defined __FreeBSD__)
++#if defined __ELF__ && (defined __linux__ || defined __FreeBSD__ || defined __LIKEOS__)
+ 	.section	.note.GNU-stack,"",@progbits
+ #endif

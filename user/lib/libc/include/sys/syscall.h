@@ -653,5 +653,8 @@
 #ifndef SYS_vmsplice
 #define SYS_vmsplice __NR_vmsplice
 #endif
+#ifndef SYS_personality
+#define SYS_personality __NR_personality
+#endif
 
 #endif /* _SYS_SYSCALL_H */

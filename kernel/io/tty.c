@@ -274,11 +274,8 @@ static long pty_master_enqueue_bulk(pty_t *pty, const char *buf, long len)
 	spin_lock_irqsave(&pty->lock, &flags);
 	uint32_t free = PTY_MASTER_BUF_SIZE - pty->m_count;
 	uint32_t to_copy = (uint32_t)len;
-	int dropped = 0;
-	if (to_copy > free) {
+	if (to_copy > free)
 		to_copy = free;
-		dropped = 1;
-	}
 	for (uint32_t i = 0; i < to_copy; i++) {
 		pty->master_buf[pty->m_tail] = buf[i];
 		pty->m_tail = (pty->m_tail + 1) % PTY_MASTER_BUF_SIZE;
@@ -326,7 +323,7 @@ static void tty_set_default_termios(tty_t *tty)
 	tty->term.c_cflag = 0;
 	tty->term.c_lflag = ISIG | ICANON | ECHO;
 	tty->term.c_cc[VINTR] = 3; // Ctrl+C
-	tty->term.c_cc[VQUIT] = 28; // Ctrl+\
+	tty->term.c_cc[VQUIT] = 28; // Ctrl+Backslash
     // Use volatile to prevent compiler from optimizing away the write
 	volatile cc_t *verase_ptr = &tty->term.c_cc[VERASE];
 	*verase_ptr = 8; // Backspace (ASCII 8)

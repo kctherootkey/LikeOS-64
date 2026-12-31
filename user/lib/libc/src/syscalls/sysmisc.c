@@ -122,10 +122,18 @@ int fanotify_mark(int fanotify_fd, unsigned int flags, uint64_t mask,
 	return -1;
 }
 
-/* One execution domain, the native one: it can be asked about and set to
- * itself, nothing else. */
+/* A kernel without the call has one execution domain, the native one with no
+ * flags: there it can be asked about and set to itself, nothing else. */
 int personality(unsigned long persona)
 {
+	long ret = syscall1(SYS_PERSONALITY, (long)persona);
+
+	if (ret >= 0)
+		return (int)ret;
+	if (ret != -ENOSYS) {
+		errno = (int)-ret;
+		return -1;
+	}
 	if (persona == 0xffffffffUL || persona == PER_LINUX)
 		return PER_LINUX;
 	errno = EINVAL;

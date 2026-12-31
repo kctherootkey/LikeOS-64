@@ -5,7 +5,10 @@
 // Copyright (C) 2026 The LikeOS Project
 
 // ACPICA headers (must be included before kernel acpi.h to avoid macro conflicts)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter" // its empty debug functions
 #include "acpica/include/acpi.h"
+#pragma GCC diagnostic pop
 
 #include <kernel/hal/acpi.h>
 #include <kernel/hal/acpi_dev.h>
@@ -29,8 +32,10 @@ ACPI_STATUS AcpiHwClearAcpiStatus(void);
 #if ACPI_DEBUG
 #define acpi_dbg(fmt, ...) kprintf(fmt, ##__VA_ARGS__)
 #else
-#define acpi_dbg(fmt, ...) \
-	do {               \
+#define acpi_dbg(fmt, ...)                          \
+	do {                                        \
+		if (0)                              \
+			kprintf(fmt, ##__VA_ARGS__); \
 	} while (0)
 #endif
 
@@ -487,6 +492,8 @@ static ACPI_STATUS acpi_exception_handler(ACPI_STATUS AmlStatus, ACPI_NAME Name,
 					  void *Context)
 {
 	(void)Context;
+	(void)Opcode;
+	(void)AmlOffset;
 	char name_str[5];
 	my_memcpy(name_str, &Name, 4);
 	name_str[4] = 0;

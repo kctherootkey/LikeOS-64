@@ -16,6 +16,8 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/lpkg-build-test.XXXXXX")
 LPKG="python3 host/lpkg-build.py"
 # Never the real key: everything below uses this directory.
 export LIKEPKG_SIGNING_DIR="$T/key"
+# Nor the store of debug information of what is really built.
+export LIKEOS_SYMBOLS="$T/symbols"
 export SOURCE_DATE_EPOCH=1700000000
 unset NO_STRIP NO_STRIP_USER LPKG_BUILD_CRYPTO
 PUB=$T/likeos.pub
@@ -272,6 +274,25 @@ assert b'Exec=/usr/bin/app\n' in \
 assert z.getinfo('files/bin/app').external_attr >> 16 == 0o100755
 assert json.loads(z.read('manifest.json'))['description'] == \
     'First.\n\nSecond.'
+PY
+# What was stripped is kept, and is found by the build ID of the library in the
+# package (which has the names of directories taken out, but the same ID).
+good "the debug information" python3 -I - "$T/a/lib-one.lpkg" \
+	"$T/symbols" <<'PY'
+import re, subprocess, sys, tempfile, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+def readelf(*args):
+    return subprocess.run(['readelf', '-W'] + list(args), check=True,
+                          stdout=subprocess.PIPE).stdout.decode()
+with tempfile.NamedTemporaryFile(dir=sys.argv[2], suffix='.so') as f:
+    f.write(z.read('files/lib/libone.so.1.2'))
+    f.flush()
+    i = re.search(r'Build ID: ([0-9a-f]{40})', readelf('-n', f.name))[1]
+assert '.debug_info' in readelf('-S', '%s/.build-id/%s/%s.debug' %
+                                (sys.argv[2], i[:2], i[2:]))
+lines = [l.split('\t') for l in open(sys.argv[2] + '/index')]
+assert ['package', i, 'packages/lib-one/lib/libone.so.1.2\n'] in \
+    [l[1:] for l in lines], lines
 PY
 good "NO_STRIP" env NO_STRIP=1 $LPKG build "$T/r/good/lib-one" \
 	--out "$T/sym" --work "$T/work" --public-key "$PUB" \

@@ -9,9 +9,11 @@
 #include <kernel/hal/lapic.h>
 #include <kernel/hal/cpu_pstate.h>
 #include <kernel/dev/video/fb.h> // fb_pat_program_wc_this_cpu (per-CPU PAT)
+#include <kernel/ke/cpu_area.h>
 #include <kernel/ke/percpu.h>
 #include <kernel/io/console.h>
 #include <kernel/mm/memory.h>
+#include <kernel/mm/pti.h>
 #include <kernel/ke/interrupt.h>
 #include <kernel/ke/sched.h> // For sched_enable_smp()
 #include <kernel/ke/timer.h> // For timer_rdtsc()
@@ -50,6 +52,12 @@ static uint64_t g_ap_trampoline_addr = 0;
 
 // Per-AP stacks
 static uint8_t *g_ap_stacks[MAX_CPUS] = { 0 };
+
+uint64_t smp_ap_stack(uint32_t cpu_id, uint64_t *size)
+{
+	*size = AP_STACK_SIZE;
+	return cpu_id < MAX_CPUS ? (uint64_t)g_ap_stacks[cpu_id] : 0;
+}
 
 // Volatile flag for AP startup synchronization
 static volatile int g_ap_ready = 0;
@@ -123,6 +131,15 @@ __no_stack_protector void ap_entry(void)
 	// Get our CPU ID from the trampoline data
 	uint32_t cpu_id = *(volatile uint32_t *)(phys_to_virt(
 		g_ap_trampoline_addr + AP_TRAMPOLINE_CPU_OFFSET));
+
+	/* percpu_init_cpu() must not see a wrong number: with 0 it would write
+	 * over the boot processor's data.  But a report needs per-CPU data (the
+	 * stack protector's value for a start), so there is a blank one for as
+	 * long as this processor has none.  They start one at a time. */
+	static percpu_t blank;
+
+	blank.self = &blank;
+	write_gs_base((uint64_t)&blank);
 	BUG_ON(cpu_id == 0); /* AP with cpu_id==0 would alias the BSP */
 	BUG_ON(cpu_id >= MAX_CPUS); /* AP cpu_id out of percpu array bounds */
 
@@ -130,11 +147,12 @@ __no_stack_protector void ap_entry(void)
 	// We use CPUID because LAPIC MMIO access may not be safe until lapic_init()
 	uint32_t apic_id = lapic_get_id_cpuid();
 
+	// Its own per-CPU data, GDT, IDT and TSS
+	cpu_area_load(cpu_id);
+
 	// Initialize per-CPU data for this AP
 	percpu_init_cpu(cpu_id, apic_id);
-
-	// Initialize per-CPU TSS (each AP needs its own TSS for RSP0)
-	tss_init_ap(cpu_id);
+	pti_init_cpu();
 
 	// Enable NX bit in EFER (per-CPU MSR)
 	mm_enable_nx();
@@ -290,7 +308,8 @@ void smp_boot_aps(void)
 	BUG_ON(pml4_phys == 0);
 	BUG_ON(pml4_phys & (PAGE_SIZE - 1)); /* PML4 must be page-aligned */
 
-	smp_dbg("SMP: BSP PML4 physical address = 0x%lx\n", pml4_phys);
+	smp_dbg("SMP: BSP PML4 physical address = %p\n",
+		(void *)pml4_phys);
 
 	// Store PML4 address in trampoline
 	volatile uint64_t *pml4_ptr = (volatile uint64_t *)(phys_to_virt(
@@ -302,8 +321,9 @@ void smp_boot_aps(void)
 
 	// Verify the write
 	uint64_t verify = *pml4_ptr;
-	smp_dbg("SMP: PML4 written to 0x%lx, readback = 0x%lx\n",
-		g_ap_trampoline_addr + AP_TRAMPOLINE_PML4_OFFSET, verify);
+	smp_dbg("SMP: PML4 written to 0x%lx, readback = %p\n",
+		g_ap_trampoline_addr + AP_TRAMPOLINE_PML4_OFFSET,
+		(void *)verify);
 
 	if (verify != pml4_phys) {
 		kprintf("SMP: ERROR: PML4 write verification failed!\n");
@@ -355,6 +375,13 @@ void smp_boot_aps(void)
 		if (!g_ap_stacks[ap_index]) {
 			kprintf("SMP: Failed to allocate stack for AP %u\n",
 				ap_index);
+			continue;
+		}
+
+		if (!cpu_area_create(ap_index) || !pti_map_cpu(ap_index)) {
+			mm_free_guarded_kstack(g_ap_stacks[ap_index],
+					       AP_STACK_SIZE);
+			g_ap_stacks[ap_index] = NULL;
 			continue;
 		}
 
@@ -545,20 +572,15 @@ void smp_tlb_shootdown(void)
 //    modifications visible at that point are flushed regardless.
 static volatile uint64_t g_tlb_gen = 0;
 static volatile uint64_t g_tlb_cpu_gen[MAX_CPUS]; // zero-initialised by BSS
+/* The newest generation that asked for the kernel's own, global translations
+ * to go.  Loading CR3 leaves those alone, so a CPU that has not answered it
+ * yet has to flush everything, whatever the request it is looking at asks
+ * for.  Written under g_tlb_shootdown_lock, before the generation itself. */
+static volatile uint64_t g_tlb_kernel_gen = 0;
 
 // Spinlock to serialize TLB shootdowns so only one sender is active at a
 // time (required: the sender iterates g_tlb_cpu_gen while holding the lock).
 static spinlock_t g_tlb_shootdown_lock = SPINLOCK_INIT("tlb_shootdown");
-
-void smp_tlb_shootdown_ack(void)
-{
-	uint32_t cpu_id = this_cpu_id();
-	// Read the current generation AFTER the TLB flush (see interrupt.c).
-	// Storing gen N means "my TLB is coherent through all modifications
-	// committed before generation N was published".
-	uint64_t gen = __atomic_load_n(&g_tlb_gen, __ATOMIC_ACQUIRE);
-	__atomic_store_n(&g_tlb_cpu_gen[cpu_id], gen, __ATOMIC_RELEASE);
-}
 
 // Set once the BSP has parked the other CPUs via smp_halt_others().
 // After this point, remote CPUs will never ACK IPIs again, so any further
@@ -635,7 +657,9 @@ int smp_nmi_capture_record(uint64_t *regs)
 
 		percpu_t *p = this_cpu();
 		c->preempt_count = p ? p->preempt_count : 0;
-		c->interrupt_nesting = p ? p->interrupt_nesting : 0;
+		/* without this NMI itself */
+		c->interrupt_nesting =
+			p ? p->interrupt_nesting & HARDIRQ_NESTING_MASK : 0;
 		c->syscall_nr = p ? p->current_syscall_nr : -1;
 
 		task_t *t = p ? p->current_task : NULL;
@@ -719,18 +743,29 @@ static struct {
 	volatile uint64_t gen; /* generation this request belongs to */
 	volatile uint64_t pml4_phys; /* 0 = every address space */
 	volatile uint32_t naddr; /* 0 = flush everything */
+	volatile uint64_t change; /* number of the change (mm/pti.h) */
 	volatile uint64_t addr[TLB_SHOOTDOWN_PAGE_CEILING];
 } g_tlb_flush_req;
 
-static void tlb_shootdown_send_and_wait(uint64_t pml4_phys,
-					const uint64_t *vaddrs, uint32_t naddr)
+/* Who has to answer a request. */
+struct tlb_request {
+	uint64_t gen;
+	uint64_t mask; /* ~0: everybody */
+	uint32_t self; /* but the CPU that has sent it */
+	uint32_t online; /* and those that came later */
+};
+
+/* Tell the other CPUs.  False: there is nobody to wait for. */
+static bool tlb_shootdown_send(uint64_t pml4_phys, const uint64_t *vaddrs,
+			       uint32_t naddr, bool kernel, uint64_t change,
+			       struct tlb_request *req)
 {
 	if (g_smp_others_halted)
-		return;
+		return false;
 
 	uint32_t online = percpu_get_online_count();
 	if (online <= 1)
-		return;
+		return false;
 
 	// The lock serializes the gen-increment + IPI-send pair so each sender
 	// gets a unique, monotonically increasing generation number.  The lock
@@ -764,11 +799,15 @@ static void tlb_shootdown_send_and_wait(uint64_t pml4_phys,
 	if (naddr > TLB_SHOOTDOWN_PAGE_CEILING)
 		naddr = 0; /* too many to name: ask for everything */
 	g_tlb_flush_req.naddr = naddr;
+	g_tlb_flush_req.change = change;
 	for (uint32_t i = 0; i < naddr; i++)
 		g_tlb_flush_req.addr[i] = vaddrs[i];
+	if (kernel)
+		__atomic_store_n(&g_tlb_kernel_gen, g_tlb_gen + 1,
+				 __ATOMIC_RELEASE);
 
-	// Advance the global generation.  The ack handler on each remote CPU
-	// reads this value AFTER its CR3 reload and stores it in g_tlb_cpu_gen.
+	// Advance the global generation.  The handler on each remote CPU reads
+	// this value BEFORE its CR3 reload and stores it in g_tlb_cpu_gen.
 	// Using __ATOMIC_SEQ_CST ensures the store is globally ordered — in
 	// particular, all preceding PTE writes (done by the caller before
 	// invoking us) are visible to any CPU that subsequently reads gen and
@@ -789,7 +828,8 @@ static void tlb_shootdown_send_and_wait(uint64_t pml4_phys,
 	 * tables as the caller has already rewritten them -- the same argument
 	 * the skip-entirely gate rests on, taken per CPU instead of
 	 * all-or-nothing.  The mfence above orders those PTE writes before
-	 * this scan.
+	 * this scan.  (Where there are such identifiers, smp_tlb_flush_here() has
+	 * seen to it that the load discards them.)
 	 *
 	 * What this buys is not the interrupt cost -- the broadcast still goes
 	 * everywhere, and a non-holder answers with one cheap acknowledge --
@@ -841,6 +881,11 @@ static void tlb_shootdown_send_and_wait(uint64_t pml4_phys,
 		}
 	}
 
+	req->gen = new_gen;
+	req->mask = wait_mask;
+	req->self = this_cpu_id();
+	req->online = online;
+
 	// CRITICAL FIX: Release the lock and re-enable IRQs BEFORE the wait loop.
 	//
 	// Previously the wait held IRQs disabled for up to ~3 ms (10 M pauses).
@@ -858,8 +903,8 @@ static void tlb_shootdown_send_and_wait(uint64_t pml4_phys,
 	//    (see sched.c comment), so the timer-IRQ re-entrancy concern that
 	//    motivated holding the lock through the wait is not a real risk.
 	//  • With per-CPU gen tracking, concurrent senders are correct: each
-	//    gets a unique monotone gen from the atomic add; the ack handler
-	//    stores the CURRENT g_tlb_gen after CR3 reload, which satisfies all
+	//    gets a unique monotone gen from the atomic add; the handler stores
+	//    the g_tlb_gen it read before its CR3 reload, which satisfies all
 	//    senders whose gen <= the stored value.
 	//  • Task migration during the wait is safe: IPI handlers update
 	//    g_tlb_cpu_gen[cpu] on the hardware CPU, independent of which task
@@ -867,8 +912,16 @@ static void tlb_shootdown_send_and_wait(uint64_t pml4_phys,
 	//    regardless of where the waiting task runs.
 	spin_unlock(&g_tlb_shootdown_lock);
 	local_irq_restore(irq_flags); // IRQs re-enabled for the wait loop
+	return true;
+}
 
-	uint32_t my_cpu = this_cpu_id();
+/* Until they have done it.  Who waits may be moved to another CPU meanwhile:
+ * what counts is where the request came from.  False: not every CPU has
+ * answered. */
+static bool tlb_shootdown_wait(const struct tlb_request *req)
+{
+	uint64_t new_gen = req->gen, wait_mask = req->mask;
+	uint32_t my_cpu = req->self, online = req->online;
 
 	// Wait for every remote CPU to record gen >= new_gen in its per-CPU
 	// slot.  A CPU records new_gen (or higher) only after completing a full
@@ -924,7 +977,7 @@ static void tlb_shootdown_send_and_wait(uint64_t pml4_phys,
 			}
 		}
 		if (all_acked)
-			return;
+			return true;
 
 		uint64_t now = timer_rdtsc();
 		if (now - start_tsc >= tsc_1000ms)
@@ -982,9 +1035,8 @@ static void tlb_shootdown_send_and_wait(uint64_t pml4_phys,
 
 			smp_nmi_capture_t cap;
 			if (smp_nmi_probe(c, &cap)) {
-				kprintf("    NMI: RIP=%016llx RSP=%016llx RFLAGS=%016llx\n",
-					(unsigned long long)cap.rip,
-					(unsigned long long)cap.rsp,
+				kprintf("    NMI: RIP=%pS RSP=%p RFLAGS=%016llx\n",
+					(void *)cap.rip, (void *)cap.rsp,
 					(unsigned long long)cap.rflags);
 				kprintf("    NMI: task=%s tid=%d syscall_nr=%d "
 					"preempt=%d in_irq_nest=%d\n",
@@ -996,13 +1048,45 @@ static void tlb_shootdown_send_and_wait(uint64_t pml4_phys,
 			}
 		}
 	}
+	return false;
+}
+
+static bool tlb_shootdown_send_and_wait(uint64_t pml4_phys,
+					const uint64_t *vaddrs, uint32_t naddr,
+					bool kernel, uint64_t change)
+{
+	struct tlb_request req;
+
+	return !tlb_shootdown_send(pml4_phys, vaddrs, naddr, kernel, change,
+				   &req) ||
+	       tlb_shootdown_wait(&req);
 }
 
 void smp_tlb_shootdown_sync(void)
 {
+	/* What is kept of the address spaces not in use now (mm/pti.h) would
+	 * survive that: the kernel's form drops it, here as well. */
+	if (pti_tagged()) {
+		smp_tlb_shootdown_kernel_sync();
+		return;
+	}
 	/* No particular address space and no page list: every receiver does
 	 * the full reload, exactly as before the targeted form existed. */
-	tlb_shootdown_send_and_wait(0, NULL, 0);
+	tlb_shootdown_send_and_wait(0, NULL, 0, false, 0);
+}
+
+/* This CPU too: who changed the entry may have been moved here since, from the
+ * one it flushed.  Then the CPU must stay the same until the others, which
+ * are all but this one, have been told. */
+bool smp_tlb_shootdown_kernel_sync(void)
+{
+	bool done;
+
+	percpu_preempt_disable();
+	mm_flush_all_tlb();
+	done = tlb_shootdown_send_and_wait(0, NULL, 0, true, 0);
+	percpu_preempt_enable();
+	return done;
 }
 
 /* The receiver's half of the shootdown: invalidate what the current request
@@ -1020,7 +1104,8 @@ void smp_tlb_shootdown_sync(void)
  * Then: a request against an address space this CPU does not have loaded --
  * active or incoming -- needs no invalidation at all, because without address-
  * space identifiers in the TLB every CR3 load already discarded every
- * non-global translation, and user mappings are never global here.  Otherwise
+ * non-global translation, and user mappings are never global here.  (With
+ * them pti_flush_mm() decides, by the number of the change.)  Otherwise
  * each named page is invalidated singly.  EVERY other combination falls back
  * to the full reload, which subsumes any request this CPU may have missed.
  *
@@ -1038,10 +1123,13 @@ void smp_tlb_shootdown_flush_and_ack(void)
 
 	uint64_t cur = __atomic_load_n(&g_tlb_gen, __ATOMIC_ACQUIRE);
 	uint64_t prev = __atomic_load_n(&g_tlb_cpu_gen[me], __ATOMIC_RELAXED);
+	bool kernel = __atomic_load_n(&g_tlb_kernel_gen, __ATOMIC_ACQUIRE) >
+		      prev;
 
-	if (g_tlb_flush_req.gen == cur && cur == prev + 1) {
+	if (!kernel && g_tlb_flush_req.gen == cur && cur == prev + 1) {
 		uint64_t pml4 = g_tlb_flush_req.pml4_phys;
 		uint32_t n = g_tlb_flush_req.naddr;
+		uint64_t change = g_tlb_flush_req.change;
 		uint64_t addrs[TLB_SHOOTDOWN_PAGE_CEILING];
 
 		if (n > 0 && n <= TLB_SHOOTDOWN_PAGE_CEILING) {
@@ -1061,7 +1149,9 @@ void smp_tlb_shootdown_flush_and_ack(void)
 							__ATOMIC_ACQUIRE) ==
 						pml4;
 
-				if (mine) {
+				if (pti_tagged()) {
+					pti_flush_mm(pml4, change, addrs, n);
+				} else if (mine) {
 					for (uint32_t i = 0; i < n; i++)
 						__asm__ volatile(
 							"invlpg (%0)"
@@ -1076,14 +1166,15 @@ void smp_tlb_shootdown_flush_and_ack(void)
 		}
 	}
 
-	/* Full reload: covers every request up to whatever the ack below
-	 * re-reads, which is why that one MAY take a fresh generation. */
-	{
-		uint64_t cr3;
-		__asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-		__asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+	/* Full reload: covers every request up to the generation read above.
+	 * A newer one has its own interrupt on the way here, and may be about
+	 * global translations, which this does not touch. */
+	if (kernel) {
+		mm_flush_all_tlb();
+	} else {
+		mm_flush_user_tlb();
 	}
-	smp_tlb_shootdown_ack();
+	__atomic_store_n(&g_tlb_cpu_gen[me], cur, __ATOMIC_RELEASE);
 }
 
 /*
@@ -1124,6 +1215,45 @@ static bool tlb_mm_loaded_elsewhere(uint64_t pml4_phys)
 	return false;
 }
 
+/* Processors that keep translations of address spaces they are not using
+ * (mm/pti.h) are told by a count, before anybody looks who is using this one:
+ * what is returned is the number of the change.  `naddr' 0: every page. */
+static inline __attribute__((always_inline)) uint64_t
+flush_here(uint64_t pml4_phys, const uint64_t *vaddrs, uint32_t naddr)
+{
+	if (unlikely(pti_tagged())) {
+		uint64_t change;
+
+		if (!pml4_phys) {
+			mm_flush_all_tlb();
+			return 0;
+		}
+		change = pti_mm_changed(pml4_phys);
+		pti_flush_mm(pml4_phys, change, vaddrs, naddr);
+		return change;
+	}
+	if (pml4_phys) {
+		uint64_t cr3;
+
+		__asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+		if ((cr3 & PTE_ADDR_MASK) != pml4_phys)
+			return 0;
+	}
+	if (!naddr)
+		mm_flush_user_tlb();
+	for (uint32_t i = 0; i < naddr; i++)
+		__asm__ volatile("invlpg (%0)" : : "r"(vaddrs[i]) : "memory");
+	return 0;
+}
+
+void smp_tlb_flush_here(uint64_t pml4_phys, const uint64_t *vaddrs,
+			uint32_t naddr)
+{
+	if (!vaddrs || naddr > TLB_SHOOTDOWN_PAGE_CEILING)
+		naddr = 0;
+	flush_here(pml4_phys, vaddrs, naddr);
+}
+
 /*
  * Invalidate translations for ONE address space.
  *
@@ -1145,18 +1275,24 @@ static bool tlb_mm_loaded_elsewhere(uint64_t pml4_phys)
  */
 void smp_tlb_shootdown_mm_sync(uint64_t pml4_phys)
 {
-	if (g_smp_others_halted)
-		return;
-	if (percpu_get_online_count() <= 1)
-		return;
+	smp_tlb_shootdown_pages_sync(pml4_phys, NULL, 0);
+}
 
-	/* A root of zero means "no particular address space" -- be safe. */
-	if (pml4_phys && !tlb_mm_loaded_elsewhere(pml4_phys))
-		return;
+/* The rest of the call below when others have to be told: apart, so that the
+ * usual case, a program with one thread, does not pay for its variables.  Once
+ * they are told the caller may be moved. */
+static __attribute__((noinline)) void tell_and_enable(uint64_t pml4_phys,
+						      const uint64_t *vaddrs,
+						      uint32_t naddr,
+						      uint64_t change)
+{
+	struct tlb_request req;
+	bool wait = tlb_shootdown_send(pml4_phys, vaddrs, naddr, false, change,
+				       &req);
 
-	/* Named address space, no page list: holders reload fully, everyone
-	 * else just acknowledges. */
-	tlb_shootdown_send_and_wait(pml4_phys, NULL, 0);
+	percpu_preempt_enable();
+	if (wait)
+		tlb_shootdown_wait(&req);
 }
 
 /* Invalidate NAMED pages of one address space everywhere.
@@ -1170,20 +1306,30 @@ void smp_tlb_shootdown_mm_sync(uint64_t pml4_phys)
 void smp_tlb_shootdown_pages_sync(uint64_t pml4_phys, const uint64_t *vaddrs,
 				  uint32_t naddr)
 {
-	if (g_smp_others_halted)
-		return;
-	if (percpu_get_online_count() <= 1)
-		return;
+	uint64_t change;
 
-	if (pml4_phys && !tlb_mm_loaded_elsewhere(pml4_phys))
-		return;
-
-	if (!vaddrs || naddr == 0 || naddr > TLB_SHOOTDOWN_PAGE_CEILING) {
-		tlb_shootdown_send_and_wait(pml4_phys, NULL, 0);
+	if (!vaddrs || naddr > TLB_SHOOTDOWN_PAGE_CEILING)
+		naddr = 0;
+	/* Nobody's address space, and the others may have kept it too: only
+	 * the kernel's form reaches that. */
+	if (unlikely(!pml4_phys) && pti_tagged()) {
+		smp_tlb_shootdown_kernel_sync();
 		return;
 	}
 
-	tlb_shootdown_send_and_wait(pml4_phys, vaddrs, naddr);
+	/* "The others" are all but one CPU until they have been told: the one
+	 * whose own part is done.  Moved in between, the caller would leave
+	 * out a CPU that has done nothing. */
+	percpu_preempt_disable();
+	change = flush_here(pml4_phys, vaddrs, naddr);
+	/* A root of zero means "no particular address space" -- be safe.  A
+	 * named one without a page list: holders reload fully. */
+	if (!g_smp_others_halted && percpu_get_online_count() > 1 &&
+	    (!pml4_phys || tlb_mm_loaded_elsewhere(pml4_phys))) {
+		tell_and_enable(pml4_phys, vaddrs, naddr, change);
+		return;
+	}
+	percpu_preempt_enable();
 }
 
 void smp_halt_others(void)

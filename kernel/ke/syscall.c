@@ -395,6 +395,8 @@ static int64_t syscall_handler_inner(uint64_t num, uint64_t a1, uint64_t a2,
 		return sys_syncfs(a1);
 	case SYS_READLINKAT:
 		return sys_readlinkat(a1, a2, a3, a4);
+	case SYS_PERSONALITY:
+		return sys_personality(a1);
 	case SYS_PRCTL:
 		return sys_prctl(a1, a2, a3, a4, a5);
 	case SYS_FLOCK:

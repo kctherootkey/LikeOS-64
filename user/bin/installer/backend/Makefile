@@ -47,7 +47,7 @@ HAVE_CFLAGS = $(call il_have,mount,MOUNT) $(call il_have,umount2,UMOUNT2) \
 	$(call il_have,futimens,FUTIMENS)
 
 CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
-	-Werror=misleading-indentation -O2 -nostdlib -fno-builtin \
+	-Werror=misleading-indentation -O2 -g -nostdlib -fno-builtin \
 	-fstack-protector-strong -mno-red-zone -ffreestanding -fPIC \
 	-fno-tree-vectorize -fno-strict-aliasing -D_GNU_SOURCE \
 	-Iinclude -I. -I$(LIBGPT_DIR)/include -I$(LIBC_INC) \

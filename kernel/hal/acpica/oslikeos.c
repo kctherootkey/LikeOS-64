@@ -125,10 +125,7 @@ AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS Where, ACPI_SIZE Length)
 
     acpi_os_mapping_t* mapping = kalloc(sizeof(*mapping));
     if (!mapping) {
-        uint64_t virt_base = mapped & ~0xFFFULL;
-        for (size_t i = 0; i < num_pages; i++) {
-            mm_unmap_page(virt_base + i * PAGE_SIZE);
-        }
+        mm_unmap_mmio(mapped, num_pages);
         return NULL;
     }
 
@@ -177,9 +174,7 @@ AcpiOsUnmapMemory(void *Where, ACPI_SIZE Length)
         return;
     }
 
-    for (size_t i = 0; i < mapping->num_pages; i++) {
-        mm_unmap_page(mapping->virt_base + i * PAGE_SIZE);
-    }
+    mm_unmap_mmio(mapping->virt_base, mapping->num_pages);
     kfree(mapping);
 }
 

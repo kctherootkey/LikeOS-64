@@ -11,7 +11,9 @@
 #include <kernel/ke/smp.h>
 #include <kernel/ke/percpu.h>
 #include <kernel/hal/lapic.h>
+#include <kernel/hal/cpu_pstate.h>
 #include <kernel/mm/memory.h>
+#include <kernel/mm/pti.h>
 #include <kernel/io/console.h>
 #include <kernel/uapi/dirent.h>
 #include <kernel/uapi/bug.h>
@@ -636,35 +638,30 @@ static long show_cpu_range(struct pfs_node *n, char *buf, long cap)
 	return pfs_printf(buf, cap, 0, "0-%u\n", ncpu - 1);
 }
 
-/* The processor's highest clock in kHz: the brand frequency leaf when the
- * processor reports one, else the measured time stamp counter rate.
- * 0 = not known. */
-static uint64_t sysfs_cpu_max_khz(void)
+/* The highest clock of a processor in kHz, else the measured time stamp
+ * counter rate.  0 = not known. */
+static uint64_t sysfs_cpu_max_khz(uint32_t cpu)
 {
-	uint32_t a, b, c, d;
-
-	__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-			 : "a"(0), "c"(0));
-	if (a >= 0x16) {
-		__asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-				 : "a"(0x16), "c"(0));
-		if (b & 0xFFFF)
-			return (uint64_t)(b & 0xFFFF) * 1000ULL;
-	}
-	return lapic_get_tsc_freq() / 1000ULL;
+	return cpu_clock_max_khz(cpu, lapic_get_tsc_freq() / 1000ULL);
 }
 
 static long show_cpu_max_freq(struct pfs_node *n, char *buf, long cap)
 {
-	(void)n;
 	return pfs_printf(buf, cap, 0, "%llu\n",
-			  (unsigned long long)sysfs_cpu_max_khz());
+			  (unsigned long long)sysfs_cpu_max_khz(
+				  (uint32_t)n->arg2));
+}
+
+static long show_cpu_meltdown(struct pfs_node *n, char *buf, long cap)
+{
+	(void)n;
+	return pfs_printf(buf, cap, 0, "%s\n", pti_meltdown_text());
 }
 
 void sysfs_cpu_init(void)
 {
 	uint32_t ncpu = smp_get_cpu_count();
-	bool freq_known = sysfs_cpu_max_khz() != 0;
+	bool freq_known = sysfs_cpu_max_khz(0) != 0;
 	char path[96];
 
 	if (ncpu > MAX_CPUS)
@@ -676,8 +673,10 @@ void sysfs_cpu_init(void)
 			continue;
 		ksnprintf(path, sizeof(path),
 			  "devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", i);
-		pfs_add_file(&g_sysfs, path, show_cpu_max_freq, NULL, 0);
+		pfs_add_file(&g_sysfs, path, show_cpu_max_freq, NULL, i);
 	}
+	pfs_add_file(&g_sysfs, "devices/system/cpu/vulnerabilities/meltdown",
+		     show_cpu_meltdown, NULL, 0);
 }
 
 struct pfs_node *sysfs_add_attr(const char *base, const char *name,
@@ -727,6 +726,15 @@ void sysfs_init(void)
 		pfs_add_node(&g_sysfs, "class/hwmon", PFS_DIR, &hw);
 	}
 	pfs_mkdir(&g_sysfs, "devices/virtual");
+	{
+		/* What the drivers show of their insides is for root: there
+		 * are addresses in it. */
+		struct pfs_node dbg;
+
+		mm_memset(&dbg, 0, sizeof(dbg));
+		dbg.mode = 0700;
+		pfs_add_node(&g_sysfs, "kernel/debug", PFS_DIR, &dbg);
+	}
 	pfs_add_file(&g_sysfs, "devices/system/cpu/online", show_cpu_range,
 		     NULL, 0);
 	pfs_add_file(&g_sysfs, "devices/system/cpu/possible", show_cpu_range,

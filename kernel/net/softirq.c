@@ -130,14 +130,12 @@ uint64_t softirq_limit_hits_get(uint32_t cpu)
 // disables IRQs.
 static inline uint64_t local_irq_save_raw(void)
 {
-	uint64_t f;
-	__asm__ volatile("pushfq; popq %0; cli" : "=r"(f)::"memory");
-	return f;
+	return local_irq_save();
 }
 
 static inline void local_irq_restore_raw(uint64_t f)
 {
-	__asm__ volatile("pushq %0; popfq" ::"r"(f) : "memory", "cc");
+	local_irq_restore(f);
 }
 
 static uint64_t softirq_now_ns(void)

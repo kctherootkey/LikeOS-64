@@ -4,6 +4,7 @@
 
 #include <kernel/fs/device.h>
 #include <kernel/ke/signal.h>
+#include <kernel/ke/posix_timers.h>
 #include <kernel/ke/sched.h>
 #include <kernel/mm/memory.h>
 #include <kernel/io/console.h>
@@ -280,10 +281,6 @@ static void sigframe_enter_handler(task_t *task, int sig,
 	task->signals.signal_frame_depth++;
 }
 
-// Global POSIX timer pool
-static kernel_timer_t g_posix_timers[MAX_POSIX_TIMERS];
-static ktimer_t g_next_timerid = 1;
-
 // Initialize signal state for a new task
 void signal_init_task(task_t *task)
 {
@@ -363,20 +360,6 @@ void signal_reset_on_exec(task_t *task)
 	sig->altstack.ss_flags = SS_DISABLE;
 	sig->altstack.ss_size = 0;
 	sig->signal_frame_depth = 0;
-}
-
-void signal_exec_drop_timers(task_t *task)
-{
-	int tgid;
-
-	if (!task)
-		return;
-	tgid = task->tgid ? task->tgid : task->id;
-	for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
-		if (g_posix_timers[i].in_use &&
-		    g_posix_timers[i].owner_tgid == tgid)
-			g_posix_timers[i].in_use = 0;
-	}
 }
 
 // Copy signal handlers from parent to child during fork
@@ -492,7 +475,7 @@ void signal_thread_copy(task_t *child, task_t *parent)
  * was still pending, its own and -- a leader's -- the process's (nobody can
  * queue more: it is past every pin, and a leader is destroyed only after its
  * last thread).  The POSIX timers are the process's and went with it
- * (signal_exec_drop_timers(), from the last thread out); the signalfd wait
+ * (posix_timers_drop(), from the last thread out); the signalfd wait
  * queue is freed by the caller. */
 void signal_cleanup_task(task_t *task)
 {
@@ -564,7 +547,10 @@ void signal_free_nodes(pending_signal_t *dead)
 	while (dead) {
 		pending_signal_t *next = dead->next;
 
-		kfree(dead);
+		if (dead->timer)
+			posix_timer_node_free(dead->timer);
+		else
+			kfree(dead);
 		dead = next;
 	}
 }
@@ -612,11 +598,12 @@ pending_signal_t *signal_node_alloc(int sig, const siginfo_t *info)
  * the bit was already set.  Under g_sigqueue_lock.
  *
  * A standard signal already pending keeps the description it has; a second
- * one would never be read. */
+ * one would never be read.  Except a timer's: the timer waits for its own. */
 static int sigpend_add_locked(struct sigpend p, int sig,
 			      pending_signal_t **node)
 {
-	if (*node && sig < SIGRTMIN && sigismember_k(p.set, sig))
+	if (*node && !(*node)->timer && sig < SIGRTMIN &&
+	    sigismember_k(p.set, sig))
 		return 1;
 	if (*node) {
 		pending_signal_t **pp = p.queue;
@@ -877,7 +864,10 @@ int signal_permission(task_t *target, int sig)
 }
 
 // Send a signal to a task
-int signal_send(task_t *task, int sig, siginfo_t *info)
+/* ... with the entry *own to queue it with, if any.  An entry that was not
+ * used is still in *own afterwards. */
+static int signal_send_with(task_t *task, int sig, siginfo_t *info,
+			    pending_signal_t **own)
 {
 	BUG_ON(task == NULL);
 	WARN_ON(sig <= 0 || sig >= NSIG);
@@ -905,7 +895,7 @@ int signal_send(task_t *task, int sig, siginfo_t *info)
 		task_t *e = sched_exec_forward_pinned(task);
 
 		if (e) {
-			int r = signal_send(e, sig, info);
+			int r = signal_send_with(e, sig, info, own);
 
 			sched_task_unpin(e);
 			return r;
@@ -988,7 +978,8 @@ int signal_send(task_t *task, int sig, siginfo_t *info)
 		keep_info = 0;
 
 	{
-		pending_signal_t *ps = keep_info ? signal_node_alloc(sig, info) :
+		pending_signal_t *ps = own	 ? *own :
+				       keep_info ? signal_node_alloc(sig, info) :
 						   NULL;
 		uint64_t flags;
 
@@ -1000,7 +991,10 @@ int signal_send(task_t *task, int sig, siginfo_t *info)
 		spin_lock_irqsave(&g_sigqueue_lock, &flags);
 		sigpend_add_locked(sigpend_own(task), sig, &ps);
 		spin_unlock_irqrestore(&g_sigqueue_lock, flags);
-		signal_free_nodes(ps); /* not needed */
+		if (own)
+			*own = ps;
+		else
+			signal_free_nodes(ps); /* not needed */
 	}
 	/* After the bit, not before: an exec claiming the process looks at
 	 * the pending bits after announcing itself, and this looks for an exec
@@ -1031,6 +1025,16 @@ int signal_send(task_t *task, int sig, siginfo_t *info)
 	}
 
 	return 0;
+}
+
+int signal_send(task_t *task, int sig, siginfo_t *info)
+{
+	return signal_send_with(task, sig, info, NULL);
+}
+
+int signal_send_node(task_t *task, int sig, pending_signal_t **node)
+{
+	return signal_send_with(task, sig, &(*node)->info, node);
 }
 
 // Send signal to a process group
@@ -1187,6 +1191,9 @@ static int signal_take(task_t *task, const kernel_sigset_t *take,
 	if (got && sig_default_action(got) == SIG_DFL_STOP)
 		__atomic_store_n(&task->jc_stop_dequeued, 1, __ATOMIC_SEQ_CST);
 	spin_unlock_irqrestore(&g_sigqueue_lock, flags);
+	/* (`dead' is the one entry that was taken) */
+	if (info && dead && dead->timer)
+		info->si_overrun = posix_timer_overrun_of(dead->timer);
 	signal_free_nodes(dead);
 	return got;
 }
@@ -1264,6 +1271,26 @@ int signal_dequeue(task_t *task, kernel_sigset_t *mask, siginfo_t *info)
 /* (SIGFRAME_REDZONE itself is defined at the top of the file, ahead of the
  * placement helper that uses it.) */
 
+/* The flags a handler starts with, `*saved' being those of the interrupted
+ * code, which its frame keeps and sigreturn restores.
+ *
+ * A handler is a function: it starts with the direction flag clear.  And a
+ * program that single-steps itself is not stepped through its own handler --
+ * every instruction of it would trap again and start the handler anew, until
+ * the stack is full.  A step that a debugger asked for is the other way round:
+ * the handler's first instruction ends it, and the interrupted code does not
+ * inherit it. */
+static uint64_t handler_rflags(task_t *task, uint64_t *saved)
+{
+	uint64_t flags = user_rflags_sanitize(*saved) & ~0x500ULL; /* TF, DF */
+
+	if (task->ptrace_step && (*saved & 0x100)) {
+		*saved &= ~0x100ULL;
+		flags |= 0x100;
+	}
+	return flags;
+}
+
 // Setup a signal frame on the user stack (syscall-return path).
 // Returns 0 on success, -1 on failure
 int signal_setup_frame(task_t *task, int sig, siginfo_t *info,
@@ -1277,6 +1304,7 @@ int signal_setup_frame(task_t *task, int sig, siginfo_t *info,
 	uint64_t user_rsp = task->syscall_rsp;
 	uint64_t user_rip = task->syscall_rip;
 	uint64_t user_rflags = task->syscall_rflags;
+	uint64_t new_rflags = handler_rflags(task, &user_rflags);
 
 	// The handler entry point, from the caller's copy of the disposition:
 	// SA_RESETHAND has already put the process's own record back to
@@ -1375,8 +1403,8 @@ int signal_setup_frame(task_t *task, int sig, siginfo_t *info,
 	 *
 	 * task->syscall_* is the trustworthy copy: syscall_handler_inner
 	 * snapshots the per-CPU values into it BEFORE enabling interrupts. */
-	cpu->syscall_saved_user_rflags =
-		user_rflags_sanitize(task->syscall_rflags);
+	cpu->syscall_saved_user_rflags = new_rflags;
+	task->syscall_rflags = new_rflags;
 	cpu->syscall_saved_user_rbp = task->syscall_rbp;
 	cpu->syscall_saved_user_rbx = task->syscall_rbx;
 	cpu->syscall_saved_user_r12 = task->syscall_r12;
@@ -1424,6 +1452,7 @@ int signal_setup_frame_irq(task_t *task, int sig, siginfo_t *info,
 	uint64_t user_rsp = frame->rsp;
 	uint64_t user_rip = frame->rip;
 	uint64_t user_rflags = frame->rflags;
+	uint64_t new_rflags = handler_rflags(task, &user_rflags);
 
 	// The handler entry point, from the caller's copy of the disposition
 	// (see signal_setup_frame).
@@ -1478,7 +1507,7 @@ int signal_setup_frame_irq(task_t *task, int sig, siginfo_t *info,
 	/* Same rule as the frame above: this is the task's record of what user
 	 * mode was running with, and it is what a later signal delivery hands
 	 * back. */
-	task->syscall_rflags = user_rflags_sanitize(user_rflags);
+	task->syscall_rflags = new_rflags;
 	task->syscall_rbp = frame->rbp;
 	task->syscall_rbx = frame->rbx;
 	task->syscall_r12 = frame->r12;
@@ -1495,7 +1524,7 @@ int signal_setup_frame_irq(task_t *task, int sig, siginfo_t *info,
 	 * none of the flags the interrupted context had that user mode may not
 	 * choose.  This frame is IRETQ'd to directly, so what is here is what
 	 * the handler runs with. */
-	frame->rflags = user_rflags_sanitize(frame->rflags);
+	frame->rflags = new_rflags;
 	frame->rdi = (uint64_t)sig; // First argument: signal number
 	/* Second and third: the siginfo in the frame (SA_SIGINFO only) and
 	 * the ucontext. */
@@ -1756,7 +1785,9 @@ void signal_force_fault(task_t *task, int sig, int code, uint64_t addr)
 	{
 		struct k_sigaction *act = task_sigaction_locked(task, sig);
 
-		if (act->sa_handler == SIG_IGN ||
+		/* (blocked: also a fault inside the handler for it) */
+		if (sigismember_k(&task->signals.blocked, sig) ||
+		    act->sa_handler == SIG_IGN ||
 		    (act->sa_handler == SIG_DFL &&
 		     sig_default_action(sig) == SIG_DFL_IGN)) {
 			act->sa_handler = SIG_DFL;
@@ -2249,195 +2280,6 @@ void signal_itimers_move(task_t *to, task_t *from)
 	s->it_prof_value_us = 0;
 	s->it_prof_interval_us = 0;
 	spin_unlock_irqrestore(&g_itimer_lock, fl);
-}
-
-// POSIX timer functions
-
-ktimer_t timer_create_internal(task_t *task, clockid_t clockid,
-			       struct k_sigevent *sevp)
-{
-	if (!task)
-		return -1;
-
-	// Find free slot
-	int slot = -1;
-	for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
-		if (!g_posix_timers[i].in_use) {
-			slot = i;
-			break;
-		}
-	}
-
-	if (slot < 0)
-		return -1;
-
-	kernel_timer_t *kt = &g_posix_timers[slot];
-	kt->in_use = 1;
-	kt->timerid = g_next_timerid++;
-	kt->clockid = clockid;
-	/* The thread the signal goes to: the creator, or the thread
-	 * SIGEV_THREAD_ID names (checked to be of the same process). */
-	kt->owner_pid = (sevp && sevp->sigev_notify == SIGEV_THREAD_ID) ?
-				sevp->sigev_tid :
-				(int)task->id;
-	kt->owner_tgid = task->tgid ? task->tgid : task->id;
-	kt->overrun = 0;
-	kt->next_tick = 0;
-	kt->interval_ticks = 0;
-
-	if (sevp) {
-		mm_memcpy(&kt->sevp, sevp, sizeof(struct k_sigevent));
-	} else {
-		// Default: SIGEV_SIGNAL with SIGALRM
-		kt->sevp.sigev_notify = SIGEV_SIGNAL;
-		kt->sevp.sigev_signo = SIGALRM;
-	}
-
-	mm_memset(&kt->spec, 0, sizeof(kt->spec));
-
-	return kt->timerid;
-}
-
-int timer_settime_internal(ktimer_t timerid, int flags,
-			   const struct k_itimerspec *new_value,
-			   struct k_itimerspec *old_value)
-{
-	(void)flags; // TODO: handle TIMER_ABSTIME
-
-	// Find timer
-	kernel_timer_t *kt = NULL;
-	for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
-		if (g_posix_timers[i].in_use &&
-		    g_posix_timers[i].timerid == timerid) {
-			kt = &g_posix_timers[i];
-			break;
-		}
-	}
-
-	if (!kt)
-		return -EINVAL;
-
-	if (old_value) {
-		mm_memcpy(old_value, &kt->spec, sizeof(struct k_itimerspec));
-	}
-
-	if (new_value) {
-		mm_memcpy(&kt->spec, new_value, sizeof(struct k_itimerspec));
-
-		// Calculate next expiration in ticks using measured frequency
-		uint32_t freq = timer_get_frequency();
-		uint64_t current = timer_ticks();
-		uint64_t nsec = new_value->it_value.tv_sec * 1000000000ULL +
-				new_value->it_value.tv_nsec;
-		uint64_t ticks = nsec * freq / 1000000000ULL;
-		kt->next_tick = current + ticks;
-
-		// Calculate interval
-		nsec = new_value->it_interval.tv_sec * 1000000000ULL +
-		       new_value->it_interval.tv_nsec;
-		kt->interval_ticks = nsec * freq / 1000000000ULL;
-
-		kt->overrun = 0;
-	}
-
-	return 0;
-}
-
-int timer_gettime_internal(ktimer_t timerid, struct k_itimerspec *curr_value)
-{
-	kernel_timer_t *kt = NULL;
-	for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
-		if (g_posix_timers[i].in_use &&
-		    g_posix_timers[i].timerid == timerid) {
-			kt = &g_posix_timers[i];
-			break;
-		}
-	}
-
-	if (!kt)
-		return -EINVAL;
-
-	if (curr_value) {
-		// Calculate remaining time
-		uint64_t current = timer_ticks();
-		if (kt->next_tick > current) {
-			uint64_t remaining =
-				(kt->next_tick - current) *
-				(1000000000ULL / timer_get_frequency());
-			curr_value->it_value.tv_sec = remaining / 1000000000ULL;
-			curr_value->it_value.tv_nsec =
-				remaining % 1000000000ULL;
-		} else {
-			curr_value->it_value.tv_sec = 0;
-			curr_value->it_value.tv_nsec = 0;
-		}
-		curr_value->it_interval = kt->spec.it_interval;
-	}
-
-	return 0;
-}
-
-int timer_getoverrun_internal(ktimer_t timerid)
-{
-	for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
-		if (g_posix_timers[i].in_use &&
-		    g_posix_timers[i].timerid == timerid) {
-			return g_posix_timers[i].overrun;
-		}
-	}
-	return -EINVAL;
-}
-
-int timer_delete_internal(ktimer_t timerid)
-{
-	for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
-		if (g_posix_timers[i].in_use &&
-		    g_posix_timers[i].timerid == timerid) {
-			g_posix_timers[i].in_use = 0;
-			return 0;
-		}
-	}
-	return -EINVAL;
-}
-
-// Check and fire POSIX timers (called from timer tick)
-void signal_check_posix_timers(uint64_t current_tick)
-{
-	for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
-		kernel_timer_t *kt = &g_posix_timers[i];
-		if (!kt->in_use)
-			continue;
-		if (kt->next_tick == 0)
-			continue;
-
-		if (current_tick >= kt->next_tick) {
-			// Timer expired
-			task_t *owner = sched_find_task_by_id(kt->owner_pid);
-			if (owner && (kt->sevp.sigev_notify == SIGEV_SIGNAL ||
-				      kt->sevp.sigev_notify ==
-					      SIGEV_THREAD_ID)) {
-				siginfo_t info;
-				mm_memset(&info, 0, sizeof(info));
-				info.si_signo = kt->sevp.sigev_signo;
-				info.si_code = SI_TIMER;
-				info.si_timerid = kt->timerid;
-				info.si_overrun = kt->overrun;
-				signal_send(owner, kt->sevp.sigev_signo, &info);
-			}
-
-			// Reload or disarm
-			if (kt->interval_ticks > 0) {
-				// Count overruns
-				while (kt->next_tick <= current_tick) {
-					kt->next_tick += kt->interval_ticks;
-					kt->overrun++;
-				}
-				kt->overrun--; // First expiration isn't an overrun
-			} else {
-				kt->next_tick = 0; // Disarm
-			}
-		}
-	}
 }
 
 static int kill_one_pinned(task_t *self, task_t *t, uint64_t sig, int pid);

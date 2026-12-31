@@ -4135,6 +4135,7 @@ static void sat_geometry(const struct ata_device *dev, uint64_t start,
 		spt = dev->sectors;
 	}
 	cyl = dev->n_sectors / ((uint64_t)heads * spt);
+	kmemset(g, 0, sizeof(*g)); /* it goes to a program, gaps and all */
 	g->heads = (unsigned char)heads;
 	g->sectors = (unsigned char)spt;
 	g->cylinders = (unsigned short)(cyl > 0xFFFF ? 0xFFFF : cyl);

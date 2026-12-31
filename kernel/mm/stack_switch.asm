@@ -3,6 +3,8 @@
 ;
 ; Copyright (C) 2026 The LikeOS Project
 
+%include "kernel/ke/orc.inc"
+
 section .text
 global switch_stack_and_call
 
@@ -14,6 +16,7 @@ global switch_stack_and_call
 ; This function switches to the new stack and calls the function.
 ; It does NOT return - the called function must continue execution.
 switch_stack_and_call:
+    ORC_END                 ; the first code on the new stack
     ; Switch to the new stack
     mov rsp, rdi
 

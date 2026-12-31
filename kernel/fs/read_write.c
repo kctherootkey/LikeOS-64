@@ -712,9 +712,10 @@ static int64_t prw_common(uint64_t fd, uint64_t buf, uint64_t count,
 		return -EBADF;
 	/* Devices have no position to read at -- except block devices, which
 	 * are addressed by byte offset like a file (vfs_pread's seek-and-read
-	 * path serves them). */
+	 * path serves them), and shared memory objects, which are files. */
 	if (fd_is_special(file) ||
-	    (devfs_is_devfile(file) && !devfs_file_is_blk(file))) {
+	    (devfs_is_devfile(file) && !devfs_file_is_blk(file) &&
+	     !devfs_shm_object(file))) {
 		fdput(file);
 		return -ESPIPE;
 	}
@@ -750,6 +751,13 @@ static int64_t prw_common(uint64_t fd, uint64_t buf, uint64_t count,
 			fdput(file);
 			return ret;
 		}
+	}
+
+	if (devfs_shm_object(file)) {
+		ret = devfs_shm_rw(file, (void *)buf, (long)count,
+				   (uint64_t)offset, write);
+		fdput(file);
+		return ret;
 	}
 
 	if (!write) {

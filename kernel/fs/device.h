@@ -167,6 +167,9 @@ struct devfs_node {
 	 * readlink() report it, a listing shows it as DT_LNK.  ops unused. */
 	int is_link;
 	char link[DEVFS_LINK_MAX];
+	/* The name of a local socket (/dev/log), made by bind().  ops
+	 * unused; it cannot be opened. */
+	int is_sock;
 };
 
 /* Register / unregister.  A path whose parent directory is not one of the

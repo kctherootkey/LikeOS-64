@@ -57,6 +57,9 @@ typedef enum {
 // trampoline_addr: Physical address for AP trampoline (from bootloader), or 0 for default
 void smp_init(uint64_t trampoline_addr);
 
+/* The stack a processor was started on (and idles on), and its size. */
+uint64_t smp_ap_stack(uint32_t cpu_id, uint64_t *size);
+
 // Start all Application Processors
 void smp_boot_aps(void);
 
@@ -120,12 +123,18 @@ void smp_tlb_shootdown(void);
 // Use this when virtual addresses are about to be recycled after unmapping.
 void smp_tlb_shootdown_sync(void);
 
+/* The same for a changed or removed mapping of the kernel itself.  Those are
+ * global, and every CPU has to drop its global translations: the form above
+ * leaves them where they are.  False: a CPU did not answer in time. */
+bool smp_tlb_shootdown_kernel_sync(void);
+
 /* The same, for mappings belonging to ONE address space, named by the physical
- * address of its page-table root.
+ * address of its page-table root.  This CPU is included: the caller flushes
+ * nothing himself, and gives a page back only after the call.
  *
  * Only a CPU running a thread of that address space can hold its translations,
  * so when none does there is nothing to invalidate and no interrupt is sent.
- * That is the ordinary case while tearing a process down.  Use the broadcast
+ * That is the ordinary case while tearing a process down.  Use the kernel
  * form above for anything in the kernel's own mappings -- text, the direct map,
  * slab pages -- which every address space shares.
  */
@@ -143,8 +152,10 @@ void smp_tlb_shootdown_mm_sync(uint64_t pml4_phys);
 void smp_tlb_shootdown_pages_sync(uint64_t pml4_phys, const uint64_t *vaddrs,
 				  uint32_t naddr);
 
-// Called by TLB shootdown IPI handler to acknowledge completion
-void smp_tlb_shootdown_ack(void);
+/* This CPU's part of it alone, for who cannot wait for others (interrupts are
+ * off).  Not to be moved to another CPU meanwhile. */
+void smp_tlb_flush_here(uint64_t pml4_phys, const uint64_t *vaddrs,
+			uint32_t naddr);
 
 /* The IPI handler's whole job: apply the pending invalidation request --
  * named pages when it can be proven current, a full reload otherwise -- and

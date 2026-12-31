@@ -13,8 +13,10 @@ DEBUG ?= 0
 # them back.
 DEPFLAGS = -MMD -MP
 
+# -g costs the image nothing: the copy in it is stripped, and the debug
+# information is kept in symbols/ by build ID (host/install-debug.sh).
 CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
-	-Werror=misleading-indentation -O2 -nostdlib -fno-builtin -fstack-protector-strong \
+	-Werror=misleading-indentation -O2 -g -nostdlib -fno-builtin -fstack-protector-strong \
          -mno-red-zone -ffreestanding -I./include
 ifeq ($(DEBUG),1)
 CFLAGS += -DSTACK_SMASH_DEBUG -DDEBUG=1
@@ -31,7 +33,7 @@ PIC_CFLAGS = $(CFLAGS) -fPIC
 # function a plain C symbol rather than a namespaced one.  The sources are
 # pristine third-party code, so their warnings are not this tree's to fix.
 CXX = g++
-CXXFLAGS = $(DEPFLAGS) -std=c++20 -w -O2 -nostdlib -nostdinc++ -fno-builtin \
+CXXFLAGS = $(DEPFLAGS) -std=c++20 -w -O2 -g -nostdlib -nostdinc++ -fno-builtin \
 	-fno-exceptions -fno-rtti -fno-threadsafe-statics -fstack-protector-strong \
 	-mno-red-zone -ffreestanding -I./include -I./src/math/llvm-libc \
 	-DLIBC_NAMESPACE=__llvm_libc_likeos -DLIBC_COPT_PUBLIC_PACKAGING
@@ -149,7 +151,7 @@ $(LIBC_A): $(ALL_OBJ)
 # rest (R_X86_64_COPY) was never the one this library wrote: getopt's
 # argument read as NULL in every program.
 $(LIBC_SO): $(LIBC_PIC) malloc.dynlist
-	$(LD) -shared -nostdlib -Bsymbolic-functions --hash-style=gnu \
+	$(LD) -shared -nostdlib -Bsymbolic-functions --build-id=sha1 --hash-style=gnu \
 		--dynamic-list=malloc.dynlist --dynamic-list-data \
 		-z relro \
 	    --eh-frame-hdr -soname libc.so -o $@ $(LIBC_PIC)
@@ -173,16 +175,18 @@ $(CRTN): $(CRTN_OBJ)
 	cp $< $@
 
 # ---- Pattern rules ----
-%.o: %.c
+# The C and assembler objects depend on this file, so a change of the flags
+# reaches them.  The LLVM math objects do not: see `clean' below.
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
-%.o: %.S
+%.o: %.S Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
-%.pic.o: %.c
+%.pic.o: %.c Makefile
 	$(CC) $(PIC_CFLAGS) -c $< -o $@
 
-%.pic.o: %.S
+%.pic.o: %.S Makefile
 	$(CC) $(PIC_CFLAGS) -c $< -o $@
 
 %.o: %.cpp

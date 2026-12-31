@@ -4,12 +4,15 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/ke/vdso.h>
+#include <kernel/ke/cpu_area.h>
 #include <kernel/ke/percpu.h>
 #include <kernel/ke/interrupt.h>
 #include <kernel/io/console.h>
 #include <kernel/mm/memory.h>
 #include <kernel/hal/acpi.h>
 #include <kernel/ke/smp.h>
+#include <kernel/ke/storage.h>
+#include <kernel/mm/vmalloc.h>
 #include <kernel/dev/rand/random.h>
 #include <kernel/uapi/bug.h>
 
@@ -25,8 +28,35 @@ static volatile uint32_t g_cpus_online = 0;
 /* Non-zero once the boot CPU's GS points at its per-CPU area (percpu.h). */
 int g_percpu_ready;
 
-// BSP per-CPU data (statically allocated for bootstrap)
-static percpu_t g_bsp_percpu __attribute__((aligned(4096)));
+/* By how much the stack offset of a system call may grow, in steps of 16. */
+#define SYSCALL_STACK_MASK 0x3F0
+
+/* `randomize_kstack_offset=off' (or =0, =n) on the command line. */
+static int stack_offset_off(void)
+{
+	static const char name[] = "randomize_kstack_offset=";
+	const size_t n = sizeof(name) - 1;
+	const char *s = storage_boot_cmdline();
+	int off = 0;
+
+	while (s && *s) {
+		if (!kstrncmp(s, name, n))
+			off = s[n] == '0' || s[n] == 'n' || s[n] == 'N' ||
+			      (s[n] == 'o' && s[n + 1] == 'f');
+		while (*s && *s != ' ')
+			s++;
+		while (*s == ' ')
+			s++;
+	}
+	return off;
+}
+
+static void stack_offset_init(percpu_t *percpu)
+{
+	percpu->syscall_stack_random = vmalloc_random();
+	percpu->syscall_stack_mask = stack_offset_off() ? 0 :
+							  SYSCALL_STACK_MASK;
+}
 
 // ============================================================================
 // Per-CPU Initialization
@@ -36,71 +66,44 @@ __no_stack_protector void percpu_init(void)
 {
 	smp_dbg("PERCPU: Initializing per-CPU infrastructure\n");
 
-	// Initialize BSP's per-CPU data
-	mm_memset(&g_bsp_percpu, 0, sizeof(percpu_t));
-	g_bsp_percpu.self = &g_bsp_percpu;
-	// Seed the per-CPU canary (RDRAND/RDTSC fallback — CSPRNG not yet ready),
-	// then activate GS so stack-protected callees can read gs:104.
-	g_bsp_percpu.stack_canary = generate_stack_canary();
-	write_gs_base((uint64_t)&g_bsp_percpu);
-	write_kernel_gs_base(0);
-	ist_set_percpu(0, &g_bsp_percpu);
-	g_bsp_percpu.cpu_id = 0;
-	g_bsp_percpu.apic_id = 0; // Will be updated from LAPIC
-	g_bsp_percpu.current_task = NULL;
-	g_bsp_percpu.idle_task = NULL;
-	g_bsp_percpu.preempt_count = 0;
-	g_bsp_percpu.interrupt_nesting = 0;
-	g_bsp_percpu.need_resched = 0;
-	g_bsp_percpu.runqueue_head = NULL;
-	g_bsp_percpu.runqueue_tail = NULL;
-	g_bsp_percpu.runqueue_length = 0;
-	spinlock_init(&g_bsp_percpu.runqueue_lock, "cpu0_runqueue");
-	g_bsp_percpu.context_switches = 0;
-	g_bsp_percpu.interrupts = 0;
-	g_bsp_percpu.timer_ticks = 0;
+	// Initialize BSP's per-CPU data, which cpu_area_load() made the GS base
+	percpu_t *bsp = cpu_area_percpu(0);
+	// Seed the per-CPU canary (RDRAND/RDTSC fallback — CSPRNG not yet ready)
+	bsp->stack_canary = generate_stack_canary();
+	stack_offset_init(bsp);
+	bsp->cpu_id = 0;
+	bsp->apic_id = 0; // Will be updated from LAPIC
+	bsp->current_task = NULL;
+	bsp->idle_task = NULL;
+	bsp->preempt_count = 0;
+	bsp->interrupt_nesting = 0;
+	bsp->need_resched = 0;
+	bsp->runqueue_head = NULL;
+	bsp->runqueue_tail = NULL;
+	bsp->runqueue_length = 0;
+	spinlock_init(&bsp->runqueue_lock, "cpu0_runqueue");
+	bsp->context_switches = 0;
+	bsp->interrupts = 0;
+	bsp->timer_ticks = 0;
 
-	g_percpu_ptrs[0] = &g_bsp_percpu;
+	g_percpu_ptrs[0] = bsp;
 	g_cpus_online = 1;
 	/* The processor number the vDSO's getcpu() reads. */
 	vdso_cpu_init(0);
 	__atomic_store_n(&g_percpu_ready, 1, __ATOMIC_RELEASE);
 
-	smp_dbg("PERCPU: BSP per-CPU data at 0x%lx\n", (uint64_t)&g_bsp_percpu);
+	smp_dbg("PERCPU: BSP per-CPU data at %p\n", (void *)bsp);
 }
 
 __no_stack_protector void percpu_init_cpu(uint32_t cpu_id, uint32_t apic_id)
 {
 	BUG_ON(cpu_id >= MAX_CPUS);
-	percpu_t *percpu;
-
-	if (cpu_id == 0) {
-		// BSP - already initialized
-		percpu = &g_bsp_percpu;
-	} else {
-		// AP: temporarily borrow BSP's percpu so that any stack-protected
-		// function called by the allocator below can read a valid canary
-		// from GS:104.  We switch to the AP's own percpu right after.
-		write_gs_base((uint64_t)&g_bsp_percpu);
-
-		// AP - allocate new per-CPU data
-		percpu = percpu_alloc(cpu_id);
-		if (!percpu) {
-			kprintf("PERCPU: Failed to allocate per-CPU data for CPU %u\n",
-				cpu_id);
-			return;
-		}
-	}
+	percpu_t *percpu = cpu_area_percpu(cpu_id);
 
 	// Initialize per-CPU fields
-	percpu->self = percpu;
-	BUG_ON((uint64_t)percpu &
-	       (PAGE_SIZE - 1)); /* percpu struct must be page-aligned */
-	// Seed a unique CSPRNG-backed canary (GS→BSP percpu is valid here).
+	// Seed a unique CSPRNG-backed canary
 	percpu->stack_canary = generate_stack_canary();
-	write_gs_base((uint64_t)percpu);
-	write_kernel_gs_base(0);
-	ist_set_percpu(cpu_id, percpu);
+	stack_offset_init(percpu);
 	percpu->cpu_id = cpu_id;
 	percpu->apic_id = apic_id;
 	/* The processor number the vDSO's getcpu() reads. */
@@ -138,27 +141,8 @@ __no_stack_protector void percpu_init_cpu(uint32_t cpu_id, uint32_t apic_id)
 	// Increment online CPU count atomically
 	__atomic_fetch_add(&g_cpus_online, 1, __ATOMIC_SEQ_CST);
 
-	smp_dbg("PERCPU: CPU %u initialized (APIC ID %u, percpu at 0x%lx)\n",
-		cpu_id, apic_id, (uint64_t)percpu);
-}
-
-percpu_t *percpu_alloc(uint32_t cpu_id)
-{
-	if (cpu_id >= MAX_CPUS) {
-		return NULL;
-	}
-
-	// Allocate page-aligned per-CPU data
-	// Use physical page allocator + kernel mapping
-	uint64_t phys_page = mm_allocate_physical_page();
-	if (phys_page == 0) {
-		return NULL;
-	}
-
-	percpu_t *percpu = (percpu_t *)phys_to_virt(phys_page);
-	mm_memset(percpu, 0, PERCPU_SIZE);
-
-	return percpu;
+	smp_dbg("PERCPU: CPU %u initialized (APIC ID %u, percpu at %p)\n",
+		cpu_id, apic_id, (void *)percpu);
 }
 
 percpu_t *percpu_get(uint32_t cpu_id)

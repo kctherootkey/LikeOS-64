@@ -65,8 +65,7 @@ STRIP = strip
 # Every userspace program and library is stripped by default, which keeps the
 # image small but leaves a debugger with nothing to work from: no function
 # names, no line numbers, no way to place a breakpoint by anything but an
-# address.  Building with NO_STRIP_USER=1 keeps the symbol tables, and pairing
-# it with -g in the port's own flags keeps the DWARF too.
+# address.  Building with NO_STRIP_USER=1 keeps the symbol tables.
 #
 # Implied by DEBUG=1, for the same reason it implies the kernel's NO_STRIP: a
 # debug build that cannot be debugged is not one.
@@ -74,15 +73,16 @@ STRIP = strip
 # One exemption: gdb itself is always stripped, because its own symbols cannot
 # help it debug anything else and they cost 148M.  See $(BUILD_DIR)/gdb.
 #
-# `true` rather than a conditional at all 100-odd call sites: it accepts and
-# ignores the arguments, so the recipes do not have to change shape.
+# Either way the debug information goes to symbols/ first, by build ID, for
+# host/symbolize.py and gdb (host/install-debug.sh): USER_STRIP takes the
+# arguments of strip, with NO_STRIP_USER=1 it takes the debug information only.
 ifeq ($(DEBUG),1)
   override NO_STRIP_USER := 1
 endif
 ifdef NO_STRIP_USER
-  USER_STRIP = true
+  USER_STRIP = host/install-debug.sh --keep
 else
-  USER_STRIP = $(STRIP)
+  USER_STRIP = host/install-debug.sh --strip
 endif
 DD = dd
 XORRISO = xorriso
@@ -223,16 +223,29 @@ DEPFLAGS = -MMD -MP
 # reads -- the UDP pseudo-header lost its addresses and every DHCP packet
 # carried a wrong checksum.  -O0 never did this, so the code was written
 # against these semantics.
+#
+# -mcmodel=kernel: the image is linked into the top 2 GB of the address
+# space, so every symbol is reached by a direct call or a sign-extended
+# 32-bit address instead of a 64-bit constant and an indirect call.
+# -g and the unwind tables cost nothing at run time: both end up in files
+# beside the kernel (the debug file, and the compact table made from
+# .eh_frame that kernel/ke/unwind.c reads).
+#
+# __LIKEOS_KERNEL_IMAGE__: this is the kernel itself, not a piece of it in a
+# host test, where neither the per-CPU area nor the handler of a BUG() exists
+# (kernel/ke/preempt.h, kernel/uapi/bug.h).
 KERNEL_CFLAGS = $(DEPFLAGS) \
 			-O2 -fno-strict-aliasing -m64 -ffreestanding -nostdlib -nostdinc -fno-builtin \
 			-mno-sse -mno-sse2 -mno-mmx -mno-80387 \
 			-fstack-protector-strong -mstack-protector-guard=tls \
 			-mstack-protector-guard-reg=gs -mstack-protector-guard-offset=104 \
-			-mno-red-zone -mcmodel=large -fno-pic -Wall -Wextra \
+			-mno-red-zone -mcmodel=kernel -fno-pic -Wall -Wextra \
+			-g -fasynchronous-unwind-tables \
 			-Werror=implicit-function-declaration \
 			-Werror=misleading-indentation \
 			-I. -I$(KERNEL_DIR)/hal/acpica/include \
 			-D__LIKEOS__ -D__LIKEOS_KERNEL__ -DACPI_USE_BUILTIN_STDARG \
+			-D__LIKEOS_KERNEL_IMAGE__ \
 			-U__linux__ -U_LINUX -Ulinux \
 			-DXHCI_USE_INTERRUPTS=1 $(SERIAL_CFLAGS) $(USB_SERIAL_CFLAGS) \
 			$(KERNEL_SCREEN_CFLAGS) \
@@ -284,7 +297,14 @@ UEFI_CFLAGS = -fstack-protector-strong -mstack-protector-guard=global -fpic -fsh
               $(UEFI_SCREEN_CFLAGS)
 
 # Linker flags
-KERNEL_LDFLAGS = -nostdlib -static
+# --orphan-handling=error: every section has its place in kernel.lds.
+KERNEL_LDFLAGS = -nostdlib -static --build-id=sha1 --orphan-handling=error \
+	-z max-page-size=0x1000 -z noexecstack
+
+# The kernel's nasm sources.  The hints for stack traces in them
+# (kernel/ke/orc.inc) mark their places with labels named ..@N.here, which
+# nasm writes into the symbol table; nobody wants to see those.
+KERNEL_NASM = nasm -f elf64 $< -o $@ && $(OBJCOPY) -w -N '..@*' $@
 UEFI_LDFLAGS = -nostdlib -znocombreloc -T $(EFI_LDS) -shared -Bsymbolic
 
 # Kernel object files
@@ -493,6 +513,7 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/slab.o $(BUILD_DIR)/shm.o $(BUILD_DIR)/sysv_sem.o \
 			  $(BUILD_DIR)/mm_rwsem.o \
 			  $(BUILD_DIR)/page_use.o \
+			  $(BUILD_DIR)/mm_regions.o \
 			  $(BUILD_DIR)/scrollbar.o \
 			  $(BUILD_DIR)/vfs.o \
 			  $(BUILD_DIR)/frlock.o \
@@ -529,6 +550,7 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/sched.o \
 			  $(BUILD_DIR)/fpu.o \
 			  $(BUILD_DIR)/hrtimer.o \
+			  $(BUILD_DIR)/posix_timers.o \
 			  $(BUILD_DIR)/irq.o \
 			  $(BUILD_DIR)/irq_matrix.o \
 			  $(BUILD_DIR)/irq_gsi.o \
@@ -567,6 +589,8 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/mm_mprotect.o \
 			  $(BUILD_DIR)/mm_madvise.o \
 			  $(BUILD_DIR)/mm_vmscan.o \
+			  $(BUILD_DIR)/mm_vmalloc.o \
+			  $(BUILD_DIR)/mm_pti.o \
 			  $(BUILD_DIR)/mm_mremap.o \
 			  $(BUILD_DIR)/ke_fork.o \
 			  $(BUILD_DIR)/ke_exit.o \
@@ -584,6 +608,12 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/script_loader.o \
 			  $(BUILD_DIR)/pipe.o \
 			  $(BUILD_DIR)/stack_guard.o \
+			  $(BUILD_DIR)/bug.o \
+			  $(BUILD_DIR)/kallsyms.o \
+			  $(BUILD_DIR)/modmap.o \
+			  $(BUILD_DIR)/unwind.o \
+			  $(BUILD_DIR)/stacktrace.o \
+			  $(BUILD_DIR)/pointer.o \
 			  $(BUILD_DIR)/signal.o \
 			  $(BUILD_DIR)/lapic.o \
 			  $(BUILD_DIR)/cpu_pstate.o \
@@ -592,6 +622,8 @@ KERNEL_OBJS = $(BUILD_DIR)/init.o \
 			  $(BUILD_DIR)/efi_loadopt.o \
 			  $(ACPICA_OBJS) \
 			  $(BUILD_DIR)/percpu.o \
+			  $(BUILD_DIR)/cpu_area.o \
+			  $(BUILD_DIR)/umip.o \
 			  $(BUILD_DIR)/smp.o \
 			  $(BUILD_DIR)/ap_trampoline.o \
 			  $(BUILD_DIR)/futex.o \
@@ -1448,6 +1480,12 @@ EXT4_STAGING  = $(BUILD_DIR)/ext4_staging
 # the group's write bit.  $(1) is the tree.
 STAGING_MODE_FIX = find $(1) \( -type f -o -type d \) -perm -g+w ! -perm -o+w \
 	-exec chmod g-w {} +
+# Stops the build when a program or library of the image is not position
+# independent or lacks a protection; it takes a second or two.
+CHECK_IMAGE_ELF = @host/check-image-elf.py $(EXT4_STAGING) || { \
+	echo "ERROR: no image: a program or library in $(EXT4_STAGING) is not as it must be, see above" >&2; \
+	exit 1; \
+}
 EXT4_STAGING_STAMP = $(BUILD_DIR)/.ext4-staging
 # The Intel graphics firmware ships in res/firmware (i915/ and xe/, with
 # LICENSE.i915 and LICENSE.xe) and all of it is staged.  FIRMWARE_SRC, the
@@ -1523,6 +1561,8 @@ USR_BIN_AUDIO_PROGS = audioctl audioplay audiotest audioinfo eventsound
 USR_BIN_DEVICE_PROGS = devctl
 # util-linux's logger -> /usr/bin (lvm2's lvresize_fs_helper logs with it)
 USR_BIN_DISK_PROGS = logger
+# setarch -> /usr/bin (also under the name x86_64, a link)
+USR_BIN_PROCESS_PROGS = setarch
 # likeos-input-devices -> /usr/sbin as well (started by init: keeps the X
 # server's touchpad configuration current), and likeos-dm (started by init:
 # the graphical login or a text login on the console).
@@ -1552,7 +1592,7 @@ ROOT_USRLOCAL_BINS = user_test.elf test_libc hello progerr testmem memstat tests
 	netstress openssltest usbtest ext4test permbench fbtest pmap ttydump \
 	cxxprobe forkstress oncetest shmtest dirtest tlstest souptest snifftest \
 	webstress wkstress codecheck apload disktest mounttest usbhotplug \
-	pathtest flocktest exectest threadtest
+	pathtest flocktest exectest threadtest kbench
 # Configuration and data files staged into the image, and the script that stages
 # the X.Org tree.  These are prerequisites for exactly the same reason the
 # binaries are: editing one and rebuilding has to CHANGE the image.  Without
@@ -1681,7 +1721,7 @@ SHELL_MESON_PROGS = gst-likeos-audio likeos-mediaplayer likeos-imageviewer \
 SHELL_MESON_STAMPS = $(patsubst %,$(BUILD_DIR)/shell-meson/%.installed,$(SHELL_MESON_PROGS))
 
 GPT_PREREQS = $(addprefix $(BUILD_DIR)/,$(ROOT_BIN_PROGS) $(ROOT_SBIN_PROGS) $(ROOT_LIBS) $(ROOT_USRLOCAL_BINS)) \
-	$(addprefix $(BUILD_DIR)/,$(USR_BIN_AUDIO_PROGS) $(USR_BIN_DEVICE_PROGS) $(USR_BIN_DISK_PROGS) $(USR_SBIN_PROGS) $(USR_LIBEXEC_PROGS)) \
+	$(addprefix $(BUILD_DIR)/,$(USR_BIN_AUDIO_PROGS) $(USR_BIN_DEVICE_PROGS) $(USR_BIN_DISK_PROGS) $(USR_BIN_PROCESS_PROGS) $(USR_SBIN_PROGS) $(USR_LIBEXEC_PROGS)) \
 	$(addprefix $(BUILD_DIR)/,$(USR_BIN_WIFI_PROGS) $(USR_BIN_HOSTAPD_PROGS)) \
 	$(WIFI_PORTS_STAGED) \
 	$(addprefix $(BUILD_DIR)/,$(USR_BIN_NETMGR_PROGS)) \
@@ -1995,14 +2035,14 @@ $(BUILD_DIR)/input_core.o: $(KERNEL_DIR)/dev/input/input.c | $(BUILD_DIR)
 $(BUILD_DIR)/input_mt.o: $(KERNEL_DIR)/dev/input/input-mt.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/interrupt.o: $(KERNEL_DIR)/ke/interrupt.asm | $(BUILD_DIR)
-	nasm -f elf64 $< -o $@
+$(BUILD_DIR)/interrupt.o: $(KERNEL_DIR)/ke/interrupt.asm $(KERNEL_DIR)/ke/orc.inc $(KERNEL_DIR)/ke/pti.inc | $(BUILD_DIR)
+	$(KERNEL_NASM)
 
 $(BUILD_DIR)/interrupt_c.o: $(KERNEL_DIR)/ke/interrupt.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/gdt.o: $(KERNEL_DIR)/ke/gdt.asm | $(BUILD_DIR)
-	nasm -f elf64 $< -o $@
+$(BUILD_DIR)/gdt.o: $(KERNEL_DIR)/ke/gdt.asm $(KERNEL_DIR)/ke/orc.inc | $(BUILD_DIR)
+	$(KERNEL_NASM)
 
 $(BUILD_DIR)/gdt_c.o: $(KERNEL_DIR)/ke/gdt.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
@@ -2028,8 +2068,8 @@ $(BUILD_DIR)/mousedev.o: $(KERNEL_DIR)/dev/input/mousedev.c | $(BUILD_DIR)
 $(BUILD_DIR)/memory.o: $(KERNEL_DIR)/mm/memory.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/stack_switch.o: $(KERNEL_DIR)/mm/stack_switch.asm | $(BUILD_DIR)
-	nasm -f elf64 $< -o $@
+$(BUILD_DIR)/stack_switch.o: $(KERNEL_DIR)/mm/stack_switch.asm $(KERNEL_DIR)/ke/orc.inc | $(BUILD_DIR)
+	$(KERNEL_NASM)
 
 $(BUILD_DIR)/slab.o: $(KERNEL_DIR)/mm/slab.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
@@ -2317,6 +2357,9 @@ $(BUILD_DIR)/fpu.o: $(KERNEL_DIR)/ke/fpu.c | $(BUILD_DIR)
 $(BUILD_DIR)/hrtimer.o: $(KERNEL_DIR)/ke/hrtimer.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/posix_timers.o: $(KERNEL_DIR)/ke/posix_timers.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/irq.o: $(KERNEL_DIR)/ke/irq.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
@@ -2326,8 +2369,8 @@ $(BUILD_DIR)/tty.o: $(KERNEL_DIR)/io/tty.c | $(BUILD_DIR)
 $(BUILD_DIR)/vt.o: $(KERNEL_DIR)/io/vt.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/syscall.o: $(KERNEL_DIR)/ke/syscall.asm | $(BUILD_DIR)
-	nasm -f elf64 $< -o $@
+$(BUILD_DIR)/syscall.o: $(KERNEL_DIR)/ke/syscall.asm $(KERNEL_DIR)/ke/orc.inc $(KERNEL_DIR)/ke/pti.inc | $(BUILD_DIR)
+	$(KERNEL_NASM)
 
 $(BUILD_DIR)/syscall_c.o: $(KERNEL_DIR)/ke/syscall.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
@@ -2401,6 +2444,9 @@ $(BUILD_DIR)/fs_efivars.o: $(KERNEL_DIR)/fs/efivars.c | $(BUILD_DIR)
 $(BUILD_DIR)/mm_mmap.o: $(KERNEL_DIR)/mm/mmap.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/mm_regions.o: $(KERNEL_DIR)/mm/regions.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/mm_mprotect.o: $(KERNEL_DIR)/mm/mprotect.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
@@ -2408,6 +2454,12 @@ $(BUILD_DIR)/mm_madvise.o: $(KERNEL_DIR)/mm/madvise.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/mm_vmscan.o: $(KERNEL_DIR)/mm/vmscan.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/mm_vmalloc.o: $(KERNEL_DIR)/mm/vmalloc.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/mm_pti.o: $(KERNEL_DIR)/mm/pti.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/mm_mremap.o: $(KERNEL_DIR)/mm/mremap.c | $(BUILD_DIR)
@@ -2430,8 +2482,9 @@ $(BUILD_DIR)/ke_time.o: $(KERNEL_DIR)/ke/time.c | $(BUILD_DIR)
 
 # The vDSO: a small position-independent shared object, built with its own
 # flags and linker script, checked to need no relocations, and embedded in
-# the kernel as data (kernel/ke/vdso_blob.S).
-VDSO_CFLAGS = -O2 -fPIC -m64 -ffreestanding -nostdlib -nostdinc -fno-builtin \
+# the kernel as data (kernel/ke/vdso_blob.S).  Stripped, as every byte of it
+# is; its debug information goes to symbols/ by build ID.
+VDSO_CFLAGS = -O2 -g -fPIC -m64 -ffreestanding -nostdlib -nostdinc -fno-builtin \
 	-fno-stack-protector -fno-plt -fno-jump-tables -mno-sse -mno-sse2 \
 	-mno-mmx -mno-80387 -Wall -Wextra -Werror -I.
 
@@ -2441,10 +2494,13 @@ $(BUILD_DIR)/vdso_image.o: $(KERNEL_DIR)/ke/vdso_image.c $(KERNEL_DIR)/ke/vdso_d
 $(BUILD_DIR)/vdso.so: $(BUILD_DIR)/vdso_image.o $(KERNEL_DIR)/ke/vdso.lds
 	$(LD) -shared -nostdlib -T $(KERNEL_DIR)/ke/vdso.lds --hash-style=both \
 		--eh-frame-hdr -soname=likeos-vdso.so.1 -z max-page-size=4096 \
-		-z noexecstack --no-undefined -o $@ $<
-	@if readelf -rW $@ | grep -q 'R_X86_64'; then \
+		-z noexecstack --build-id=sha1 --no-undefined -o $@.tmp $<
+	@if readelf -rW $@.tmp | grep -q 'R_X86_64'; then \
 		echo "vdso.so: the vDSO must not need relocations" >&2; \
-		rm -f $@; exit 1; fi
+		rm -f $@.tmp; exit 1; fi
+	-host/install-debug.sh $@.tmp vdso
+	$(STRIP) --strip-unneeded $@.tmp
+	mv -f $@.tmp $@
 
 $(BUILD_DIR)/ke_vdso_blob.o: $(KERNEL_DIR)/ke/vdso_blob.S $(BUILD_DIR)/vdso.so | $(BUILD_DIR)
 	$(GCC) -c -Wa,-I$(BUILD_DIR) $< -o $@
@@ -2477,6 +2533,24 @@ $(BUILD_DIR)/pipe.o: $(KERNEL_DIR)/ke/pipe.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/stack_guard.o: $(KERNEL_DIR)/ke/stack_guard.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/bug.o: $(KERNEL_DIR)/ke/bug.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/kallsyms.o: $(KERNEL_DIR)/ke/kallsyms.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/modmap.o: $(KERNEL_DIR)/ke/modmap.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/unwind.o: $(KERNEL_DIR)/ke/unwind.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/stacktrace.o: $(KERNEL_DIR)/ke/stacktrace.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/pointer.o: $(KERNEL_DIR)/io/pointer.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/signal.o: $(KERNEL_DIR)/ke/signal.c | $(BUILD_DIR)
@@ -2560,11 +2634,17 @@ $(BUILD_DIR)/acpica/%.o: $(ACPICA_DIR)/%.c | $(BUILD_DIR)
 $(BUILD_DIR)/percpu.o: $(KERNEL_DIR)/ke/percpu.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/cpu_area.o: $(KERNEL_DIR)/ke/cpu_area.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/umip.o: $(KERNEL_DIR)/ke/umip.c | $(BUILD_DIR)
+	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
+
 $(BUILD_DIR)/smp.o: $(KERNEL_DIR)/ke/smp.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/ap_trampoline.o: $(KERNEL_DIR)/ke/ap_trampoline.S | $(BUILD_DIR)
-	nasm -f elf64 $< -o $@
+$(BUILD_DIR)/ap_trampoline.o: $(KERNEL_DIR)/ke/ap_trampoline.S $(KERNEL_DIR)/ke/orc.inc | $(BUILD_DIR)
+	$(KERNEL_NASM)
 
 $(BUILD_DIR)/futex.o: $(KERNEL_DIR)/ke/futex.c | $(BUILD_DIR)
 	$(GCC) $(KERNEL_CFLAGS) -c $< -o $@
@@ -2872,10 +2952,17 @@ $(BUILD_DIR)/testmem: userland-libc userland-rtld | $(BUILD_DIR)
 $(BUILD_DIR)/forkstress: userland-libc userland-rtld | $(BUILD_DIR)
 	$(MAKE) -C $(USER_DIR) tests/forkstress
 	cp $(USER_DIR)/tests/forkstress $@
+	$(USER_STRIP) --strip-unneeded $@
+
+$(BUILD_DIR)/kbench: userland-libc userland-rtld | $(BUILD_DIR)
+	$(MAKE) -C $(USER_DIR) tests/kbench
+	cp $(USER_DIR)/tests/kbench $@
+	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/wkstress: userland-libc userland-rtld | $(BUILD_DIR)
 	$(MAKE) -C $(USER_DIR) tests/wkstress
 	cp $(USER_DIR)/tests/wkstress $@
+	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/codecheck: userland-libc userland-rtld | $(BUILD_DIR)
 	$(MAKE) -C $(USER_DIR) tests/codecheck
@@ -2920,6 +3007,7 @@ $(BUILD_DIR)/likeos-keyboard-save: userland-libc userland-rtld | $(BUILD_DIR)
 $(BUILD_DIR)/memstat: userland-libc userland-rtld | $(BUILD_DIR)
 	$(MAKE) -C $(USER_DIR) memstat
 	cp $(USER_DIR)/memstat $@
+	$(USER_STRIP) --strip-unneeded $@
 
 # pmap: prints a process's region table and brk, and can watch them for
 # movement.  ps reports one VSZ total, which cannot separate a table filling
@@ -2927,6 +3015,7 @@ $(BUILD_DIR)/memstat: userland-libc userland-rtld | $(BUILD_DIR)
 $(BUILD_DIR)/pmap: userland-libc userland-rtld | $(BUILD_DIR)
 	$(MAKE) -C $(USER_DIR) tests/pmap
 	cp $(USER_DIR)/tests/pmap $@
+	$(USER_STRIP) --strip-unneeded $@
 
 # cxxprobe: what a C++ MAIN EXECUTABLE needs from this system, step by step.
 #
@@ -2938,7 +3027,7 @@ $(BUILD_DIR)/pmap: userland-libc userland-rtld | $(BUILD_DIR)
 # leaving an 11 MB binary and a null RIP to explain themselves.
 $(BUILD_DIR)/cxxprobe: user/tests/cxxprobe.cc userland-libc userland-rtld ports-gtk3 | $(BUILD_DIR)
 	LIKEOS_SYSROOT=$(CURDIR)/build/xorg-sysroot \
-		ports/xorg/toolchain/likeos-c++ -O2 -o $@ $<
+		ports/xorg/toolchain/likeos-c++ -g -O2 -o $@ $<
 	$(USER_STRIP) --strip-unneeded $@
 	$(USER_STRIP) --strip-unneeded $@
 
@@ -3104,6 +3193,11 @@ $(BUILD_DIR)/dirname: userland-libc userland-rtld | $(BUILD_DIR)
 $(BUILD_DIR)/mktemp: userland-libc userland-rtld | $(BUILD_DIR)
 	$(MAKE) -C $(USER_DIR) mktemp
 	cp $(USER_DIR)/mktemp $@
+	$(USER_STRIP) --strip-unneeded $@
+
+$(BUILD_DIR)/setarch: userland-libc userland-rtld | $(BUILD_DIR)
+	$(MAKE) -C $(USER_DIR) setarch
+	cp $(USER_DIR)/setarch $@
 	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/touch: userland-libc userland-rtld | $(BUILD_DIR)
@@ -3614,6 +3708,8 @@ $(BUILD_DIR)/gdb: ports-gdb | $(BUILD_DIR)
 #                gdbserver --attach :2345 <pid>
 #   elsewhere:   gdb <the same program>
 #                (gdb) target remote <likeos-ip>:2345
+#                or host/gdb-likeos.sh <program> <likeos-ip>:2345, which knows
+#                where the libraries and the debug information are
 #
 # The debugger at the other end has to know this system's OS ABI to relocate a
 # position-independent executable and to find shared libraries; a gdb built
@@ -3914,15 +4010,21 @@ KBDCONF_SRC = user/bin/shell/keyboard-conf.c user/bin/shell/keyboard-conf.h
 # Themes.
 THEMECONF_SRC = user/bin/shell/theme-conf.c user/bin/shell/theme-conf.h
 
+# The port's compiler driver links programs with this script.
+$(GTK3_BAR_PROGS) $(addprefix $(BUILD_DIR)/,souptest snifftest webstress apload \
+	tlstest dirtest shmtest oncetest testcxx): user/bin/user_dyn.lds
+
 $(BUILD_DIR)/datetime: user/bin/shell/datetime.c $(PANEL_SRC) $(GTK3_SENTINEL) | $(BUILD_DIR)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		-o $@ $< user/bin/shell/panel.c $(GTK3_BAR_LIBS)
+	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/load: user/bin/shell/load.c $(PANEL_SRC) $(GTK3_SENTINEL) | $(BUILD_DIR)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		-o $@ $< user/bin/shell/panel.c $(GTK3_BAR_LIBS)
+	$(USER_STRIP) --strip-unneeded $@
 
 # taskbar also links libaudio, for its volume control and the start-up sound;
 # the GTK3 port imports it into the sysroot, so the sentinel covers it too.
@@ -3959,7 +4061,7 @@ $(BUILD_DIR)/taskbar: user/bin/shell/taskbar.c $(PANEL_SRC) $(KBDCONF_SRC) $(THE
 	$(GTK3_SENTINEL) $(NETMGR_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so
 	$(NETMGR_IMPORT)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --cflags libaudio) \
 		$(NETMGR_GTK_CFLAGS) \
@@ -3968,6 +4070,7 @@ $(BUILD_DIR)/taskbar: user/bin/shell/taskbar.c $(PANEL_SRC) $(KBDCONF_SRC) $(THE
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --libs libaudio) \
 		$(NETMGR_GTK_LIBS)
+	$(USER_STRIP) --strip-unneeded $@
 
 # The session's volume agent: plain C, no GTK -- a devd client (the protocol
 # helpers come from user/sbin/devd) that mounts USB drives for the user and
@@ -3976,47 +4079,52 @@ $(BUILD_DIR)/taskbar: user/bin/shell/taskbar.c $(PANEL_SRC) $(KBDCONF_SRC) $(THE
 $(BUILD_DIR)/likeos-volume-agent: user/bin/shell/volume-agent.c \
 	user/sbin/devd/devproto.c user/sbin/devd/devproto.h $(GTK3_SENTINEL) | $(BUILD_DIR)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc -Wall -Wextra -Iuser/sbin/devd \
+	ports/xorg/toolchain/likeos-cc -g -Wall -Wextra -Iuser/sbin/devd \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --cflags libaudio) \
 		-o $@ $< user/sbin/devd/devproto.c \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --libs libaudio)
+	$(USER_STRIP) --strip-unneeded $@
 
 # The session's theme daemon (xinitrc starts it): the XSETTINGS manager and
 # what makes the session follow /etc/likeos/theme.conf.  Xlib only.
 $(BUILD_DIR)/likeos-themed: user/bin/shell/themed.c $(THEMECONF_SRC) $(GTK3_SENTINEL) | $(BUILD_DIR)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g -Wall -Wextra \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --cflags x11) \
 		-o $@ $< user/bin/shell/theme-conf.c \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --libs x11) -lm
+	$(USER_STRIP) --strip-unneeded $@
 
 # Settings > Themes: GTK3; it saves through likeos-theme-save.
 $(BUILD_DIR)/likeos-theme-settings: user/bin/shell/theme-settings.c $(THEMECONF_SRC) \
 	$(GTK3_SENTINEL) | $(BUILD_DIR)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		-o $@ $< user/bin/shell/theme-conf.c $(GTK3_BAR_LIBS)
+	$(USER_STRIP) --strip-unneeded $@
 
 # The Display settings dialog: GTK3 for the window, RandR for the switch.
 $(BUILD_DIR)/likeos-display-settings: user/bin/shell/display-settings.c $(GTK3_SENTINEL) | $(BUILD_DIR)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --cflags xrandr) \
 		-o $@ $< $(GTK3_BAR_LIBS) \
 		$$(LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
 		   ports/xorg/toolchain/likeos-pkg-config --libs xrandr)
+	$(USER_STRIP) --strip-unneeded $@
 
 # The question before a drive's journal is replayed: GTK3 only.  The volume
 # agent and Explorer run it when devd refuses a mount with EUCLEAN.
 $(BUILD_DIR)/likeos-journal-prompt: user/bin/shell/journal-prompt.c $(GTK3_SENTINEL) | $(BUILD_DIR)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		-o $@ $< $(GTK3_BAR_LIBS)
+	$(USER_STRIP) --strip-unneeded $@
 
 # The Settings window: the cards that open each area's settings.
 # (libnetmgr and libaudio for the Network and Sound cards' state.)
@@ -4026,37 +4134,41 @@ $(BUILD_DIR)/likeos-settings: user/bin/shell/settings.c $(KBDCONF_SRC) $(THEMECO
 	$(NETMGR_IMPORT)
 	$(AUDIO_IMPORT)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		$(NETMGR_GTK_CFLAGS) $(AUDIO_GTK_CFLAGS) \
 		-o $@ $< user/bin/shell/keyboard-conf.c \
 		user/bin/shell/theme-conf.c $(GTK3_BAR_LIBS) $(NETMGR_GTK_LIBS) \
 		$(AUDIO_GTK_LIBS)
+	$(USER_STRIP) --strip-unneeded $@
 
 # The Sound settings window: GTK3, and libaudio for the audio service.
 $(BUILD_DIR)/likeos-sound-settings: user/bin/shell/sound-settings.c $(GTK3_SENTINEL) \
 	$(AUDIO_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libaudio.so
 	$(AUDIO_IMPORT)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		$(AUDIO_GTK_CFLAGS) -o $@ $< $(GTK3_BAR_LIBS) \
 		$(AUDIO_GTK_LIBS) -lm
+	$(USER_STRIP) --strip-unneeded $@
 
 # The Network settings window: GTK3, and libnetmgr for netmgrd.
 $(BUILD_DIR)/likeos-network-settings: user/bin/shell/network-settings.c $(GTK3_SENTINEL) \
 	$(NETMGR_HDRS) | $(BUILD_DIR) $(BUILD_DIR)/libnetmgr.so
 	$(NETMGR_IMPORT)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		$(NETMGR_GTK_CFLAGS) \
 		-o $@ $< $(GTK3_BAR_LIBS) $(NETMGR_GTK_LIBS)
+	$(USER_STRIP) --strip-unneeded $@
 
 # The Keyboard settings window: GTK3 for the window, XKB (libX11) for the
 # layout the test field types in; the setting is saved by
 # likeos-keyboard-save and set in the session by likeos-xkb-apply.
 $(BUILD_DIR)/likeos-keyboard-settings: user/bin/shell/keyboard-settings.c $(KBDCONF_SRC) $(GTK3_SENTINEL) | $(BUILD_DIR)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -Wall -Wextra \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -Wall -Wextra \
 		-o $@ $< user/bin/shell/keyboard-conf.c $(GTK3_BAR_LIBS)
+	$(USER_STRIP) --strip-unneeded $@
 
 # The shell's meson programs: the file manager (likeos-explorer, with its
 # backend test program explorer-backend-test), the image viewer, the media
@@ -4111,7 +4223,9 @@ $(BUILD_DIR)/shell-meson/likeos-packages.installed: \
 	$(call shell_meson_srcs,likeos-packages) $(LIKEPKG_CLIENT_HDRS) \
 	ports/xorg/import-liblikepkg.sh | $(BUILD_DIR)/liblikepkg-client.so
 
-$(BUILD_DIR)/shell-meson/%.installed: $(GTK3_SENTINEL) | $(BUILD_DIR)
+# -Ddebug=true: with debug information; stage.sh of the ports keeps it in
+# symbols/ (host/install-debug.sh) and strips what goes on the image.
+$(BUILD_DIR)/shell-meson/%.installed: $(GTK3_SENTINEL) user/bin/user_dyn.lds | $(BUILD_DIR)
 	@mkdir -p $(@D)
 	$(SHELL_MESON_IMPORT_$*)
 	@echo "  MESON   $(SHELL_MESON_DIR)/$* (log: $(@D)/$*.log)"
@@ -4121,7 +4235,7 @@ $(BUILD_DIR)/shell-meson/%.installed: $(GTK3_SENTINEL) | $(BUILD_DIR)
 	   meson setup .likeos-build \
 		--cross-file $(CURDIR)/ports/xorg/toolchain/likeos-cross.ini \
 		--prefix=/usr --libdir=/usr/lib -Ddefault_library=shared \
-		$(SHELL_MESON_OPTS_$*) && \
+		-Ddebug=true $(SHELL_MESON_OPTS_$*) && \
 	   DESTDIR=$(CURDIR)/$(XORG_SYSROOT) meson install -C .likeos-build \
 	) > $(@D)/$*.log 2>&1 || { \
 		tail -n 40 $(@D)/$*.log; \
@@ -4172,8 +4286,9 @@ shell-meson: $(SHELL_MESON_STAMPS)
 # https.  Raw GIO was a reconstruction of libsoup's behaviour, and it only ever
 # tested the reconstruction -- so this uses SoupSession itself, sync and async.
 $(BUILD_DIR)/souptest: user/bin/tests/souptest.c $(GTK3_SENTINEL) | $(BUILD_DIR)
-	ports/xorg/toolchain/likeos-cc -o $@ $< \
+	ports/xorg/toolchain/likeos-cc -g -o $@ $< \
 		$$(ports/xorg/toolchain/likeos-pkg-config --cflags --libs libsoup-3.0)
+	$(USER_STRIP) --strip-unneeded $@
 
 # The 512-byte stop in MiniBrowser, reproduced without WebKit.  souptest used
 # soup_session_send_and_read() on a plain session and passed; WebKit adds a
@@ -4181,16 +4296,18 @@ $(BUILD_DIR)/souptest: user/bin/tests/souptest.c $(GTK3_SENTINEL) | $(BUILD_DIR)
 # with g_input_stream_read_async().  This assembles that chain and varies one
 # element per run so the failing element names itself.
 $(BUILD_DIR)/snifftest: user/bin/tests/snifftest.c $(GTK3_SENTINEL) | $(BUILD_DIR)
-	ports/xorg/toolchain/likeos-cc -o $@ $< \
+	ports/xorg/toolchain/likeos-cc -g -o $@ $< \
 		$$(ports/xorg/toolchain/likeos-pkg-config --cflags --libs libsoup-3.0)
+	$(USER_STRIP) --strip-unneeded $@
 
 # Phase-timed browser-like load: N threads doing parallel DNS + TCP + TLS +
 # HTTP, optional fork/SIGCHLD storm with an FPU-integrity sentinel.  Whichever
 # phase carries the navigation stall names the subsystem.
 $(BUILD_DIR)/webstress: user/bin/tests/webstress.c $(GTK3_SENTINEL) | $(BUILD_DIR)
-	ports/xorg/toolchain/likeos-cc -o $@ $< \
+	ports/xorg/toolchain/likeos-cc -g -o $@ $< \
 		$$(ports/xorg/toolchain/likeos-pkg-config --cflags --libs libsoup-3.0) \
 		-lpthread
+	$(USER_STRIP) --strip-unneeded $@
 
 # apnews.com the way WebKit loads it, without a browser: a web process that
 # issues the captured URL list and a --network-process child running libsoup
@@ -4199,19 +4316,23 @@ $(BUILD_DIR)/webstress: user/bin/tests/webstress.c $(GTK3_SENTINEL) | $(BUILD_DI
 # libsoup's metrics, stall reports from both sides.  The URL list is staged
 # next to it (see the recipe below).
 $(BUILD_DIR)/apload: user/bin/tests/apload.c $(GTK3_SENTINEL) | $(BUILD_DIR)
-	ports/xorg/toolchain/likeos-cc -o $@ $< \
+	ports/xorg/toolchain/likeos-cc -g -o $@ $< \
 		$$(ports/xorg/toolchain/likeos-pkg-config --cflags --libs libsoup-3.0) \
 		-lpthread
+	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/tlstest: user/bin/tests/tlstest.c $(GTK3_SENTINEL) | $(BUILD_DIR)
-	ports/xorg/toolchain/likeos-cc -o $@ $< \
+	ports/xorg/toolchain/likeos-cc -g -o $@ $< \
 		$$(ports/xorg/toolchain/likeos-pkg-config --cflags --libs gio-2.0)
+	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/dirtest: user/bin/tests/dirtest.cpp $(GTK3_SENTINEL) | $(BUILD_DIR)
-	ports/xorg/toolchain/likeos-c++ -o $@ $<
+	ports/xorg/toolchain/likeos-c++ -g -o $@ $<
+	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/shmtest: user/bin/tests/shmtest.c | $(BUILD_DIR)
-	ports/xorg/toolchain/likeos-cc -o $@ $<
+	ports/xorg/toolchain/likeos-cc -g -o $@ $<
+	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/oncetest: user/bin/tests/oncetest.cpp $(GTK3_SENTINEL) | $(BUILD_DIR)
 	@test -f $(XORG_SYSROOT)/usr/lib/libstdc++.so || { \
@@ -4220,7 +4341,8 @@ $(BUILD_DIR)/oncetest: user/bin/tests/oncetest.cpp $(GTK3_SENTINEL) | $(BUILD_DI
 		echo "      make ports-gtk3"; \
 		exit 1; \
 	}
-	ports/xorg/toolchain/likeos-c++ -o $@ $<
+	ports/xorg/toolchain/likeos-c++ -g -o $@ $<
+	$(USER_STRIP) --strip-unneeded $@
 
 $(BUILD_DIR)/testcxx: user/bin/tests/testcxx.cpp $(GTK3_SENTINEL) | $(BUILD_DIR)
 	@test -f $(XORG_SYSROOT)/usr/lib/libstdc++.so || { \
@@ -4229,7 +4351,8 @@ $(BUILD_DIR)/testcxx: user/bin/tests/testcxx.cpp $(GTK3_SENTINEL) | $(BUILD_DIR)
 		echo "      make ports-gtk3"; \
 		exit 1; \
 	}
-	ports/xorg/toolchain/likeos-c++ -o $@ $<
+	ports/xorg/toolchain/likeos-c++ -g -o $@ $<
+	$(USER_STRIP) --strip-unneeded $@
 
 # Sentinel the image build depends on.  The server is the last thing that can
 # be produced without every library beneath it, so its presence means the whole
@@ -4342,26 +4465,28 @@ $(CHROMIUM_STAMP): $(CHROMIUM_INPUTS) $(if $(wildcard $(CHROMIUM_OUT)/chrome),,F
 	}
 
 
-$(KERNEL_ELF): $(KERNEL_OBJS) kernel.lds | $(BUILD_DIR)
+$(KERNEL_ELF): $(KERNEL_OBJS) kernel.lds host/link-kernel.sh host/orcgen.py host/kreloc.py \
+		host/kallsyms.py host/kelf.py | $(BUILD_DIR)
 	@echo "Building LikeOS kernel as ELF64..."
-	$(LD) $(KERNEL_LDFLAGS) -T kernel.lds $(KERNEL_OBJS) -o $(KERNEL_ELF)
-ifndef NO_STRIP
-	$(STRIP) $(KERNEL_ELF)
-endif
+	@LD='$(LD)' LDFLAGS='$(KERNEL_LDFLAGS)' STRIP='$(STRIP)' \
+		OBJCOPY='$(OBJCOPY)' CC='$(GCC)' NO_STRIP='$(NO_STRIP)' \
+		host/link-kernel.sh $(KERNEL_ELF) kernel.lds $(KERNEL_OBJS)
 	@echo "LikeOS ELF64 kernel built: $(KERNEL_ELF)"
 
 # Build UEFI bootloader
 # The boot menu (menu.c, drawn by gfx.c from the generated font and logo
 # headers -- host/gen-bootfont.py, host/gen-bootlogo.py), the firmware boot
 # entry registration (fallback.c) and the device path / load option code it
-# shares with the kernel and likeos-efiboot (efi_loadopt.c).  The newer
+# shares with the kernel and likeos-efiboot (efi_loadopt.c), and address
+# randomisation of the kernel (kaslr.c).  The newer
 # files are held to -Wall -Wextra and built with -O2 (the renderer works
 # per pixel over the whole screen).
 BOOTLOADER_SRCS = $(BOOT_DIR)/bootloader.c $(BOOT_DIR)/boot_stack_chk.c \
 	$(BOOT_DIR)/trampoline.S $(BOOT_DIR)/menu.c $(BOOT_DIR)/gfx.c \
-	$(BOOT_DIR)/fallback.c $(BOOT_DIR)/efi_loadopt.c
+	$(BOOT_DIR)/fallback.c $(BOOT_DIR)/efi_loadopt.c $(BOOT_DIR)/kaslr.c
 BOOTLOADER_HDRS = $(BOOT_DIR)/bootcommon.h $(BOOT_DIR)/gfx.h \
-	$(BOOT_DIR)/bootfont.h $(BOOT_DIR)/bootlogo.h $(BOOT_DIR)/efi_loadopt.h
+	$(BOOT_DIR)/bootfont.h $(BOOT_DIR)/bootlogo.h $(BOOT_DIR)/efi_loadopt.h \
+	$(BOOT_DIR)/kaslr.h
 # -ffreestanding -fno-tree-loop-distribute-patterns: no C library behind the
 # loader, so the optimiser must not turn a loop into a call to strlen/memset.
 BOOTLOADER_WFLAGS = -O2 -ffreestanding -fno-tree-loop-distribute-patterns \
@@ -4377,15 +4502,18 @@ $(BOOTLOADER_EFI): $(BOOTLOADER_SRCS) $(BOOTLOADER_HDRS) $(KERNEL_DIR)/dev/video
 	# Assemble trampoline code
 	$(GCC) $(UEFI_CFLAGS) -c $(BOOT_DIR)/trampoline.S -o $(BUILD_DIR)/trampoline.o
 	
-	# Boot menu, its renderer, boot entry registration, load options
+	# Boot menu, its renderer, boot entry registration, load options,
+	# address randomisation
 	$(GCC) $(UEFI_CFLAGS) $(BOOTLOADER_WFLAGS) -c $(BOOT_DIR)/menu.c -o $(BUILD_DIR)/boot_menu.o
 	$(GCC) $(UEFI_CFLAGS) $(BOOTLOADER_WFLAGS) -c $(BOOT_DIR)/gfx.c -o $(BUILD_DIR)/boot_gfx.o
 	$(GCC) $(UEFI_CFLAGS) $(BOOTLOADER_WFLAGS) -c $(BOOT_DIR)/fallback.c -o $(BUILD_DIR)/boot_fallback.o
 	$(GCC) $(UEFI_CFLAGS) $(BOOTLOADER_WFLAGS) -c $(BOOT_DIR)/efi_loadopt.c -o $(BUILD_DIR)/boot_efi_loadopt.o
+	$(GCC) $(UEFI_CFLAGS) $(BOOTLOADER_WFLAGS) -c $(BOOT_DIR)/kaslr.c -o $(BUILD_DIR)/boot_kaslr.o
 	
 	# Link as shared object
 	$(LD) $(UEFI_LDFLAGS) $(EFI_LIBS) $(BUILD_DIR)/bootloader.o $(BUILD_DIR)/boot_stack_chk.o $(BUILD_DIR)/trampoline.o \
 		$(BUILD_DIR)/boot_menu.o $(BUILD_DIR)/boot_gfx.o $(BUILD_DIR)/boot_fallback.o $(BUILD_DIR)/boot_efi_loadopt.o \
+		$(BUILD_DIR)/boot_kaslr.o \
 		-o $(BUILD_DIR)/bootloader.so \
 		/usr/lib/libgnuefi.a /usr/lib/libefi.a
 	# A shared object links with symbols left undefined, and the firmware
@@ -4567,6 +4695,10 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	# them and succeeds, as it does elsewhere without one.
 	for b in $(USR_BIN_DISK_PROGS); do cp $(BUILD_DIR)/$$b $(EXT4_STAGING)/usr/bin/$$b; \
 		chmod 0755 $(EXT4_STAGING)/usr/bin/$$b; done
+	# setarch, also under the architecture's name
+	for b in $(USR_BIN_PROCESS_PROGS); do cp $(BUILD_DIR)/$$b $(EXT4_STAGING)/usr/bin/$$b; \
+		chmod 0755 $(EXT4_STAGING)/usr/bin/$$b; done
+	ln -sfn setarch $(EXT4_STAGING)/usr/bin/x86_64
 	# Devices: devd -> /usr/sbin (above; started by init from inittab, it
 	# creates /var/run/devd itself), devctl -> /usr/bin, and /media, where
 	# devd mounts USB drives for users (/media/<user>/<label>): root's and
@@ -4634,6 +4766,7 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	cp $(BUILD_DIR)/progerr       $(EXT4_STAGING)/usr/local/bin/progerr
 	cp $(BUILD_DIR)/testmem       $(EXT4_STAGING)/usr/local/bin/testmem
 	cp $(BUILD_DIR)/forkstress    $(EXT4_STAGING)/usr/local/bin/forkstress
+	cp $(BUILD_DIR)/kbench        $(EXT4_STAGING)/usr/local/bin/kbench
 	cp $(BUILD_DIR)/wkstress      $(EXT4_STAGING)/usr/local/bin/wkstress
 	cp $(BUILD_DIR)/codecheck     $(EXT4_STAGING)/usr/local/bin/codecheck
 	cp $(BUILD_DIR)/memstat       $(EXT4_STAGING)/usr/local/bin/memstat
@@ -5010,6 +5143,10 @@ $(EXT4_STAGING_STAMP): $(BOOTLOADER_EFI) $(KERNEL_ELF) $(GPT_PREREQS) $(ADD_USER
 	done; true
 	# No umask leftovers (0775/0664) in either system: see STAGING_MODE_FIX.
 	$(call STAGING_MODE_FIX,$(EXT4_STAGING))
+	# Every program and library can be placed at a random address and has its
+	# protections (position independent, RELRO, no executable stack, ...); an
+	# image with one that does not is not made.  The kernel is exempt.
+	$(CHECK_IMAGE_ELF)
 	# The installed system's tree ($(ROOTFS_STAGING), packed into
 	# likeos-rootfs.tar.zst), copied off this one before anything of the
 	# live medium alone goes into it.
@@ -5024,6 +5161,7 @@ $(GPT_DISK): $(EXT4_STAGING_STAMP) $(ADD_USER_STAMP) \
 	# The live medium's fstab, the installer, its session,
 	# /install/likeos-rootfs.tar.zst (user/bin/installer/installer.mk).
 	$(INSTALLER_STAGE_LIVE)
+	$(CHECK_IMAGE_ELF)
 	# make ADD_USER=<name>: the account adduser would make (see ADD_USER
 	# above), after everything else has gone into /etc/skel.  Its files
 	# are given to the account inside the fakeroot that builds the file
@@ -5760,6 +5898,7 @@ include packages/packages.mk
 # evaluated when this line is read, which is exactly right -- a .d that does
 # not exist yet belongs to an object that is going to be compiled anyway.
 -include $(wildcard $(BUILD_DIR)/*.d)
+-include $(wildcard $(BUILD_DIR)/acpica/*.d)
 -include $(wildcard $(BUILD_DIR)/acpica/*/*.d)
 -include $(wildcard $(BUILD_DIR)/fs/*/*.d)
 -include $(shell find $(BUILD_DIR)/w -name '*.d' 2>/dev/null)

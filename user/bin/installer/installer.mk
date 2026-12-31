@@ -165,16 +165,17 @@ $(INSTALLER_FE_GEN)/resources.c: $(INSTALLER_FE_RES_DEPS) | $(BUILD_DIR)
 
 $(BUILD_DIR)/likeos-installer: $(INSTALLER_FE_CSRCS) $(INSTALLER_FE_HDRS) \
 		$(KBDCONF_SRC) $(THEMECONF_SRC) $(INSTALLER_FE_GEN)/resources.c \
-		$(INSTALLER_FE_LIBDEPS) \
+		$(INSTALLER_FE_LIBDEPS) user/bin/user_dyn.lds \
 		| $(BUILD_DIR) $(GTK3_SENTINEL) \
 		$(if $(INSTALLER_FE_REAL),userland-libcrypt)
 	LIKEOS_SYSROOT=$(CURDIR)/$(XORG_SYSROOT) \
-	ports/xorg/toolchain/likeos-cc $(GTK3_BAR_CFLAGS) -std=gnu11 \
+	ports/xorg/toolchain/likeos-cc -g $(GTK3_BAR_CFLAGS) -std=gnu11 \
 		-Wall -Wextra -Wno-overlength-strings $(INSTALLER_FE_DEFS) \
 		-I$(INSTALLER_FE_DIR) -I$(INSTALLER_FE_TOP)/user/bin/installer/backend/include \
 		-I$(INSTALLER_FE_TOP)/user/bin/shell \
 		-o $@ $(INSTALLER_FE_CSRCS) user/bin/shell/keyboard-conf.c \
 		user/bin/shell/theme-conf.c $(INSTALLER_FE_GEN)/resources.c $(INSTALLER_FE_LIBS) $(GTK3_BAR_LIBS)
+	$(USER_STRIP) --strip-unneeded $@
 # --- frontend end ---
 
 # --- efiboot begin ---

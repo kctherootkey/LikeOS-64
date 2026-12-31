@@ -66,6 +66,12 @@ typedef struct pfs_node *(*pfs_create_t)(struct pfs_node *dir,
 
 enum pfs_type { PFS_DIR = 1, PFS_FILE = 2, PFS_LINK = 3 };
 
+/* What belongs to one opening of a file with a `read_from' callback. */
+struct pfs_reader {
+	int root; /* it was opened with effective uid 0 */
+	uint64_t place; /* the callback's own, 0 at first */
+};
+
 struct pfs_node {
 	char name[64];
 	enum pfs_type type;
@@ -84,6 +90,10 @@ struct pfs_node {
 	 * exists -- a process's address space is a hundred megabytes and does
 	 * not hold still. */
 	long (*read_at)(struct pfs_node *n, uint64_t off, char *buf, long cap);
+	/* The same for a file whose contents depend on who opened it, or that
+	 * is slow to read on in without a note of the place. */
+	long (*read_from)(struct pfs_node *n, struct pfs_reader *r,
+			  uint64_t off, char *buf, long cap);
 	void *arg;
 	uint64_t arg2;
 	/* symlinks: target, absolute or relative to the link's directory --

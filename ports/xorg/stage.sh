@@ -355,6 +355,14 @@ cp "$root/res/xorg/xorg.conf.modesetting-vmwgfx-3d" "$DEST/etc/X11/xorg.conf.mod
 #
 # Set NO_STRIP=1 to keep it, matching the kernel build.
 # ---------------------------------------------------------------------------
+
+# It is not thrown away: what the sysroot has of it is kept in symbols/, under
+# the build ID that stripping leaves in the file, for host/symbolize.py and
+# gdb on the build host.  The whole sysroot, for the packages and the GTK 3
+# stack staged after this come from it as well.  Files stored by an earlier
+# build are skipped, so this takes time only after a port was built again.
+"$root/host/install-debug.sh" --tree "$SYSROOT/usr" port || true
+
 if [ "${NO_STRIP:-0}" != "1" ]; then
 	find "$DEST/lib" "$DEST/usr/lib/xorg" "$DEST/usr/bin" \
 		$( [ -d "$DEST/usr/libexec/libinput" ] && echo "$DEST/usr/libexec/libinput" ) \

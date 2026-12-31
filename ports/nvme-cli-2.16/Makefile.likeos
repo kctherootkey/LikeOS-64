@@ -34,7 +34,7 @@ CFLAGS = -std=gnu99 -Wall -O2 -fomit-frame-pointer -nostdlib -fno-builtin \
          -I. -I$(LIBC_DIR)/include -I$(S) -I$(S)/ccan -I$(LIBNVME_DIR)/src/src \
          -include config.h
 
-LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --build-id=sha1 --hash-style=gnu \
           -z now -rpath /lib -dynamic-linker /lib/ld-likeos.so \
           -L$(LIBC_DIR) -L$(RTLD_DIR)
 CRT1 = $(LIBC_DIR)/crt1.o

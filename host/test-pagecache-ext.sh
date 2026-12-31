@@ -15,7 +15,7 @@ trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP"
 timeout 120 nice -n 19 cc -std=gnu11 -Wall -Wextra -Werror -O1 -g \
 	-DDEBUG -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-	-fno-omit-frame-pointer \
+	-fno-omit-frame-pointer -Wl,--defsym,__physmap_base=0xFFFF880000000000 \
 	-include host/test-pagecache-ext-prelude.h -I. -o "$TMP/test" \
 	host/test-pagecache-ext.c host/test-pagecache-ext-stubs.c \
 	kernel/fs/pagecache.c

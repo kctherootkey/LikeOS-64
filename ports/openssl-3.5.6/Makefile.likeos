@@ -94,7 +94,7 @@ likeos-bin-linker: $(CONFIGURE_STAMP)
 	@printf '    *.o|*.a) objs="$$objs $$arg" ;;\n' >> $@
 	@printf '  esac\n' >> $@
 	@printf 'done\n' >> $@
-	@printf 'exec ld -pie --no-dynamic-linker -nostdlib --hash-style=gnu \\\n' >> $@
+	@printf 'exec ld -pie --no-dynamic-linker -nostdlib --build-id=sha1 --hash-style=gnu \\\n' >> $@
 	@printf '    -T %s \\\n' '$(ABS_LDS)' >> $@
 	@printf '    -e _start -dynamic-linker /lib/ld-likeos.so \\\n' >> $@
 	@printf '    -o "$$outname" \\\n' >> $@

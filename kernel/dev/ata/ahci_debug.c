@@ -1343,6 +1343,7 @@ static long ahci_store_eh(struct pfs_node *n, const char *buf, long len)
 
 int ahci_sysfs_add_port(struct ahci_port *port)
 {
+	struct pfs_node *regs;
 	char dbg[96];
 	int rc;
 
@@ -1364,8 +1365,11 @@ int ahci_sysfs_add_port(struct ahci_port *port)
 		       NULL, port, 0);
 	sysfs_add_attr(port->sysfs_base, "stats", ahci_show_port_stats, NULL,
 		       port, 0);
-	sysfs_add_attr(port->sysfs_base, "regs", ahci_show_port_regs, NULL,
-		       port, 0);
+	/* root's: it says where in memory the port's buffers are */
+	regs = sysfs_add_attr(port->sysfs_base, "regs", ahci_show_port_regs,
+			      NULL, port, 0);
+	if (regs)
+		regs->mode = 0400;
 	sysfs_add_attr(port->sysfs_base, "trace", ahci_show_port_trace, NULL,
 		       port, 0);
 	sysfs_add_attr(port->sysfs_base, "fault_inject", ahci_show_fault,

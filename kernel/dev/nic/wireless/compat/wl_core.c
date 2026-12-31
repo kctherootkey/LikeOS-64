@@ -9,6 +9,7 @@
  * Copyright (C) 2026 The LikeOS Project
  */
 #include <wl/compat.h>
+#include <kernel/io/pointer.h>
 
 #ifndef ETH_ALEN
 #define ETH_ALEN 6
@@ -918,32 +919,28 @@ static int out_pointer(struct wl_out *o, const char *ext, const void *ptr,
 			out_s(o, sub, (size_t)(n < 0 ? 0 : n));
 		}
 		return 1;
-	case 'S':
-	case 's':
-	case 'B':
 	case 'F':
+		ext = "S"; /* the old names of these two */
+		break;
 	case 'f':
-	case 'K':
-	case 'x': {
-		int n = 1;
-
-		if ((ext[0] == 'S' || ext[0] == 's') && ext[1] == 'b')
-			n = 2;
-		out_num(o, (unsigned long long)(uintptr_t)ptr, 0, 16, 0, -1,
-			F_ALT);
-		return n;
-	}
+		ext = "s";
+		break;
 	default:
 		break;
 	}
 	(void)prec;
-	if (!ptr) {
-		out_str(o, "(null)", width, -1, flags);
-		return 0;
+	{
+		/* Everything else is the kernel's own (kernel/io/pointer.h). */
+		char text[KSYM_SYMBOL_LEN];
+		int n = pointer_text(text, ext, ptr);
+
+		/* "b" asks for the build ID as well: it is in the log once */
+		if ((ext[0] == 'S' || ext[0] == 's' || ext[0] == 'B') &&
+		    ext[1] == 'b')
+			n = 2;
+		out_str(o, text, width, -1, flags);
+		return n;
 	}
-	out_num(o, (unsigned long long)(uintptr_t)ptr, 0, 16, width, -1,
-		flags | F_ALT);
-	return 0;
 }
 
 static int wl_vsnprintf_depth(char *buf, size_t size, const char *fmt,
@@ -1411,26 +1408,23 @@ void wl_netdev_printk(const char *level, const struct net_device *dev,
 #endif
 }
 
-void wl_dump_stack(void)
+#ifndef WL_HOST
+void wl_warn_printk(const char *fmt, ...)
 {
-	kprintf("wifi: dump_stack from %p\n", __builtin_return_address(0));
+	char msg[WL_MSG_MAX];
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = wl_vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+	if (n >= (int)sizeof(msg))
+		n = sizeof(msg) - 1;
+	if (n > 0 && msg[n - 1] == '\n')
+		msg[n - 1] = 0; /* it is given one */
+	(__warn_printk)("%s", msg);
 }
-
-/* Implemented by the kernel's stack guard (callers' chain). */
-extern void bug_report_atomic_sleep(const char *file, int line,
-				    const char *func);
-
-void wl_report_atomic_sleep(const char *file, int line, const char *func)
-{
-	static volatile int reports;
-
-	if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) >= 16)
-		return;
-	kprintf("wifi: BUG: sleeping function called from atomic context "
-		"(preempt gate %d, irqs %s)\n",
-		percpu_preempt_count(), irqs_disabled() ? "off" : "on");
-	bug_report_atomic_sleep(file, line, func);
-}
+#endif
 
 int ___ratelimit(struct ratelimit_state *rs, const char *func)
 {

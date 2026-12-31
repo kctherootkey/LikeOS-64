@@ -2923,7 +2923,7 @@ int vfs_close(vfs_file_t *f)
 	 * the allocator's poison, and reading a function pointer out of that
 	 * is what turns a reference-counting bug into a halted machine. */
 	if (!vfs_ptr_plausible(f) || !vfs_ptr_plausible(f->ops)) {
-		kprintf("vfs_close: release of an already-released file %p by caller=%p\n",
+		kprintf("vfs_close: release of an already-released file %p by caller=%pS\n",
 			f, __builtin_return_address(0));
 		return ST_INVALID;
 	}
@@ -2957,7 +2957,7 @@ int vfs_close(vfs_file_t *f)
 
 		__sync_fetch_and_add(&f->refcount, 1); // undo
 		WARN(1, "vfs_close refcount underflow on %p (old=%d)", f, old);
-		kprintf("vfs_close: BUG refcount underflow on %p (old=%d) path=%s caller=%p\n",
+		kprintf("vfs_close: BUG refcount underflow on %p (old=%d) path=%s caller=%pS\n",
 			f, old, f->at_path ? f->at_path : "(none)", caller);
 		return ST_INVALID;
 	}

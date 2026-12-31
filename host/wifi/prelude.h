@@ -31,6 +31,30 @@
 #endif
 #define WL_HOST_CPUS 4
 
+/* What the wireless code takes from bug.h, whose place the kernel shim has
+ * taken. */
+#define WARN_ONCE(c, fmt, ...)                                            \
+	({                                                                \
+		static bool __once;                                       \
+		int __wo = !!(c);                                         \
+		if (unlikely(__wo && !__once)) {                          \
+			__once = 1;                                       \
+			WARN(1, fmt, ##__VA_ARGS__);                      \
+		}                                                         \
+		__wo;                                                     \
+	})
+#define WARN_TAINT(c, taint, fmt, ...) WARN(c, fmt, ##__VA_ARGS__)
+#define WARN_TAINT_ONCE(c, taint, fmt, ...) WARN_ONCE(c, fmt, ##__VA_ARGS__)
+#define BUILD_BUG_ON_ZERO(e) ((int)(sizeof(struct { int : (-!!(e)); })))
+#define BUILD_BUG_ON_MSG(c, msg) _Static_assert(!(c), msg)
+#define BUILD_BUG_ON_NOT_POWER_OF_2(n) \
+	BUILD_BUG_ON((n) == 0 || (((n) & ((n) - 1)) != 0))
+#define BUILD_BUG() BUILD_BUG_ON(1)
+static inline void dump_stack(void)
+{
+	kprintf("Call Trace: (none here)\n");
+}
+
 /* errno values the kernel shim leaves out */
 #define EACCES 13
 #define EFBIG 27
@@ -135,6 +159,18 @@ static inline int percpu_preempt_count(void)
 {
 	return t_gate_depth;
 }
+/* What preempt.h reads: the gate, and interrupts in progress above it. */
+#define preempt_word()                                                   \
+	((uint32_t)t_gate_depth |                                        \
+	 (uint64_t)(uint32_t)this_cpu()->interrupt_nesting << 32)
+/* The kernel's in_atomic(), might_sleep() and so on, on the interrupt flag
+ * and the spinlock count of the thread. */
+#undef might_sleep
+#define irqs_disabled preempt_irqs_disabled
+#include <kernel/ke/preempt.h>
+#undef irqs_disabled
+#undef debug_sleep_forbidden
+#define debug_sleep_forbidden() (t_spins_held != 0)
 static inline uint32_t this_cpu_id(void)
 {
 	return (uint32_t)h_sim_cpu();
@@ -276,6 +312,7 @@ void wl_host_tick(uint64_t n);
 /* ---- random numbers ---- */
 #define _KERNEL_RANDOM_H_
 int random_get_bytes(void *buf, size_t len, int blocking);
+uint64_t siphash_2_4(const uint8_t key[16], const void *data, size_t len);
 uint32_t random_u32(void);
 uint64_t random_u64(void);
 void random_add_entropy(const void *data, size_t len);

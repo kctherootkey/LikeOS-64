@@ -66,7 +66,7 @@ CFLAGS += -Wall -Wextra -Wmissing-prototypes
 # where the widening changed the value is patches/0003.
 CFLAGS += -Wno-sign-compare -Wno-pointer-sign
 
-LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --build-id=sha1 --hash-style=gnu \
           -z now -z relro -rpath /lib -dynamic-linker /lib/ld-likeos.so \
           -L$(LIBC_DIR) -L$(RTLD_DIR)
 CRT1 = $(LIBC_DIR)/crt1.o

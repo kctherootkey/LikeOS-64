@@ -7,6 +7,7 @@
 #include <kernel/ke/timer.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
+#include <kernel/mm/regions.h>
 #include <kernel/mm/rwsem.h>
 #include <kernel/uapi/bug.h>
 #include <kernel/fs/icache.h>
@@ -689,9 +690,7 @@ int vfork_lender_exec(task_t *cur)
 	cur->vfork_release_owed = false;
 	cur->mmap_regions = tbl;
 	cur->mmap_capacity = cap;
-	cur->mmap_hwm = 0;
-	cur->mmap_hint = 0;
-	cur->mmap_gap_hint = 0;
+	mm_regions_reset(cur);
 	/* Past anything a reader noted (see dethread_take_leader()). */
 	__atomic_add_fetch(&cur->exec_gen, 1, __ATOMIC_SEQ_CST);
 	spin_unlock_irqrestore(&g_vfork_lock, vfl);
@@ -1014,6 +1013,8 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 		child->brk_start = mm_src->brk_start;
 		child->brk = mm_src->brk;
 		child->mmap_base = mm_src->mmap_base;
+		child->mmap_ceiling = mm_src->mmap_ceiling;
+		child->mmap_low_offset = mm_src->mmap_low_offset;
 	}
 
 	/* A fresh address space needs a fresh lock.  The wholesale copy took
@@ -1317,6 +1318,7 @@ int64_t sys_clone(uint64_t flags, uint64_t child_stack,
 		child->dr_addr[2] = 0;
 		child->dr_addr[3] = 0;
 		child->dr_status = 0;
+		child->ptrace_step = false;
 		child->dr_control = 0;
 		child->dr_active = 0;
 		child->ptrace_sig_delivery = 0;

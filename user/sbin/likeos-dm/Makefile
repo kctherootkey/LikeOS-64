@@ -25,7 +25,7 @@ BIN_DIR = ../../bin
 DEPFLAGS = -MMD -MP
 
 CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
-	-Werror=misleading-indentation -Werror=format-security -O2 -nostdlib \
+	-Werror=misleading-indentation -Werror=format-security -O2 -g -nostdlib \
 	-fno-builtin -fstack-protector-strong \
 	-mno-red-zone -ffreestanding -fPIE -D__LIKEOS__ -I$(LIBC_DIR)/include \
 	-I$(LIBPAM_DIR)/include \
@@ -33,7 +33,7 @@ CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror=implicit-function-declaration \
 
 LDSCRIPT = $(BIN_DIR)/user_dyn.lds
 
-LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --build-id=sha1 --hash-style=gnu \
 	-z now -z relro --eh-frame-hdr \
 	-rpath /lib -dynamic-linker /lib/ld-likeos.so \
 	-L$(LIBC_DIR) -L$(RTLD_DIR) \
@@ -61,7 +61,7 @@ likeos-session-switch: $(CRT1) $(SWITCH_OBJS) $(LDSCRIPT)
 likeos-lock: $(CRT1) $(LOCK_OBJS) $(LDSCRIPT)
 	$(LD) $(LDFLAGS) $(AUTH_LDFLAGS) $(CRT1) $(LOCK_OBJS) -lpam $(LIBS) -o $@
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # ---- host tests -------------------------------------------------------------

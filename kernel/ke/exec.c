@@ -3,6 +3,7 @@
 // Copyright (C) 2026 The LikeOS Project
 
 #include <kernel/ke/sched.h>
+#include <kernel/ke/posix_timers.h>
 #include <kernel/ke/syscall.h>
 #include <kernel/mm/memory.h>
 #include <kernel/ke/elf.h>
@@ -177,6 +178,7 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 	int have_newcred = 0;
 	int new_dumpable = 1;
 	int gained_ids = 0;
+	uint32_t persona = sched_current() ? sched_current()->personality : 0;
 	{
 		task_t *cur = sched_current();
 		if (cur) {
@@ -196,6 +198,12 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 			if (have_xst && (xmflags & VFS_MS_NOSUID))
 				have_xst = 0;
 			if (have_xst) {
+				/* What the caller set to weaken the program
+				 * does not reach into one with an identity of
+				 * its own -- nor when that is withheld
+				 * below. */
+				if (xst.st_mode & 06000)
+					persona &= ~PER_CLEAR_ON_SETID;
 				if (xst.st_mode & 04000) { /* S_ISUID */
 					newcred.euid = newcred.suid =
 						newcred.fsuid =
@@ -333,7 +341,7 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 	xfile = NULL;
 	uint64_t entry_point =
 		elf_exec_replace_file(load_file, kargv, kenvp, &new_stack_ptr,
-				      have_newcred ? &newcred : NULL);
+				      have_newcred ? &newcred : NULL, persona);
 
 	if (entry_point == 0) {
 		// exec failed, return error to caller
@@ -353,7 +361,8 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 			signal_reset_on_exec(cur);
 			/* timer_create()'s timers end with the image that
 			 * made them; alarm() and the interval timers do not. */
-			signal_exec_drop_timers(cur);
+			posix_timers_drop((int)(cur->tgid ? cur->tgid :
+							    cur->id));
 		}
 	}
 
@@ -521,7 +530,7 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 			}
 			int i;
 			for (i = 0; i < 255 && src[i]; i++)
-				cur->comm[i] = src[i];
+				cur->comm[i] = task_comm_char(src[i]);
 			cur->comm[i] = '\0';
 			// Build cmdline from argv (space-separated)
 			int pos = 0;
@@ -565,7 +574,8 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 	__asm__ volatile(
 		"cli\n\t"
 		// Set up IRET frame on current stack
-		"push $0x1B\n\t" // SS (user data segment)
+		"push $0x1B\n" // SS (user data segment)
+		"771:\t"
 		"push %0\n\t" // RSP (new user stack)
 		"push %2\n\t" // RFLAGS (see new_rflags above)
 		"push $0x23\n\t" // CS (user code segment)
@@ -586,7 +596,8 @@ int64_t sys_execve(uint64_t pathname, uint64_t argv_ptr,
 		"xor %%r13, %%r13\n\t"
 		"xor %%r14, %%r14\n\t"
 		"xor %%r15, %%r15\n\t"
-		"jmp return_to_user\n\t" // interrupt.asm
+		"jmp return_to_user\n" // interrupt.asm
+		"772:\n\t" ORC_LEAVES("771b", "772b")
 		:
 		: "r"(new_stack_ptr), "r"(entry_point), "r"(new_rflags)
 		: "memory");

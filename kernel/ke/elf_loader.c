@@ -12,6 +12,8 @@
 #include <kernel/fs/file.h>
 #include <kernel/ke/elf.h>
 #include <kernel/mm/memory.h>
+#include <kernel/mm/layout.h>
+#include <kernel/mm/regions.h>
 #include <kernel/ke/sched.h>
 #include <kernel/ke/syscall.h> /* PROT_* for lazy BSS regions */
 #include <kernel/io/console.h>
@@ -67,16 +69,11 @@ int elf_validate(const void *data, size_t size)
 // SEGMENT LOADER  (common for main binary & interpreter)
 // ============================================================================
 
-/* Read `len` bytes of the ELF image at `file_off` into `dst`.  Buffer mode
- * (whole != NULL) copies from the in-memory image; file mode seeks + reads
- * from the open backing file.  Caller has bounds-checked against elf_size. */
-static int elf_image_read(const uint8_t *whole, vfs_file_t *file,
-			  uint64_t file_off, void *dst, uint64_t len)
+/* Read `len` bytes of the ELF image at `file_off` into `dst`.  Caller has
+ * bounds-checked against elf_size. */
+static int elf_image_read(vfs_file_t *file, uint64_t file_off, void *dst,
+			  uint64_t len)
 {
-	if (whole) {
-		mm_memcpy(dst, whole + file_off, len);
-		return 0;
-	}
 	if (vfs_seek(file, (long)file_off, SEEK_SET) < 0)
 		return -1;
 	if (vfs_read(file, dst, (long)len) != (long)len)
@@ -84,25 +81,131 @@ static int elf_image_read(const uint8_t *whole, vfs_file_t *file,
 	return 0;
 }
 
-// Load PT_LOAD segments of an ELF into *pml4* at the given base offset.
-// For ET_EXEC base_offset = 0 (absolute addresses in ELF).
-// For ET_DYN  base_offset shifts every p_vaddr.
+/* The addresses an image's segments ask for: from the lowest to behind the
+ * highest, and the largest alignment. */
+struct elf_span {
+	uint64_t lo, hi, align;
+};
+
+/* Checks the segments on the way: in ascending order, none in another, inside
+ * the file and the address space, and each at the same place in its page as in
+ * the file's. */
+static int elf_image_span(const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
+			  size_t elf_size, struct elf_span *s)
+{
+	s->lo = s->hi = 0;
+	s->align = LAYOUT_PAGE;
+	for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
+		const Elf64_Phdr *ph = &phdrs[i];
+
+		if (ph->p_type != PT_LOAD || !ph->p_memsz)
+			continue;
+		if (ph->p_filesz > ph->p_memsz || ph->p_offset > elf_size ||
+		    ph->p_filesz > elf_size - ph->p_offset)
+			return -9;
+		if (ph->p_vaddr >= TASK_SIZE ||
+		    ph->p_memsz > TASK_SIZE - ph->p_vaddr ||
+		    ph->p_vaddr < s->hi ||
+		    (ph->p_filesz &&
+		     ((ph->p_offset ^ ph->p_vaddr) & (PAGE_SIZE - 1))))
+			return -10;
+		if (!s->hi)
+			s->lo = ph->p_vaddr;
+		s->hi = ph->p_vaddr + ph->p_memsz;
+		if (layout_align(ph->p_align) > s->align)
+			s->align = layout_align(ph->p_align);
+	}
+	return s->hi ? 0 : -10;
+}
+
+/* What to add to an image's addresses.  A program at fixed addresses stays
+ * where it is.  A position-independent one with a loader gets the program's
+ * place, which leaves the heap behind it all the room up to mmap's area; the
+ * loader, and what runs without one (the loader started by hand, a static
+ * program), is the first thing in mmap's area.  An error if the image would
+ * lie on the stack, the vDSO, or the image `beside' it. */
+static int elf_place(const struct user_layout *l, const struct elf_span *s,
+		     int is_dynamic, int at_program,
+		     const elf_load_result_t *beside, uint64_t *bias)
+{
+	uint64_t start, end;
+
+	*bias = 0;
+	if (is_dynamic) {
+		*bias = at_program ?
+				layout_bias_at(l->pie_base, s->lo, s->align) :
+				layout_bias_below(l->mmap_ceiling, s->lo,
+						  s->hi, s->align);
+		if (!*bias)
+			return -10;
+	}
+	start = layout_page_down(s->lo + *bias);
+	end = layout_page_up(s->hi + *bias);
+	if (!user_range_valid(start, end - start) ||
+	    layout_ranges_meet(start, end,
+			       l->stack_top - l->stack_size - LAYOUT_GUARD,
+			       l->stack_top) ||
+	    layout_ranges_meet(start, end, l->vdso,
+			       l->vdso + LAYOUT_VDSO_MAX) ||
+	    (beside &&
+	     layout_ranges_meet(start, end, layout_page_down(beside->load_base),
+				layout_page_up(beside->load_end))))
+		return -10;
+	return 0;
+}
+
+/* Record the pages [start, end) of an image, which come above all recorded so
+ * far -- but for the first one, when two segments share a page: that one goes
+ * by the later segment. */
+static int elf_add_region(elf_load_result_t *result, uint64_t start,
+			  uint64_t end, uint8_t prot, uint64_t file_off,
+			  int file_idx)
+{
+	int n = result->num_lazy_regions;
+
+	while (n && result->lazy_regions[n - 1].start +
+				    result->lazy_regions[n - 1].length > start) {
+		if (result->lazy_regions[n - 1].start >= start) {
+			n--;
+			continue;
+		}
+		result->lazy_regions[n - 1].length =
+			start - result->lazy_regions[n - 1].start;
+	}
+	if (n >= ELF_MAX_LAZY_REGIONS)
+		return -ENOEXEC;
+	result->lazy_regions[n].start = start;
+	result->lazy_regions[n].length = end - start;
+	result->lazy_regions[n].prot = prot;
+	result->lazy_regions[n].file_off = file_off;
+	result->lazy_regions[n].file_idx = (uint8_t)file_idx;
+	result->num_lazy_regions = n + 1;
+	return 0;
+}
+
+// Load PT_LOAD segments of an ELF into *pml4*, at the place elf_place() finds
+// for it: its base offset shifts every p_vaddr (0 for ET_EXEC, absolute
+// addresses in ELF).
 //
-// Two source modes:
-//   whole != NULL — classic path: the entire image is in memory.
-//   file  != NULL — demand-paged path: only ehdr+phdrs are in memory;
-//     non-writable segments with page-congruent offsets are NOT loaded at
-//     all — they are recorded as file-backed lazy regions (tagged file_idx)
-//     and paged in from `file` on first touch.  Writable segments (small
-//     .data) are read eagerly; BSS stays lazy-anonymous as before.
+// Only ehdr+phdrs are in memory.  Non-writable segments are NOT loaded at all
+// — they are recorded as file-backed lazy regions (tagged file_idx) and paged
+// in from `file` on first touch.  Writable segments (small .data) are read
+// eagerly, and recorded like the others; BSS is lazy-anonymous.
 static int elf_load_segments_ex(const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
-				const uint8_t *whole, vfs_file_t *file,
-				size_t elf_size, uint64_t *pml4,
-				uint64_t base_offset, int file_idx,
+				vfs_file_t *file, size_t elf_size,
+				uint64_t *pml4, const struct user_layout *l,
+				int file_idx, const elf_load_result_t *beside,
 				elf_load_result_t *result)
 {
 	BUG_ON(ehdr == NULL || phdrs == NULL || pml4 == NULL || result == NULL);
-	BUG_ON(whole == NULL && file == NULL);
+	BUG_ON(file == NULL);
+
+	struct elf_span span;
+	uint64_t base_offset;
+	int rc = elf_image_span(ehdr, phdrs, elf_size, &span);
+
+	if (rc)
+		return rc;
 
 	result->load_base = ~0ULL;
 	result->load_end = 0;
@@ -129,7 +232,7 @@ static int elf_load_segments_ex(const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
 			 * program without its loader. */
 			if (len > sizeof(result->interp_path))
 				return -ENOEXEC;
-			if (elf_image_read(whole, file, ph->p_offset,
+			if (elf_image_read(file, ph->p_offset,
 					   result->interp_path, len) != 0)
 				continue;
 			// Trim trailing NUL that the ELF may include in p_filesz
@@ -142,6 +245,14 @@ static int elf_load_segments_ex(const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
 		}
 	}
 
+	rc = elf_place(l, &span, result->is_dynamic,
+		       file_idx == 1 && result->has_interp, beside,
+		       &base_offset);
+	if (rc)
+		return rc;
+	result->bias = base_offset;
+	result->image.start_code = ~0ULL;
+
 	// ---- Second pass: PT_LOAD + PT_PHDR ----
 	for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
 		const Elf64_Phdr *ph =
@@ -152,32 +263,28 @@ static int elf_load_segments_ex(const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
 			result->phdr_addr = ph->p_vaddr + base_offset;
 			continue;
 		}
-		if (ph->p_type != PT_LOAD)
+		if (ph->p_type != PT_LOAD || !ph->p_memsz)
 			continue;
-
-		// File-bounds check
-		if (ph->p_offset + ph->p_filesz > elf_size)
-			return -9;
-
-		WARN_RATELIMIT(
-			ph->p_filesz > ph->p_memsz,
-			"ELF: p_filesz (%lu) > p_memsz (%lu) in segment %u",
-			(unsigned long)ph->p_filesz, (unsigned long)ph->p_memsz,
-			i);
-		WARN_ON(ph->p_align != 0 &&
-			(ph->p_align & (ph->p_align - 1)) !=
-				0); /* p_align must be power-of-2 */
 
 		uint64_t seg_vaddr = ph->p_vaddr + base_offset;
 		uint64_t seg_end = seg_vaddr + ph->p_memsz;
 
-		if (seg_vaddr < USER_SPACE_START || seg_end > USER_SPACE_END)
-			return -10;
+		uint64_t data_end = seg_vaddr + ph->p_filesz;
 
 		if (seg_vaddr < result->load_base)
 			result->load_base = seg_vaddr;
 		if (seg_end > result->load_end)
 			result->load_end = seg_end;
+
+		struct user_image *im = &result->image;
+
+		if (ph->p_flags & PF_X) {
+			if (seg_vaddr < im->start_code)
+				im->start_code = seg_vaddr;
+			im->end_code = data_end;
+		}
+		im->start_data = seg_vaddr;
+		im->end_data = data_end;
 
 		// Page flags
 		uint64_t flags = PAGE_PRESENT | PAGE_USER;
@@ -188,51 +295,48 @@ static int elf_load_segments_ex(const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
 
 		uint64_t vaddr_start = seg_vaddr & ~0xFFFULL;
 		uint64_t vaddr_end = (seg_end + 0xFFF) & ~0xFFFULL;
+		uint64_t file_end = layout_page_up(data_end);
+		uint8_t rprot = PROT_READ;
 
-		/* Demand-paged executable text/rodata: in file mode, a
-		 * non-writable segment whose file offset is page-congruent
-		 * with its vaddr is not loaded here at all — the pages
-		 * containing its file bytes become a file-backed lazy region
-		 * and are paged in from disk on first touch.  Writable
-		 * segments (small .data) and non-congruent oddballs stay
-		 * eager.  Fall back to eager if the first page is already
-		 * mapped (an overlapping earlier segment owns it — the fault
-		 * handler would never fire for a present page). */
-		int lazy_file_seg = 0;
-		if (file && !(ph->p_flags & PF_W) && ph->p_filesz > 0 &&
-		    ((ph->p_offset & 0xFFFULL) == (ph->p_vaddr & 0xFFFULL)) &&
-		    result->num_lazy_regions < ELF_MAX_LAZY_REGIONS &&
-		    mm_get_physical_address_from_pml4(pml4, vaddr_start) == 0) {
-			uint64_t fend = (seg_vaddr + ph->p_filesz + 0xFFFULL) &
-					~0xFFFULL;
-			uint64_t rprot = PROT_READ;
-			if (ph->p_flags & PF_X)
-				rprot |= PROT_EXEC;
-			int n = result->num_lazy_regions++;
-			result->lazy_regions[n].start = vaddr_start;
-			result->lazy_regions[n].length = fend - vaddr_start;
-			result->lazy_regions[n].prot = rprot;
-			result->lazy_regions[n].file_off =
-				ph->p_offset - (ph->p_vaddr & 0xFFFULL);
-			result->lazy_regions[n].file_idx = (uint8_t)file_idx;
-			lazy_file_seg = 1;
+		if (ph->p_flags & PF_W)
+			rprot |= PROT_WRITE;
+		if (ph->p_flags & PF_X)
+			rprot |= PROT_EXEC;
+
+		/* Demand-paged executable text/rodata: a non-writable
+		 * segment is not loaded here at all — the pages containing
+		 * its file bytes become a file-backed lazy region and are
+		 * paged in from disk on first touch.  Writable segments
+		 * (small .data) stay eager.  Fall back to eager if the first
+		 * page is already mapped (an earlier segment ends in it — the
+		 * fault handler would never fire for a present page). */
+		int lazy_file_seg =
+			!(ph->p_flags & PF_W) &&
+			mm_get_physical_address_from_pml4(pml4, vaddr_start) == 0;
+
+		if (ph->p_filesz) {
+			rc = elf_add_region(result, vaddr_start, file_end,
+					    rprot,
+					    layout_page_down(ph->p_offset),
+					    file_idx);
+			if (rc)
+				return rc;
+		} else {
+			file_end = vaddr_start;
+			lazy_file_seg = 1; /* nothing to load */
 		}
 
 		for (uint64_t va = vaddr_start;
-		     lazy_file_seg == 0 && va < vaddr_end; va += PAGE_SIZE) {
+		     lazy_file_seg == 0 && va < file_end; va += PAGE_SIZE) {
 			// Copy window of file data that falls within this page.
 			// The segment occupies user addresses [seg_vaddr, seg_vaddr+p_filesz)
 			// for file-backed data and [seg_vaddr+p_filesz, seg_end) for BSS (zeros).
-			uint64_t page_lo = va;
-			uint64_t page_hi = va + PAGE_SIZE;
+			// What the file has before it in its first page is mapped with it.
+			uint64_t cpy_lo = va;
+			uint64_t cpy_hi = va + PAGE_SIZE;
 
-			uint64_t data_lo = seg_vaddr;
-			uint64_t data_hi = seg_vaddr + ph->p_filesz;
-
-			uint64_t cpy_lo =
-				(page_lo > data_lo) ? page_lo : data_lo;
-			uint64_t cpy_hi =
-				(page_hi < data_hi) ? page_hi : data_hi;
+			if (cpy_hi > data_end)
+				cpy_hi = data_end;
 
 			// Check if page already mapped (overlapping segments)
 			uint64_t existing =
@@ -240,16 +344,13 @@ static int elf_load_segments_ex(const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
 			uint8_t *page_ptr;
 
 			if (existing) {
-				page_ptr = (uint8_t *)phys_to_virt(existing);
+				page_ptr = (uint8_t *)phys_to_virt(
+					layout_page_down(existing));
+				if (!mm_map_page_in_address_space(
+					    pml4, va,
+					    layout_page_down(existing), flags))
+					return -12;
 			} else {
-				/* Demand paging: a page with NO file bytes is
-				 * pure BSS — leave it unmapped.  The caller
-				 * registers the range (recorded below) as a
-				 * lazy region and the fault handler zero-
-				 * fills on first touch.  A 67 MB BSS then
-				 * costs nothing until actually used. */
-				if (cpy_lo >= cpy_hi)
-					continue;
 				uint64_t phys = mm_allocate_physical_page();
 				if (!phys)
 					return -11;
@@ -268,34 +369,31 @@ static int elf_load_segments_ex(const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
 					ph->p_offset + (cpy_lo - seg_vaddr);
 				uint64_t len = cpy_hi - cpy_lo;
 				if (file_off + len <= elf_size &&
-				    elf_image_read(whole, file, file_off,
+				    elf_image_read(file, file_off,
 						   page_ptr + dst_off,
 						   len) != 0)
 					return -13;
 			}
 		}
 
-		// Record the pure-BSS page range (if any) for lazy zero-fill.
-		{
-			uint64_t lazy_lo =
-				(seg_vaddr + ph->p_filesz + 0xFFF) & ~0xFFFULL;
-			if (vaddr_end > lazy_lo &&
-			    result->num_lazy_regions < ELF_MAX_LAZY_REGIONS) {
-				uint64_t rprot = PROT_READ;
-				if (ph->p_flags & PF_W)
-					rprot |= PROT_WRITE;
-				if (ph->p_flags & PF_X)
-					rprot |= PROT_EXEC;
-				int n = result->num_lazy_regions++;
-				result->lazy_regions[n].start = lazy_lo;
-				result->lazy_regions[n].length =
-					vaddr_end - lazy_lo;
-				result->lazy_regions[n].prot = rprot;
-			} else {
-				WARN_ON(vaddr_end > lazy_lo &&
-					result->num_lazy_regions >=
-						ELF_MAX_LAZY_REGIONS);
-			}
+		/* Demand paging: a page with NO file bytes is pure BSS — left
+		 * unmapped, and recorded for the fault handler to zero-fill on
+		 * first touch.  A 67 MB BSS then costs nothing until actually
+		 * used.  (A segment that is all BSS may begin in the page the
+		 * one before ends in: that page is there already.) */
+		int n = result->num_lazy_regions;
+
+		if (!ph->p_filesz && n &&
+		    result->lazy_regions[n - 1].start +
+				    result->lazy_regions[n - 1].length >
+			    file_end)
+			file_end = result->lazy_regions[n - 1].start +
+				   result->lazy_regions[n - 1].length;
+		if (vaddr_end > file_end) {
+			rc = elf_add_region(result, file_end, vaddr_end, rprot,
+					    0, 0);
+			if (rc)
+				return rc;
 		}
 	}
 
@@ -304,24 +402,15 @@ static int elf_load_segments_ex(const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdrs,
 		result->phdr_addr = result->load_base + ehdr->e_phoff;
 
 	result->entry_point = ehdr->e_entry + base_offset;
-	WARN_ON(result->entry_point < USER_SPACE_START ||
-		result->entry_point >=
-			USER_SPACE_END); /* entry point outside user range */
-	result->brk_start = (result->load_end + 0xFFF) & ~0xFFFULL;
+	if (!user_range_valid(result->entry_point, 1))
+		return -10; /* entry point outside user range */
+	/* What lies in mmap's area has no room behind it to grow: its heap
+	 * begins where a program would. */
+	result->brk_start = result->is_dynamic && !result->has_interp ?
+				    l->pie_base :
+				    layout_page_up(result->load_end);
+	result->brk_start += l->heap_offset;
 	return 0;
-}
-
-/* Classic whole-buffer wrapper (image fully in memory, nothing file-lazy). */
-static int elf_load_segments(const void *elf_data, size_t elf_size,
-			     uint64_t *pml4, uint64_t base_offset,
-			     elf_load_result_t *result)
-{
-	const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *)elf_data;
-	const Elf64_Phdr *phdrs =
-		(const Elf64_Phdr *)((const uint8_t *)elf_data + ehdr->e_phoff);
-	return elf_load_segments_ex(ehdr, phdrs, (const uint8_t *)elf_data,
-				    NULL, elf_size, pml4, base_offset, 0,
-				    result);
 }
 
 /* Demand-paged ELF load: reads ONLY the ehdr + program headers from the
@@ -329,10 +418,11 @@ static int elf_load_segments(const void *elf_data, size_t elf_size,
  * in result->lazy_regions with the given file_idx tag) and are paged in
  * on first touch; writable .data is read eagerly; BSS stays lazy-anon.
  * The caller owns `file` and must keep it open until the lazy regions
- * have been registered on the task (registration takes its own refs).
- * base_override: ~0ULL = automatic (ET_DYN → 0x400000), else explicit. */
-int elf_load_user_file(vfs_file_t *file, uint64_t *pml4, uint64_t base_override,
-		       int file_idx, elf_load_result_t *result)
+ * have been registered on the task (registration takes its own refs). */
+int elf_load_user_file(vfs_file_t *file, uint64_t *pml4,
+		       const struct user_layout *l, int file_idx,
+		       const elf_load_result_t *beside,
+		       elf_load_result_t *result)
 {
 	if (!file || !pml4 || !result)
 		return -1;
@@ -345,7 +435,7 @@ int elf_load_user_file(vfs_file_t *file, uint64_t *pml4, uint64_t base_override,
 		return -2;
 
 	Elf64_Ehdr ehdr;
-	if (elf_image_read(NULL, file, 0, &ehdr, sizeof(ehdr)) != 0)
+	if (elf_image_read(file, 0, &ehdr, sizeof(ehdr)) != 0)
 		return -3;
 	int rc = elf_validate(&ehdr, sz); /* dereferences ehdr fields only */
 	if (rc != 0)
@@ -357,41 +447,15 @@ int elf_load_user_file(vfs_file_t *file, uint64_t *pml4, uint64_t base_override,
 	Elf64_Phdr *phdrs = (Elf64_Phdr *)kalloc(phbytes);
 	if (!phdrs)
 		return -5;
-	if (elf_image_read(NULL, file, ehdr.e_phoff, phdrs, phbytes) != 0) {
+	if (elf_image_read(file, ehdr.e_phoff, phdrs, phbytes) != 0) {
 		kfree(phdrs);
 		return -6;
 	}
 
-	uint64_t base = 0;
-	if (ehdr.e_type == ET_DYN)
-		base = (base_override != ~0ULL) ? base_override : 0x400000ULL;
-	else if (base_override != ~0ULL)
-		base = base_override;
-
-	rc = elf_load_segments_ex(&ehdr, phdrs, NULL, file, sz, pml4, base,
-				  file_idx, result);
+	rc = elf_load_segments_ex(&ehdr, phdrs, file, sz, pml4, l, file_idx,
+				  beside, result);
 	kfree(phdrs);
 	return rc;
-}
-
-// ============================================================================
-// PUBLIC: elf_load_user
-// ============================================================================
-
-int elf_load_user(const void *elf_data, size_t elf_size, uint64_t *pml4,
-		  elf_load_result_t *result)
-{
-	if (!elf_data || !pml4 || !result)
-		return -1;
-
-	int rc = elf_validate(elf_data, elf_size);
-	if (rc != 0)
-		return rc;
-
-	const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *)elf_data;
-	uint64_t base = (ehdr->e_type == ET_DYN) ? 0x400000ULL : 0;
-
-	return elf_load_segments(elf_data, elf_size, pml4, base, result);
 }
 
 // ============================================================================
@@ -399,8 +463,8 @@ int elf_load_user(const void *elf_data, size_t elf_size, uint64_t *pml4,
 // ============================================================================
 
 static int elf_load_interp(const char *path, uint64_t *pml4,
-			   uint64_t *out_entry, uint64_t *out_base,
-			   elf_load_result_t *main_result)
+			   const struct user_layout *l, uint64_t *out_entry,
+			   uint64_t *out_base, elf_load_result_t *main_result)
 {
 	vfs_file_t *file = NULL;
 	int ret = vfs_open(path, 0, &file);
@@ -409,12 +473,11 @@ static int elf_load_interp(const char *path, uint64_t *pml4,
 		return -1;
 	}
 
-	uint64_t interp_base = 0x7F0000000000ULL; // High address, clear of app
 	elf_load_result_t ir;
 	mm_memset(&ir, 0, sizeof(ir));
 	/* Demand-paged: only ehdr+phdrs are read; the interpreter's text is
 	 * registered as file-backed lazy regions tagged file_idx 2. */
-	ret = elf_load_user_file(file, pml4, interp_base, 2, &ir);
+	ret = elf_load_user_file(file, pml4, l, 2, main_result, &ir);
 	if (ret != 0) {
 		vfs_close(file);
 		return ret;
@@ -451,7 +514,7 @@ static int elf_load_interp(const char *path, uint64_t *pml4,
 	}
 
 	*out_entry = ir.entry_point;
-	*out_base = interp_base;
+	*out_base = ir.bias;
 	return 0;
 }
 
@@ -504,14 +567,47 @@ static int elf_stack_put(uint64_t *pml4, uint64_t va, const void *src,
 	return 0;
 }
 
-static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
-				uint64_t stack_size, char *const argv[],
-				char *const envp[], elf_load_result_t *mr,
-				uint64_t interp_base, const cred_t *newcred)
+/* Where the parts of one exec's image go, and what else of it is random: all
+ * from one draw. */
+struct exec_place {
+	struct user_layout l;
+	uint64_t canary; /* the first stack protector value, at %fs:0x28 */
+	uint64_t at_random[2]; /* AT_RANDOM's bytes */
+};
+
+int g_randomize_va_space = 2;
+int g_mmap_rnd_bits = LAYOUT_RND_BITS_DEFAULT;
+
+static void exec_place_draw(struct exec_place *p, task_t *t, uint32_t persona)
 {
+	uint64_t rnd[LAYOUT_RND_WORDS + 3] = { 0 };
+	int how = __atomic_load_n(&g_randomize_va_space, __ATOMIC_RELAXED);
+	int bits = __atomic_load_n(&g_mmap_rnd_bits, __ATOMIC_RELAXED);
+	uint64_t limit = t ? t->rlim[RLIMIT_STACK].rlim_cur : RLIM64_INFINITY;
+	unsigned what = 0;
+
+	random_get_bytes(rnd, sizeof(rnd), 0);
+	if (how > 0 && !(persona & ADDR_NO_RANDOMIZE))
+		what = how > 1 ? LAYOUT_RANDOM | LAYOUT_RANDOM_HEAP :
+				 LAYOUT_RANDOM;
+	layout_compute(&p->l, rnd, what, (unsigned)bits,
+		       layout_stack_size(limit, limit == RLIM64_INFINITY));
+	p->canary = rnd[LAYOUT_RND_WORDS] & ~0xFFULL; /* (a string ends there) */
+	p->at_random[0] = rnd[LAYOUT_RND_WORDS + 1];
+	p->at_random[1] = rnd[LAYOUT_RND_WORDS + 2];
+}
+
+static uint64_t elf_setup_stack(uint64_t *pml4, const struct exec_place *p,
+				char *const argv[], char *const envp[],
+				elf_load_result_t *mr, uint64_t interp_base,
+				const cred_t *newcred)
+{
+	const uint64_t stack_top = p->l.stack_top;
+	const uint64_t stack_size = p->l.stack_size;
+
 	BUG_ON(pml4 == NULL || mr == NULL);
-	/* Only the top of the stack is mapped here; the caller registers the
-	 * rest as a lazy zero-fill region once the task has a region table
+	/* Only the top of the stack is mapped here; the caller registers it
+	 * all as a lazy zero-fill region once the task has a region table
 	 * (see USER_STACK_SIZE in memory.h for why the stack is bigger than
 	 * what is worth mapping up front). */
 	if (!mm_map_user_stack(pml4, stack_top,
@@ -608,10 +704,10 @@ static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
 		ac++;
 	}
 	/* The vDSO's image, recorded in the address space by the caller
-	 * (vdso_map()) at this fixed address. */
+	 * (vdso_map()): it follows the vvar page. */
 	if (vdso_available()) {
 		ax[ac].t = AT_SYSINFO_EHDR;
-		ax[ac].v = VDSO_IMAGE_VA;
+		ax[ac].v = p->l.vdso + PAGE_SIZE;
 		ac++;
 	}
 	/* Three entries whose values are addresses of strings/bytes placed
@@ -624,8 +720,6 @@ static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
 	ac++;
 
 	static const char platform_str[] = "x86_64";
-	uint8_t random_bytes[16];
-	random_get_bytes(random_bytes, sizeof(random_bytes), 0);
 	const char *execfn = (argc > 0 && argv[0]) ? argv[0] : "";
 
 	// Total string space
@@ -634,14 +728,16 @@ static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
 		str_total += elf_strlen(argv[i]) + 1;
 	for (size_t i = 0; i < envc; i++)
 		str_total += elf_strlen(envp[i]) + 1;
-	str_total += sizeof(platform_str) + sizeof(random_bytes) +
+	str_total += sizeof(platform_str) + sizeof(p->at_random) +
 		     elf_strlen(execfn) + 1;
 
 	// Pointers area: argc + argv[] + NULL + envp[] + NULL + auxv
 	size_t ptrs = 8 + (argc + 1) * 8 + (envc + 1) * 8 + (size_t)ac * 16;
 
 	/* The block -- strings at the top, packed downward in the order
-	 * below, the pointers under them, 16-byte aligned -- is written
+	 * below, a random distance under them the pointers, 16-byte aligned,
+	 * so that the first stack frame's place in its page is not known
+	 * either -- is written
 	 * straight into the new stack's pages, which are mapped (the eager
 	 * part, USER_STACK_EAGER_SIZE) and zeroed: no copy of it is built in
 	 * the kernel, whatever its size. */
@@ -649,7 +745,7 @@ static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
 				  USER_STACK_EAGER_SIZE :
 				  stack_size;
 	uint64_t sv = stack_top - str_total; /* lowest string byte */
-	uint64_t sp_va = (sv - ptrs) & ~15ULL;
+	uint64_t sp_va = (sv - p->l.sp_offset - ptrs) & ~15ULL;
 	if (str_total + ptrs > EXEC_STACK_BLOCK_MAX ||
 	    stack_top - sp_va + PAGE_SIZE > mapped)
 		return 0; /* (execve's budgets keep it far below) */
@@ -673,6 +769,9 @@ static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
 		v = w;
 		STACK_PUT(argv_va + i * 8, &v, 8);
 	}
+	mr->image.arg_start = w;
+	mr->image.arg_end = stack_top;
+	mr->image.env_end = w;
 	for (size_t i = envc; i-- > 0;) {
 		size_t l = elf_strlen(envp[i]) + 1;
 		w -= l;
@@ -680,6 +779,8 @@ static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
 		v = w;
 		STACK_PUT(envp_va + i * 8, &v, 8);
 	}
+	mr->image.env_start = w;
+	mr->image.start_stack = sp_va;
 	{
 		size_t l = elf_strlen(execfn) + 1;
 		w -= l;
@@ -687,8 +788,8 @@ static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
 		ax[ac_execfn].t = AT_EXECFN;
 		ax[ac_execfn].v = w;
 
-		w -= sizeof(random_bytes);
-		STACK_PUT(w, random_bytes, sizeof(random_bytes));
+		w -= sizeof(p->at_random);
+		STACK_PUT(w, p->at_random, sizeof(p->at_random));
 		ax[ac_random].t = AT_RANDOM;
 		ax[ac_random].v = w;
 
@@ -715,14 +816,11 @@ static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
 	 * loader's rendezvous would already require knowing the bias.
 	 *
 	 * Recorded as an address and a length rather than copied: the block
-	 * belongs to the process, and ptrace hands it out from here. */
-	{
-		task_t *cur = sched_current();
-		if (cur) {
-			cur->auxv_addr = auxv_va;
-			cur->auxv_len = (uint64_t)ac * 16;
-		}
-	}
+	 * belongs to the process, and ptrace hands it out from here.  In the
+	 * result, not on a task: the image is nobody's yet, and may never
+	 * be. */
+	mr->auxv_addr = auxv_va;
+	mr->auxv_len = (uint64_t)ac * 16;
 	STACK_PUT(auxv_va, ax, (size_t)ac * 16);
 #undef STACK_PUT
 
@@ -734,37 +832,91 @@ static uint64_t elf_setup_stack(uint64_t *pml4, uint64_t stack_top,
 // ============================================================================
 //
 // GCC -fstack-protector-strong emits `mov %fs:0x28,%rax` to read the canary.
-// We map one page at USER_INITIAL_TLS_VA into every new process's address
-// space and write a hardware-random 64-bit value at offset 0x28 (= fs:0x28).
+// We map one page into every new process's address space and write a
+// hardware-random 64-bit value at offset 0x28 (= fs:0x28).
 // The self-pointer at offset 0 satisfies the glibc/musl TCB convention.
 // The dynamic linker / libc may later replace this via arch_prctl(ARCH_SET_FS).
 //
-#define USER_INITIAL_TLS_VA \
-	0x7FFFE0000000ULL /* well clear of stack and interp */
-
-static void setup_user_tls_canary(uint64_t *pml4, task_t *task)
+// The page lies where mmap would put it, and is recorded: the search for free
+// addresses believes the region table, and a mapping placed over a page that
+// is present and NOT zero would come back from calloc() as cleared memory.
+//
+static int setup_user_tls_canary(task_t *task, uint64_t canary)
 {
-	uint64_t phys = mm_allocate_physical_page();
+	uint64_t va = mmap_find_gap(task, PAGE_SIZE);
+	uint64_t phys;
+
+	if (!va || !task_register_lazy_region(task, va, PAGE_SIZE,
+					      PROT_READ | PROT_WRITE, NULL, 0))
+		return -1;
+	phys = mm_allocate_physical_page();
 	if (!phys)
-		return;
+		return -1;
 
 	uint8_t *kp = (uint8_t *)phys_to_virt(phys);
 	mm_memset(kp, 0, PAGE_SIZE);
 
 	/* TCB self-pointer at offset 0 (required by glibc / musl). */
-	*(uint64_t *)(kp + 0x00) = USER_INITIAL_TLS_VA;
+	*(uint64_t *)(kp + 0x00) = va;
 
-	/* Generate a per-process stack canary (ChaCha20 CSPRNG backed). */
-	*(uint64_t *)(kp + 0x28) = generate_stack_canary(); /* fs:0x28 */
+	/* The per-process stack canary. */
+	*(uint64_t *)(kp + 0x28) = canary; /* fs:0x28 */
 
 	uint64_t flags =
 		PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_NO_EXECUTE;
-	if (!mm_map_page_in_address_space(pml4, USER_INITIAL_TLS_VA, phys,
-					  flags)) {
+	if (!mm_map_page_in_address_space(task->pml4, va, phys, flags)) {
 		mm_free_physical_page(phys);
-		return;
+		return -1;
 	}
-	task->fs_base = USER_INITIAL_TLS_VA;
+	task->fs_base = va;
+	return 0;
+}
+
+/* Give `t', whose region table is empty, the bookkeeping of the image that was
+ * loaded into its page tables: every range of it is recorded, those that are
+ * mapped already too.  -1 when there is no memory for that; `t' cannot run
+ * then. */
+static int elf_commit_image(task_t *t, const elf_load_result_t *lr,
+			    const struct exec_place *p)
+{
+	const struct user_layout *l = &p->l;
+
+	t->brk_start = lr->brk_start;
+	t->brk = lr->brk_start;
+	t->user_stack_top = l->stack_top;
+	t->user_stack_size = l->stack_size;
+	t->mmap_base = l->mmap_ceiling;
+	t->mmap_ceiling = l->mmap_ceiling;
+	t->mmap_low_offset = (uint32_t)l->low_offset;
+	t->auxv_addr = lr->auxv_addr;
+	t->auxv_len = lr->auxv_len;
+	t->image = lr->image;
+
+	/* The executable's and the interpreter's ranges: anonymous BSS
+	 * (zero-filled on first touch) and file-backed segments (paged in
+	 * from their backing file).  Registration takes its own vfs
+	 * references, so the caller releases the loader's after. */
+	for (int i = 0; i < lr->num_lazy_regions; i++) {
+		vfs_file_t *bf =
+			lr->lazy_regions[i].file_idx ?
+				lr->backing[lr->lazy_regions[i].file_idx - 1] :
+				NULL;
+		if (!task_register_lazy_region(t, lr->lazy_regions[i].start,
+					       lr->lazy_regions[i].length,
+					       lr->lazy_regions[i].prot, bf,
+					       lr->lazy_regions[i].file_off))
+			return -1;
+	}
+	/* The stack: its top is mapped, everything below that is growth room,
+	 * zero-filled on first touch like BSS.  See USER_STACK_SIZE. */
+	if (!task_register_lazy_region(t, l->stack_top - l->stack_size,
+				       l->stack_size, PROT_READ | PROT_WRITE,
+				       NULL, 0))
+		return -1;
+	/* The vDSO and its vvar page, announced by AT_SYSINFO_EHDR. */
+	if (vdso_available() && vdso_map(t, l->vdso) != 0)
+		return -1;
+	return setup_user_tls_canary(t, p->canary);
 }
 
 // ============================================================================
@@ -792,12 +944,18 @@ int elf_exec(const char *path, char *const argv[], char *const envp[],
 		return -5;
 	}
 
+	task_t *cur = sched_current();
+	uint32_t persona = cur ? cur->personality : 0;
+	struct exec_place place;
+
+	exec_place_draw(&place, cur, persona);
+
 	elf_load_result_t lr;
 	mm_memset(&lr, 0, sizeof(lr));
 	/* Demand-paged exec: only ehdr+phdrs are read here.  Text/rodata
 	 * page in from the file on first touch; the file stays open, owned
 	 * by lr.backing[0] until the regions are registered on the task. */
-	ret = elf_load_user_file(file, pml4, ~0ULL, 1, &lr);
+	ret = elf_load_user_file(file, pml4, &place.l, 1, NULL, &lr);
 	if (ret) {
 		vfs_close(file);
 		mm_destroy_address_space(pml4);
@@ -810,7 +968,8 @@ int elf_exec(const char *path, char *const argv[], char *const envp[],
 
 	if (lr.has_interp) {
 		uint64_t ie = 0;
-		ret = elf_load_interp(lr.interp_path, pml4, &ie, &ib, &lr);
+		ret = elf_load_interp(lr.interp_path, pml4, &place.l, &ie, &ib,
+				      &lr);
 		if (ret) {
 			kprintf("elf_exec: interp '%s' err %d\n",
 				lr.interp_path, ret);
@@ -823,18 +982,10 @@ int elf_exec(const char *path, char *const argv[], char *const envp[],
 		lr.interp_entry = ie;
 	}
 
-	/* USER_STACK_TOP / USER_STACK_SIZE come from <kernel/mm/memory.h>;
-	 * this file used to carry its own copies, which is how a change to
-	 * one and not the other would have gone unnoticed.  Smaller stacks
-	 * (64K) made the ported libraries (libevent, ncurses, tmux's
-	 * deeply-recursive parser/log paths) overflow silently; 2 MB made
-	 * JavaScriptCore throw inside site code -- see memory.h. */
-
 	/* No set-id transition happens on this path -- it spawns a fresh task
 	 * rather than replacing an image -- so the current credentials are
 	 * already the ones the program will run with. */
-	uint64_t sp = elf_setup_stack(pml4, USER_STACK_TOP, USER_STACK_SIZE,
-				      argv, envp, &lr, ib, NULL);
+	uint64_t sp = elf_setup_stack(pml4, &place, argv, envp, &lr, ib, NULL);
 	if (!sp) {
 		for (int b = 0; b < 2; b++)
 			if (lr.backing[b])
@@ -852,60 +1003,23 @@ int elf_exec(const char *path, char *const argv[], char *const envp[],
 		return -10;
 	}
 
-	t->brk_start = lr.brk_start;
-	t->brk = lr.brk_start;
-	t->user_stack_top = USER_STACK_TOP;
-	t->user_stack_size = USER_STACK_SIZE;
-	t->mmap_base = USER_STACK_TOP - USER_STACK_SIZE - USER_STACK_GUARD;
-
-	/* Register the loader's lazy ranges: anonymous BSS (zero-filled on
-	 * first touch) and demand-paged executable/interpreter segments
-	 * (paged in from their backing file).  Registration takes its own
-	 * vfs references, so release the loader's after. */
-	for (int i = 0; i < lr.num_lazy_regions; i++) {
-		vfs_file_t *bf =
-			lr.lazy_regions[i].file_idx ?
-				lr.backing[lr.lazy_regions[i].file_idx - 1] :
-				NULL;
-		task_register_lazy_region(t, lr.lazy_regions[i].start,
-					  lr.lazy_regions[i].length,
-					  lr.lazy_regions[i].prot, bf,
-					  lr.lazy_regions[i].file_off);
-	}
-	/* The stack's growth room: everything below the eagerly mapped top,
-	 * zero-filled on first touch like BSS.  See USER_STACK_SIZE. */
-	task_register_lazy_region(t, USER_STACK_TOP - USER_STACK_SIZE,
-				  USER_STACK_SIZE - USER_STACK_EAGER_SIZE,
-				  PROT_READ | PROT_WRITE, NULL, 0);
-	/* The initial TLS page (setup_user_tls_canary) is mapped inside the
-	 * range mmap_find_gap() hands out, about 500 MB under its ceiling,
-	 * and that search believes the region table: without a record it
-	 * would place a mapping over a page that is present and NOT zero --
-	 * the self-pointer and the canary -- which calloc() then returns as
-	 * cleared memory, since it trusts a fresh mapping to be. */
-	task_register_lazy_region(t, USER_INITIAL_TLS_VA, PAGE_SIZE,
-				  PROT_READ | PROT_WRITE, NULL, 0);
-	/* The vDSO and its vvar page, announced by AT_SYSINFO_EHDR.  Not
-	 * recorded (no memory for the record), the announcement points at
-	 * nothing: the process is ended before it runs a step. */
-	if (vdso_available() && vdso_map(t) != 0)
+	t->personality = persona;
+	/* All of it, the TLS page's canary at fs:0x28 included, MUST happen
+	 * before sched_enqueue_ready: on SMP an AP could pick up the task
+	 * immediately after enqueue, run arch_prctl to set
+	 * fs_base = &_bootstrap_tls, and then we would overwrite it here —
+	 * causing a false stack-protector mismatch on the next context switch.
+	 * Without the memory for it, the process is ended before it runs a
+	 * step. */
+	if (elf_commit_image(t, &lr, &place) != 0)
 		sigaddset_k_atomic(&t->signals.pending, SIGKILL);
 	for (int b = 0; b < 2; b++)
 		if (lr.backing[b])
 			vfs_close(lr.backing[b]);
 
-	/* Allocate per-process TLS page with random canary at fs:0x28.
-     * This MUST happen before sched_enqueue_ready: on SMP an AP could
-     * pick up the task immediately after enqueue, run arch_prctl to set
-     * fs_base = &_bootstrap_tls, and then we would overwrite it here
-     * with USER_INITIAL_TLS_VA — causing a false stack-protector mismatch
-     * on the next context switch. */
-	setup_user_tls_canary(pml4, t);
-
 	/* Now safe to make the task runnable: fs_base is fully initialised. */
 	sched_enqueue_ready(t);
 
-	task_t *cur = sched_current();
 	if (cur) {
 		t->parent = cur;
 		sched_add_child(cur, t);
@@ -934,7 +1048,7 @@ int elf_exec(const char *path, char *const argv[], char *const envp[],
 		}
 		int ci;
 		for (ci = 0; ci < 255 && src[ci]; ci++)
-			t->comm[ci] = src[ci];
+			t->comm[ci] = task_comm_char(src[ci]);
 		t->comm[ci] = '\0';
 	}
 	// Build cmdline from argv (space-separated)
@@ -970,47 +1084,12 @@ int elf_exec(const char *path, char *const argv[], char *const envp[],
 }
 
 // ============================================================================
-// PUBLIC: elf_exec_replace  (execve semantics)
+// PUBLIC: elf_exec_replace_file  (execve semantics)
 // ============================================================================
-
-uint64_t elf_exec_replace(const char *path, char *const argv[],
-			  char *const envp[], uint64_t *out_stack_ptr,
-			  const cred_t *newcred)
-{
-	if (!path || !out_stack_ptr)
-		return 0;
-
-	vfs_file_t *file = NULL;
-	int ret = vfs_open(path, 0, &file);
-	if (ret || !file)
-		return 0;
-	return elf_exec_replace_file(file, argv, envp, out_stack_ptr, newcred);
-}
-
-/* Largest main-thread stack an exec sets up: well below the initial TLS page
- * (USER_INITIAL_TLS_VA), which sits about 512 MB under the stack top. */
-#define USER_STACK_SIZE_MAX (256ULL * 1024 * 1024)
-
-/* The main-thread stack size for an exec by `t': its soft RLIMIT_STACK,
- * page-aligned, more than the part mapped up front and at most
- * USER_STACK_SIZE_MAX; no limit at all means the default. */
-static uint64_t exec_stack_size(task_t *t)
-{
-	uint64_t want = t ? t->rlim[RLIMIT_STACK].rlim_cur : USER_STACK_SIZE;
-
-	if (want == RLIM64_INFINITY)
-		return USER_STACK_SIZE;
-	want = (want + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-	if (want < USER_STACK_EAGER_SIZE + PAGE_SIZE)
-		want = USER_STACK_EAGER_SIZE + PAGE_SIZE;
-	if (want > USER_STACK_SIZE_MAX)
-		want = USER_STACK_SIZE_MAX;
-	return want;
-}
 
 uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 			       char *const envp[], uint64_t *out_stack_ptr,
-			       const cred_t *newcred)
+			       const cred_t *newcred, uint32_t persona)
 {
 	if (!file)
 		return 0;
@@ -1028,11 +1107,17 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 		return 0;
 	}
 
+	/* The main thread's stack follows the soft RLIMIT_STACK, which a
+	 * process passes on to what it executes. */
+	struct exec_place place;
+
+	exec_place_draw(&place, cur, persona);
+
 	elf_load_result_t lr;
 	mm_memset(&lr, 0, sizeof(lr));
 	/* Demand-paged execve: only ehdr+phdrs are read; text/rodata page
 	 * in on first touch (see elf_exec). */
-	ret = elf_load_user_file(file, pml4, ~0ULL, 1, &lr);
+	ret = elf_load_user_file(file, pml4, &place.l, 1, NULL, &lr);
 	if (ret) {
 		vfs_close(file);
 		mm_destroy_address_space(pml4);
@@ -1045,7 +1130,8 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 
 	if (lr.has_interp) {
 		uint64_t ie = 0;
-		ret = elf_load_interp(lr.interp_path, pml4, &ie, &ib, &lr);
+		ret = elf_load_interp(lr.interp_path, pml4, &place.l, &ie, &ib,
+				      &lr);
 		if (ret) {
 			vfs_close(lr.backing[0]);
 			mm_destroy_address_space(pml4);
@@ -1056,14 +1142,8 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 		lr.interp_entry = ie;
 	}
 
-#define USER_STACK_TOP_EXEC USER_STACK_TOP
-	/* The main thread's stack follows the soft RLIMIT_STACK, which a
-	 * process passes on to what it executes. */
-	const uint64_t USER_STACK_SIZE_EXEC = exec_stack_size(cur);
-
 	uint64_t sp =
-		elf_setup_stack(pml4, USER_STACK_TOP_EXEC, USER_STACK_SIZE_EXEC,
-				argv, envp, &lr, ib, newcred);
+		elf_setup_stack(pml4, &place, argv, envp, &lr, ib, newcred);
 	if (!sp) {
 		for (int b = 0; b < 2; b++)
 			if (lr.backing[b])
@@ -1192,10 +1272,6 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 		old = NULL;
 	}
 
-	/* Allocate a fresh per-process TLS page with a new random canary.
-     * Must be done before mm_destroy_address_space(old) frees the old TLS. */
-	setup_user_tls_canary(pml4, cur);
-
 	/* Published under g_task_list_lock (see exit_mm_self): a
 	 * sys_getprocinfo walker that read the old root under the lock must
 	 * be out of the old tables before they are destroyed below, and the
@@ -1219,10 +1295,6 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 			cur->mm->pml4 = pml4;
 		spin_unlock_irqrestore(&g_task_list_lock, lflags);
 	}
-	cur->brk_start = lr.brk_start;
-	cur->brk = lr.brk_start;
-	cur->user_stack_top = USER_STACK_TOP_EXEC;
-	cur->user_stack_size = USER_STACK_SIZE_EXEC;
 	/* Release the mmap_region slots inherited from the parent via
 	 * fork+exec: EVERY reference an in-use record holds, through the one
 	 * routine munmap() and the exit path use for the same job.
@@ -1260,7 +1332,7 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 		task_t *mm_owner = task_mm_owner(cur);
 
 		mm_write_lock(&mm_owner->mmap_lock);
-		for (uint32_t i = 0; i < cur->mmap_capacity; i++) {
+		for (uint32_t i = 0; i < cur->mmap_hwm; i++) {
 			mmap_region_t *r = &cur->mmap_regions[i];
 
 			/* What the old image stored into a shared file
@@ -1279,36 +1351,17 @@ uint64_t elf_exec_replace_file(vfs_file_t *file, char *const argv[],
 			r->device = false;
 			r->in_use = false;
 		}
+		mm_regions_reset(cur);
+
+		/* The new image's, under the same lock: whoever reads the
+		 * table from outside finds the one or the other.  Past the
+		 * point of no return: without the memory for the records, the
+		 * process ends. */
+		cur->personality = persona;
+		if (elf_commit_image(cur, &lr, &place) != 0)
+			sigaddset_k_atomic(&cur->signals.pending, SIGKILL);
 		mm_write_unlock(&mm_owner->mmap_lock);
 	}
-	cur->mmap_base = USER_STACK_TOP_EXEC - USER_STACK_SIZE_EXEC - USER_STACK_GUARD;
-	cur->mmap_gap_hint = 0; /* the old image's; see mmap_find_gap() */
-
-	/* Register the new image's lazy ranges (anon BSS + demand-paged
-	 * executable/interpreter segments), then drop the loader's file
-	 * references — registration took its own. */
-	for (int i = 0; i < lr.num_lazy_regions; i++) {
-		vfs_file_t *bf =
-			lr.lazy_regions[i].file_idx ?
-				lr.backing[lr.lazy_regions[i].file_idx - 1] :
-				NULL;
-		task_register_lazy_region(cur, lr.lazy_regions[i].start,
-					  lr.lazy_regions[i].length,
-					  lr.lazy_regions[i].prot, bf,
-					  lr.lazy_regions[i].file_off);
-	}
-	/* The stack's growth room, as in elf_load_and_run. */
-	task_register_lazy_region(cur, USER_STACK_TOP_EXEC - USER_STACK_SIZE_EXEC,
-				  USER_STACK_SIZE_EXEC - USER_STACK_EAGER_SIZE,
-				  PROT_READ | PROT_WRITE, NULL, 0);
-	/* ...and the initial TLS page's record, for the same reason. */
-	task_register_lazy_region(cur, USER_INITIAL_TLS_VA, PAGE_SIZE,
-				  PROT_READ | PROT_WRITE, NULL, 0);
-	/* The vDSO and its vvar page, announced by AT_SYSINFO_EHDR.  Past
-	 * the point of no return: not recorded (no memory for the record),
-	 * the announcement points at nothing and the process ends. */
-	if (vdso_available() && vdso_map(cur) != 0)
-		sigaddset_k_atomic(&cur->signals.pending, SIGKILL);
 	for (int b = 0; b < 2; b++)
 		if (lr.backing[b])
 			vfs_close(lr.backing[b]);

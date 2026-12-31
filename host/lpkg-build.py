@@ -1423,10 +1423,29 @@ def hide_root(path):
             at = m.find(root, at + len(root))
 
 
-def strip_files(files, work):
+def keep_debug(src, package, path):
+    """What stripping takes away goes to the store of debug information, so
+    that a crash log of the packaged program can be read later.  It is known
+    by the build ID, and that covers one run of the linker: the debug
+    information has to come from this very file, a second build of the same
+    sources has another ID.  Neither strip nor hide_root changes the ID.
+    A package is not worse for a failure here, so that is only a warning."""
+    script = os.path.join(ROOT, 'host', 'install-debug.sh')
+    try:
+        done = subprocess.run([script, src, 'package',
+                               'packages/%s/%s' % (package, path)])
+    except OSError as x:
+        warn('debug information of %s: %s' % (path, x))
+        return
+    if done.returncode:
+        warn('the debug information of %s was not stored' % path)
+
+
+def strip_files(files, work, package):
     for i, (path, e) in enumerate(sorted(files.items())):
         if not e.src or not is_elf(e.src):
             continue
+        keep_debug(e.src, package, path)
         if not e.strip or not strip_wanted():
             out = os.path.join(work, 'copy-%d' % i)
             shutil.copyfile(e.src, out)
@@ -1475,7 +1494,7 @@ def build_one(args, directory, sources, system_dirs, signer, capabilities,
     os.makedirs(args.out, exist_ok=True)
     out = os.path.join(args.out, package_file_name(recipe.dir))
     with tempfile.TemporaryDirectory(dir=args.work) as work:
-        strip_files(recipe.files, work)
+        strip_files(recipe.files, work, os.path.basename(recipe.dir))
         entries = {}
         size = 0
         for path, e in recipe.files.items():

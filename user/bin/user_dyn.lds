@@ -16,6 +16,13 @@ SECTIONS
         *(.interp)
     }
 
+    /* The build ID (ld --build-id=sha1): a hash of this exact link, which a
+     * crash report prints and by which the debug information of the program is
+     * found again (host/install-debug.sh, host/symbolize.py).  In front of the
+     * code, so that it lies in the first loaded segment and can be read from
+     * the running program through its PT_NOTE. */
+    .note.gnu.build-id : { *(.note.gnu.build-id) }
+
     /* Dynamic linking metadata */
     .hash : { *(.hash) }
     .dynsym : { *(.dynsym) }

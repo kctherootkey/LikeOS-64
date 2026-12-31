@@ -6,12 +6,14 @@
 #define _KERNEL_SCHED_H_
 
 #include <kernel/ke/fpu.h>
+#include <kernel/ke/orc_hint.h>
 #include <kernel/uapi/types.h>
 #include <kernel/fs/vfs.h>
 #include <kernel/ke/signal.h>
 #include <kernel/ke/cred.h>
 #include <kernel/ke/hrtimer.h>
 #include <kernel/ke/rcu_types.h>
+#include <kernel/mm/layout.h>
 
 // Forward declaration
 struct vfs_file;
@@ -109,7 +111,7 @@ struct k_rlimit64 {
  * pays for the table.  That is the arrangement every other system uses: the
  * number is a limit to refuse past, not memory to reserve.
  *
- * Kept under 0xFFFF because the merge pass indexes slots with uint16_t. */
+ * Kept under 0xFFFF because the search tree names slots with uint16_t. */
 #define TASK_MAX_MMAP 65530
 /* What a task starts with.  Big enough that a normal program never grows the
  * table (a shell, an editor and an X client all sit well under this), small
@@ -142,24 +144,25 @@ extern uint32_t g_cpu_features_ext;
 // Defined in smp.c, set to 1 if only one CPU is active
 extern volatile uint32_t g_smp_up_mode;
 
+#define SPIN_NO_OWNER 0xFFFFFFFFu
+
 typedef struct spinlock {
 	volatile uint32_t locked; // 0 = unlocked, 1 = locked
-	volatile uint32_t
-		owner_cpu; // For debugging: CPU that holds lock (0xFFFFFFFF = none)
+	volatile uint32_t owner; // With DEBUG=1: the holder's task id
 	const char *name; // Lock name for debugging
 } spinlock_t;
 
 // Static initializer for spinlock
 #define SPINLOCK_INIT(n)                                          \
 	{                                                         \
-		.locked = 0, .owner_cpu = 0xFFFFFFFF, .name = (n) \
+		.locked = 0, .owner = SPIN_NO_OWNER, .name = (n) \
 	}
 
 // Initialize a spinlock at runtime
 static inline void spinlock_init(spinlock_t *lock, const char *name)
 {
 	lock->locked = 0;
-	lock->owner_cpu = 0xFFFFFFFF;
+	lock->owner = SPIN_NO_OWNER;
 	lock->name = name;
 }
 
@@ -220,6 +223,21 @@ typedef struct mm_rwsem {
 		.wdepth = 0, .w_wait = 0, .lock = SPINLOCK_INIT(n)    \
 	}
 
+/* With DEBUG=1 a lock knows the task that took it, and each task how many it
+ * holds: for lockdep_assert_held() and might_sleep(), see stack_guard.c. */
+#if defined(DEBUG) && defined(__LIKEOS_KERNEL_IMAGE__)
+void spin_debug_taken(spinlock_t *lock);
+void spin_debug_dropping(spinlock_t *lock);
+struct task;
+/* The count goes with the task: one that holds a lock with interrupts on can
+ * be preempted, and go on elsewhere. */
+void spin_debug_switch(struct task *prev, struct task *next);
+#else
+#define spin_debug_taken(lock) ((void)0)
+#define spin_debug_dropping(lock) ((void)0)
+#define spin_debug_switch(prev, next) ((void)0)
+#endif
+
 // Acquire spinlock (SMP-safe using atomic compare-and-swap)
 // On UP systems, we don't spin - interrupts must be disabled by caller
 static inline void spin_lock(spinlock_t *lock)
@@ -230,6 +248,7 @@ static inline void spin_lock(spinlock_t *lock)
 		// Just mark as locked for debugging/assertions
 		__asm__ volatile("" ::: "memory");
 		lock->locked = 1;
+		spin_debug_taken(lock);
 		return;
 	}
 	// SMP mode: actual spinlock with atomic CAS
@@ -244,6 +263,7 @@ static inline void spin_lock(spinlock_t *lock)
 				 : "memory", "cc");
 		if (old == 0) {
 			__asm__ volatile("" ::: "memory"); // Memory barrier
+			spin_debug_taken(lock);
 			return;
 		}
 		// Spin with PAUSE instruction (reduces power, improves SMP performance)
@@ -264,6 +284,7 @@ static inline int spin_trylock(spinlock_t *lock)
 	if (g_smp_up_mode) {
 		__asm__ volatile("" ::: "memory");
 		lock->locked = 1;
+		spin_debug_taken(lock);
 		return 1;
 	}
 	// SMP mode: actual atomic trylock
@@ -276,6 +297,7 @@ static inline int spin_trylock(spinlock_t *lock)
 			 : "memory", "cc");
 	if (old == 0) {
 		__asm__ volatile("" ::: "memory");
+		spin_debug_taken(lock);
 		return 1;
 	}
 	return 0;
@@ -290,7 +312,8 @@ static inline void spin_unlock(spinlock_t *lock)
 	// The release store must be the lock's LAST access: once `locked'
 	// reads 0 another CPU may take the lock and free the object that
 	// embeds it, so nothing may be written to the lock after it.
-	lock->owner_cpu = 0xFFFFFFFF;
+	spin_debug_dropping(lock);
+	lock->owner = SPIN_NO_OWNER;
 	__asm__ volatile(
 		"" ::
 			: "memory"); // compiler barrier (release semantics on x86)
@@ -306,13 +329,9 @@ static inline int spin_is_locked(spinlock_t *lock)
 // Save interrupt flags and disable interrupts
 static inline uint64_t local_irq_save(void)
 {
-	uint64_t flags;
-	__asm__ volatile("pushfq\n\t"
-			 "popq %0\n\t"
-			 "cli"
-			 : "=r"(flags)
-			 :
-			 : "memory");
+	uint64_t flags = arch_save_flags();
+
+	__asm__ volatile("cli" ::: "memory");
 	return flags;
 }
 
@@ -323,21 +342,13 @@ static inline uint64_t local_irq_save(void)
 // no.  (RFLAGS.IF, bit 9.)
 static inline int irqs_enabled(void)
 {
-	uint64_t flags;
-	__asm__ volatile("pushfq\n\t"
-			 "popq %0"
-			 : "=r"(flags)::"memory");
-	return (flags & (1ULL << 9)) != 0;
+	return (arch_save_flags() & (1ULL << 9)) != 0;
 }
 
 // Restore interrupt flags
 static inline void local_irq_restore(uint64_t flags)
 {
-	__asm__ volatile("pushq %0\n\t"
-			 "popfq"
-			 :
-			 : "r"(flags)
-			 : "memory", "cc");
+	arch_restore_flags(flags);
 }
 
 // Spinlock with interrupt save/restore (for use in interrupt handlers)
@@ -351,44 +362,6 @@ static inline void spin_unlock_irqrestore(spinlock_t *lock, uint64_t flags)
 {
 	spin_unlock(lock);
 	local_irq_restore(flags);
-}
-
-// ============================================================================
-// PREEMPTION CONTROL (Full Kernel Preemption)
-// ============================================================================
-
-// Global preemption counter.  Nothing raises it and the scheduler does not
-// consult it: it is only read (always 0) by code asking whether it may sleep.
-// The gate the scheduler honours is the per-CPU one in percpu.h
-// (percpu_preempt_disable/enable), with its own rules.
-extern volatile int g_preempt_count;
-
-// Disable kernel preemption (increment counter)
-static inline void preempt_disable(void)
-{
-	__asm__ volatile("" ::: "memory");
-	g_preempt_count++;
-	__asm__ volatile("" ::: "memory");
-}
-
-// Enable kernel preemption (decrement counter)
-static inline void preempt_enable(void)
-{
-	__asm__ volatile("" ::: "memory");
-	g_preempt_count--;
-	__asm__ volatile("" ::: "memory");
-}
-
-// Get current preemption count
-static inline int preempt_count_get(void)
-{
-	return g_preempt_count;
-}
-
-// Check if preemption is currently enabled
-static inline int preemption_enabled(void)
-{
-	return g_preempt_count == 0;
 }
 
 // ============================================================================
@@ -476,22 +449,47 @@ struct mm_dirty_ops; /* forward — driver-registered write tracking */
 typedef struct mmap_region {
 	uint64_t start; // Virtual start address
 	uint64_t length; // Length in bytes
+	/* The record's place in the table's search tree (kernel/mm/regions.h):
+	 * the slots of its children and its parent, the largest gap between
+	 * the records from here down, and the lowest and the highest address
+	 * of them.  Not to be touched by anything else.
+	 *
+	 * A lookup reads the first 24 bytes only, and there is no hole in the
+	 * record: fork copies them all, and `bool' has four bytes. */
+	uint16_t t_left;
+	uint16_t t_right;
+	uint16_t t_parent;
+	uint8_t t_height;
+	uint8_t in_use; // Whether this slot is used
+	uint64_t t_gap;
+	uint64_t t_lo;
+	uint64_t t_hi;
 	uint64_t prot; // Protection flags (PROT_READ, PROT_WRITE, PROT_EXEC)
 	uint64_t flags; // MAP_ANONYMOUS, MAP_PRIVATE, etc.
 	int fd; // File descriptor (-1 for anonymous)
-	uint64_t offset; // Offset in file
-	bool in_use; // Whether this slot is used
 	/* Demand paging: lazy regions have NO pages mapped up front; the
 	 * page-fault handler materialises them on first touch (zero-fill for
 	 * anonymous, page-in via `file` for file-backed).  `file` holds a
 	 * vfs reference so the mapping survives close(fd); fork adds a ref
 	 * per child, munmap/exec/exit release it. */
-	bool lazy;
-	struct vfs_file *file; // backing file (NULL for anonymous)
+	uint8_t lazy;
 	/* Device mapping (/dev/fb0): pages are device BAR memory mapped
 	 * eagerly with PAGE_DEVICE PTEs — never freed to the physical
 	 * allocator, shared (not copied) across fork. */
-	bool device;
+	uint8_t device;
+	/* A shared mapping of a descriptor that was not opened for writing:
+	 * it may never be made writable (mprotect refuses), as it could not
+	 * be mapped writable in the first place (mmap refuses).  Carried by
+	 * splits, forks and mremap with the rest of the record. */
+	uint8_t no_write;
+	/* A shared mapping of a regular file on a disk filesystem (ext4,
+	 * FAT32): its pages are this address space's own copies, so what the
+	 * processor writes into them (the dirty bit of each entry) is written
+	 * to `file' by msync, munmap, exec and exit -- see
+	 * mm_region_writes_back().  Carried with the rest of the record. */
+	uint8_t wb_file;
+	uint64_t offset; // Offset in file
+	struct vfs_file *file; // backing file (NULL for anonymous)
 	uint64_t device_phys; // physical base backing region start
 	/* Driver object whose pages this device mapping shows (registered
 	 * device nodes and anonymous device files); pinned per record via
@@ -513,18 +511,16 @@ typedef struct mmap_region {
 	 * tracker from whichever record they meet.  NULL for mappings
 	 * nothing watches.  See mm_dirty_ops in mm/memory.h. */
 	const struct mm_dirty_ops *dev_dirty;
-	/* A shared mapping of a descriptor that was not opened for writing:
-	 * it may never be made writable (mprotect refuses), as it could not
-	 * be mapped writable in the first place (mmap refuses).  Carried by
-	 * splits, forks and mremap with the rest of the record. */
-	bool no_write;
-	/* A shared mapping of a regular file on a disk filesystem (ext4,
-	 * FAT32): its pages are this address space's own copies, so what the
-	 * processor writes into them (the dirty bit of each entry) is written
-	 * to `file' by msync, munmap, exec and exit -- see
-	 * mm_region_writes_back().  Carried with the rest of the record. */
-	bool wb_file;
 } mmap_region_t;
+
+/* The search tree over a region table (kernel/mm/regions.h).  Slots count
+ * from 1, 0 is none.  Belongs to the table and goes with it. */
+struct mmap_tree {
+	uint16_t root;
+	uint16_t free; /* slots that were in use, linked by t_right */
+	uint16_t claimed; /* given out, not in use yet: given out again */
+	uint64_t bytes; /* all lengths together */
+};
 
 /* The user's registers as syscall_entry leaves them on the kernel stack.
  *
@@ -781,14 +777,18 @@ typedef struct task {
 	 * in a lifetime check; this makes the check independent of that. */
 	uint64_t incarnation;
 
-	/* Where this image's auxiliary vector sits on the user stack, set by
-	 * elf_setup_stack on every exec.  A debugger reads it through
+	/* Where this image's auxiliary vector sits on the user stack, set on
+	 * every exec.  A debugger reads it through
 	 * PTRACE_GETAUXV: AT_ENTRY compared against e_entry in the file is how
 	 * it works out the bias a position-independent executable was loaded
 	 * at, without which every symbol address it reports is an offset from
 	 * nowhere.  Zero on a task that has never exec'd. */
 	uint64_t auxv_addr;
 	uint64_t auxv_len;
+	/* And the image's other parts, for /proc. */
+	struct user_image image;
+	/* personality(2)'s value.  A thread's own; fork and exec keep it. */
+	uint32_t personality;
 
 	volatile int
 		exit_lock; // Atomic guard for sched_mark_task_exited (0=unlocked)
@@ -820,15 +820,22 @@ typedef struct task {
 	// User mode support
 	uint64_t user_stack_top; // User stack virtual address (for user tasks)
 	/* Size of that stack mapping.  Set on the exec paths beside
-	 * user_stack_top and reported through SYS_GETPROCMAPS: the stack is
-	 * mapped straight into the page tables rather than through the mmap
-	 * region table, so without this field userspace has no way to learn
-	 * its own main stack's extent -- which pthread_getattr_np() must
-	 * report (a conservative garbage collector scans exactly that range). */
+	 * user_stack_top and reported through SYS_GETPROCMAPS: it is how
+	 * userspace learns its own main stack's extent -- which
+	 * pthread_getattr_np() must report (a conservative garbage collector
+	 * scans exactly that range). */
 	uint64_t user_stack_size;
 	uint64_t
 		kernel_stack_top; // Kernel stack for syscalls/interrupts (for user tasks)
 	void *kernel_stack_base; // Kernel stack allocation base (for freeing)
+	/* The stack of a thread that belongs to the kernel, which its creator
+	 * gave it.  For stack traces: they read nothing outside of it. */
+	uint64_t kthread_stack;
+	uint64_t kthread_stack_size;
+	/* With DEBUG=1: the spinlocks held while it is not running, and the
+	 * depth of its non_block_start() sections. */
+	int debug_spins_held;
+	int debug_non_block;
 
 	/* Which program image the address space holds: raised by exec before
 	 * the old image goes and before a new one -- or new credentials --
@@ -1098,28 +1105,20 @@ typedef struct task {
 	 * pointer. */
 	mmap_region_t *mmap_regions;
 	uint32_t mmap_capacity;
-	/* One past the highest slot ever claimed.  The table only grows -- a
-	 * process that once had four thousand mappings keeps the slots after
-	 * it drops to forty -- and every lookup used to walk the whole
-	 * CAPACITY.  At ~100 bytes a slot that is hundreds of kilobytes read
-	 * per page fault, so a browser got slower the longer it ran and never
-	 * got faster again.  Never lowered, so it can be read without the
-	 * write lock: it is an upper bound, and nothing above it is in use. */
+	/* One past the highest slot ever claimed: what a walk over all slots
+	 * has to look at, and all of the table that means anything.  Lowered
+	 * by an exec only. */
 	uint32_t mmap_hwm;
 	/* The slot that answered the last lookup.  Faults arrive in runs
 	 * inside one mapping -- a heap being touched, a file being read -- so
 	 * testing this first answers most of them without a scan at all.  A
 	 * stale value costs nothing: it is re-checked against the address
-	 * before it is used. */
+	 * before it is used.  0: none. */
 	uint32_t mmap_hint;
-	/* Where mmap_find_gap() looks FIRST for a mapping with no address of
-	 * its own: the top of the window right under the last placement, or
-	 * the end of the range munmap released last.  Only ever a place to
-	 * look -- the window is checked against the table before it is used
-	 * -- so a stale or zero value costs one walk and nothing else.  Read
-	 * and written under the address-space write lock. */
-	uint64_t mmap_gap_hint;
-	uint64_t mmap_base; // Base address for mmap allocations
+	struct mmap_tree mmap_tree; /* finds a record by address */
+	uint64_t mmap_base; /* the lowest place given to a mapping so far */
+	uint64_t mmap_ceiling; /* the highest one there is: exec's choice */
+	uint32_t mmap_low_offset; /* the same for MAP_32BIT, below 2 GB */
 
 	/* Guards this address space: the region table above, mmap_base, brk,
 	 * and the page tables under `pml4`.  Only the THREAD-GROUP LEADER's
@@ -1251,6 +1250,10 @@ typedef struct task {
 	 * tracer's word is never taken for the value. */
 	uint64_t dr_addr[4];
 	uint64_t dr_status;
+	/* The trap flag in this task's user flags is a debugger's (one step
+	 * was asked for), not the program's own.  Written while the task is
+	 * stopped, and by the task itself. */
+	bool ptrace_step;
 	uint64_t dr_control;
 	volatile uint8_t dr_active;
 
@@ -1808,11 +1811,12 @@ static inline task_t *task_mm_owner(task_t *t)
 /* Register a lazy (demand-paged) region on a task — used by the ELF
  * loader for BSS ranges (file == NULL: zero-fill) and for demand-paged
  * executable/interpreter segments (file != NULL: page-in from `offset`).
- * Takes its own vfs reference on `file`.  Returns 0 on success, -1 if
- * the region table is full. */
-int task_register_lazy_region(task_t *task, uint64_t start, uint64_t length,
-			      uint64_t prot, struct vfs_file *file,
-			      uint64_t offset);
+ * Takes its own vfs reference on `file`.  Returns the record, or NULL when
+ * there is no memory for the region table. */
+mmap_region_t *task_register_lazy_region(task_t *task, uint64_t start,
+					 uint64_t length, uint64_t prot,
+					 struct vfs_file *file,
+					 uint64_t offset);
 
 // Preemptive scheduling API
 void sched_preempt(
@@ -2102,6 +2106,9 @@ int sched_signal_process_info(task_t *member, int pid, int sig,
 			      const siginfo_t *info);
 int sched_signal_process_from(task_t *member, int pid, int sig,
 			      task_t *sender);
+/* With the queue entry *node, its siginfo filled in: nothing is allocated.
+ * *node is NULL afterwards when the signal was queued with it. */
+int sched_signal_process_node(int pid, int sig, pending_signal_t **node);
 
 // Record the /sbin/init task (PID 1).  Once set, the scheduler protects it
 // from ordinary signals and panics if it ever exits.
@@ -2296,6 +2303,13 @@ void task_proc_reaped_child(task_t *parent, task_t *child, uint64_t *utime_us,
  * of a process answers alike -- they share the address space being protected. */
 int task_dumpable(task_t *t);
 void task_set_dumpable(task_t *t, int dumpable);
+
+/* A byte of a task's name when that comes from a file's: names are printed
+ * on terminals, and a file can have any. */
+static inline char task_comm_char(char c)
+{
+	return (unsigned char)c < 0x20 || c == 0x7f ? '?' : c;
+}
 
 /* Next value for task_t.incarnation.  Monotonic and 64-bit: it names one
  * occupant of a pid, so a stored (pid, incarnation) pair can tell "still the

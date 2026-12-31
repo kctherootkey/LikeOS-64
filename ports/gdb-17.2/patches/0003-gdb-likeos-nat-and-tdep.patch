@@ -145,6 +145,9 @@ separable from each other:
     bases at the end of `struct ptrace_regs', which is why the four offsets are
     22..25 rather than beside %cs and %ss: adding them there would have moved
     every register after them.
+  - A program is started without address randomization, through personality(2),
+    so that addresses repeat from run to run; `set disable-randomization off'
+    leaves it on.  A kernel without the call is asked once and left alone.
 
 diff -urN a/gdb/inflow.c b/gdb/inflow.c
 --- a/gdb/inflow.c
@@ -184,7 +187,7 @@ diff -urN a/gdb/inflow.c b/gdb/inflow.c
 diff -urN a/gdb/likeos-nat.c b/gdb/likeos-nat.c
 --- a/gdb/likeos-nat.c
 +++ b/gdb/likeos-nat.c
-@@ -0,0 +1,947 @@
+@@ -0,0 +1,981 @@
 +/* Native-dependent code for LikeOS/amd64.
 +
 +   This file is part of GDB.
@@ -221,13 +224,17 @@ diff -urN a/gdb/likeos-nat.c b/gdb/likeos-nat.c
 +#include "inf-ptrace.h"
 +#include "x86-nat.h"
 +#include "nat/x86-dregs.h"
++#include "nat/linux-personality.h"
 +#include "gdbthread.h"
 +#include "inferior.h"
 +#include "observable.h"
 +#include "gdbcore.h"
 +#include "progspace.h"
++#include "infrun.h"
 +
 +#include <sys/ptrace.h>
++#include <sys/syscall.h>
++#include <unistd.h>
 +
 +/* Where each register lives in `struct ptrace_regs' (<sys/ptrace.h>), indexed
 +   by gdb's own amd64 register numbering.
@@ -421,11 +428,27 @@ diff -urN a/gdb/likeos-nat.c b/gdb/likeos-nat.c
 +  return likeos_dr_get (inferior_ptid, DR_CONTROL);
 +}
 +
++/* Whether the kernel can start a program without randomizing its addresses.
++   Asked of the kernel itself: the C library's personality() answers on one
++   without the call as well.  */
++static bool
++likeos_have_personality (void)
++{
++  return syscall (SYS_personality, 0xffffffffUL) != -1;
++}
++
 +class likeos_nat_target final : public x86_nat_target<inf_ptrace_target>
 +{
 +public:
 +  void fetch_registers (struct regcache *, int) override;
 +  void store_registers (struct regcache *, int) override;
++
++  void create_inferior (const char *, const std::string &, char **,
++			int) override;
++  bool supports_disable_randomization () override
++  {
++    return likeos_have_personality ();
++  }
 +
 +  void attach (const char *, int) override;
 +  void resume (ptid_t, int, enum gdb_signal) override;
@@ -468,6 +491,20 @@ diff -urN a/gdb/likeos-nat.c b/gdb/likeos-nat.c
 +};
 +
 +static likeos_nat_target the_likeos_nat_target;
++
++/* The setting is inherited over fork and exec, so gdb puts it on itself
++   around the start: with it, a breakpoint address or a core of one run is
++   good in the next.  */
++void
++likeos_nat_target::create_inferior (const char *exec_file,
++				    const std::string &allargs, char **env,
++				    int from_tty)
++{
++  maybe_disable_address_space_randomization restore_personality
++    (disable_randomization && likeos_have_personality ());
++
++  inf_ptrace_target::create_inferior (exec_file, allargs, env, from_tty);
++}
 +
 +void
 +likeos_nat_target::fetch_registers (struct regcache *regcache, int regnum)

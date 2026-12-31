@@ -5,7 +5,9 @@
 # and the programs run under that loader.  Covers DT_RPATH, DT_RUNPATH,
 # $ORIGIN, LD_LIBRARY_PATH, RTLD_LOCAL scopes, more than 64 TLS modules with
 # id reuse, DT_RELR, TLS descriptors, STT_GNU_IFUNC, address-space
-# reservations, symbol versions (DT_VERSYM, DT_VERDEF, DT_VERNEED, dlvsym),
+# reservations, placement (alignment, refusal without room, random places,
+# nothing left after dlclose),
+# symbol versions (DT_VERSYM, DT_VERDEF, DT_VERNEED, dlvsym),
 # object lifetime (constructor and destructor order, unloading, identity by file, static TLS in running threads, dl_iterate_phdr callbacks
 # that close and open, DT_SYMBOLIC, large alignment), LD_PRELOAD and dlopen
 # failure paths (nothing left behind: objects, mappings, TLS module ids,
@@ -50,8 +52,7 @@ grep -q 'movq    \$158, %rax' $T/rtld/rtld_entry.S || {
 }
 RCF="-Wall -Wextra -Werror -O2 -fPIC -fno-builtin -fstack-protector-strong \
  -nostdlib -nostdinc -ffreestanding -mno-red-zone -mcmodel=small \
- -fvisibility=hidden -DRTLD_LIB_BASE=0x200000000000ULL \
- -DRTLD_PACKAGE_LIB_DIR=\"$T/pkg/\""
+ -fvisibility=hidden -DRTLD_PACKAGE_LIB_DIR=\"$T/pkg/\""
 (cd $T/rtld &&
  run cc $RCF -c -o rtld.o rtld.c &&
  run cc $RCF -c -o rtld_stack_chk.o rtld_stack_chk.c &&
@@ -186,6 +187,8 @@ done
 # ---- reservations ----
 prog $T/bin/t_reserve $S/t_reserve.c \
 	-Wl,--enable-new-dtags,-rpath,'$ORIGIN/../sc'
+prog $T/bin/t_place $S/t_place.c \
+	-Wl,--enable-new-dtags,-rpath,'$ORIGIN/../sc:$ORIGIN/../lf'
 
 # ---- object lifetime ----
 L=$T/lf
@@ -315,13 +318,35 @@ if ! (cd $T && run taskset -c 0,1 $T/bin/t_fail $F); then
 	fail=1
 fi
 for t in t_rpath t_runpath t_scope t_tls t_tlsdesc t_ifunc t_ifunc_now \
-	t_relr t_reserve t_life t_ver_old t_ver_old_now t_ver_old2 t_ver_new \
+	t_relr t_reserve t_place t_life t_ver_old t_ver_old_now t_ver_old2 t_ver_new \
 	t_ver_new2 t_ver_unref t_ver_nover t_ver_base; do
 	if ! (cd $T && LD_LIBRARY_PATH=$T/pb run taskset -c 0,1 $T/bin/$t); then
 		echo "FAILED: $t"
 		fail=1
 	fi
 done
+# Every start puts the libraries and the loader somewhere else, and with the
+# host's randomisation off at the same place.
+places() {
+	i=0
+	while [ $i -lt 20 ]; do
+		run "$@" $T/bin/t_place addr || echo failed
+		i=$((i + 1))
+	done | sort -u | tee $T/places | cut -d' ' -f1 | sort -u | wc -l
+}
+if [ "$(cat /proc/sys/kernel/randomize_va_space)" != 0 ]; then
+	n=$(places)
+	echo "t_place: 20 starts, $n places of a library"
+	if [ "$n" -lt 18 ] || grep -q failed $T/places; then
+		echo "FAILED: libraries are not at random places"
+		fail=1
+	fi
+fi
+n=$(places setarch -R)
+if [ "$n" -ne 1 ] || grep -q failed $T/places; then
+	echo "FAILED: $n places without randomisation"
+	fail=1
+fi
 # LD_PRELOAD: none, one, and a list (spaces and colons) naming one that does
 # not exist, which is reported and skipped.
 preload_runs() {

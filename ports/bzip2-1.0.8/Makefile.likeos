@@ -48,7 +48,7 @@ CFLAGS = -O2 -nostdlib -nostdinc -fstack-protector-strong \
 	-Werror=implicit-function-declaration -Werror=implicit-int \
 	-Wall -Winline
 
-LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T ../../user/bin/user_dyn.lds --build-id=sha1 --hash-style=gnu \
 	-z now -z relro -z noexecstack -rpath /lib \
 	-dynamic-linker /lib/ld-likeos.so -L$(LIBC_DIR) -L$(RTLD_DIR)
 CRT1 = $(LIBC_DIR)/crt1.o

@@ -21,12 +21,12 @@ LIBC_DIR = ../libc
 
 # Userland flags plus -fPIC.  Symbols are hidden by default; the udev_* API
 # is exported explicitly (LUDEV_EXPORT), so internals never become ABI.
-CFLAGS = -Wall -Wextra -Werror -O2 -nostdlib -fno-builtin -ffreestanding \
+CFLAGS = -Wall -Wextra -Werror -O2 -g -nostdlib -fno-builtin -ffreestanding \
          -fstack-protector-strong -mno-red-zone -fPIC -fvisibility=hidden \
          -fno-strict-aliasing -D__LIKEOS__ -D_GNU_SOURCE \
          -Iinclude -Isrc -I$(LIBC_DIR)/include
 
-LDFLAGS = -shared -nostdlib -Bsymbolic --hash-style=gnu -z relro \
+LDFLAGS = -shared -nostdlib -Bsymbolic --build-id=sha1 --hash-style=gnu -z relro \
           -soname libudev.so.1 -L$(LIBC_DIR) -lc
 
 SRC = src/udev.c src/input.c src/device.c src/sysdev.c src/monitor.c src/enumerate.c
@@ -43,7 +43,7 @@ libudev.so: libudev.so.1
 
 $(OBJ): $(HDRS)
 
-src/%.o: src/%.c
+src/%.o: src/%.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # ---- host tests -------------------------------------------------------------

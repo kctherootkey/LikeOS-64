@@ -15,30 +15,20 @@
 #include <kernel/mm/rwsem.h>
 #include <kernel/fs/vfs.h>
 #include <kernel/ke/smp.h>
+#include <kernel/mm/layout.h>
+#include <kernel/mm/regions.h>
 #include <kernel/mm/reserve.h>
 
 #define MREMAP_MAYMOVE 1
 #define MREMAP_FIXED 2
 #define MREMAP_DONTUNMAP 4
 
-static int range_is_free(task_t *cur, uint64_t start, uint64_t len)
-{
-	for (uint32_t i = 0; i < cur->mmap_capacity; i++) {
-		mmap_region_t *r = &cur->mmap_regions[i];
-
-		if (!r->in_use)
-			continue;
-		if (start < r->start + r->length && r->start < start + len)
-			return 0;
-	}
-	return 1;
-}
-
 /* Carry [old, old+len) to `new': every present PTE is re-created at the
  * new address with the same bits and cleared at the old one.  Pages that
  * were never faulted in stay absent, which the new region's `lazy' flag
- * accounts for. */
-static void move_ptes(task_t *cur, uint64_t old, uint64_t new, uint64_t len)
+ * accounts for.  False: no memory for page tables, and every page is back
+ * where it was. */
+static bool move_ptes(task_t *cur, uint64_t old, uint64_t new, uint64_t len)
 {
 	/* Unpopulated page-table subtrees of the source are stepped over. */
 	for (uint64_t off = mm_pt_next_table(cur->pml4, old, old + len) - old;
@@ -52,13 +42,17 @@ static void move_ptes(task_t *cur, uint64_t old, uint64_t new, uint64_t len)
 			continue;
 		uint64_t entry = *pte;
 
-		mm_map_page_in_address_space(cur->pml4, new + off,
-					     entry & PTE_ADDR_MASK,
-					     entry & ~PTE_ADDR_MASK);
+		if (!mm_set_page_in_address_space(cur->pml4, new + off,
+						  entry & PTE_ADDR_MASK,
+						  entry & ~PTE_ADDR_MASK)) {
+			move_ptes(cur, new, old, off);
+			return false;
+		}
 		*pte = 0;
 	}
 	/* Both ranges changed on every CPU running this address space. */
 	smp_tlb_shootdown_mm_sync(virt_to_phys(cur->pml4));
+	return true;
 }
 
 static int64_t sys_mremap_locked(uint64_t old_addr, uint64_t old_size,
@@ -77,11 +71,13 @@ static int64_t sys_mremap_locked(uint64_t old_addr, uint64_t old_size,
 		return -EINVAL;
 	if (old_addr & (PAGE_SIZE - 1))
 		return -EINVAL;
+	if (old_addr >= TASK_SIZE || old_size > TASK_SIZE - old_addr)
+		return -EFAULT;
+	if (new_size > TASK_SIZE)
+		return -ENOMEM;
 	old_size = PAGE_ALIGN(old_size);
 	new_size = PAGE_ALIGN(new_size);
 	if (new_size == 0)
-		return -EINVAL;
-	if (old_addr + old_size < old_addr || old_addr + new_size < old_addr)
 		return -EINVAL;
 
 	mmap_region_t *r = mm_find_mmap_region(cur, old_addr);
@@ -94,7 +90,7 @@ static int64_t sys_mremap_locked(uint64_t old_addr, uint64_t old_size,
 		return -EFAULT;
 	if (r->device)
 		return -EINVAL; /* device windows do not move */
-	if ((flags & MREMAP_DONTUNMAP) && (r->file || !(r->flags & MAP_PRIVATE)))
+	if ((flags & MREMAP_DONTUNMAP) && (r->file || (r->flags & MAP_SHARED)))
 		return -EINVAL;
 
 	/* The size the mapping grows to meets the bounds a new mapping of
@@ -108,9 +104,10 @@ static int64_t sys_mremap_locked(uint64_t old_addr, uint64_t old_size,
 
 	/* Shrinking in place: give back the tail. */
 	if (!(flags & MREMAP_FIXED) && new_size <= old_size) {
-		if (new_size < old_size)
-			mm_unmap_range_and_regions(cur, old_addr + new_size,
-						   old_size - new_size);
+		if (new_size < old_size &&
+		    mm_unmap_range_and_regions(cur, old_addr + new_size,
+					       old_size - new_size) < 0)
+			return -ENOMEM;
 		return (int64_t)old_addr;
 	}
 
@@ -120,9 +117,10 @@ static int64_t sys_mremap_locked(uint64_t old_addr, uint64_t old_size,
 	 * space beyond it is unclaimed. */
 	if (!(flags & MREMAP_FIXED) &&
 	    old_addr + old_size == r->start + r->length &&
-	    range_is_free(cur, old_addr + old_size, grow) &&
-	    old_addr + new_size < 0x0000800000000000ULL) {
-		r->length += grow;
+	    user_range_valid(old_addr, new_size) &&
+	    mm_range_is_free(cur, old_addr + old_size, old_addr + new_size) &&
+	    !meets_stack_guard(cur, old_addr + old_size, old_addr + new_size)) {
+		mm_region_resize(cur, r, r->start, r->length + grow);
 		/* The new tail has no pages: it must be demand-faulted. */
 		r->lazy = true;
 		mm_merge_region_neighbours(cur, r);
@@ -138,18 +136,15 @@ static int64_t sys_mremap_locked(uint64_t old_addr, uint64_t old_size,
 	if (flags & MREMAP_FIXED) {
 		if (new_addr & (PAGE_SIZE - 1))
 			return -EINVAL;
-		if (new_addr < 0x10000 || new_addr + new_size < new_addr ||
-		    new_addr + new_size > 0x0000800000000000ULL)
+		if (!user_range_valid(new_addr, new_size))
 			return -EINVAL;
 		if (new_addr < old_addr + old_size && old_addr < new_addr + new_size)
 			return -EINVAL; /* overlaps the source */
-		mm_unmap_range_and_regions(cur, new_addr, new_size);
+		if (mm_unmap_range_and_regions(cur, new_addr, new_size) < 0)
+			return -ENOMEM;
 		dest = new_addr;
 	} else {
 		/* The top-down first fit sys_mmap uses (kernel/mm/mmap.c).
-		 * This was a second copy of the cursor that replaced, with the
-		 * same fault: it never looked at the table, so a realloc that
-		 * moved a large block could put it down on a shared library.
 		 * The source range is still recorded while the destination is
 		 * chosen, so the two can never overlap. */
 		dest = mmap_find_gap(cur, new_size);
@@ -159,13 +154,22 @@ static int64_t sys_mremap_locked(uint64_t old_addr, uint64_t old_size,
 			cur->mmap_base = dest;
 	}
 
+	/* When the source ends inside its record, what follows it needs one of
+	 * its own.  Now, while there is a way back. */
+	bool unmap_old = old_size && !(flags & MREMAP_DONTUNMAP);
+
+	if (unmap_old && !mm_region_split(cur, old_addr + old_size))
+		return -ENOMEM;
+
 	/* A fresh record for the destination, carrying the source's
 	 * attributes; claimed only now, after the teardown above, for the
 	 * reason sys_mmap gives. */
 	mmap_region_t *nr = mm_alloc_mmap_region(cur);
 
-	if (!nr)
+	if (!nr) {
+		mm_merge_regions_in(cur, old_addr, old_addr + old_size);
 		return -ENOMEM;
+	}
 	/* mm_alloc_mmap_region may have grown the table; re-find the source. */
 	r = mm_find_mmap_region(cur, old_addr);
 	if (!r)
@@ -185,19 +189,24 @@ static int64_t sys_mremap_locked(uint64_t old_addr, uint64_t old_size,
 	nr->device_phys = 0;
 	nr->dev_obj = NULL;
 	mm_region_ref_hold(nr);
-	nr->in_use = true;
+	mm_region_insert(cur, nr);
 
 	uint64_t carry = old_size < new_size ? old_size : new_size;
 
-	move_ptes(cur, old_addr, dest, carry);
+	if (!move_ptes(cur, old_addr, dest, carry)) {
+		mm_unmap_range_and_regions(cur, dest, new_size);
+		mm_merge_regions_in(cur, old_addr, old_addr + old_size);
+		return -ENOMEM;
+	}
 
 	/* The source range: gone (its PTEs are already cleared, so only the
 	 * record is released), or kept as an empty mapping with
 	 * MREMAP_DONTUNMAP. */
-	if (old_size && !(flags & MREMAP_DONTUNMAP))
+	if (unmap_old)
 		mm_unmap_range_and_regions(cur, old_addr, old_size);
 	else if (old_size)
 		r->lazy = true;
+	mm_merge_regions_in(cur, dest, dest + new_size);
 
 	return (int64_t)dest;
 }

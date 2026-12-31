@@ -1,0 +1,110 @@
+SETARCH(1)                       User Commands                      SETARCH(1)
+
+NAME
+       setarch - run a program with another personality
+
+SYNOPSIS
+       setarch [ARCH] [OPTION]... [PROGRAM [ARGUMENT]...]
+       x86_64 [OPTION]... [PROGRAM [ARGUMENT]...]
+
+DESCRIPTION
+       Set the personality of ARCH, with the flags the options add, and run
+       PROGRAM.  What PROGRAM starts inherits it.  Without PROGRAM the shell
+       /bin/sh is started.
+
+       ARCH is x86_64 or linux64 for the native personality, or linux32,
+       i386 or i686 for PER_LINUX32.  It is not given when the program is
+       started under one of these names, and can be left out when an option
+       switches a flag on.
+
+       PER_LINUX32 is only recorded and inherited: LikeOS has no 32-bit
+       programs, and uname(1) goes on to report x86_64.  As i386 and i686
+       ask for just that to change, they end with an error; linux32 does
+       not.
+       -R, --addr-no-randomize
+              Every program is given random addresses each time it is
+              started: for its image, the libraries, the stack, the heap and
+              all other memory.  With this option PROGRAM is not, so that
+              every start gets the same addresses, which helps in debugging.
+              A program that gains privileges (set-user-ID, set-group-ID) is
+              given random addresses all the same.
+
+       -B, --32bit
+              switch on ADDR_LIMIT_32BIT
+
+       -F, --fdpic-funcptrs
+              switch on FDPIC_FUNCPTRS
+
+       -I, --short-inode
+              switch on SHORT_INODE
+
+       -L, --addr-compat-layout
+              switch on ADDR_COMPAT_LAYOUT
+
+       -S, --whole-seconds
+              switch on WHOLE_SECONDS
+
+       -T, --sticky-timeouts
+              switch on STICKY_TIMEOUTS
+
+       -X, --read-implies-exec
+              switch on READ_IMPLIES_EXEC
+
+       -Z, --mmap-page-zero
+              switch on MMAP_PAGE_ZERO
+
+       -3, --3gb
+              switch on ADDR_LIMIT_3GB
+
+       --4gb  ignored
+
+       --uname-2.6
+              switch on UNAME26
+
+       These flags, from -B on, are recorded and inherited like the others,
+       but nothing in LikeOS acts on them.
+
+       -v, --verbose
+              say what the options after this one switch on and what is run
+
+       --show[=PERSONALITY]
+              print the current personality, or the one given as a
+              hexadecimal number, and exit
+
+       --list
+              print the known architectures and exit
+
+       -h, --help
+              display this help and exit
+
+       -V, --version
+              output version information and exit
+
+EXIT STATUS
+       126    if PROGRAM was found but could not be run
+
+       127    if PROGRAM was not found
+
+       1      if the personality could not be set, ARCH is unknown or not
+              possible, the options are wrong, or neither ARCH nor a flag is
+              given
+
+       Otherwise the exit status is that of PROGRAM.
+
+FILES
+       /proc/sys/kernel/randomize_va_space
+              the setting for the whole system: 0 no random addresses, 1
+              random addresses except for the heap, 2 for the heap too (the
+              default)
+
+EXAMPLES
+       setarch -R gdbserver :2345 ./program
+              debug a program whose addresses stay the same
+
+       setarch -R bash
+              a shell whose commands all run without random addresses
+
+SEE ALSO
+       env(1), gdb(1), gdbserver(1), personality(2)
+
+LikeOS                         2026-12-30                         SETARCH(1)

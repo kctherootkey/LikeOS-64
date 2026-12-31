@@ -12,8 +12,7 @@
  *     that parks on a wait channel spins (yielding) until a wake claims it
  *     BLOCKED -> READY, as the scheduler's wake does;
  *   - spinlocks are the kernel's own, in SMP mode (real compare-and-swap);
- *     the "cli" of spin_lock_irqsave traps in user mode and the test
- *     program steps over it;
+ *     the "cli" of spin_lock_irqsave is left out (prelude.h);
  *   - the device is a legacy block device whose read, write and flush go
  *     to the test program (host_dev_*), which keeps the image file;
  *   - a mount is set up and taken down the way kernel/fs/mount.c does it.
@@ -39,6 +38,9 @@ extern const vfs_fstype_t ext4_fstype;
 /* ---- globals the sources refer to ----------------------------------------- */
 
 uint64_t g_direct_map_bytes = ~0ull;
+/* The direct map lies at its fixed place here. */
+__asm__(".globl __physmap_base\n"
+	".set __physmap_base, 0xFFFF880000000000");
 vfs_superblock_t *g_root_sb;
 volatile uint32_t g_smp_up_mode;
 
@@ -129,6 +131,12 @@ void spin_report_stall(spinlock_t *lock)
 {
 	(void)lock;
 	kprintf("kglue: spinlock held for a long time\n");
+}
+
+void bug_report_atomic_sleep(const char *file, int line, const char *func)
+{
+	kprintf("BUG: sleeping function called from invalid context at %s:%d %s()\n",
+		file, line, func);
 }
 
 /* ---- memory ------------------------------------------------------------- */
@@ -393,8 +401,10 @@ void sched_schedule(void)
 	while (t && __atomic_load_n(&t->state, __ATOMIC_SEQ_CST) ==
 			    TASK_BLOCKED)
 		host_yield();
-	if (t)
+	if (t) {
 		__atomic_store_n(&t->state, TASK_RUNNING, __ATOMIC_SEQ_CST);
+		t->wait_channel = NULL;
+	}
 }
 
 void sched_yield_in_kernel(void)
@@ -416,11 +426,10 @@ void sched_wake_channel(void *ch)
 
 		if (!t || t->wait_channel != ch)
 			continue;
-		if (__atomic_compare_exchange_n(&t->state, &blocked,
-						TASK_READY, 0,
-						__ATOMIC_SEQ_CST,
-						__ATOMIC_SEQ_CST))
-			t->wait_channel = NULL;
+		/* Nothing of the task is written after the claim: it may be
+		 * asleep again already, and would lose its new channel. */
+		__atomic_compare_exchange_n(&t->state, &blocked, TASK_READY, 0,
+					    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 	}
 }
 
@@ -665,11 +674,34 @@ void kg_abandon(kg_mount *k)
 
 /* ---- files -------------------------------------------------------------------- */
 
-static unsigned char kg_pat(unsigned seed, unsigned long off)
+__attribute__((always_inline, no_sanitize("address", "undefined")))
+static inline unsigned char kg_pat(unsigned seed, unsigned long off)
 {
 	unsigned long x = (off >> 9) * 2654435761ul + seed * 40503ul;
 
 	return (unsigned char)(x ^ (x >> 13) ^ off);
+}
+
+/* The two loops over every byte of every file, inside `buf': built without
+ * the sanitizers, they take a tenth of the time. */
+#define KG_PLAIN \
+	__attribute__((noinline, no_sanitize("address", "undefined"), \
+		       optimize("O2")))
+
+KG_PLAIN static void kg_pat_fill(unsigned char *buf, unsigned long n,
+				 unsigned seed, unsigned long off)
+{
+	for (unsigned long i = 0; i < n; i++)
+		buf[i] = kg_pat(seed, off + i);
+}
+
+KG_PLAIN static int kg_pat_same(const unsigned char *buf, unsigned long n,
+				unsigned seed, unsigned long off)
+{
+	for (unsigned long i = 0; i < n; i++)
+		if (buf[i] != kg_pat(seed, off + i))
+			return 0;
+	return 1;
 }
 
 int kg_write_file(kg_mount *k, const char *path, unsigned long size,
@@ -690,8 +722,7 @@ int kg_write_file(kg_mount *k, const char *path, unsigned long size,
 		unsigned long n = size - done < 65536 ? size - done : 65536;
 		long w;
 
-		for (unsigned long i = 0; i < n; i++)
-			buf[i] = kg_pat(seed, done + i);
+		kg_pat_fill(buf, n, seed, done);
 		w = m->ops->write(f, buf, (long)n);
 		if (w <= 0) {
 			r = w < 0 ? (int)w : ST_IO;
@@ -731,11 +762,8 @@ int kg_check_file(kg_mount *k, const char *path, unsigned long size,
 		}
 		if (got == 0)
 			break;
-		for (long i = 0; i < got; i++)
-			if (buf[i] != kg_pat(seed, done + (unsigned long)i)) {
-				r = ST_IO;
-				break;
-			}
+		if (!kg_pat_same(buf, (unsigned long)got, seed, done))
+			r = ST_IO;
 		done += (unsigned long)got;
 		if (r != ST_OK || done > size)
 			break;
@@ -834,13 +862,13 @@ int kg_resize_window(kg_mount *k)
 			       __ATOMIC_SEQ_CST) != 0;
 }
 
-long kg_journal_spare(kg_mount *k, unsigned batch)
+long kg_journal_spare(kg_mount *k, unsigned running, unsigned batch)
 {
 	ext4_fs_t *fs = ext4_fs_of(&k->m);
 	long n = 0;
 	unsigned keep;
 
-	keep = fs->st->txn.n > batch ? fs->st->txn.n : batch;
+	keep = fs->st->txn.n > running ? fs->st->txn.n : running;
 	for (unsigned i = keep; i < fs->st->txn.cap; i++)
 		n += fs->st->txn.data[i] != NULL;
 	keep = fs->st->ckpt.n > batch ? fs->st->ckpt.n : batch;

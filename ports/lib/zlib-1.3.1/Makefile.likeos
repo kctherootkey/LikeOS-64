@@ -53,7 +53,7 @@ all: $(ABS_BUILD)/$(TARGET)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(ABS_BUILD)/$(TARGET): $(OBJS) | $(ABS_BUILD)
-	$(LD) -shared -nostdlib -Bsymbolic-functions --hash-style=gnu \
+	$(LD) -shared -nostdlib -Bsymbolic-functions --build-id=sha1 --hash-style=gnu \
 	    -soname $(SONAME) \
 	    -o $@ \
 	    $(OBJS)

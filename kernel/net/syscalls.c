@@ -1474,7 +1474,8 @@ int64_t sys_recvfrom(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_
 			return -EFAULT;
 		return ret;
 	}
-	struct sockaddr_in kaddr;
+	/* a stream does not fill it in */
+	struct sockaddr_in kaddr = { 0 };
 	socklen_t kaddrlen = sizeof(struct sockaddr_in);
 	int ret = sock_recvfrom(idx, (void *)a2, (size_t)a3, (int)a4,
 				&kaddr, &kaddrlen);
@@ -2261,7 +2262,8 @@ int64_t sys_net_getinfo(uint64_t a1, uint64_t a2, uint64_t a3)
 			(size_t)max_entries * sizeof(net_route_info_t);
 		if (!validate_user_ptr(a2, sz))
 			return -EFAULT;
-		net_route_info_t kbuf[32];
+		/* zeros: there is room between and behind the fields */
+		net_route_info_t kbuf[32] = { 0 };
 		int n = max_entries > 32 ? 32 : max_entries;
 		int count = net_get_route_table(kbuf, n);
 		copy_to_user((void *)a2, kbuf,
@@ -2273,7 +2275,7 @@ int64_t sys_net_getinfo(uint64_t a1, uint64_t a2, uint64_t a3)
 			(size_t)max_entries * sizeof(net_tcp_info_t);
 		if (!validate_user_ptr(a2, sz))
 			return -EFAULT;
-		net_tcp_info_t kbuf[64];
+		net_tcp_info_t kbuf[64] = { 0 };
 		int n = max_entries > 64 ? 64 : max_entries;
 		int count = net_get_tcp_connections(kbuf, n);
 		copy_to_user((void *)a2, kbuf,
@@ -2285,7 +2287,7 @@ int64_t sys_net_getinfo(uint64_t a1, uint64_t a2, uint64_t a3)
 			(size_t)max_entries * sizeof(net_udp_info_t);
 		if (!validate_user_ptr(a2, sz))
 			return -EFAULT;
-		net_udp_info_t kbuf[64];
+		net_udp_info_t kbuf[64] = { 0 };
 		int n = max_entries > 64 ? 64 : max_entries;
 		int count = net_get_udp_sockets(kbuf, n);
 		copy_to_user((void *)a2, kbuf,
@@ -2297,7 +2299,7 @@ int64_t sys_net_getinfo(uint64_t a1, uint64_t a2, uint64_t a3)
 			(size_t)max_entries * sizeof(net_iface_info_t);
 		if (!validate_user_ptr(a2, sz))
 			return -EFAULT;
-		net_iface_info_t kbuf[8];
+		net_iface_info_t kbuf[8] = { 0 };
 		int n = max_entries > 8 ? 8 : max_entries;
 		int count = net_get_iface_info(kbuf, n);
 		copy_to_user((void *)a2, kbuf,

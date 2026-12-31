@@ -123,6 +123,7 @@ build_variant() {
 	# the kernel's own formatter, out of console.c
 	{
 		echo '#include <kernel/io/console.h>'
+		echo '#include <kernel/io/pointer.h>'
 		echo '#define SIZE_MAX ((size_t)-1)'
 		echo 'static void console_putchar_unlocked(char c) { (void)c; }'
 		echo '#define va_start(ap, last) __builtin_va_start(ap, last)'
@@ -132,7 +133,7 @@ build_variant() {
 	} > "$bdir/kfmt.c"
 	local srcs f o objs=""
 	# the page-use registry the skb page fragments count in
-	srcs="$(net_sources) $KROOT/kernel/mm/page_use.c host/net/kstubs.c host/net/glue.c host/net/kt_core.c host/net/kt_ip.c host/net/kt_tcp.c host/net/kt_tcp2.c host/net/kt_tcp3.c host/net/kt_netlink.c host/net/kt_skb.c $bdir/kfmt.c"
+	srcs="$(net_sources) $KROOT/kernel/mm/page_use.c $KROOT/kernel/io/pointer.c host/ksyms/nosyms.c host/net/kstubs.c host/net/glue.c host/net/kt_core.c host/net/kt_ip.c host/net/kt_tcp.c host/net/kt_tcp2.c host/net/kt_tcp3.c host/net/kt_netlink.c host/net/kt_skb.c $bdir/kfmt.c"
 	# compile the instance once (-j2); the object is instantiated twice
 	local pids="" fails=0 n=0
 	for f in $srcs; do

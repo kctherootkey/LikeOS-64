@@ -238,9 +238,6 @@ void net_init(void)
 {
 	kprintf("NET: Initializing network subsystem\n");
 
-	// Initialize CSPRNG first (needed by TCP, DHCP, etc.)
-	random_init();
-
 	// The packet pools, the timer wheel, the transmit (NET_TX) and
 	// receive (NET_RX, backlog) halves of the device core.  Before any
 	// send/receive path runs.

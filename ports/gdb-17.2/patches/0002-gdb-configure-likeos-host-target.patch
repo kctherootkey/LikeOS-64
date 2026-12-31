@@ -39,7 +39,7 @@ them to sniff.
 
 --- a/gdb/configure.nat
 +++ b/gdb/configure.nat
-@@ -74,6 +74,27 @@
+@@ -74,6 +74,28 @@
      obsd*)
  	NATDEPFILES='fork-child.o nat/fork-inferior.o inf-ptrace.o'
  	;;
@@ -48,7 +48,8 @@ them to sniff.
 +	# Its ptrace(2) takes the same requests with the same arguments, so
 +	# inf-ptrace.c needs no adaptation; only the register layout is local,
 +	# and that lives in likeos-nat.c.
-+	NATDEPFILES='fork-child.o nat/fork-inferior.o inf-ptrace.o'
++	NATDEPFILES='fork-child.o nat/fork-inferior.o inf-ptrace.o \
++		nat/linux-personality.o'
 +	case ${gdb_host_cpu} in
 +	    i386)
 +		# amd64-nat.o carries the register-map machinery the offset

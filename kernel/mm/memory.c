@@ -10,14 +10,19 @@
 #include <kernel/mm/slab.h>
 #include <kernel/ke/sched.h> // For spinlock_t
 #include <kernel/mm/rwsem.h> // address-space semaphore
+#include <kernel/dev/rand/random.h> // siphash_2_4
 #include <kernel/uapi/bug.h>
 #include <kernel/fs/pagecache.h> // pagecache_get_stats for memstat breakdown
+#include <kernel/mm/vmalloc.h>
 #include <kernel/mm/vmscan.h>
 #include <kernel/fs/vfs.h> // demand paging: file-backed page-in
 #include <kernel/ke/syscall.h> // PROT_* for lazy region protection
 #include <kernel/ke/timer.h> // timer_get_precise_us: the slow-fault detector
 #include <kernel/ke/hrtimer.h> // hrtimer_sleep_until: waiting for a killed process's memory
 #include <kernel/ke/signal.h> // signal_pending: the allocation's owner may be the victim
+#include <kernel/mm/regions.h> // the region table's search tree
+#include <kernel/mm/layout.h> // TASK_SIZE
+#include <kernel/mm/pti.h>
 #include <kernel/mm/reserve.h> // PROT_NONE entries, stepping over absent tables
 
 // Enable SLAB allocator (comment out to use legacy fixed-size heap)
@@ -118,23 +123,6 @@ static spinlock_t mm_refcount_lock = SPINLOCK_INIT("mm_refcount");
 // Kernel PML4 - saved at init time, used when destroying current address space
 static uint64_t g_kernel_pml4_phys = 0;
 
-// ============================================================================
-// KERNEL STACK GUARD PAGE ALLOCATOR — static state
-// ============================================================================
-#define KSTACK_MAX_RECYCLED 256
-
-static uint64_t kstack_virt_next = KSTACK_VIRT_BASE;
-/* A freed slot and its size (guard page included).  Stacks come in several
- * sizes, and a slot is reused only for a stack of exactly its size: a larger
- * one would be mapped over the next slot's guard page and stack. */
-struct kstack_slot {
-	uint64_t base;
-	uint64_t total;
-};
-static struct kstack_slot kstack_recycled[KSTACK_MAX_RECYCLED];
-static unsigned int kstack_recycled_count = 0;
-static spinlock_t kstack_virt_lock = SPINLOCK_INIT("kstack_virt");
-
 // Forward declaration for page_to_index (used in COW handler before definition)
 static inline uint64_t page_to_index(uint64_t phys_addr);
 
@@ -186,13 +174,10 @@ static struct {
 	uint64_t memory_start; // Start of manageable memory
 	uint64_t memory_end; // End of manageable memory
 
-	// Page reference counting for COW
-	uint16_t *page_refcounts; // Reference count per physical page
-	uint64_t refcount_array_size; // Size in bytes
+	uint64_t page_refs_bytes; // Mapped at PAGE_REFS
 
 	// Virtual memory management
 	uint64_t *pml4_table; // Page Map Level 4 table
-	uint64_t next_virtual_addr; // Next available virtual address
 
 	// Heap management
 	heap_block_t *heap_start; // Start of heap
@@ -206,6 +191,10 @@ static struct {
 	// Statistics
 	memory_stats_t stats; // Memory statistics
 } mm_state = { 0 };
+
+/* Page reference counting for COW: one for each physical page under
+ * management, at an address of its own. */
+#define PAGE_REFS ((uint16_t *)PAGEREF_BASE)
 
 #if MM_LEAK_INSTRUMENTATION
 #define LEAK_INC(v) __sync_fetch_and_add(&(v), 1)
@@ -353,10 +342,23 @@ static void set_cr3(uint64_t cr3)
 	__asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
 
+/* Let this CPU use another address space, or the kernel's own table. */
+static void load_address_space(uint64_t pml4_phys)
+{
+	if (pti_on())
+		pti_load(pml4_phys);
+	else
+		set_cr3(pml4_phys);
+}
+
 // Flush TLB for specific address (SMP-safe: flushes on all CPUs)
 void mm_flush_tlb(uint64_t virtual_addr)
 {
 	WARN_ON(virtual_addr == 0);
+	if (pti_on()) {
+		pti_flush_page(virtual_addr);
+		return;
+	}
 	__asm__ volatile("invlpg (%0)" : : "r"(virtual_addr) : "memory");
 	// SMP note: cross-CPU TLB invalidation is NOT done here.
 	// User pages: per-process CR3 means only the local CPU needs invlpg.
@@ -364,13 +366,34 @@ void mm_flush_tlb(uint64_t virtual_addr)
 	// would shootdown all CPUs, flushing their entire TLBs).
 }
 
-// Flush all TLB entries (local CPU only)
-// Callers: boot-time NX remapping, address-space cloning (per-process)
-// — neither requires cross-CPU invalidation.
+#define CR4_PGE (1ULL << 7) /* global pages */
+
+/* Flush this CPU's translations of user addresses (they are never global):
+ * loading CR3 keeps the global ones, the kernel's own. */
+void mm_flush_user_tlb(void)
+{
+	if (pti_on()) {
+		pti_flush_current();
+		return;
+	}
+	set_cr3(get_cr3());
+}
+
+/* Flush all TLB entries of this CPU, the global ones too: a change of
+ * CR4.PGE, in either direction, drops everything. */
 __no_stack_protector void mm_flush_all_tlb(void)
 {
-	uint64_t cr3 = get_cr3();
-	set_cr3(cr3);
+	uint64_t cr4, flags;
+
+	if (pti_on()) {
+		pti_flush_everything();
+		return;
+	}
+	flags = local_irq_save();
+	__asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+	__asm__ volatile("mov %0, %%cr4" : : "r"(cr4 ^ CR4_PGE) : "memory");
+	__asm__ volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+	local_irq_restore(flags);
 }
 
 // Get dynamic kernel heap start address
@@ -391,8 +414,13 @@ static uint64_t g_low_pages, g_low_free;
 static uint64_t free_index_init(uint64_t *mem);
 static void free_index_set(uint64_t word);
 
-// Page table pool - Reserved from start of physical memory range.
-// All page tables are allocated from this pool, which is outside the bitmap range.
+/* Memory below is left alone: the boot loader's page tables lie there
+ * (below 27 MB), the kernel goes on using some of them. */
+#define MANAGED_START (32ULL * 1024 * 1024)
+
+// Page table pool - a block of memory the boot loader reserved, or one chosen
+// from the memory map (pt_pool_find).  All page tables are allocated from it.
+// Its pages are marked used in the bitmap and never freed to the allocator.
 // Size is calculated dynamically based on RAM: ~1 PT page per 2MB of RAM (worst case)
 static uint64_t pt_pool_size = 0; // Calculated at runtime
 static uint64_t pt_pool_phys_start = 0;
@@ -491,28 +519,29 @@ static void reserve_physical_page(uint64_t phys_addr)
 	}
 }
 
+/* The window of the kernel's address space the boot loader mapped at the
+ * image: the image, the early heap, the page bitmap and its index, and memory
+ * nobody needs behind them. */
+#define KERNEL_WINDOW_BYTES (128ULL * 1024 * 1024)
+
+/* Where the part in use ends. */
+static uint64_t window_used_end(void)
+{
+	return PAGE_ALIGN((uint64_t)mm_state.physical_bitmap +
+			  mm_state.bitmap_size + free_index_init(NULL));
+}
+
 // Walk all kernel virtual addresses and reserve their backing physical pages
 // This ensures we never allocate physical pages that are already in use by the kernel
 static void reserve_bootloader_mapped_pages(void)
 {
-	uint64_t kernel_start_virt = KERNEL_OFFSET;
-	uint64_t heap_start_virt = mm_get_kernel_heap_start();
-	uint64_t heap_end_virt = heap_start_virt + KERNEL_HEAP_SIZE;
-
-	// Also reserve pages for bitmap and the index behind it (refcount array
-	// is now allocated separately)
-	uint64_t bitmap_end_virt = (uint64_t)mm_state.physical_bitmap +
-				   mm_state.bitmap_size + free_index_init(NULL);
-
-	// Find the highest virtual address we need to scan
-	uint64_t scan_end = bitmap_end_virt;
-	if (heap_end_virt > scan_end)
-		scan_end = heap_end_virt;
+	uint64_t kernel_start_virt = (uint64_t)kernel_text_start;
+	uint64_t scan_end = window_used_end();
 
 	uint64_t pages_reserved = 0;
 
-	kprintf("  Scanning bootloader mappings: 0x%lx - 0x%lx\n",
-		kernel_start_virt, scan_end);
+	kprintf("  Scanning bootloader mappings: %lu KB\n",
+		(scan_end - kernel_start_virt) / 1024);
 
 	// Walk through all virtual pages in the kernel space
 	for (uint64_t virt = kernel_start_virt; virt < scan_end;
@@ -635,10 +664,7 @@ static void mark_usable_uefi_regions(void)
 
 		uint64_t region_pages = (region_end - region_start) / PAGE_SIZE;
 
-		kprintf("    [%02u] 0x%lx-0x%lx (%s): %lu pages\n", i,
-			entry->physical_start,
-			entry->physical_start +
-				(entry->number_of_pages * PAGE_SIZE),
+		kprintf("    [%02u] (%s): %lu pages\n", i,
 			mm_get_efi_memory_type_name(entry->type), region_pages);
 
 		// Mark each page in this region as free
@@ -707,10 +733,7 @@ static void reserve_uefi_memory_regions(void)
 
 		uint64_t region_pages = (region_end - region_start) / PAGE_SIZE;
 
-		kprintf("    [%02u] 0x%lx-0x%lx (%s): %lu pages\n", i,
-			entry->physical_start,
-			entry->physical_start +
-				(entry->number_of_pages * PAGE_SIZE),
+		kprintf("    [%02u] (%s): %lu pages\n", i,
 			mm_get_efi_memory_type_name(entry->type), region_pages);
 
 		// Reserve each page in this region
@@ -748,7 +771,7 @@ static void reserve_uefi_memory_regions(void)
 
 // Initialize memory manager with UEFI memory map from boot_info
 // This should be called before mm_initialize_physical_memory if boot_info is available
-/* Bytes of physical RAM the bootloader's PML4[272] direct map covers.  Set
+/* Bytes of physical RAM the bootloader's direct map covers.  Set
  * from boot_info; phys_to_virt() is only valid below this, so the physical
  * allocator must not manage memory past it.  Defaults to the historical 16 GB
  * for a legacy bootloader that does not report the field (direct_map_bytes==0). */
@@ -757,6 +780,16 @@ static uint64_t g_direct_map_limit = 16ULL * 1024 * 1024 * 1024;
 /* What is_phys_in_direct_map() and is_direct_map_addr() test against:
  * the same extent, but never below the 16 GB every bootloader maps. */
 uint64_t g_direct_map_bytes = DIRECT_MAP_MIN_BYTES;
+
+/* What the boot loader says about the places of the kernel (boot_info_t,
+ * kaslr_magic): all zero with an older loader. */
+static struct {
+	uint32_t flags;
+	uint64_t pt_pool_phys;
+	uint64_t pt_pool_bytes;
+	uint64_t vmalloc_bytes;
+	uint64_t vmalloc_key[2];
+} g_boot_layout;
 
 void mm_init_direct_map_limit(const boot_info_t *boot_info)
 {
@@ -775,6 +808,25 @@ void mm_initialize_from_boot_info(boot_info_t *boot_info)
 	}
 
 	mm_init_direct_map_limit(boot_info);
+
+	if (boot_info->kaslr_magic == BOOT_KASLR_MAGIC &&
+	    boot_info->kaslr_size >=
+		    sizeof(*boot_info) -
+			    __builtin_offsetof(boot_info_t, kaslr_magic)) {
+		const uint8_t *seed = boot_info->seed;
+
+		g_boot_layout.flags = boot_info->kaslr_flags;
+		g_boot_layout.vmalloc_bytes = boot_info->vmalloc_bytes;
+		/* (nothing can be told about the seed from these) */
+		for (int i = 0; i < 2; i++)
+			g_boot_layout.vmalloc_key[i] = siphash_2_4(
+				seed + 16 * i, seed,
+				sizeof(boot_info->seed));
+		if (boot_info->kaslr_flags & BOOT_KASLR_PT_POOL) {
+			g_boot_layout.pt_pool_phys = boot_info->pt_pool_phys;
+			g_boot_layout.pt_pool_bytes = boot_info->pt_pool_bytes;
+		}
+	}
 
 	// Copy the memory map to our static storage
 	/* Clamp the COUNT to what is actually copied.  It used to record the
@@ -1061,6 +1113,173 @@ static bool is_page_allocated(uint64_t page)
 	return true; // Assume allocated if out of range
 }
 
+/* The kernel still runs on the firmware's stack while memory is set up, and
+ * for a while after: the pages around it are not to be given to anybody. */
+#define BOOT_STACK_BELOW (64ULL * 1024)
+#define BOOT_STACK_ABOVE (16ULL * 1024)
+
+static void boot_stack_range(uint64_t *start, uint64_t *end)
+{
+	uint64_t sp = (uint64_t)__builtin_frame_address(0);
+
+	*start = *end = 0;
+	if (sp >= g_direct_map_limit)
+		return; /* the kernel's own */
+	*start = PAGE_ALIGN_DOWN(sp) -
+		 (sp > BOOT_STACK_BELOW ? BOOT_STACK_BELOW : 0);
+	*end = PAGE_ALIGN_DOWN(sp) + BOOT_STACK_ABOVE;
+}
+
+/* What a block [start, end) of memory runs into that is in use already: the
+ * first address behind it, or 0 when the block is free. */
+static uint64_t early_in_use(uint64_t start, uint64_t end)
+{
+	uint64_t text = (uint64_t)kernel_text_start, s, e, last = 0;
+
+	boot_stack_range(&s, &e);
+	if (s < end && start < e)
+		last = e;
+	for (uint32_t i = 0; i < g_efi_rt_count; i++) {
+		s = g_efi_rt_regions[i].phys;
+		e = s + g_efi_rt_regions[i].pages * PAGE_SIZE;
+		if (s < end && start < e && e > last)
+			last = e;
+	}
+	/* The window of the image need not be one block.  Mostly it is, and
+	 * then this goes on to its end. */
+	for (uint64_t va = text; va < text + KERNEL_WINDOW_BYTES;
+	     va += PAGE_SIZE) {
+		s = early_virt_to_phys(va);
+		if (s && ((s < end && start < s + PAGE_SIZE &&
+			   s + PAGE_SIZE > last) ||
+			  s == last))
+			last = s + PAGE_SIZE;
+	}
+	return last;
+}
+
+/* The lowest place for a page-table pool of `bytes', 0 when there is none: in
+ * memory the firmware leaves to us, and nothing that is in use. */
+static uint64_t pt_pool_find(uint64_t bytes)
+{
+	uint64_t best = 0;
+
+	for (uint32_t i = 0; i < g_uefi_memory_map.entry_count; i++) {
+		const memory_map_entry_t *r = &g_uefi_memory_map.entries[i];
+		uint64_t at = r->physical_start, busy;
+		uint64_t end = at + r->number_of_pages * PAGE_SIZE;
+
+		if (!mm_is_usable_memory_type(r->type) ||
+		    (r->attribute & EFI_MEMORY_RUNTIME))
+			continue;
+		if (at < MANAGED_START)
+			at = MANAGED_START;
+		if (end > g_direct_map_limit)
+			end = g_direct_map_limit;
+		while (at < end && end - at >= bytes && (!best || at < best)) {
+			busy = early_in_use(at, at + bytes);
+			if (!busy) {
+				best = at;
+				break;
+			}
+			at = busy;
+		}
+	}
+	return best;
+}
+
+/* `n' free pages (a power of two), their address a multiple of their size: the
+ * page number, -1 when there are none.  Above 4 GB where there is any, as what
+ * this is for grows with memory and would take much of what lies below.  It
+ * goes on behind the ones before, and once more from the beginning. */
+static uint64_t early_take_pages(uint64_t n)
+{
+	static uint64_t next;
+	uint64_t skew = mm_state.memory_start / PAGE_SIZE % n;
+
+	if (next < g_low_pages)
+		next = g_low_pages;
+	for (int again = 0; again < 2; again++) {
+		uint64_t p = again ? 0 : next, i;
+
+		for (p = (p + skew + n - 1) / n * n - skew;
+		     p + n <= mm_state.total_pages; p += n) {
+			for (i = 0; i < n && !is_page_allocated(p + i); i++)
+				;
+			if (i < n)
+				continue;
+			for (i = 0; i < n; i++)
+				set_page_bit(p + i);
+			mm_state.free_pages -= n;
+			if (!again)
+				next = p + n;
+			return p;
+		}
+	}
+	return (uint64_t)-1;
+}
+
+/* The pool has the three tables one new mapping can need. */
+static void pt_pool_fill_early(void)
+{
+	uint64_t have = pt_pool_size - pt_pool_next;
+
+	for (uint64_t t = pt_pool_freelist; t; t = *(uint64_t *)phys_to_virt(t))
+		have++;
+	for (; have < 3; have++) {
+		uint64_t page = early_take_pages(1), phys;
+
+		BUG_ON(page == (uint64_t)-1);
+		phys = mm_state.memory_start + page * PAGE_SIZE;
+		*(uint64_t *)phys_to_virt(phys) = pt_pool_freelist;
+		pt_pool_freelist = phys;
+	}
+}
+
+/* Memory for the page reference counts, at PAGE_REFS.  It need not lie in one
+ * run, so it is taken 2 MB at a time and mapped with large pages; where there
+ * is no such piece, and for a small rest, 4 KB at a time.
+ *
+ * The page allocator writes to the counts, so it cannot be asked for a page
+ * before they are there: the page tables come from the pool, and when that is
+ * too small it gets pages for them first. */
+static void page_refs_map(void)
+{
+	uint64_t bytes = PAGE_ALIGN(mm_state.total_pages * sizeof(uint16_t));
+	uint64_t at = 0;
+	bool large = true;
+
+	pt_pool_initialized = 1;
+	while (at < bytes) {
+		uint64_t n = bytes - at >= PAGE_SIZE * 64 ? 512 : 1;
+		uint64_t page = (uint64_t)-1, phys, *e;
+
+		if (at % (512 * PAGE_SIZE) || !large)
+			n = 1;
+		if (n > 1) {
+			page = early_take_pages(n);
+			if (page == (uint64_t)-1) {
+				large = false;
+				n = 1;
+			}
+		}
+		pt_pool_fill_early();
+		if (page == (uint64_t)-1)
+			page = early_take_pages(n);
+		BUG_ON(page == (uint64_t)-1); /* not even that much memory */
+		phys = mm_state.memory_start + page * PAGE_SIZE;
+		mm_memset(phys_to_virt(phys), 0, n * PAGE_SIZE);
+		e = mm_kernel_entry(PAGEREF_BASE + at, n > 1);
+		BUG_ON(!e);
+		/* (no-execute with the rest: mm_remap_kernel_with_nx) */
+		*e = phys | PAGE_PRESENT | PAGE_WRITABLE |
+		     (n > 1 ? PAGE_SIZE_FLAG : 0);
+		at += n * PAGE_SIZE;
+	}
+	mm_state.page_refs_bytes = at;
+	kprintf("  Page reference counts: %lu KB\n", at / 1024);
+}
+
 // Initialize physical memory manager
 void mm_initialize_physical_memory(uint64_t memory_size)
 {
@@ -1093,21 +1312,27 @@ void mm_initialize_physical_memory(uint64_t memory_size)
 	pt_pool_size = (pt_pool_size * 5) / 4; // Add 25% overhead
 	if (pt_pool_size < 256)
 		pt_pool_size = 256; // Minimum 1MB pool
-	/* Not beyond 80 MB: the pool is taken without asking whether it is
-	 * memory at all, and on many machines firmware keeps ranges from about
-	 * 150 MB on.  With 64 GB the pool would have reached to 190 MB.
-	 * Tables beyond it come from the page allocator. */
+	/* Tables beyond that come from the page allocator. */
 	if (pt_pool_size > PT_POOL_MAX_PAGES)
 		pt_pool_size = PT_POOL_MAX_PAGES;
 
-	// Start at 32MB
-	pt_pool_phys_start = 32 * 1024 * 1024;
-	uint64_t pt_pool_size_bytes = pt_pool_size * PAGE_SIZE;
-	mm_state.memory_start = pt_pool_phys_start + pt_pool_size_bytes;
+	mm_state.memory_start = MANAGED_START;
+	if (g_boot_layout.pt_pool_phys) {
+		pt_pool_phys_start = g_boot_layout.pt_pool_phys;
+		if (pt_pool_size > g_boot_layout.pt_pool_bytes / PAGE_SIZE)
+			pt_pool_size = g_boot_layout.pt_pool_bytes / PAGE_SIZE;
+	} else {
+		/* Smaller, rather than none. */
+		while (!(pt_pool_phys_start =
+				 pt_pool_find(pt_pool_size * PAGE_SIZE)) &&
+		       pt_pool_size > 256)
+			pt_pool_size /= 2;
+		if (!pt_pool_phys_start)
+			pt_pool_size = 0;
+	}
 
-	kprintf("  PT pool reserved: 0x%lx - 0x%lx (%lu pages, %lu MB)\n",
-		pt_pool_phys_start, mm_state.memory_start, pt_pool_size,
-		pt_pool_size_bytes / (1024 * 1024));
+	kprintf("  PT pool reserved: %lu pages, %lu MB\n",
+		pt_pool_size, pt_pool_size * PAGE_SIZE / (1024 * 1024));
 
 	// End of managed memory is total RAM, but limited to what the direct map
 	// covers: phys_to_virt() only works below g_direct_map_limit, which the
@@ -1153,8 +1378,7 @@ void mm_initialize_physical_memory(uint64_t memory_size)
 
 	// Sanity check
 	if (mm_state.memory_end <= mm_state.memory_start) {
-		kprintf("ERROR: Not enough RAM! memory_start=0x%lx > memory_end=0x%lx\n",
-			mm_state.memory_start, mm_state.memory_end);
+		kprintf("ERROR: Not enough RAM!\n");
 		mm_state.memory_end =
 			mm_state.memory_start + (64 * 1024 * 1024); // Fallback
 	}
@@ -1170,14 +1394,11 @@ void mm_initialize_physical_memory(uint64_t memory_size)
 	mm_state.physical_bitmap =
 		(uint32_t *)(heap_start_virt + KERNEL_HEAP_SIZE);
 
-	kprintf("  Memory range: 0x%lx - 0x%lx (%lu MB)\n",
-		mm_state.memory_start, mm_state.memory_end,
+	kprintf("  Memory range: %lu MB\n",
 		(mm_state.memory_end - mm_state.memory_start) / (1024 * 1024));
 	kprintf("  Total pages: %lu\n", mm_state.total_pages);
-	kprintf("  Heap: 0x%lx - 0x%lx\n", heap_start_virt,
-		heap_start_virt + KERNEL_HEAP_SIZE);
-	kprintf("  Bitmap at: %p (size: %lu bytes)\n", mm_state.physical_bitmap,
-		mm_state.bitmap_size);
+	kprintf("  Early heap: %lu KB\n", KERNEL_HEAP_SIZE / 1024UL);
+	kprintf("  Bitmap: %lu bytes\n", mm_state.bitmap_size);
 
 	// CRITICAL FIX: Start with ALL pages marked as USED (allocated)
 	// This prevents allocating pages from gaps in physical RAM (like the PCI hole).
@@ -1189,14 +1410,6 @@ void mm_initialize_physical_memory(uint64_t memory_size)
 				     mm_state.bitmap_size));
 	g_low_pages = (dma_boundary_page() + 31) / 32 * 32;
 	g_low_free = 0;
-
-	// Compute refcount array size but DON'T place it yet — we need the allocator
-	// running first so we can use properly-tracked physical pages.
-	mm_state.refcount_array_size = mm_state.total_pages * sizeof(uint16_t);
-	mm_state.page_refcounts = NULL; // Will be allocated below
-
-	kprintf("  Page refcounts: %lu bytes (deferred until allocator ready)\n",
-		mm_state.refcount_array_size);
 
 	// =========================================================================
 	// CRITICAL: Mark ONLY pages in UEFI usable memory regions as free.
@@ -1218,119 +1431,63 @@ void mm_initialize_physical_memory(uint64_t memory_size)
 	// =========================================================================
 	reserve_uefi_memory_regions();
 
-	// =========================================================================
-	// NOW allocate the refcount array from properly-tracked physical pages.
-	// We use the direct map (phys_to_virt) to access them.  The old approach
-	// placed the array in the bootloader's extended kernel mapping, but those
-	// physical pages were EfiLoaderData and got marked free by
-	// mark_usable_uefi_regions.  reserve_bootloader_mapped_pages was SUPPOSED
-	// to re-reserve them, but this was unreliable — writes to the refcount
-	// array silently went to recycled pages, breaking COW.
-	//
-	// CRITICAL: The pages MUST be physically contiguous because we access them
-	// as a flat array via phys_to_virt(first_phys).  If there are gaps (e.g.
-	// reserved pages between free pages), mm_memset and later accesses would
-	// hit unrelated physical pages, corrupting whatever they back.
-	// =========================================================================
+	/* The page-table pool.  Its pages are not the allocator's, so they do
+	 * not count as its memory in use either. */
+	for (uint64_t i = 0; i < pt_pool_size; i++)
+		reserve_physical_page(pt_pool_phys_start + i * PAGE_SIZE);
+	if (mm_state.usable_pages > pt_pool_size)
+		mm_state.usable_pages -= pt_pool_size;
 	{
-		uint64_t refcount_pages =
-			(mm_state.refcount_array_size + PAGE_SIZE - 1) /
-			PAGE_SIZE;
+		uint64_t phys, stack_end;
 
-		// Find a contiguous run of free pages in the bitmap: above 4 GB
-		// where there is any, as the array grows with memory and
-		// would take much of what lies below.
-		uint64_t run_start = (uint64_t)-1;
-		uint64_t run_len = 0;
-		for (uint64_t p = g_low_pages; p < mm_state.total_pages; p++) {
-			if (!is_page_allocated(p)) {
-				if (run_len == 0)
-					run_start = p;
-				run_len++;
-				if (run_len == refcount_pages)
-					break;
-			} else {
-				run_len = 0;
-			}
-		}
+		boot_stack_range(&phys, &stack_end);
+		for (; phys < stack_end; phys += PAGE_SIZE)
+			reserve_physical_page(phys);
+	}
 
-		if (run_len < refcount_pages && g_low_pages) {
-			run_len = 0;
-			for (uint64_t p = 0; p < mm_state.total_pages &&
-					     run_len < refcount_pages; p++) {
-				if (is_page_allocated(p)) {
-					run_len = 0;
-					continue;
-				}
-				if (run_len++ == 0)
-					run_start = p;
-			}
-		}
-
-		if (run_len < refcount_pages) {
-			kprintf("FATAL: Cannot find %lu contiguous free pages for refcount array!\n",
-				refcount_pages);
-			mm_state.page_refcounts = NULL;
-		} else {
-			// Mark all pages in the contiguous run as allocated
-			for (uint64_t i = 0; i < refcount_pages; i++) {
-				set_page_bit(run_start + i);
-				mm_state.free_pages--;
-			}
-			uint64_t first_phys =
-				mm_state.memory_start + run_start * PAGE_SIZE;
-
-			mm_state.page_refcounts =
-				(uint16_t *)phys_to_virt(first_phys);
-			mm_memset(mm_state.page_refcounts, 0,
-				  mm_state.refcount_array_size);
+	page_refs_map();
 
 #if MM_LEAK_INSTRUMENTATION
-			/* Same trick again for the owner table. */
-			mm_state.owner_array_size =
-				mm_state.total_pages * sizeof(uint32_t);
-			{
-				uint64_t owner_pages =
-					(mm_state.owner_array_size +
-					 PAGE_SIZE - 1) / PAGE_SIZE;
-				uint64_t ostart = (uint64_t)-1, olen = 0;
+	/* The owner table has to be one run: it is used through the direct
+	 * map. */
+	mm_state.owner_array_size =
+		mm_state.total_pages * sizeof(uint32_t);
+	{
+		uint64_t owner_pages =
+			(mm_state.owner_array_size +
+			 PAGE_SIZE - 1) / PAGE_SIZE;
+		uint64_t ostart = (uint64_t)-1, olen = 0;
 
-				for (uint64_t q = 0; q < mm_state.total_pages;
-				     q++) {
-					if (!is_page_allocated(q)) {
-						if (olen == 0)
-							ostart = q;
-						olen++;
-						if (olen == owner_pages)
-							break;
-					} else {
-						olen = 0;
-					}
-				}
-				if (olen < owner_pages) {
-					kprintf("  NOTE: no room for the page-owner table; allocation attribution is off\n");
-					mm_state.page_owner = NULL;
-				} else {
-					for (uint64_t i = 0; i < owner_pages;
-					     i++) {
-						set_page_bit(ostart + i);
-						mm_state.free_pages--;
-					}
-					mm_state.page_owner =
-						(uint32_t *)phys_to_virt(
-							mm_state.memory_start +
-							ostart * PAGE_SIZE);
-					mm_memset(mm_state.page_owner, 0,
-						  mm_state.owner_array_size);
-				}
+		for (uint64_t q = 0; q < mm_state.total_pages;
+		     q++) {
+			if (!is_page_allocated(q)) {
+				if (olen == 0)
+					ostart = q;
+				olen++;
+				if (olen == owner_pages)
+					break;
+			} else {
+				olen = 0;
 			}
-#endif
-
-			kprintf("  Page refcounts at: %p (phys 0x%lx, %lu contiguous pages)\n",
-				mm_state.page_refcounts, first_phys,
-				refcount_pages);
+		}
+		if (olen < owner_pages) {
+			kprintf("  NOTE: no room for the page-owner table; allocation attribution is off\n");
+			mm_state.page_owner = NULL;
+		} else {
+			for (uint64_t i = 0; i < owner_pages;
+			     i++) {
+				set_page_bit(ostart + i);
+				mm_state.free_pages--;
+			}
+			mm_state.page_owner =
+				(uint32_t *)phys_to_virt(
+					mm_state.memory_start +
+					ostart * PAGE_SIZE);
+			mm_memset(mm_state.page_owner, 0,
+				  mm_state.owner_array_size);
 		}
 	}
+#endif
 
 	if (g_low_pages) {
 		g_low_reserve = (mm_state.free_pages - g_low_free) / 256;
@@ -1379,9 +1536,7 @@ static uint64_t mm_take_page(void *caller, int reserve)
 		(PAGE_SIZE - 1)); /* allocated page is not page-aligned */
 	/* One reference: the one the caller is about to hold.  A page in use
 	 * always counts at least one, so zero unambiguously means free. */
-	if (mm_state.page_refcounts) {
-		mm_state.page_refcounts[page] = 1;
-	}
+	PAGE_REFS[page] = 1;
 
 	spin_unlock_irqrestore(&mm_phys_lock, flags);
 	return phys;
@@ -1456,8 +1611,8 @@ void mm_free_physical_page(uint64_t physical_address)
 
 	uint64_t page = (physical_address - mm_state.memory_start) / PAGE_SIZE;
 	if (!is_page_allocated(page)) {
-		WARN(1, "mm_free_physical_page: double-free of page at 0x%lx",
-		     physical_address);
+		WARN(1, "mm_free_physical_page: double-free of page at %p",
+		     (void *)physical_address);
 		spin_unlock_irqrestore(&mm_phys_lock, flags);
 		return; // Already free
 	}
@@ -1501,13 +1656,11 @@ void mm_free_physical_page(uint64_t physical_address)
 	 * directly rather than through mm_put_page().  Zero is what
 	 * mm_put_page() leaves behind when the last reference goes.  Anything
 	 * above one means a live mapping is about to be poisoned. */
-	if (mm_state.page_refcounts) {
-		WARN_RATELIMIT(mm_state.page_refcounts[page] > 1,
-			       "mm_free_physical_page: releasing 0x%lx with %u references still held",
-			       (unsigned long)physical_address,
-			       mm_state.page_refcounts[page]);
-		mm_state.page_refcounts[page] = 0;
-	}
+	WARN_RATELIMIT(PAGE_REFS[page] > 1,
+		       "mm_free_physical_page: releasing %p with %u references still held",
+		       (void *)physical_address,
+		       PAGE_REFS[page]);
+	PAGE_REFS[page] = 0;
 
 	spin_unlock_irqrestore(&mm_phys_lock, flags);
 }
@@ -1613,21 +1766,19 @@ void mm_free_physical_pages_batch(const uint64_t *phys, unsigned n)
 
 		page = (pa - mm_state.memory_start) / PAGE_SIZE;
 		if (!is_page_allocated(page)) {
-			WARN(1, "mm_free_physical_pages_batch: double-free of page at 0x%lx",
-			     (unsigned long)pa);
+			WARN(1, "mm_free_physical_pages_batch: double-free of page at %p",
+			     (void *)pa);
 			continue;
 		}
 
 		/* Same invariant mm_free_physical_page() documents: one
 		 * reference is the allocator's own, anything above one means a
 		 * live mapping is about to be released. */
-		if (mm_state.page_refcounts) {
-			WARN_RATELIMIT(mm_state.page_refcounts[page] > 1,
-				       "mm_free_physical_pages_batch: releasing 0x%lx with %u references still held",
-				       (unsigned long)pa,
-				       mm_state.page_refcounts[page]);
-			mm_state.page_refcounts[page] = 0;
-		}
+		WARN_RATELIMIT(PAGE_REFS[page] > 1,
+			       "mm_free_physical_pages_batch: releasing %p with %u references still held",
+			       (void *)pa,
+			       PAGE_REFS[page]);
+		PAGE_REFS[page] = 0;
 
 		clear_page_bit(page);
 		mm_state.free_pages++;
@@ -1656,23 +1807,23 @@ void mm_put_pages_batch(const uint64_t *phys, unsigned n)
 		uint64_t idx = page_to_index(phys[i]);
 		uint16_t current;
 
-		if (idx == (uint64_t)-1 || !mm_state.page_refcounts) {
+		if (idx == (uint64_t)-1) {
 			/* Untracked: the caller's reference is the only one
 			 * there can be. */
 			release[nrelease++] = phys[i];
 			continue;
 		}
 
-		current = __atomic_load_n(&mm_state.page_refcounts[idx],
+		current = __atomic_load_n(&PAGE_REFS[idx],
 					  __ATOMIC_ACQUIRE);
 		for (;;) {
 			if (unlikely(current == 0)) {
-				WARN(1, "mm_put_pages_batch: reference dropped on free page 0x%lx (double free)",
-				     (unsigned long)phys[i]);
+				WARN(1, "mm_put_pages_batch: reference dropped on free page %p (double free)",
+				     (void *)phys[i]);
 				break;
 			}
 			if (__atomic_compare_exchange_n(
-				    &mm_state.page_refcounts[idx], &current,
+				    &PAGE_REFS[idx], &current,
 				    current - 1, false, __ATOMIC_ACQ_REL,
 				    __ATOMIC_ACQUIRE))
 				break;
@@ -1840,9 +1991,7 @@ static uint64_t mm_take_contiguous_pages(size_t page_count,
 					 * reference, exactly as the single-page
 					 * allocator does — the run is released
 					 * a frame at a time. */
-					if (mm_state.page_refcounts)
-						mm_state.page_refcounts
-							[start_page + i] = 1;
+					PAGE_REFS[start_page + i] = 1;
 				}
 				if (pass >= 2)
 					next_fit_high = start_page + page_count;
@@ -1917,8 +2066,7 @@ uint64_t mm_allocate_contiguous_pages_high(size_t page_count)
 			set_page_bit(i);
 			mm_state.free_pages--;
 			PAGE_OWNER_SET(i, caller);
-			if (mm_state.page_refcounts)
-				mm_state.page_refcounts[i] = 1;
+			PAGE_REFS[i] = 1;
 		}
 		phys = mm_state.memory_start + p * PAGE_SIZE;
 		break;
@@ -2012,9 +2160,7 @@ uint64_t mm_allocate_contiguous_pages_below(size_t page_count,
 				set_page_bit(start_page + i);
 				mm_state.free_pages--;
 				PAGE_OWNER_SET(start_page + i, caller);
-				if (mm_state.page_refcounts)
-					mm_state.page_refcounts[start_page + i] =
-						1;
+				PAGE_REFS[start_page + i] = 1;
 			}
 			below_hint = start_page + page_count;
 			spin_unlock_irqrestore(&mm_phys_lock, flags);
@@ -2053,26 +2199,16 @@ void *kalloc_dma(size_t size);
 uint64_t mm_virt_to_phys_heap(uint64_t virt);
 
 // Convert kernel heap virtual address to physical address
-// The kernel heap is at KERNEL_OFFSET + kernel_end, mapped linearly
+// The early heap lies behind the kernel image, wherever that was loaded: only
+// the page tables know.
 uint64_t mm_virt_to_phys_heap(uint64_t virt)
 {
-	// Kernel virtual base: 0xFFFFFFFF80000000
-	// The kernel is loaded at physical 0x100000 and mapped to virtual 0xFFFFFFFF80000000
-	// So: phys = virt - KERNEL_OFFSET + 0x100000
+	uint64_t phys = mm_get_physical_address(virt);
 
-	if (virt >= KERNEL_OFFSET && virt < 0xFFFFFFFF90000000ULL) {
-		return (virt - KERNEL_OFFSET) +
-		       0x100000ULL; // KERNEL_START = 0x100000
-	}
-
-	// For direct-mapped addresses (PHYS_MAP_BASE + phys), extract physical address
-	if (virt >= PHYS_MAP_BASE && virt < (PHYS_MAP_BASE + 0x100000000ULL)) {
-		return virt - PHYS_MAP_BASE;
-	}
-
-	kprintf("ERROR: mm_virt_to_phys_heap: unknown address %p\n",
-		(void *)virt);
-	return 0;
+	if (!phys)
+		kprintf("ERROR: mm_virt_to_phys_heap: unknown address %p\n",
+			(void *)virt);
+	return phys;
 }
 
 // Allocate a page for page table structures (SMP-safe)
@@ -2194,12 +2330,47 @@ static void pt_free_barrier(uint64_t pml4_phys)
 			 * than the corruption it turns into. */
 			WARN_RATELIMIT(
 				1,
-				"page tables of address space %llx freed while CPU %u still has it loaded",
-				(unsigned long long)pml4_phys, c);
+				"page tables of address space %p freed while CPU %u still has it loaded",
+				(void *)pml4_phys, c);
 			break;
 		}
 	}
-	smp_tlb_shootdown_sync();
+	/* What a processor has kept of an address space it left (pti.h) is not
+	 * looked at any more, so only those using it have to be told, and
+	 * nobody loses what he has of the others. */
+	if (pti_tagged())
+		smp_tlb_shootdown_mm_sync(pml4_phys);
+	else
+		smp_tlb_shootdown_sync();
+}
+
+uint64_t mm_kernel_pml4(void)
+{
+	return g_kernel_pml4_phys;
+}
+
+void mm_set_kernel_pml4(uint64_t phys)
+{
+	g_kernel_pml4_phys = phys;
+	mm_state.pml4_table = (uint64_t *)phys;
+}
+
+/* Every entry of the kernel's half of the top-level table gets its table now,
+ * before the first address space is made: each of those begins with a copy of
+ * them, so a mapping made in this half later is seen by all of them. */
+static void kernel_pml4_fill(void)
+{
+	uint64_t *pml4 = (uint64_t *)phys_to_virt(g_kernel_pml4_phys);
+
+	for (int i = 256; i < 512; i++) {
+		uint64_t phys;
+
+		if (pml4[i] & PAGE_PRESENT)
+			continue;
+		phys = allocate_pt_page();
+		BUG_ON(!phys);
+		pml4[i] = phys | PAGE_PRESENT | PAGE_WRITABLE;
+	}
 }
 
 // Initialize page table page pool by reserving physical memory
@@ -2208,24 +2379,77 @@ void mm_init_pt_pool(void)
 {
 	// The pool is already reserved during mm_init_physical_memory
 	// This just marks it as ready to use
-	if (pt_pool_phys_start == 0) {
-		kprintf("ERROR: PT pool physical region not set!\n");
-		return;
-	}
-	kprintf("Initializing page table pool (%lu pages at phys %p)...\n",
-		pt_pool_size, (void *)pt_pool_phys_start);
+	if (pt_pool_phys_start == 0)
+		kprintf("WARNING: no memory for a page table pool\n");
+	kprintf("Initializing page table pool (%lu pages)...\n", pt_pool_size);
 	pt_pool_initialized = 1;
+	kernel_pml4_fill();
 	kprintf("  Page table pool ready\n");
 }
 
 /* The physical range of the page-table pool: kernel page tables are carved
- * from it by address, outside the allocator and its view of the firmware's
- * memory map.  Firmware runtime regions must not lie inside it (efi.c
- * checks); [0, 0) before mm_initialize_physical_memory. */
+ * from it by address, outside the allocator.  Firmware runtime regions must
+ * not lie inside it (efi.c checks); [0, 0) before
+ * mm_initialize_physical_memory. */
 void mm_pt_pool_range(uint64_t *start, uint64_t *end)
 {
 	*start = pt_pool_phys_start;
 	*end = pt_pool_phys_start + pt_pool_size * PAGE_SIZE;
+}
+
+/* The entry that maps `va' in the kernel's page tables, whatever its size, and
+ * in *size how much it maps.  NULL: nothing is mapped at `va', nor in the
+ * *size bytes around it. */
+uint64_t *mm_leaf_entry(uint64_t va, uint64_t *size)
+{
+	uint64_t *table = (uint64_t *)phys_to_virt(get_cr3() & PTE_ADDR_MASK);
+
+	for (int shift = 39;; shift -= 9) {
+		uint64_t *e = &table[(va >> shift) & 0x1FF];
+
+		*size = 1ULL << shift;
+		if (!(*e & PAGE_PRESENT))
+			return NULL;
+		if (shift == 12 || (shift < 39 && (*e & PAGE_SIZE_FLAG)))
+			return e;
+		table = (uint64_t *)phys_to_virt(*e & PTE_ADDR_MASK);
+	}
+}
+
+/* The place for the entry that maps `va' in the kernel's half: a page of
+ * 4 KB, or a large one of 2 MB.  Tables that are missing on the way are made.
+ * NULL: no memory for them, or something else is there: a large page, or for
+ * a large page a table.  Only who has the address may use the entry. */
+uint64_t *mm_kernel_entry(uint64_t va, bool large)
+{
+	uint64_t *table = (uint64_t *)phys_to_virt(get_cr3() & PTE_ADDR_MASK);
+	int last = large ? 21 : 12;
+
+	for (int shift = 39; shift > last; shift -= 9) {
+		uint64_t *e = &table[(va >> shift) & 0x1FF];
+
+		if (!(__atomic_load_n(e, __ATOMIC_ACQUIRE) & PAGE_PRESENT)) {
+			uint64_t flags, phys;
+
+			spin_lock_irqsave(&mm_kernel_pt_lock, &flags);
+			if (!(*e & PAGE_PRESENT)) {
+				phys = allocate_pt_page();
+				if (phys)
+					__atomic_store_n(e,
+							 phys | PAGE_PRESENT |
+								 PAGE_WRITABLE,
+							 __ATOMIC_RELEASE);
+			}
+			spin_unlock_irqrestore(&mm_kernel_pt_lock, flags);
+			if (!(*e & PAGE_PRESENT))
+				return NULL;
+		}
+		if (*e & PAGE_SIZE_FLAG)
+			return NULL;
+		table = (uint64_t *)phys_to_virt(*e & PTE_ADDR_MASK);
+	}
+	table += (va >> last) & 0x1FF;
+	return large && (*table & PAGE_PRESENT) ? NULL : table;
 }
 
 // Get page table for virtual address
@@ -2314,7 +2538,7 @@ uint64_t *mm_get_page_table(uint64_t virtual_addr, bool create)
 		// since the bootloader sets WB caching by default)
 		uint64_t pte_flags =
 			pd[pd_index] &
-			0x8000000000000E7FULL; // NX + bits 0-6,9-11
+			0x8000000000000F7FULL; // NX + bits 0-6,8-11
 		pte_flags &=
 			~PAGE_SIZE_FLAG; // clear bit 7 (PS -> PAT for 4KB, keep 0)
 		uint64_t split_pt = allocate_pt_page();
@@ -2330,8 +2554,9 @@ uint64_t *mm_get_page_table(uint64_t virtual_addr, bool create)
 		// Replace 2MB PDE with pointer to new 4KB page table
 		pd[pd_index] = split_pt | PAGE_PRESENT | PAGE_WRITABLE;
 		if (mm_debug_pt) {
-			kprintf("PT: Split 2MB page pd[%lu] phys=0x%lx into 4KB pages, PT at 0x%lx\n",
-				pd_index, large_phys, split_pt);
+			kprintf("PT: Split 2MB page pd[%lu] phys=%p into 4KB pages, PT at %p\n",
+				pd_index, (void *)large_phys,
+				(void *)split_pt);
 		}
 	}
 
@@ -2352,8 +2577,9 @@ uint64_t *mm_get_page_table(uint64_t virtual_addr, bool create)
 		}
 		pd[pd_index] = new_entry;
 		if (mm_debug_pt) {
-			kprintf("PT: Wrote pd[%lu] = 0x%lx, readback = 0x%lx\n",
-				pd_index, new_entry, pd[pd_index]);
+			kprintf("PT: Wrote pd[%lu] = %p, readback = %p\n",
+				pd_index, (void *)new_entry,
+				(void *)pd[pd_index]);
 		}
 		pt = (uint64_t *)phys_to_virt(pt_phys);
 		if (mm_debug_pt)
@@ -2378,16 +2604,60 @@ void mm_initialize_virtual_memory(void)
 	// Save kernel PML4 for mm_destroy_address_space to know which PML4 not to free
 	g_kernel_pml4_phys = get_cr3() & ~0xFFFULL;
 
-	/* Device mappings outside the direct map get a bounded window of
-	 * their own: the few MB left after the heap and the bitmap are not
-	 * enough. */
-	mm_state.next_virtual_addr = MMIO_VIRT_BASE;
-
-	kprintf("  Page tables at: %p\n", mm_state.pml4_table);
-	kprintf("  Next virtual address: %p\n",
-		(void *)mm_state.next_virtual_addr);
+	if (g_boot_layout.vmalloc_bytes < VMALLOC_MIN_BYTES ||
+	    g_boot_layout.vmalloc_bytes > VMALLOC_MAX_BYTES)
+		g_boot_layout.vmalloc_bytes = VMALLOC_MAX_BYTES;
+	vmalloc_init(g_boot_layout.vmalloc_bytes,
+		     g_boot_layout.flags & BOOT_KASLR_OFF ?
+			     NULL : g_boot_layout.vmalloc_key);
 
 	kprintf("Virtual Memory Manager initialized\n");
+}
+
+/* In every entry that maps a part of [start, end) of the kernel's half, clear
+ * the bits `clear' and then set the bits `set'.  A large page that the range
+ * covers stays one; one that it does not cover is cut up first.  The caller
+ * flushes. */
+static void protect_kernel(uint64_t start, uint64_t end, uint64_t set,
+			   uint64_t clear)
+{
+	uint64_t addr = PAGE_ALIGN_DOWN(start), size;
+
+	while (addr < end) {
+		uint64_t *e = mm_leaf_entry(addr, &size);
+		uint64_t next = (addr & ~(size - 1)) + size;
+
+		if (e && size > PAGE_SIZE &&
+		    ((addr & (size - 1)) || next > end)) {
+			e = mm_get_page_table(addr, true);
+			BUG_ON(!e);
+			next = addr + PAGE_SIZE;
+		}
+		if (e)
+			*e = (*e & ~clear) | set;
+		if (next < addr)
+			break; /* the end of the address space */
+		addr = next;
+	}
+}
+
+/* The direct map shows the kernel's code and read-only data a second time;
+ * [start, end) of the image becomes read-only there as well. */
+static void protect_image_alias(uint64_t start, uint64_t end)
+{
+	while (start < end) {
+		uint64_t phys = early_virt_to_phys(start), n = PAGE_SIZE;
+
+		/* as much as lies in one piece */
+		while (phys && start + n < end &&
+		       early_virt_to_phys(start + n) == phys + n)
+			n += PAGE_SIZE;
+		if (phys && phys + n <= g_direct_map_limit)
+			protect_kernel((uint64_t)phys_to_virt(phys),
+				       (uint64_t)phys_to_virt(phys + n), 0,
+				       PAGE_WRITABLE);
+		start += n;
+	}
 }
 
 // Remap kernel sections with proper NX permissions
@@ -2403,56 +2673,33 @@ __no_stack_protector void mm_remap_kernel_with_nx(void)
 	uint64_t data_end = (uint64_t)kernel_data_end;
 	uint64_t bss_start = (uint64_t)kernel_bss_start;
 	uint64_t bss_end = (uint64_t)kernel_bss_end;
+	uint64_t used_end = window_used_end();
+	uint64_t window_end = text_start + KERNEL_WINDOW_BYTES;
 
-	kprintf("  .text:   %p - %p (R-X)\n", (void *)text_start,
-		(void *)text_end);
-	kprintf("  .rodata: %p - %p (R--)\n", (void *)rodata_start,
-		(void *)rodata_end);
-	kprintf("  .data:   %p - %p (RW-)\n", (void *)data_start,
-		(void *)data_end);
-	kprintf("  .bss:    %p - %p (RW-)\n", (void *)bss_start,
-		(void *)bss_end);
+	kprintf("  .text %llu KB (R-X), .rodata %llu KB (R--), "
+		".data %llu KB and .bss %llu KB (RW-)\n",
+		(text_end - text_start) / 1024,
+		(rodata_end - rodata_start) / 1024,
+		(data_end - data_start) / 1024, (bss_end - bss_start) / 1024);
 
-	// Remap .text section: Present + Executable (no NX bit)
-	for (uint64_t addr = PAGE_ALIGN_DOWN(text_start); addr < text_end;
-	     addr += PAGE_SIZE) {
-		uint64_t phys = mm_get_physical_address(addr);
-		if (phys) {
-			mm_set_page_flags(addr, PAGE_PRESENT | PAGE_GLOBAL);
-		}
-	}
+	/* The three parts begin on 2 MB boundaries (kernel.lds), and the
+	 * filling in front of each belongs to the image as well: without a
+	 * protection of its own it would stay writable and executable.  The
+	 * early heap and the page bitmap behind the image are data. */
+	protect_kernel(text_start, text_end, PAGE_GLOBAL, PAGE_WRITABLE);
+	protect_kernel(PAGE_ALIGN(text_end), data_start,
+		       PAGE_GLOBAL | PAGE_NO_EXECUTE, PAGE_WRITABLE);
+	protect_kernel(data_start, used_end, PAGE_GLOBAL | PAGE_NO_EXECUTE, 0);
+	/* What the boot loader mapped behind them is ordinary memory by now
+	 * (mark_usable_uefi_regions) and belongs to whoever gets it. */
+	protect_kernel(used_end, window_end, 0, ~0ULL);
 
-	// Remap .rodata section: Present + Non-Executable (NX bit set)
-	for (uint64_t addr = PAGE_ALIGN_DOWN(rodata_start); addr < rodata_end;
-	     addr += PAGE_SIZE) {
-		uint64_t phys = mm_get_physical_address(addr);
-		if (phys) {
-			mm_set_page_flags(addr, PAGE_PRESENT | PAGE_GLOBAL |
-							PAGE_NO_EXECUTE);
-		}
-	}
-
-	// Remap .data section: Present + Writable + Non-Executable
-	for (uint64_t addr = PAGE_ALIGN_DOWN(data_start); addr < data_end;
-	     addr += PAGE_SIZE) {
-		uint64_t phys = mm_get_physical_address(addr);
-		if (phys) {
-			mm_set_page_flags(addr, PAGE_PRESENT | PAGE_WRITABLE |
-							PAGE_GLOBAL |
-							PAGE_NO_EXECUTE);
-		}
-	}
-
-	// Remap .bss section: Present + Writable + Non-Executable
-	for (uint64_t addr = PAGE_ALIGN_DOWN(bss_start); addr < bss_end;
-	     addr += PAGE_SIZE) {
-		uint64_t phys = mm_get_physical_address(addr);
-		if (phys) {
-			mm_set_page_flags(addr, PAGE_PRESENT | PAGE_WRITABLE |
-							PAGE_GLOBAL |
-							PAGE_NO_EXECUTE);
-		}
-	}
+	/* No code is run through the direct map, and none is changed. */
+	protect_kernel(PHYS_MAP_BASE, PHYS_MAP_BASE + g_direct_map_limit,
+		       PAGE_GLOBAL | PAGE_NO_EXECUTE, 0);
+	protect_image_alias(text_start, data_start);
+	protect_kernel(PAGEREF_BASE, PAGEREF_BASE + mm_state.page_refs_bytes,
+		       PAGE_GLOBAL | PAGE_NO_EXECUTE, 0);
 
 	// Flush all TLB entries to apply new permissions
 	mm_flush_all_tlb();
@@ -2487,11 +2734,11 @@ bool mm_map_page(uint64_t virtual_addr, uint64_t physical_addr, uint64_t flags)
 
 	uint64_t entry = (physical_addr & ~0xFFF) | flags;
 	if (mm_debug_pt) {
-		kprintf("MAP: pte=%p writing entry=0x%lx\n", pte, entry);
+		kprintf("MAP: pte=%p writing entry=%p\n", pte, (void *)entry);
 	}
 	*pte = entry;
 	if (mm_debug_pt) {
-		kprintf("MAP: readback *pte=0x%lx\n", *pte);
+		kprintf("MAP: readback *pte=%p\n", (void *)*pte);
 	}
 
 	spin_unlock_irqrestore(&mm_kernel_pt_lock, lock_flags);
@@ -2500,7 +2747,7 @@ bool mm_map_page(uint64_t virtual_addr, uint64_t physical_addr, uint64_t flags)
 	// If we replaced an existing mapping pointing to a different physical page,
 	// invalidate stale TLB entries on all other CPUs.
 	if (needs_shootdown && sched_is_smp()) {
-		smp_tlb_shootdown_sync();
+		smp_tlb_shootdown_kernel_sync();
 	}
 
 	return true;
@@ -2532,28 +2779,6 @@ bool mm_map_page_no_shootdown(uint64_t virtual_addr, uint64_t physical_addr,
 	return true;
 }
 
-/* A fresh range of `num_pages' pages in the device-mapping window
- * [MMIO_VIRT_BASE, MMIO_VIRT_LIMIT), or 0 when it does not fit. */
-static uint64_t mm_mmio_va_alloc(size_t num_pages)
-{
-	uint64_t lock_flags;
-	uint64_t virt_base = 0;
-
-	spin_lock_irqsave(&mm_kernel_pt_lock, &lock_flags);
-	if (mm_state.next_virtual_addr >= MMIO_VIRT_BASE &&
-	    mm_state.next_virtual_addr <= MMIO_VIRT_LIMIT &&
-	    num_pages <= (MMIO_VIRT_LIMIT - mm_state.next_virtual_addr) /
-				 PAGE_SIZE) {
-		virt_base = mm_state.next_virtual_addr;
-		mm_state.next_virtual_addr += num_pages * PAGE_SIZE;
-	}
-	spin_unlock_irqrestore(&mm_kernel_pt_lock, lock_flags);
-	if (!virt_base)
-		kprintf("mm: device mapping window full, %lu pages refused\n",
-			(unsigned long)num_pages);
-	return virt_base;
-}
-
 // Map device MMIO region into kernel virtual address space.
 // Used for PCI BARs that point above the bootloader's direct map.
 // Returns the virtual base address, or 0 on failure.
@@ -2564,34 +2789,17 @@ uint64_t mm_map_mmio(uint64_t phys_addr, size_t num_pages)
 
 	uint64_t phys_base = phys_addr & ~0xFFFULL;
 
-	// Allocate a contiguous kernel virtual range from the MMIO window
-	uint64_t virt_base = mm_mmio_va_alloc(num_pages);
-	if (!virt_base)
-		return 0;
-	uint64_t cursor_before = virt_base;
-	uint64_t cursor_after = virt_base + num_pages * PAGE_SIZE;
-
 	// Map each page as present + writable + write-through + cache-disable (UC)
 	// MMIO regions must never be cached.
 	uint64_t flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_WRITE_THROUGH |
 			 PAGE_CACHE_DISABLE | PAGE_NO_EXECUTE;
+	uint64_t virt_base =
+		(uint64_t)ioremap(phys_base, num_pages * PAGE_SIZE, flags);
 
-	for (size_t i = 0; i < num_pages; i++) {
-		uint64_t va = virt_base + i * PAGE_SIZE;
-		uint64_t pa = phys_base + i * PAGE_SIZE;
-		if (!mm_map_page(va, pa, flags)) {
-			kprintf("mm_map_mmio: failed to map VA 0x%lx -> PA 0x%lx\n",
-				va, pa);
-			// Unmap any pages we already mapped
-			for (size_t j = 0; j < i; j++) {
-				mm_unmap_page(virt_base + j * PAGE_SIZE);
-			}
-			return 0;
-		}
-	}
+	if (!virt_base)
+		return 0;
 
-	kprintf("mm_map_mmio: 0x%lx->0x%lx pa 0x%lx va 0x%lx np %lu\n",
-		cursor_before, cursor_after, phys_base, virt_base,
+	kprintf("mm_map_mmio: pa 0x%lx np %lu\n", phys_base,
 		(unsigned long)num_pages);
 	return virt_base + (phys_addr & 0xFFF); // preserve sub-page offset
 }
@@ -2619,14 +2827,14 @@ uint64_t mm_map_device_mmio(uint64_t phys_addr, size_t num_pages)
 			uint64_t va = virt_base + i * PAGE_SIZE;
 			uint64_t pa = phys_base + i * PAGE_SIZE;
 			if (!mm_map_page(va, pa, flags)) {
-				kprintf("mm_map_device_mmio: failed to remap direct-map VA 0x%lx -> PA 0x%lx\n",
-					va, pa);
+				kprintf("mm_map_device_mmio: failed to remap PA 0x%lx\n",
+					pa);
 				return 0;
 			}
 		}
 
 		if (sched_is_smp()) {
-			smp_tlb_shootdown_sync();
+			smp_tlb_shootdown_kernel_sync();
 		}
 
 		//kprintf("mm_map_device_mmio: remapped direct map pa 0x%lx va 0x%lx np %lu\n",
@@ -2644,7 +2852,6 @@ uint64_t mm_map_mmio_flags(uint64_t phys_addr, size_t num_pages, int attr)
 	uint64_t flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_GLOBAL |
 			 PAGE_NO_EXECUTE;
 	uint64_t virt_base;
-	int in_direct;
 
 	if (num_pages == 0)
 		return 0;
@@ -2658,28 +2865,23 @@ uint64_t mm_map_mmio_flags(uint64_t phys_addr, size_t num_pages, int attr)
 	else
 		flags |= PAGE_WRITE_THROUGH | PAGE_CACHE_DISABLE;
 
-	in_direct = is_phys_in_direct_map(phys_last);
-	if (in_direct) {
-		virt_base = (uint64_t)phys_to_virt(phys_base);
-	} else {
-		virt_base = mm_mmio_va_alloc(num_pages);
-		if (!virt_base)
-			return 0;
+	if (!is_phys_in_direct_map(phys_last)) {
+		virt_base = (uint64_t)ioremap(phys_base, num_pages * PAGE_SIZE,
+					      flags);
+		return virt_base ? virt_base + page_offset : 0;
 	}
+	virt_base = (uint64_t)phys_to_virt(phys_base);
 	for (size_t i = 0; i < num_pages; i++) {
 		uint64_t va = virt_base + i * PAGE_SIZE;
 		uint64_t pa = phys_base + i * PAGE_SIZE;
 		if (!mm_map_page(va, pa, flags)) {
-			kprintf("mm_map_mmio_flags: failed to map VA 0x%lx -> PA 0x%lx\n",
-				va, pa);
-			if (!in_direct)
-				for (size_t j = 0; j < i; j++)
-					mm_unmap_page(virt_base + j * PAGE_SIZE);
+			kprintf("mm_map_mmio_flags: failed to map PA 0x%lx\n",
+				pa);
 			return 0;
 		}
 	}
 	if (sched_is_smp())
-		smp_tlb_shootdown_sync();
+		smp_tlb_shootdown_kernel_sync();
 	return virt_base + page_offset;
 }
 
@@ -2698,15 +2900,15 @@ void mm_unmap_mmio(uint64_t virt_addr, size_t num_pages)
 			mm_map_page(va, virt_to_phys((void *)va), flags);
 		}
 	} else {
-		for (size_t i = 0; i < num_pages; i++)
-			mm_unmap_page_no_shootdown(virt_base + i * PAGE_SIZE);
+		iounmap((void *)virt_base);
+		return;
 	}
 	if (sched_is_smp())
-		smp_tlb_shootdown_sync();
+		smp_tlb_shootdown_kernel_sync();
 }
 
 // Unmap virtual page without TLB shootdown (for batched operations)
-// Caller MUST call smp_tlb_shootdown_sync() after unmapping all pages!
+// Caller MUST call smp_tlb_shootdown_kernel_sync() after unmapping all pages!
 void mm_unmap_page_no_shootdown(uint64_t virtual_addr)
 {
 	uint64_t lock_flags;
@@ -2730,7 +2932,7 @@ void mm_unmap_page(uint64_t virtual_addr)
 
 	// On SMP, other CPUs may have this page cached - do TLB shootdown
 	if (sched_is_smp()) {
-		smp_tlb_shootdown_sync();
+		smp_tlb_shootdown_kernel_sync();
 	}
 }
 
@@ -2862,10 +3064,11 @@ void mm_tlb_deferred_drain(void)
 		if (!n)
 			return;
 		budget -= n;
-		/* Every CPU that can hold a stale translation drops it, then
-		 * the pages can safely re-enter the allocator. */
+		/* Every CPU that can hold a stale translation drops it -- this
+		 * may be one, whoever parked the page -- then the pages can
+		 * safely re-enter the allocator. */
 		if (global) {
-			smp_tlb_shootdown_sync();
+			smp_tlb_shootdown_pages_sync(0, NULL, 0);
 		} else {
 			for (int k = 0; k < nroots; k++)
 				smp_tlb_shootdown_mm_sync(roots[k]);
@@ -2876,34 +3079,40 @@ void mm_tlb_deferred_drain(void)
 
 void mm_tlb_gather_flush(struct mm_tlb_gather *g)
 {
+	const uint64_t *vaddrs;
+	uint32_t naddr;
+
 	BUG_ON(g == NULL);
 	/* Piggyback: any flush that CAN shoot down also drains what an
 	 * IRQs-off flush had to park. */
 	mm_tlb_deferred_drain();
 	if (g->n == 0 && g->device_cleared == 0)
 		return;
+	/* A small batch names its pages, so the CPUs holding this address space
+	 * invalidate exactly those and no CPU loses its whole TLB; a large one
+	 * degrades to the whole-space form.  The threshold is where single-page
+	 * invalidations stop being cheaper than one full reload.  Cleared
+	 * device entries are named in a list of their own (they queue no
+	 * page); both kinds at once take the whole-space form too. */
+	vaddrs = g->vaddrs;
+	naddr = g->n;
+	if (unlikely(g->device_cleared)) {
+		vaddrs = g->device_vaddrs;
+		naddr = g->n || g->device_cleared > MM_TLB_GATHER_DEVICE ?
+				0 :
+				g->device_cleared;
+	}
 
 	/* Invalidate everywhere before a single reference is dropped.  These
 	 * are one process's mappings, so only the CPUs running its threads can
 	 * be holding them -- usually none by the time a process is being torn
 	 * down, in which case this costs nothing at all. */
-	if (sched_is_smp()) {
-		if (likely(!irqs_disabled())) {
-			/* A small batch names its pages, so the CPUs holding
-			 * this address space invalidate exactly those and no
-			 * CPU loses its whole TLB; a large one degrades to the
-			 * whole-space form.  The threshold is where receivers'
-			 * single-page invalidations stop being cheaper than
-			 * one full reload.  Cleared device entries are not
-			 * named (they queue no page), so any of those takes
-			 * the whole-space form too. */
-			if (g->device_cleared || g->n > TLB_SHOOTDOWN_PAGE_CEILING)
-				smp_tlb_shootdown_mm_sync(g->pml4_phys);
-			else
-				smp_tlb_shootdown_pages_sync(g->pml4_phys,
-							     g->vaddrs, g->n);
-			g->device_cleared = 0;
-		} else {
+	if (likely(!irqs_disabled())) {
+		smp_tlb_shootdown_pages_sync(g->pml4_phys, vaddrs, naddr);
+	} else {
+		/* This CPU goes on with the new entry in any case. */
+		smp_tlb_flush_here(g->pml4_phys, vaddrs, naddr);
+		if (sched_is_smp()) {
 			if (g->device_cleared) {
 				/* No page to park, and no shootdown possible
 				 * here: the translations of these device pages
@@ -2983,16 +3192,14 @@ static void mm_unmap_page_gathered(uint64_t *pml4, uint64_t virtual_addr,
 	 * page belongs to next.  Counted, so the flush knows. */
 	if (*pte & PAGE_DEVICE) {
 		*pte = 0;
-		if (pml4 == mm_get_current_address_space())
-			mm_flush_tlb(virtual_addr);
+		if (g->device_cleared < MM_TLB_GATHER_DEVICE)
+			g->device_vaddrs[g->device_cleared] = virtual_addr;
 		g->device_cleared++;
 		return;
 	}
 
 	phys = *pte & 0x000FFFFFFFFFF000ULL;
 	*pte = 0;
-	if (pml4 == mm_get_current_address_space())
-		mm_flush_tlb(virtual_addr);
 	mm_tlb_gather_page(g, phys, virtual_addr);
 }
 
@@ -3000,34 +3207,13 @@ static void mm_unmap_page_gathered(uint64_t *pml4, uint64_t virtual_addr,
 
 void mm_unmap_page_in_address_space(uint64_t *pml4, uint64_t virtual_addr)
 {
-	uint64_t *pte = mm_get_page_table_from_pml4(pml4, virtual_addr, false);
-	if (pte && (*pte & PAGE_PRESENT)) {
-		/* Device MMIO mapping (framebuffer BAR etc.): the physical
-		 * page is not allocator-owned — clear the PTE only.  Freeing
-		 * it would corrupt the phys bitmap/refcounts when the BAR
-		 * address falls inside the managed range. */
-		if (*pte & PAGE_DEVICE) {
-			*pte = 0;
-			if (pml4 == mm_get_current_address_space()) {
-				mm_flush_tlb(virtual_addr);
-			}
-			return;
-		}
-		/* Drop this mapping's reference.  The page goes away only when
-		 * it was the last one, so a page still mapped elsewhere (a COW
-		 * page shared with a forked child, say) survives.  Kernel pages
-		 * hold exactly the allocator's own reference, so the same call
-		 * releases them outright. */
-		uint64_t phys = *pte & 0x000FFFFFFFFFF000ULL;
+	struct mm_tlb_gather g;
 
-		*pte = 0;
-		if (phys)
-			mm_put_page(phys);
-		// Flush TLB if this is the current address space
-		if (pml4 == mm_get_current_address_space()) {
-			mm_flush_tlb(virtual_addr);
-		}
-	}
+	/* Another thread may have used the page already, or its CPU may have
+	 * looked the translation up: all of them drop it first. */
+	mm_tlb_gather_init(&g, pml4);
+	mm_unmap_page_gathered(pml4, virtual_addr, &g);
+	mm_tlb_gather_flush(&g);
 }
 
 /* ---- the task's mmap region table ---------------------------------------
@@ -3048,18 +3234,13 @@ bool mm_regions_init(task_t *task)
 		return false;
 	bytes = (size_t)MMAP_REGIONS_INITIAL * sizeof(mmap_region_t);
 	task->mmap_regions = (mmap_region_t *)kalloc(bytes);
+	mm_regions_reset(task);
 	if (!task->mmap_regions) {
 		task->mmap_capacity = 0;
-		task->mmap_hwm = 0;
-		task->mmap_hint = 0;
-		task->mmap_gap_hint = 0;
 		return false;
 	}
 	mm_memset(task->mmap_regions, 0, bytes);
 	task->mmap_capacity = MMAP_REGIONS_INITIAL;
-	task->mmap_hwm = 0;
-	task->mmap_hint = 0;
-	task->mmap_gap_hint = 0;
 	return true;
 }
 
@@ -3296,6 +3477,7 @@ static int mm_msync_collect(task_t *mm, uint64_t start, uint64_t end,
 {
 	struct mm_msync_ent **tail = head;
 	uint64_t va = start;
+	uint64_t vaddrs[TLB_SHOOTDOWN_PAGE_CEILING];
 	int cleared = 0, ret = 0;
 
 	mm_assert_write_locked(&mm->mmap_lock);
@@ -3344,7 +3526,8 @@ static int mm_msync_collect(task_t *mm, uint64_t start, uint64_t end,
 					pte, &e, e & ~(uint64_t)PAGE_DIRTY, false,
 					__ATOMIC_RELAXED, __ATOMIC_RELAXED))
 					;
-				mm_flush_tlb(va);
+				if (cleared < TLB_SHOOTDOWN_PAGE_CEILING)
+					vaddrs[cleared] = va;
 				cleared++;
 				ent->dirty = true;
 			}
@@ -3355,7 +3538,8 @@ static int mm_msync_collect(task_t *mm, uint64_t start, uint64_t end,
 	}
 out:
 	if (cleared)
-		smp_tlb_shootdown_mm_sync(virt_to_phys(mm->pml4));
+		smp_tlb_shootdown_pages_sync(virt_to_phys(mm->pml4), vaddrs,
+					     cleared);
 	return ret;
 }
 
@@ -3497,12 +3681,9 @@ void mm_regions_free(task_t *task)
 	kfree(task->mmap_regions);
 	task->mmap_regions = NULL;
 	task->mmap_capacity = 0;
-	/* The bound and the hint describe a table that no longer exists.  exec
-	 * calls this and then builds a new one, so leaving them set would have
-	 * the new table scanned against the old table's extent. */
-	task->mmap_hwm = 0;
-	task->mmap_hint = 0;
-	task->mmap_gap_hint = 0;
+	/* The bound, the hint and the tree describe a table that no longer
+	 * exists. */
+	mm_regions_reset(task);
 }
 
 /* Replace a task's table with a copy of `src`'s.
@@ -3516,33 +3697,34 @@ void mm_regions_free(task_t *task)
 bool mm_regions_clone(task_t *dst, const task_t *src)
 {
 	size_t bytes;
-	uint32_t cap;
+	uint32_t cap, used;
 
 	if (!dst || !src)
 		return false;
-	cap = src->mmap_capacity ? src->mmap_capacity : MMAP_REGIONS_INITIAL;
+	/* As large as what it holds asks for: a table that had thousands of
+	 * mappings once does not cost every child as much. */
+	used = src->mmap_regions ? src->mmap_hwm : 0;
+	cap = MMAP_REGIONS_INITIAL;
+	while (cap < used)
+		cap = cap * 2 > TASK_MAX_MMAP ? TASK_MAX_MMAP : cap * 2;
 	bytes = (size_t)cap * sizeof(mmap_region_t);
 	dst->mmap_regions = (mmap_region_t *)kalloc(bytes);
 	if (!dst->mmap_regions) {
 		dst->mmap_capacity = 0;
-		dst->mmap_hwm = 0;
-		dst->mmap_hint = 0;
+		mm_regions_reset(dst);
 		return false;
 	}
-	mm_memset(dst->mmap_regions, 0, bytes);
-	if (src->mmap_regions && src->mmap_capacity)
+	if (used)
 		mm_memcpy(dst->mmap_regions, src->mmap_regions,
-			  (size_t)src->mmap_capacity * sizeof(mmap_region_t));
+			  (size_t)used * sizeof(mmap_region_t));
+	mm_memset(dst->mmap_regions + used, 0,
+		  (size_t)(cap - used) * sizeof(mmap_region_t));
 	dst->mmap_capacity = cap;
-	/* The table is copied slot for slot, so the child's bound is the
-	 * parent's.  Leaving it at zero would make every one of the child's
-	 * inherited mappings invisible to the lookup -- the copy would be
-	 * there and nothing would find it. */
-	dst->mmap_hwm = src->mmap_hwm > cap ? cap : src->mmap_hwm;
+	/* The table is copied slot for slot, so its bound and its search tree
+	 * -- the links are slot numbers -- are the parent's. */
+	dst->mmap_hwm = used;
 	dst->mmap_hint = 0;
-	/* Same layout, so the same place to look first (see mmap_find_gap);
-	 * it is checked before use either way. */
-	dst->mmap_gap_hint = src->mmap_gap_hint;
+	dst->mmap_tree = src->mmap_tree;
 	return true;
 }
 
@@ -3569,7 +3751,7 @@ static bool mm_regions_clone_ref_locked(task_t *dst, task_t *src)
 	bool ok = mm_regions_clone(dst, src);
 
 	if (ok) {
-		for (uint32_t i = 0; i < dst->mmap_capacity; i++) {
+		for (uint32_t i = 0; i < dst->mmap_hwm; i++) {
 			if (dst->mmap_regions[i].in_use)
 				mm_region_ref_hold(&dst->mmap_regions[i]);
 		}
@@ -3641,46 +3823,27 @@ static bool mm_regions_grow(task_t *task)
 	return true;
 }
 
-/* Claim a free region slot.  in_use is left false -- the caller sets it once
- * the mapping is fully built, so a failure part-way leaks nothing. */
-mmap_region_t *mm_alloc_mmap_region(task_t *task)
+/* mm_alloc_mmap_region() with whatever was in the slot last. */
+static mmap_region_t *mm_claim_mmap_region(task_t *task)
 {
+	struct mmap_tree *tree = &task->mmap_tree;
+	mmap_region_t *r;
+
 	if (!task->mmap_regions && !mm_regions_init(task))
 		return NULL;
 
-	for (uint32_t i = 0; i < task->mmap_capacity; i++) {
-		if (!task->mmap_regions[i].in_use) {
-			/* Scrub the recycled slot: stale fields (device,
-			 * file, lazy) from a previous mapping must never
-			 * leak into a new region. */
-			mm_memset(&task->mmap_regions[i], 0,
-				  sizeof(mmap_region_t));
-			/* Raised at the CLAIM, not when the caller finally
-			 * sets in_use: the slot is spoken for from here, and
-			 * an over-estimate only costs a longer scan while an
-			 * under-estimate would hide a live mapping. */
-			if (i + 1 > task->mmap_hwm)
-				task->mmap_hwm = i + 1;
-			return &task->mmap_regions[i];
+	if (!tree->claimed) {
+		if (tree->free) {
+			tree->claimed = tree->free;
+			tree->free = mm_region_slot(task, tree->free)->t_right;
+		} else if (task->mmap_hwm < task->mmap_capacity ||
+			   mm_regions_grow(task)) {
+			tree->claimed = (uint16_t)++task->mmap_hwm;
 		}
 	}
-
-	/* Full: grow, then take the first free slot of the enlarged table.  The
-	 * scan is repeated rather than assuming where the new space begins --
-	 * the growth is a doubling except at the ceiling, where it is clamped.
-	 * The table starts small and doubles, so a process pays for the regions
-	 * it has rather than for the ceiling. */
-	if (mm_regions_grow(task)) {
-		for (uint32_t i = 0; i < task->mmap_capacity; i++) {
-			if (task->mmap_regions[i].in_use)
-				continue;
-			mm_memset(&task->mmap_regions[i], 0,
-				  sizeof(mmap_region_t));
-			if (i + 1 > task->mmap_hwm)
-				task->mmap_hwm = i + 1;
-			return &task->mmap_regions[i];
-		}
-	}
+	r = mm_region_slot(task, tree->claimed);
+	if (r)
+		return r;
 
 	/* Out of region slots.  Every mapping from here on fails with ENOMEM,
 	 * and a program does not experience that as "no more mappings" -- it
@@ -3695,33 +3858,46 @@ mmap_region_t *mm_alloc_mmap_region(task_t *task)
 	return NULL;
 }
 
+/* Claim a free region slot.  It is not in use yet -- the caller fills it in
+ * and calls mm_region_insert() once the mapping is fully built, so a failure
+ * part-way leaks nothing: the next call gives the same slot out again. */
+mmap_region_t *mm_alloc_mmap_region(task_t *task)
+{
+	mmap_region_t *r = mm_claim_mmap_region(task);
+
+	/* Scrub the recycled slot: stale fields (device, file, lazy) from a
+	 * previous mapping must never leak into a new region. */
+	if (r)
+		*r = (mmap_region_t){ 0 };
+	return r;
+}
+
+/* Up to so many slots are looked at in a row in less time than a walk down the
+ * tree takes, which waits for memory at every step. */
+#define MM_FEW_REGIONS 20
+
 /* Find the in-use region covering `addr`, or NULL.
  *
- * Two things keep this off the whole table: the slot that answered last time
- * is tried first (faults come in runs inside one mapping), and the scan that
- * follows stops at the high-water mark rather than the capacity.  Both are
- * described where they are declared; both are hints, and a wrong one costs a
- * scan, never a wrong answer -- the region is re-checked against `addr'
- * either way. */
+ * The slot that answered last time is tried first (faults come in runs inside
+ * one mapping), then the slots or the search tree.  The hint is only a hint:
+ * the region is checked against `addr' either way. */
 mmap_region_t *mm_find_mmap_region(task_t *task, uint64_t addr)
 {
-	uint32_t hint = task->mmap_hint;
-	uint32_t end = task->mmap_hwm;
+	mmap_region_t *r = mm_region_slot(task, task->mmap_hint);
+	uint32_t n = task->mmap_hwm;
 
-	if (end > task->mmap_capacity)
-		end = task->mmap_capacity;
-	if (hint < end) {
-		mmap_region_t *r = &task->mmap_regions[hint];
-
-		if (r->in_use && addr >= r->start &&
-		    addr < r->start + r->length)
-			return r;
+	if (r && r->in_use && addr - r->start < r->length)
+		return r;
+	if (n > MM_FEW_REGIONS) {
+		r = mm_region_search(task, addr);
+		return r && r->in_use && addr >= r->start ? r : NULL;
 	}
-	for (uint32_t i = 0; i < end; i++) {
-		mmap_region_t *r = &task->mmap_regions[i];
-		if (r->in_use && addr >= r->start &&
-		    addr < r->start + r->length) {
-			task->mmap_hint = i;
+	if (n > task->mmap_capacity)
+		n = task->mmap_capacity;
+	for (uint32_t i = 0; i < n; i++) {
+		r = &task->mmap_regions[i];
+		if (r->in_use && addr - r->start < r->length) {
+			task->mmap_hint = i + 1;
 			return r;
 		}
 	}
@@ -3733,42 +3909,15 @@ mmap_region_t *mm_find_mmap_region(task_t *task, uint64_t addr)
  * it -- with *addr moved forward to that region's start.  NULL when nothing
  * remains at or above *addr.
  *
- * This is what lets a walk cross a gap in one step.  Advancing a page at a
- * time instead means a full scan of the region table for every 4KB of empty
- * address space, and these tables run close to their limit in the programs
- * that unmap the most: a single call over a large sparse range spent longer
- * looking for regions that were not there than it did on the pages that were.
+ * This is what lets a walk cross a gap in one step instead of page by page.
  */
 static mmap_region_t *mm_region_at_or_after(task_t *task, uint64_t *addr)
 {
-	mmap_region_t *best = mm_find_mmap_region(task, *addr);
+	mmap_region_t *r = mm_region_from(task, *addr);
 
-	if (best)
-		return best;
-
-	for (uint32_t i = 0; i < task->mmap_capacity; i++) {
-		mmap_region_t *r = &task->mmap_regions[i];
-
-		if (!r->in_use || r->start < *addr)
-			continue;
-		/* A record of no length describes nothing, and callers advance
-		 * by the region's extent -- returning one would leave them
-		 * exactly where they were, forever.  Nothing should produce
-		 * one, so say so rather than just stepping over it. */
-		if (r->length == 0) {
-			WARN_RATELIMIT(1,
-				       "mmap: %s (pid %d) region slot %u at %llx is in use with no length",
-				       task->comm[0] ? task->comm : "?",
-				       task->id, i,
-				       (unsigned long long)r->start);
-			continue;
-		}
-		if (!best || r->start < best->start)
-			best = r;
-	}
-	if (best)
-		*addr = best->start;
-	return best;
+	if (r && r->start > *addr)
+		*addr = r->start;
+	return r;
 }
 
 /*
@@ -3856,146 +4005,64 @@ static bool mm_regions_mergeable(const mmap_region_t *a, const mmap_region_t *b)
  * manager did it in a few dozen steps, after which every further mmap failed
  * and the session wedged.
  *
- * Two single scans are enough and no sort is needed, unlike the whole-table
- * pass below.  Regions never overlap, so at most one record can begin exactly
- * where this one ends and at most one can end exactly where it begins: absorb
- * the successor, then let the predecessor absorb the result.  That also covers
- * a mapping dropped exactly into a hole between two others, which collapses
- * all three into one.
+ * Regions never overlap, so at most one record can begin exactly where this
+ * one ends and at most one can end exactly where it begins: absorb the
+ * successor, then let the predecessor absorb the result.  That also covers a
+ * mapping dropped exactly into a hole between two others, which collapses all
+ * three into one.
+ *
+ * Everything that makes a record or changes one calls this, so records that
+ * could be one never stand side by side.  (`region' may be gone afterwards.)
  */
 void mm_merge_region_neighbours(task_t *task, mmap_region_t *region)
 {
 	if (!task || !region || !region->in_use)
 		return;
+	mm_merge_regions_in(task, region->start, mm_region_end(region));
+}
 
-	for (uint32_t i = 0; i < task->mmap_capacity; i++) {
-		mmap_region_t *b = &task->mmap_regions[i];
+/* The same for everything that lies in or touches [start, end). */
+void mm_merge_regions_in(task_t *task, uint64_t start, uint64_t end)
+{
+	mmap_region_t *a = mm_region_from(task, start), *b;
 
-		if (b == region || !mm_regions_mergeable(region, b))
+	/* The one in front, if it ends there. */
+	if (a && a->start >= start && (b = mm_region_prev(task, a)))
+		a = b;
+	while (a && (b = mm_region_next(task, a)) && b->start <= end) {
+		if (!mm_regions_mergeable(a, b)) {
+			a = b;
 			continue;
-		region->length += b->length;
+		}
 		/* Each record held its own reference; the one that goes away
 		 * drops its own. */
 		mm_region_ref_drop(b);
-		b->in_use = false;
-		b->length = 0;
-		break;
-	}
-
-	for (uint32_t i = 0; i < task->mmap_capacity; i++) {
-		mmap_region_t *a = &task->mmap_regions[i];
-
-		if (a == region || !mm_regions_mergeable(a, region))
-			continue;
-		a->length += region->length;
-		mm_region_ref_drop(region);
-		region->in_use = false;
-		region->length = 0;
-		break;
+		mm_region_join(task, a, b);
 	}
 }
 
-/*
- * Coalesce every run of adjacent, identical records into one.
- *
- * Run after anything that changes the shape of the table.
- *
- * Records only ever merge with records they abut, so putting them in address
- * order first turns the whole job into one pass: each record absorbs its
- * successors for as long as they join on, and every record is looked at once.
- *
- * The straightforward version compared every record against every other one,
- * which is the square of the table size on every call -- and the programs that
- * unmap most are exactly the ones whose tables run close to full, so it was
- * always the worst case, roughly a quarter of a million comparisons for each
- * munmap().  A process that trims and regrows its heap does that thousands of
- * times on its way out.
- */
-void mm_merge_mmap_regions(task_t *task)
+bool mm_region_split(task_t *task, uint64_t addr)
 {
-	/* Slot indices, not pointers: a quarter of the footprint.
-	 *
-	 * On the heap, not the stack.  This was `uint16_t order[TASK_MAX_MMAP]'
-	 * back when the table was a fixed 512 entries; at the ceiling the table
-	 * now allows that is 127 KB of a 16 KB kernel stack, which is not a
-	 * near miss but an immediate overflow.  It is sized by what the task
-	 * actually has, so the ordinary case allocates a few hundred bytes. */
-	uint16_t *order;
-	int n = 0;
+	mmap_region_t *r = mm_find_mmap_region(task, addr), *tail;
+	uint32_t ref;
 
-	if (!task || !task->mmap_regions)
-		return;
-
-	BUILD_BUG_ON(TASK_MAX_MMAP > 0xFFFF);
-
-	order = (uint16_t *)kalloc((size_t)task->mmap_capacity *
-				   sizeof(uint16_t));
-	if (!order)
-		return; /* Coalescing is an optimisation; skipping it is safe. */
-
-	for (uint32_t i = 0; i < task->mmap_capacity; i++) {
-		if (task->mmap_regions[i].in_use)
-			order[n++] = (uint16_t)i;
-	}
-	if (n < 2) {
-		kfree(order);
-		return;
-	}
-
-	/* Shell sort by start address: short, no recursion, no scratch, and
-	 * unbothered by whatever order the slots happen to have been handed
-	 * out in -- which is arbitrary, since freed slots are reused. */
-	{
-		static const int gaps[] = { 127, 57, 23, 10, 4, 1 };
-
-		for (unsigned g = 0; g < sizeof(gaps) / sizeof(gaps[0]); g++) {
-			int gap = gaps[g];
-
-			for (int i = gap; i < n; i++) {
-				uint16_t key = order[i];
-				uint64_t key_start =
-					task->mmap_regions[key].start;
-				int j = i;
-
-				while (j >= gap &&
-				       task->mmap_regions[order[j - gap]].start >
-					       key_start) {
-					order[j] = order[j - gap];
-					j -= gap;
-				}
-				order[j] = key;
-			}
-		}
-	}
-
-	/* One pass in address order.  Each record absorbs the run of records
-	 * that join on to it, and the walk resumes past that run, so nothing
-	 * is examined twice. */
-	{
-		int i = 0;
-
-		while (i < n) {
-			mmap_region_t *a = &task->mmap_regions[order[i]];
-			int j = i + 1;
-
-			while (j < n) {
-				mmap_region_t *b = &task->mmap_regions[order[j]];
-
-				if (!mm_regions_mergeable(a, b))
-					break;
-				a->length += b->length;
-				/* Each record held its own reference; the one
-				 * that goes away drops its own. */
-				mm_region_ref_drop(b);
-				b->in_use = false;
-				b->length = 0;
-				j++;
-			}
-			i = j;
-		}
-	}
-
-	kfree(order);
+	if (!r || r->start == addr)
+		return true;
+	/* Claiming a slot can move the table. */
+	ref = mm_region_ref(task, r);
+	tail = mm_claim_mmap_region(task);
+	if (!tail)
+		return false;
+	r = mm_region_slot(task, ref);
+	*tail = *r;
+	tail->start = addr;
+	tail->length = mm_region_end(r) - addr;
+	tail->offset += addr - r->start;
+	if (r->device && !r->lazy)
+		tail->device_phys += addr - r->start;
+	mm_region_ref_hold(tail);
+	mm_region_cut(task, r, tail);
+	return true;
 }
 
 /*
@@ -4085,14 +4152,8 @@ void mm_rollup_count(task_t *mm, struct mm_rollup *ro)
 			if (r) {
 				file = r->file != NULL;
 				cached = file && !(r->flags & MAP_SHARED);
-			} else if (mm->brk_start && va >= mm->brk_start &&
-				   va < ((mm->brk + 0xFFFULL) & ~0xFFFULL)) {
-				file = 0; /* the heap */
-				cached = 0;
 			} else {
-				/* No record: the program image loaded at exec
-				 * and the stack's first part, private copies
-				 * -- written ones count as anonymous. */
+				/* No record: should not be. */
 				file = 1;
 				cached = 1;
 			}
@@ -4211,27 +4272,13 @@ void mm_region_harvest_dirty(uint64_t *pml4, const mmap_region_t *r,
 	region_harvest_obj(pml4, r, r->dev_obj, from, to);
 }
 
-void mm_zap_range(task_t *task, uint64_t start, uint64_t end)
-{
-	struct mm_tlb_gather gather;
-
-	if (!task || !task->pml4 || end <= start)
-		return;
-	mm_assert_write_locked(&task->mmap_lock);
-	WARN_ON(irqs_disabled());
-	mm_tlb_gather_init(&gather, task->pml4);
-	for (uint64_t va = mm_pt_next_table(task->pml4, start, end); va < end;
-	     va = mm_pt_next_table(task->pml4, va + PAGE_SIZE, end))
-		mm_unmap_page_gathered(task->pml4, va, &gather);
-	mm_tlb_gather_flush(&gather);
-}
-
 int mm_unmap_range_and_regions(task_t *task, uint64_t addr, uint64_t length)
 {
 	uint64_t cur_addr = addr;
 	uint64_t end_addr = addr + length;
 	int freed_any = 0;
 	struct mm_tlb_gather gather;
+	const mmap_region_t *r;
 
 	/* Runs with the address-space semaphore held for writing, from a
 	 * syscall -- so the cross-CPU invalidation the gather performs is
@@ -4239,6 +4286,17 @@ int mm_unmap_range_and_regions(task_t *task, uint64_t addr, uint64_t length)
 	 * disabled cannot invalidate anywhere but locally. */
 	mm_assert_write_locked(&task->mmap_lock);
 	WARN_ON(irqs_disabled());
+
+	/* The range falls strictly inside a region: the two halves that stay
+	 * need two records.  malloc trims the middle out of its mmapped
+	 * chunks, so this is a real case, not a corner: leaving one record
+	 * spanning the hole would let a fault in the freed middle silently
+	 * materialise a fresh anonymous page.  Done first, while a lack of
+	 * memory can still be reported. */
+	r = mm_region_from(task, addr);
+	if (r && r->start < addr && mm_region_end(r) > end_addr &&
+	    !mm_region_split(task, end_addr))
+		return -ENOMEM;
 	mm_tlb_gather_init(&gather, task->pml4);
 
 	while (cur_addr < end_addr) {
@@ -4279,88 +4337,26 @@ int mm_unmap_range_and_regions(task_t *task, uint64_t addr, uint64_t length)
 
 		/* Update or free the region record. */
 		if (cur_addr == region->start && unmap_end == region_end) {
-			region->in_use = false;
 			mm_region_ref_drop(region);
-			region->lazy = false;
+			mm_region_remove(task, region);
 		} else if (cur_addr == region->start) {
 			/* Keep file_off = offset + (addr - start) invariant
 			 * when the region head is trimmed. */
 			region->offset += unmap_end - region->start;
-			region->start = unmap_end;
-			region->length = region_end - unmap_end;
-		} else if (unmap_end == region_end) {
-			region->length = cur_addr - region->start;
+			mm_region_resize(task, region, unmap_end,
+					 region_end - unmap_end);
 		} else {
-			/* The range falls strictly inside the region, so the
-			 * two surviving halves need two records.  malloc trims
-			 * the middle out of its mmapped chunks, so this is a
-			 * real case, not a corner: leaving one record spanning
-			 * the hole would let a fault in the freed middle
-			 * silently materialise a fresh anonymous page. */
-			/* `region' is a pointer INTO the table, and claiming a
-			 * slot can grow the table -- which reallocates it and
-			 * frees the old array.  So the index is taken first and
-			 * the pointer rebuilt afterwards.
-			 *
-			 * Without that, every split that happened to be the
-			 * allocation which grew the table read and wrote freed
-			 * memory: `*tail = *region' copied from the old array
-			 * and `region->length' below wrote into it.  The
-			 * surviving record kept whatever the freed block
-			 * happened to hold, so a process's own map quietly
-			 * stopped describing its address space -- no fault, no
-			 * warning, just a program working from wrong records.
-			 * malloc trims the middle out of its mmapped chunks, so
-			 * this path runs constantly. */
-			size_t ridx = (size_t)(region - task->mmap_regions);
-			mmap_region_t *tail = mm_alloc_mmap_region(task);
-
-			region = &task->mmap_regions[ridx];
-			if (tail) {
-				*tail = *region;
-				tail->start = unmap_end;
-				tail->length = region_end - unmap_end;
-				tail->offset = region->offset +
-					       (unmap_end - region->start);
-				/* Each record closes its own reference. */
-				mm_region_ref_hold(tail);
-				tail->in_use = true;
-			}
-			/* With no slot for the tail its pages stay mapped but
-			 * unrecorded -- still better than a record spanning the
-			 * hole, and the table is already exhausted at that
-			 * point, which sys_mmap reports loudly. */
-			region->length = cur_addr - region->start;
+			mm_region_resize(task, region, region->start,
+					 cur_addr - region->start);
 		}
 
 		freed_any = 1;
-		/* The next mapping with no address of its own looks here
-		 * first (mmap_find_gap): a client that unmaps a buffer and maps
-		 * the next one gets the address back for one walk of the
-		 * table, not a search of it.  Only ever raised here, so a run
-		 * of unmaps leaves it at the highest hole.
-		 *
-		 * Only for a range inside the area those mappings are placed
-		 * in -- at or above its low-water mark, mmap_base.  The loader
-		 * puts libraries at addresses of ITS choosing with MAP_FIXED,
-		 * far below, and keeps its own idea of where the next one
-		 * goes: a hint left down there by the teardown under a
-		 * MAP_FIXED, or by a dlclose, would have the kernel place a
-		 * mapping where the loader is about to put a library, and
-		 * MAP_FIXED replaces what it finds. */
-		if (cur_addr >= task->mmap_base &&
-		    unmap_end > task->mmap_gap_hint)
-			task->mmap_gap_hint = unmap_end;
 		cur_addr = region_end;
 	}
 
 	/* Invalidate on every CPU, then release everything collected above.
 	 * Nothing has been handed back to the allocator before this point. */
 	mm_tlb_gather_flush(&gather);
-	/* Trimming and splitting above may have left records that abut and
-	 * describe the same thing; fold them back together so repeated
-	 * map/unmap cycles cannot grow the table without bound. */
-	mm_merge_mmap_regions(task);
 	return freed_any;
 }
 
@@ -4375,14 +4371,15 @@ uint64_t mm_get_physical_address(uint64_t virtual_addr)
 		return virtual_addr - PHYS_MAP_BASE;
 	}
 
-	uint64_t *pte = mm_get_page_table(virtual_addr, false);
+	uint64_t size, *pte = mm_leaf_entry(virtual_addr, &size);
 	if (mm_debug_pt) {
 		kprintf("GET_PHYS: vaddr=%p pte=%p *pte=0x%lx\n",
 			(void *)virtual_addr, pte, pte ? *pte : 0);
 	}
-	if (pte && (*pte & PAGE_PRESENT)) {
+	if (pte) {
 		// Mask out NX bit (63) and other reserved bits, keep only physical address bits 12-51
-		return (*pte & 0x000FFFFFFFFFF000ULL) | (virtual_addr & 0xFFF);
+		return (*pte & PTE_ADDR_MASK & ~(size - 1)) |
+		       (virtual_addr & (size - 1));
 	}
 	return 0;
 }
@@ -4390,205 +4387,9 @@ uint64_t mm_get_physical_address(uint64_t virtual_addr)
 // Check if page is mapped
 bool mm_is_page_mapped(uint64_t virtual_addr)
 {
-	uint64_t *pte = mm_get_page_table(virtual_addr, false);
-	return pte && (*pte & PAGE_PRESENT);
-}
+	uint64_t size;
 
-// ============================================================================
-// KERNEL STACK GUARD PAGE ALLOCATOR
-// ============================================================================
-
-// Mark a single 4 KB page not-present.  If it is covered by a 2 MB large
-// mapping, mm_get_page_table(create=true) will split it into 4 KB entries
-// first so only the requested page is affected.
-//
-// When the page was previously present and backed by a physical frame
-// owned by the kernel (this is the case for BSS-static stacks such as
-// interrupt_stack / bsp_ist*_stack / ap_interrupt_stacks / ap_ist*_stacks,
-// whose backing pages were mapped by the bootloader and reserved by
-// reserve_bootloader_mapped_pages()), the unmapped physical page would
-// otherwise leak — there is no other virtual mapping for it once we
-// zero the PTE.  We capture the old phys, complete the TLB shootdown
-// so no CPU still holds a stale translation, and then return the page
-// to the physical allocator.  For never-mapped guard slots (e.g. the
-// guard below a stack created by mm_alloc_guarded_kstack, which is
-// intentionally allocated as one extra unmapped page in the virtual
-// range), the PTE is already zero / non-present and no page is freed.
-void mm_mark_guard_page(uint64_t virt_addr)
-{
-	uint64_t page_va = virt_addr & ~(uint64_t)(PAGE_SIZE - 1);
-	uint64_t lock_flags;
-	uint64_t old_phys = 0;
-
-	spin_lock_irqsave(&mm_kernel_pt_lock, &lock_flags);
-	// create=true splits 2 MB pages as needed; we then zero the PTE.
-	uint64_t *pte = mm_get_page_table(page_va, true);
-	if (pte) {
-		/* If it was a live 4 KiB mapping, remember the backing frame so we
-         * can return it to the allocator AFTER the TLB shootdown completes.
-         * Skip if it's a 2 MiB large page — mm_get_page_table(create=true)
-         * is supposed to have split it, but be defensive: only free 4 KiB
-         * frames so we never accidentally free 2 MiB of unrelated memory.
-         * mm_get_page_table(create=true) returns the PTE, not the PDE, so
-         * a successful return here implies a 4 KiB-granular leaf entry. */
-		if (*pte & PAGE_PRESENT) {
-			old_phys = *pte & PTE_ADDR_MASK;
-		}
-		*pte = 0;
-	}
-	spin_unlock_irqrestore(&mm_kernel_pt_lock, lock_flags);
-
-	mm_flush_tlb(page_va);
-	if (sched_is_smp()) {
-		smp_tlb_shootdown_sync();
-	}
-
-	/* The mapping is now gone on every CPU; the physical frame, if any,
-     * is no longer reachable from any virtual address — return it to the
-     * allocator instead of leaking it.  This is called once per guard
-     * page during boot (tss_init, tss_init_ap), so up to ~260 pages on
-     * a fully-populated 64-CPU system; without this each cold boot loses
-     * ~1 MiB to the BSS-backed stack guard pages. */
-	if (old_phys) {
-		mm_free_physical_page(old_phys);
-	}
-}
-
-// Allocate a kernel stack with a guard page immediately below the usable area.
-// Returns the base of the usable region, or NULL on failure.
-// usable_size must be a non-zero multiple of PAGE_SIZE.
-void *mm_alloc_guarded_kstack(size_t usable_size)
-{
-	if (!usable_size || (usable_size & (PAGE_SIZE - 1))) {
-		return NULL;
-	}
-
-	size_t total = PAGE_SIZE + usable_size; /* guard page + usable pages */
-
-	// Obtain a virtual slot: prefer recycled slots to avoid exhausting the range.
-	uint64_t slot_base;
-	uint64_t irq;
-	spin_lock_irqsave(&kstack_virt_lock, &irq);
-	slot_base = 0;
-	for (unsigned int i = kstack_recycled_count; i-- > 0;) {
-		if (kstack_recycled[i].total != total)
-			continue;
-		slot_base = kstack_recycled[i].base;
-		kstack_recycled[i] = kstack_recycled[--kstack_recycled_count];
-		break;
-	}
-	if (!slot_base) {
-		if (kstack_virt_next + total > KSTACK_VIRT_LIMIT) {
-			spin_unlock_irqrestore(&kstack_virt_lock, irq);
-			return NULL;
-		}
-		slot_base = kstack_virt_next;
-		kstack_virt_next += total;
-	}
-	spin_unlock_irqrestore(&kstack_virt_lock, irq);
-
-	// Guard page at slot_base is intentionally left unmapped.
-	// Map usable stack pages immediately above the guard page.
-	uint64_t stack_base = slot_base + PAGE_SIZE;
-	size_t num_pages = usable_size / PAGE_SIZE;
-
-	for (size_t i = 0; i < num_pages; i++) {
-		uint64_t phys = mm_allocate_physical_page();
-		if (!phys) {
-			// Allocation failed — unmap and free pages already mapped.
-			for (size_t j = 0; j < i; j++) {
-				uint64_t va = stack_base + j * PAGE_SIZE;
-				uint64_t p = mm_get_physical_address(va);
-				mm_unmap_page(va);
-				if (p)
-					mm_free_physical_page(p);
-			}
-			// Return the slot to the recycle pool.
-			spin_lock_irqsave(&kstack_virt_lock, &irq);
-			if (kstack_recycled_count < KSTACK_MAX_RECYCLED) {
-				kstack_recycled[kstack_recycled_count].base =
-					slot_base;
-				kstack_recycled[kstack_recycled_count++].total =
-					total;
-			}
-			spin_unlock_irqrestore(&kstack_virt_lock, irq);
-			return NULL;
-		}
-		if (!mm_map_page(stack_base + i * PAGE_SIZE, phys,
-				 PAGE_PRESENT | PAGE_WRITABLE |
-					 PAGE_NO_EXECUTE)) {
-			mm_free_physical_page(phys);
-			for (size_t j = 0; j < i; j++) {
-				uint64_t va = stack_base + j * PAGE_SIZE;
-				uint64_t p = mm_get_physical_address(va);
-				mm_unmap_page(va);
-				if (p)
-					mm_free_physical_page(p);
-			}
-			spin_lock_irqsave(&kstack_virt_lock, &irq);
-			if (kstack_recycled_count < KSTACK_MAX_RECYCLED) {
-				kstack_recycled[kstack_recycled_count].base =
-					slot_base;
-				kstack_recycled[kstack_recycled_count++].total =
-					total;
-			}
-			spin_unlock_irqrestore(&kstack_virt_lock, irq);
-			return NULL;
-		}
-	}
-
-	return (void *)stack_base;
-}
-
-// Free a kernel stack returned by mm_alloc_guarded_kstack().
-void mm_free_guarded_kstack(void *stack_base, size_t usable_size)
-{
-	if (!stack_base || !usable_size || (usable_size & (PAGE_SIZE - 1))) {
-		return;
-	}
-
-	uint64_t stack_va = (uint64_t)stack_base;
-	uint64_t slot_base = stack_va - PAGE_SIZE;
-	size_t num_pages = usable_size / PAGE_SIZE;
-
-	/* The frames go back to the allocator only once no processor can
-	 * still reach them through a cached translation: unmap everything,
-	 * shoot the translations down once, and only then free.  Freeing
-	 * first let another processor write through its stale entry into a
-	 * page the allocator had already handed to someone else.  A stack
-	 * larger than the batch below is done in batches, each with its own
-	 * shootdown. */
-	enum { KSTACK_FREE_BATCH = 16 };
-	uint64_t phys[KSTACK_FREE_BATCH];
-
-	for (size_t done = 0; done < num_pages;) {
-		size_t n = num_pages - done;
-
-		if (n > KSTACK_FREE_BATCH)
-			n = KSTACK_FREE_BATCH;
-		for (size_t i = 0; i < n; i++) {
-			uint64_t va = stack_va + (done + i) * PAGE_SIZE;
-
-			phys[i] = mm_get_physical_address(va);
-			mm_unmap_page_no_shootdown(va);
-		}
-		if (sched_is_smp())
-			smp_tlb_shootdown_sync();
-		for (size_t i = 0; i < n; i++)
-			if (phys[i])
-				mm_free_physical_page(phys[i]);
-		done += n;
-	}
-
-	// Return the slot so it can be reused.
-	uint64_t irq;
-	spin_lock_irqsave(&kstack_virt_lock, &irq);
-	if (kstack_recycled_count < KSTACK_MAX_RECYCLED) {
-		kstack_recycled[kstack_recycled_count].base = slot_base;
-		kstack_recycled[kstack_recycled_count++].total =
-			PAGE_SIZE + usable_size;
-	}
-	spin_unlock_irqrestore(&kstack_virt_lock, irq);
+	return mm_leaf_entry(virtual_addr, &size) != NULL;
 }
 
 // KERNEL HEAP ALLOCATOR IMPLEMENTATION
@@ -4772,7 +4573,7 @@ void *kalloc(size_t size)
 	heap_block_t *block = find_free_block(size);
 	if (!block) {
 		void *ra = __builtin_return_address(0);
-		kprintf("kalloc FAILED for size %lu, heap used=%lu/%lu (caller=%p)\n",
+		kprintf("kalloc FAILED for size %lu, heap used=%lu/%lu (caller=%pS)\n",
 			(unsigned long)size, mm_state.heap_used,
 			mm_state.heap_size, ra);
 		return NULL; // Out of memory
@@ -4811,7 +4612,7 @@ void kfree(void *ptr)
 
 	if (!mm_state.heap_start || !mm_state.heap_end) {
 		void *ra = __builtin_return_address(0);
-		kprintf("ERROR: kfree before heap init (%p, caller=%p)\n", ptr,
+		kprintf("ERROR: kfree before heap init (%p, caller=%pS)\n", ptr,
 			ra);
 		return;
 	}
@@ -4821,7 +4622,7 @@ void kfree(void *ptr)
 	if ((uint8_t *)ptr < heap_start + sizeof(heap_block_t) ||
 	    (uint8_t *)ptr >= heap_end) {
 		void *ra = __builtin_return_address(0);
-		kprintf("ERROR: Invalid free() call for non-heap address %p (caller=%p)\n",
+		kprintf("ERROR: Invalid free() call for non-heap address %p (caller=%pS)\n",
 			ptr, ra);
 		return;
 	}
@@ -4832,7 +4633,7 @@ void kfree(void *ptr)
 	// Validate block
 	if (block->magic != HEAP_MAGIC_ALLOCATED || block->is_free) {
 		void *ra = __builtin_return_address(0);
-		kprintf("ERROR: Invalid free() call for address %p (magic=0x%08x free=%d caller=%p)\n",
+		kprintf("ERROR: Invalid free() call for address %p (magic=0x%08x free=%d caller=%pS)\n",
 			ptr, block->magic, block->is_free, ra);
 		return;
 	}
@@ -4928,7 +4729,7 @@ void *kalloc_dma(size_t size)
 	heap_block_t *block = find_free_block(size);
 	if (!block) {
 		void *ra = __builtin_return_address(0);
-		kprintf("kalloc_dma FAILED for size %lu, heap used=%lu/%lu (caller=%p)\n",
+		kprintf("kalloc_dma FAILED for size %lu, heap used=%lu/%lu (caller=%pS)\n",
 			(unsigned long)size, mm_state.heap_used,
 			mm_state.heap_size, ra);
 		return NULL;
@@ -4970,7 +4771,7 @@ void kfree_dma(void *ptr)
 	if ((uint8_t *)ptr < heap_start + sizeof(heap_block_t) ||
 	    (uint8_t *)ptr >= heap_end) {
 		void *ra = __builtin_return_address(0);
-		kprintf("ERROR: Invalid kfree_dma for address %p (caller=%p)\n",
+		kprintf("ERROR: Invalid kfree_dma for address %p (caller=%pS)\n",
 			ptr, ra);
 		return;
 	}
@@ -4980,7 +4781,7 @@ void kfree_dma(void *ptr)
 
 	if (block->magic != HEAP_MAGIC_ALLOCATED || block->is_free) {
 		void *ra = __builtin_return_address(0);
-		kprintf("ERROR: Invalid kfree_dma for address %p (magic=0x%08x free=%d caller=%p)\n",
+		kprintf("ERROR: Invalid kfree_dma for address %p (magic=0x%08x free=%d caller=%pS)\n",
 			ptr, block->magic, block->is_free, ra);
 		return;
 	}
@@ -5210,7 +5011,7 @@ void mm_dump_page_owners(void)
 	 * referenced twice and released once (refcount >= 2, a reference that
 	 * was never given back).  Those are different bugs in different code,
 	 * and the count says which without guessing. */
-	if (mm_state.page_refcounts) {
+	{
 		uint64_t rc[5] = { 0, 0, 0, 0, 0 };
 
 		spin_lock_irqsave(&mm_phys_lock, &flags);
@@ -5219,7 +5020,7 @@ void mm_dump_page_owners(void)
 
 			if (!is_page_allocated(pg) || !mm_state.page_owner[pg])
 				continue;
-			c = mm_state.page_refcounts[pg];
+			c = PAGE_REFS[pg];
 			rc[c < 4 ? c : 4]++;
 		}
 		spin_unlock_irqrestore(&mm_phys_lock, flags);
@@ -5395,6 +5196,16 @@ void mm_print_heap_stats(void)
 // USER ADDRESS SPACE MANAGEMENT
 // ============================================================================
 
+/* Entry `i' of an address space's topmost table; of both of them, when the
+ * program has one of its own. */
+static inline void set_top_entry(uint64_t *pml4, uint64_t i, uint64_t entry)
+{
+	if (pti_on() && i < 256)
+		pti_set_user_entry(pml4, i, entry);
+	else
+		pml4[i] = entry;
+}
+
 // Get page table entry from a specific PML4, creating intermediate tables if needed
 // Note: pml4 is expected to be a virtual address (via phys_to_virt)
 uint64_t *mm_get_page_table_from_pml4(uint64_t *pml4, uint64_t virtual_addr,
@@ -5409,7 +5220,7 @@ uint64_t *mm_get_page_table_from_pml4(uint64_t *pml4, uint64_t virtual_addr,
 	uint64_t pd_index = (virtual_addr >> 21) & 0x1FF;
 	uint64_t pt_index = (virtual_addr >> 12) & 0x1FF;
 
-	bool is_user_space = (virtual_addr < KERNEL_OFFSET);
+	bool is_user_space = (virtual_addr < TASK_SIZE);
 
 	// Get PDPT
 	uint64_t *pdpt;
@@ -5426,13 +5237,14 @@ uint64_t *mm_get_page_table_from_pml4(uint64_t *pml4, uint64_t virtual_addr,
 		if (is_user_space) {
 			flags |= PAGE_USER;
 		}
-		pml4[pml4_index] = pdpt_phys | flags;
+		set_top_entry(pml4, pml4_index, pdpt_phys | flags);
 		pdpt = (uint64_t *)phys_to_virt(pdpt_phys);
 	} else {
 		// Entry exists - but for user space mapping, we may need to add PAGE_USER
 		if (is_user_space && create &&
 		    !(pml4[pml4_index] & PAGE_USER)) {
-			pml4[pml4_index] |= PAGE_USER;
+			set_top_entry(pml4, pml4_index,
+				      pml4[pml4_index] | PAGE_USER);
 		}
 		pdpt = (uint64_t *)phys_to_virt(pdpt_phys);
 	}
@@ -5531,12 +5343,14 @@ uint64_t *mm_get_page_table_from_pml4(uint64_t *pml4, uint64_t virtual_addr,
 // Create a new user address space (PML4)
 // No identity mapping - user space is clean.
 // Shares:
-//   - PML4[272]: Direct map (PHYS_MAP_BASE) for kernel physical memory access
-//   - PML4[511]: Kernel higher-half mapping for kernel code/data
+//   - PML4[256-511]: the kernel's half: direct map, kernel image, everything
+//     else of the kernel.  All of these entries are there from the start
+//     (kernel_pml4_fill) and never change.
 uint64_t *mm_create_user_address_space(void)
 {
 	// Allocate PML4 from safe PT pool
-	uint64_t pml4_phys = allocate_pt_page();
+	uint64_t pml4_phys = pti_on() ? pti_tables_alloc() :
+					allocate_pt_page();
 	if (!pml4_phys) {
 		kprintf("mm_create_user_address_space: Failed to allocate PML4\n");
 		return NULL;
@@ -5551,19 +5365,10 @@ uint64_t *mm_create_user_address_space(void)
 	// address space was modified. Always use the original kernel PML4.
 	uint64_t *kernel_pml4 = (uint64_t *)phys_to_virt(g_kernel_pml4_phys);
 
-	// Copy PML4[272] - Direct map (PHYS_MAP_BASE = 0xFFFF880000000000)
-	// This allows kernel code to access physical memory via phys_to_virt()
-	if (kernel_pml4[PHYS_MAP_PML4_INDEX] & PAGE_PRESENT) {
-		new_pml4[PHYS_MAP_PML4_INDEX] =
-			kernel_pml4[PHYS_MAP_PML4_INDEX];
-	}
-
-	// Copy PML4[511] - Kernel higher-half mapping (supervisor only)
 	// This allows kernel code to run while in user's address space
-	// It also provides access to kernel heap, stacks, etc.
-	if (kernel_pml4[511] & PAGE_PRESENT) {
-		new_pml4[511] = kernel_pml4[511];
-	}
+	// (supervisor only)
+	mm_memcpy(&new_pml4[256], &kernel_pml4[256],
+		  256 * sizeof(*new_pml4));
 
 	// User space mappings (PML4[0-255]) start empty
 	// They will be filled in by mm_map_user_page() when loading ELF, etc.
@@ -5621,7 +5426,7 @@ void mm_destroy_address_space(uint64_t *pml4)
 		 * address space it is about to take apart, and must stop being
 		 * counted as a holder of it. */
 		sched_mmu_track_enter(g_kernel_pml4_phys);
-		set_cr3(g_kernel_pml4_phys);
+		load_address_space(g_kernel_pml4_phys);
 		sched_mmu_track_done(g_kernel_pml4_phys);
 	}
 
@@ -5633,7 +5438,7 @@ void mm_destroy_address_space(uint64_t *pml4)
 	int pt_freed = 0;
 
 	// Free user-space page tables (entries 0-255, user space only)
-	// Skip 256-511 (kernel space) and 272 (direct map)
+	// Skip 256-511 (kernel space)
 	// Use 0x000FFFFFFFFFF000ULL mask to extract physical address (bits 12-51)
 	for (int i = 0; i < 256; i++) {
 		if (pml4[i] & PAGE_PRESENT) {
@@ -5745,7 +5550,10 @@ void mm_destroy_address_space(uint64_t *pml4)
 	AS_TRACK_DEL(pml4_phys);
 
 	// Free the PML4 itself
-	free_pt_page(pml4_phys);
+	if (pti_on())
+		pti_tables_free(pml4_phys);
+	else
+		free_pt_page(pml4_phys);
 	pt_freed++;
 
 	LEAK_INC(g_destroy_calls);
@@ -5770,7 +5578,7 @@ void mm_switch_address_space(uint64_t *pml4)
 		 * invalidation for it and keep using translations that have
 		 * already been taken away. */
 		sched_mmu_track_enter(pml4_phys);
-		set_cr3(pml4_phys);
+		load_address_space(pml4_phys);
 		sched_mmu_track_done(pml4_phys);
 	}
 }
@@ -5890,16 +5698,38 @@ bool mm_user_addr_mapped(uint64_t vaddr, size_t len)
 	return true;
 }
 
-// Map a page in a specific address space
-bool mm_map_page_in_address_space(uint64_t *pml4, uint64_t virtual_addr,
-				  uint64_t physical_addr, uint64_t flags)
+static bool set_page(uint64_t *pml4, uint64_t virtual_addr,
+		     uint64_t physical_addr, uint64_t flags, uint64_t *old)
 {
 	uint64_t *pte = mm_get_page_table_from_pml4(pml4, virtual_addr, true);
 	if (!pte) {
 		return false;
 	}
 
+	*old = *pte;
 	*pte = (physical_addr & ~0xFFFULL) | flags;
+	return true;
+}
+
+/* The entry alone: the caller has the whole range forgotten afterwards. */
+bool mm_set_page_in_address_space(uint64_t *pml4, uint64_t virtual_addr,
+				  uint64_t physical_addr, uint64_t flags)
+{
+	uint64_t old;
+
+	return set_page(pml4, virtual_addr, physical_addr, flags, &old);
+}
+
+// Map a page in a specific address space
+bool mm_map_page_in_address_space(uint64_t *pml4, uint64_t virtual_addr,
+				  uint64_t physical_addr, uint64_t flags)
+{
+	uint64_t old;
+
+	if (!set_page(pml4, virtual_addr, physical_addr, flags, &old))
+		return false;
+	if (pti_tagged() && (old & PAGE_PRESENT))
+		pti_mm_changed(virt_to_phys(pml4));
 
 	// Flush TLB if this is the current address space
 	if (pml4 == mm_get_current_address_space()) {
@@ -5914,7 +5744,7 @@ bool mm_map_user_page(uint64_t *pml4, uint64_t virtual_addr,
 		      uint64_t physical_addr, uint64_t flags)
 {
 	// Ensure user bit is set for user-space addresses
-	if (virtual_addr < KERNEL_OFFSET) {
+	if (virtual_addr < TASK_SIZE) {
 		flags |= PAGE_USER;
 	}
 	return mm_map_page_in_address_space(pml4, virtual_addr, physical_addr,
@@ -5985,30 +5815,12 @@ uint64_t mm_get_physical_address_from_pml4(uint64_t *pml4,
 // Get page flags for a virtual address
 uint64_t mm_get_page_flags(uint64_t virtual_addr)
 {
-	uint64_t *pte = mm_get_page_table(virtual_addr, false);
+	uint64_t size, *pte = mm_leaf_entry(virtual_addr, &size);
 	if (pte) {
 		// Return flags: bits 0-11 (low flags) and bit 63 (NX)
 		return (*pte & 0xFFFULL) | (*pte & PAGE_NO_EXECUTE);
 	}
 	return 0;
-}
-
-// Physical address mask: bits 12-51 contain the physical page frame
-#define PTE_PHYS_MASK 0x000FFFFFFFFFF000ULL
-
-// Set page flags for a virtual address
-bool mm_set_page_flags(uint64_t virtual_addr, uint64_t flags)
-{
-	uint64_t *pte = mm_get_page_table(virtual_addr, false);
-	if (pte && (*pte & PAGE_PRESENT)) {
-		uint64_t phys =
-			*pte &
-			PTE_PHYS_MASK; // Extract physical address (bits 12-51)
-		*pte = phys | flags;
-		mm_flush_tlb(virtual_addr);
-		return true;
-	}
-	return false;
 }
 
 // ============================================================================
@@ -6315,6 +6127,7 @@ static int mm_dirty_walk_mappings(struct mm_dirty_walk *w, bool clean)
 {
 	task_t *cur = sched_current();
 	task_t *mm = task_mm_owner(cur);
+	uint64_t vaddrs[TLB_SHOOTDOWN_PAGE_CEILING];
 	uint64_t pml4_phys;
 
 	w->marked = 0;
@@ -6386,8 +6199,9 @@ static int mm_dirty_walk_mappings(struct mm_dirty_walk *w, bool clean)
 				if (!mm_dirty_pte_update(pte, PAGE_DIRTY,
 							 PAGE_DIRTY, 0))
 					continue;
+				if (w->marked < TLB_SHOOTDOWN_PAGE_CEILING)
+					vaddrs[w->marked] = va;
 				w->marked++;
-				mm_flush_tlb(va);
 				/* Recorded before this walk's invalidation
 				 * completes, which is fine: the caller reads
 				 * the record only after the walk returns. */
@@ -6398,8 +6212,9 @@ static int mm_dirty_walk_mappings(struct mm_dirty_walk *w, bool clean)
 							 PAGE_WRITABLE,
 							 PAGE_DIRTY_TRACKED))
 					continue;
+				if (w->marked < TLB_SHOOTDOWN_PAGE_CEILING)
+					vaddrs[w->marked] = va;
 				w->marked++;
-				mm_flush_tlb(va);
 			}
 		}
 	}
@@ -6409,7 +6224,7 @@ static int mm_dirty_walk_mappings(struct mm_dirty_walk *w, bool clean)
 	/* The rule above: nothing is reported until no processor can still
 	 * be using a translation this walk changed. */
 	if (w->marked)
-		smp_tlb_shootdown_mm_sync(pml4_phys);
+		smp_tlb_shootdown_pages_sync(pml4_phys, vaddrs, w->marked);
 	return 0;
 }
 
@@ -6554,9 +6369,9 @@ static bool mm_cow_fault_locked(uint64_t fault_addr)
 		if (!mm_phys_is_mappable(old_phys)) {
 			WARN_RATELIMIT(
 				1,
-				"cow: bad page table entry for VA 0x%lx: entry 0x%lx names physical 0x%lx, outside the direct map",
+				"cow: bad page table entry for VA 0x%lx: entry %p names physical %p, outside the direct map",
 				(unsigned long)page_addr,
-				(unsigned long)*pte, (unsigned long)old_phys);
+				(void *)*pte, (void *)old_phys);
 			return false;
 		}
 		uint64_t new_phys = mm_alloc_page_for_fault();
@@ -6585,7 +6400,14 @@ static bool mm_cow_fault_locked(uint64_t fault_addr)
 		flags |= PAGE_WRITABLE;
 		*pte = (*pte & PAGE_NO_EXECUTE) | new_phys | flags;
 		spin_unlock_irqrestore(&mm_refcount_lock, uflags);
-		mm_flush_tlb(page_addr);
+		/* The other threads must not go on reading the old page. */
+		{
+			task_t *faulting = sched_current();
+
+			smp_tlb_shootdown_pages_sync(
+				faulting ? virt_to_phys(faulting->pml4) : 0,
+				&page_addr, 1);
+		}
 		return true;
 	}
 
@@ -6678,17 +6500,16 @@ static bool mm_cow_fault_locked(uint64_t fault_addr)
 	*pte = (*pte & PAGE_NO_EXECUTE) | new_phys | flags;
 	spin_unlock_irqrestore(&mm_refcount_lock, irq_flags);
 
-	mm_flush_tlb(page_addr);
-
 	/* Give back the pin.  It can never be the last reference -- this
 	 * mapping still holds one until the line below -- so this cannot
 	 * release the page, and needs no invalidation of its own. */
 	mm_put_page(old_phys);
 
-	/* Now this mapping's own reference.  Through the gather, because other
-	 * CPUs may still translate the faulting address to old_phys: releasing
-	 * it before they are told otherwise would put a page they are still
-	 * reading back into the allocator, which poisons it on the way out. */
+	/* Now this mapping's own reference.  Through the gather, because this
+	 * and other CPUs may still translate the faulting address to old_phys:
+	 * releasing it before they are told otherwise would put a page they are
+	 * still reading back into the allocator, which poisons it on the way
+	 * out. */
 	{
 		/* This fault is against the running task's address space --
 		 * mm_get_page_table() above resolved through it -- so that is
@@ -6889,9 +6710,7 @@ invalidate:
 	 * Exactly one page changed, so name it: the CPUs holding this address
 	 * space invalidate that translation alone, and nobody else loses
 	 * anything. */
-	if (sched_is_smp())
-		smp_tlb_shootdown_pages_sync(virt_to_phys(pml4), &page_addr, 1);
-	mm_flush_tlb(page_addr); /* and this CPU, which the above skips */
+	smp_tlb_shootdown_pages_sync(virt_to_phys(pml4), &page_addr, 1);
 	return true;
 }
 
@@ -6930,58 +6749,30 @@ static int mm_demand_fault_mm(task_t *mm, uint64_t fault_addr,
 	void *dev_obj = NULL;
 	uint64_t dev_index = 0, dev_extra = 0;
 
-	// brk heap: everything in [brk_start, page-aligned brk) is lazy zeros
-	if (mm->brk_start && page >= mm->brk_start &&
-	    page < ((mm->brk + 0xFFFULL) & ~0xFFFULL)) {
-		map_flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER |
-			    PAGE_NO_EXECUTE;
-		found = 1;
-	} else {
-		/* Same bound and hint as mm_find_mmap_region(): this is THE
-		 * hot path -- one pass of it per page a process touches for
-		 * the first time -- and walking the whole capacity here is
-		 * what made a long-running browser slower with every tab it
-		 * had ever opened. */
-		uint32_t end = mm->mmap_hwm;
-		uint32_t hint = mm->mmap_hint;
+	/* THE hot path: one pass of it per page a process touches for the
+	 * first time. */
+	mmap_region_t *r = mm_find_mmap_region(mm, page);
 
-		if (end > mm->mmap_capacity)
-			end = mm->mmap_capacity;
-		if (hint >= end)
-			hint = 0; /* stale: the table shrank under it */
-		for (uint32_t n = 0; n < end; n++) {
-			/* Start at the hint and wrap, so a run of faults in
-			 * one mapping answers on the first iteration. */
-			uint32_t i = hint + n < end ? hint + n :
-						     hint + n - end;
-			mmap_region_t *r = &mm->mmap_regions[i];
-			if (!r->in_use || !r->lazy)
-				continue;
-			if (page < r->start || page >= r->start + r->length)
-				continue;
-			mm->mmap_hint = i;
-			if (!(r->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)))
-				return 0; // PROT_NONE — genuine fault
-			map_flags = PAGE_PRESENT | PAGE_USER;
-			if (r->prot & PROT_WRITE)
-				map_flags |= PAGE_WRITABLE;
-			if (!(r->prot & PROT_EXEC))
-				map_flags |= PAGE_NO_EXECUTE;
-			if (r->device && r->dev_fault) {
-				dev_fault = r->dev_fault;
-				dev_obj = r->dev_obj;
-				dev_index = ((r->offset & 0xFFFFFFFFULL) +
-					     (page - r->start)) / PAGE_SIZE;
-				dev_extra = r->dev_pte_extra;
-				found = 1;
-				break;
-			}
+	if (r && r->lazy) {
+		if (!(r->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)))
+			return 0; // PROT_NONE — genuine fault
+		map_flags = PAGE_PRESENT | PAGE_USER;
+		if (r->prot & PROT_WRITE)
+			map_flags |= PAGE_WRITABLE;
+		if (!(r->prot & PROT_EXEC))
+			map_flags |= PAGE_NO_EXECUTE;
+		found = 1;
+		if (r->device && r->dev_fault) {
+			dev_fault = r->dev_fault;
+			dev_obj = r->dev_obj;
+			dev_index = ((r->offset & 0xFFFFFFFFULL) +
+				     (page - r->start)) / PAGE_SIZE;
+			dev_extra = r->dev_pte_extra;
+		} else {
 			file = r->file;
 			file_off = r->offset + (page - r->start);
 			file_private = !(r->flags & MAP_SHARED);
 			file_writable = (r->prot & PROT_WRITE) != 0;
-			found = 1;
-			break;
 		}
 	}
 	if (!found)
@@ -7427,7 +7218,8 @@ uint64_t *mm_clone_address_space(uint64_t *src_pml4)
 		if (!pdpt_phys)
 			goto fail;
 		// Page already zeroed by allocate_pt_page
-		new_pml4[i] = pdpt_phys | (src_pml4[i] & PTE_FLAGS_MASK);
+		set_top_entry(new_pml4, i,
+			      pdpt_phys | (src_pml4[i] & PTE_FLAGS_MASK));
 		uint64_t *new_pdpt = (uint64_t *)phys_to_virt(pdpt_phys);
 
 		for (int j = 0; j < 512; j++) {
@@ -7549,10 +7341,8 @@ uint64_t *mm_clone_address_space(uint64_t *src_pml4)
 		}
 	}
 
-	// Flush TLB on this CPU (IRQs already enabled at this point)
-	mm_flush_all_tlb();
-
-	// CRITICAL: Flush TLB on the other CPUs! We just marked the source
+	// CRITICAL: Flush TLB on this CPU and the others (IRQs are on)! We just
+	// marked the source
 	// (parent) pages as read-only/COW. If the parent is running on another
 	// CPU with stale TLB entries that still have write permission, it could
 	// write to pages without triggering a COW fault, corrupting shared
@@ -7560,9 +7350,7 @@ uint64_t *mm_clone_address_space(uint64_t *src_pml4)
 	// its address space can be stale: asking every CPU made each fork wait
 	// for the busiest processor of the machine, holding the parent's
 	// mmap_lock for writing all the while.
-	if (sched_is_smp()) {
-		smp_tlb_shootdown_mm_sync(virt_to_phys(src_pml4));
-	}
+	smp_tlb_shootdown_mm_sync(virt_to_phys(src_pml4));
 
 	return new_pml4;
 
@@ -7572,28 +7360,22 @@ fail:
 }
 
 // Helper: check if virtual address falls in an in-use MAP_SHARED region
-static bool is_in_shared_range(uint64_t vaddr, const struct mmap_region *regions,
-			       int num_regions)
+static bool is_in_shared_range(uint64_t vaddr, task_t *mm,
+			       const mmap_region_t **at)
 {
-	if (!regions)
-		return false;
-	for (int i = 0; i < num_regions; i++) {
-		if (!regions[i].in_use || !(regions[i].flags & MAP_SHARED))
-			continue;
-		if (vaddr >= regions[i].start &&
-		    vaddr < regions[i].start + regions[i].length) {
-			return true;
-		}
-	}
-	return false;
+	/* The caller goes upwards: `at' is the record found last. */
+	if (!*at || vaddr >= mm_region_end(*at))
+		*at = mm_region_from(mm, vaddr);
+	return *at && vaddr >= (*at)->start && ((*at)->flags & MAP_SHARED);
 }
 
 // Clone an address space with support for shared memory regions
 // For MAP_SHARED regions, we keep the same physical pages (no COW)
 uint64_t *mm_clone_address_space_with_shared(uint64_t *src_pml4,
-					     const struct mmap_region *regions,
-					     int num_regions)
+					     task_t *mm)
 {
+	const mmap_region_t *at = NULL;
+
 	if (!src_pml4) {
 		return NULL;
 	}
@@ -7621,7 +7403,8 @@ uint64_t *mm_clone_address_space_with_shared(uint64_t *src_pml4,
 		uint64_t pdpt_phys = allocate_pt_page();
 		if (!pdpt_phys)
 			goto fail;
-		new_pml4[i] = pdpt_phys | (src_pml4[i] & PTE_FLAGS_MASK);
+		set_top_entry(new_pml4, i,
+			      pdpt_phys | (src_pml4[i] & PTE_FLAGS_MASK));
 		uint64_t *new_pdpt = (uint64_t *)phys_to_virt(pdpt_phys);
 
 		for (int j = 0; j < 512; j++) {
@@ -7651,9 +7434,8 @@ uint64_t *mm_clone_address_space_with_shared(uint64_t *src_pml4,
 					// 2MB huge page
 					if (src_pd[k] & PAGE_USER) {
 						if (is_in_shared_range(
-							    vaddr_base,
-							    regions,
-							    num_regions)) {
+							    vaddr_base, mm,
+							    &at)) {
 							/* Shared — same physical
 							 * page, still writable.
 							 *
@@ -7760,9 +7542,8 @@ uint64_t *mm_clone_address_space_with_shared(uint64_t *src_pml4,
 								0x000FFFFFFFFFF000ULL;
 
 							if (is_in_shared_range(
-								    vaddr,
-								    regions,
-								    num_regions)) {
+								    vaddr, mm,
+								    &at)) {
 								// Shared region — map same physical page.
 								// Briefly disable IRQs for the {write-PTE, incref} pair.
 								uint64_t pte_irq =
@@ -7806,10 +7587,8 @@ uint64_t *mm_clone_address_space_with_shared(uint64_t *src_pml4,
 		}
 	}
 
-	// Flush TLB on this CPU (IRQs already enabled at this point)
-	mm_flush_all_tlb();
-
-	// CRITICAL: Flush TLB on the other CPUs! We just marked the source
+	// CRITICAL: Flush TLB on this CPU and the others (IRQs are on)! We just
+	// marked the source
 	// (parent) pages as read-only/COW. If the parent is running on another
 	// CPU with stale TLB entries that still have write permission, it could
 	// write to pages without triggering a COW fault, corrupting shared
@@ -7817,9 +7596,7 @@ uint64_t *mm_clone_address_space_with_shared(uint64_t *src_pml4,
 	// its address space can be stale: asking every CPU made each fork wait
 	// for the busiest processor of the machine, holding the parent's
 	// mmap_lock for writing all the while.
-	if (sched_is_smp()) {
-		smp_tlb_shootdown_mm_sync(virt_to_phys(src_pml4));
-	}
+	smp_tlb_shootdown_mm_sync(virt_to_phys(src_pml4));
 
 	return new_pml4;
 
@@ -7857,6 +7634,7 @@ static inline void wrmsr(uint32_t msr, uint64_t value)
 
 // Syscall entry point - defined in syscall.asm
 extern void syscall_entry(void);
+extern void syscall_entry_pti(void); /* for page tables of their own */
 
 // Global flag indicating SMAP is active (used by copy_from_user/copy_to_user)
 bool g_smap_enabled = false;
@@ -7917,8 +7695,15 @@ __no_stack_protector void mm_enable_smep_smap(void)
 	if (ebx & (1 << 20)) {
 		cr4 |= (1ULL << 21);
 		g_smap_enabled = true;
+		pti_entry_clac();
 	} else {
 		g_smap_enabled = false;
+	}
+
+	// UMIP: bit 2 of ECX, enables CR4 bit 11: a program that asks where
+	// the descriptor tables are gets a fault instead of a kernel address.
+	if (ecx & (1 << 2)) {
+		cr4 |= (1ULL << 11);
 	}
 
 	__asm__ volatile("mov %0, %%cr4" : : "r"(cr4));
@@ -7936,6 +7721,13 @@ uint64_t mm_get_kernel_stack_top(void)
 	// Stack grows down, return top of stack array minus some space for safety
 	return (uint64_t)&g_kernel_init_stack[KERNEL_INIT_STACK_SIZE - 16] &
 	       ~0xFULL;
+}
+
+/* The same stack's bounds, for stack traces. */
+void mm_init_stack_bounds(uint64_t *base, uint64_t *size)
+{
+	*base = (uint64_t)g_kernel_init_stack;
+	*size = sizeof(g_kernel_init_stack);
 }
 
 // Assembly helper to switch stacks - defined in stack_switch.asm
@@ -7996,11 +7788,7 @@ void mm_remove_identity_mapping(void)
 	}
 
 	// Flush entire TLB
-	uint64_t cr3_val = get_cr3();
-	set_cr3(cr3_val);
-
-	// Re-enable interrupts now that identity mapping is removed
-	__asm__ volatile("sti");
+	mm_flush_all_tlb();
 }
 
 // Enable NX (No-Execute) bit support
@@ -8096,10 +7884,12 @@ void mm_initialize_syscall(void)
 	wrmsr(MSR_STAR, star);
 
 	// Set LSTAR to syscall entry point (64-bit mode)
-	wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
+	uint64_t entry =
+		(uint64_t)(pti_on() ? syscall_entry_pti : syscall_entry);
+	wrmsr(MSR_LSTAR, entry);
 
 	// Set CSTAR for compatibility mode (unused in 64-bit only kernel)
-	wrmsr(MSR_CSTAR, (uint64_t)syscall_entry);
+	wrmsr(MSR_CSTAR, entry);
 
 	/* SFMASK: the RFLAGS bits the processor clears when SYSCALL enters the
 	 * kernel.  Everything a user thread can set for itself and the kernel
@@ -8147,17 +7937,6 @@ static inline uint64_t page_to_index(uint64_t phys_addr)
 	return (phys_addr - mm_state.memory_start) / PAGE_SIZE;
 }
 
-// Initialize page reference counts (called after physical memory init)
-void mm_init_page_refcounts(void)
-{
-	// Already done in mm_initialize_physical_memory
-	// This function exists for explicit re-initialization if needed
-	if (mm_state.page_refcounts) {
-		mm_memset(mm_state.page_refcounts, 0,
-			  mm_state.refcount_array_size);
-	}
-}
-
 /* ============================================================================
  * Physical page reference counting
  *
@@ -8193,21 +7972,21 @@ void mm_get_page(uint64_t phys_addr)
 	uint64_t idx = page_to_index(phys_addr);
 	uint16_t old;
 
-	if (idx == (uint64_t)-1 || !mm_state.page_refcounts)
+	if (idx == (uint64_t)-1)
 		return;
 
-	old = __atomic_fetch_add(&mm_state.page_refcounts[idx], 1,
+	old = __atomic_fetch_add(&PAGE_REFS[idx], 1,
 				 __ATOMIC_ACQ_REL);
 	if (unlikely(old == 0)) {
-		WARN(1, "mm_get_page: reference taken on free page 0x%lx (use-after-free)",
-		     (unsigned long)phys_addr);
+		WARN(1, "mm_get_page: reference taken on free page %p (use-after-free)",
+		     (void *)phys_addr);
 	} else if (unlikely(old == 0xFFFF)) {
 		/* Saturated: undo rather than wrap to zero, which would free a
 		 * page that is still mapped in tens of thousands of places. */
-		__atomic_fetch_sub(&mm_state.page_refcounts[idx], 1,
+		__atomic_fetch_sub(&PAGE_REFS[idx], 1,
 				   __ATOMIC_ACQ_REL);
-		WARN(1, "mm_get_page: refcount saturated on page 0x%lx",
-		     (unsigned long)phys_addr);
+		WARN(1, "mm_get_page: refcount saturated on page %p",
+		     (void *)phys_addr);
 	}
 }
 
@@ -8223,7 +8002,7 @@ void mm_put_page(uint64_t phys_addr)
 	uint64_t idx = page_to_index(phys_addr);
 	uint16_t current;
 
-	if (idx == (uint64_t)-1 || !mm_state.page_refcounts) {
+	if (idx == (uint64_t)-1) {
 		/* Outside the tracked range: nothing counts it, so the caller's
 		 * reference is the only one there can be. */
 		mm_free_physical_page(phys_addr);
@@ -8233,15 +8012,15 @@ void mm_put_page(uint64_t phys_addr)
 	/* CAS rather than a plain fetch_sub so the zero-test and the decrement
 	 * are one step: two CPUs could otherwise both read 1, both decrement,
 	 * and one would wrap to 65535. */
-	current = __atomic_load_n(&mm_state.page_refcounts[idx],
+	current = __atomic_load_n(&PAGE_REFS[idx],
 				  __ATOMIC_ACQUIRE);
 	for (;;) {
 		if (unlikely(current == 0)) {
-			WARN(1, "mm_put_page: reference dropped on free page 0x%lx (double free)",
-			     (unsigned long)phys_addr);
+			WARN(1, "mm_put_page: reference dropped on free page %p (double free)",
+			     (void *)phys_addr);
 			return;
 		}
-		if (__atomic_compare_exchange_n(&mm_state.page_refcounts[idx],
+		if (__atomic_compare_exchange_n(&PAGE_REFS[idx],
 						&current, current - 1, false,
 						__ATOMIC_ACQ_REL,
 						__ATOMIC_ACQUIRE))
@@ -8259,5 +8038,5 @@ uint16_t mm_get_page_refcount(uint64_t phys_addr)
 	if (idx == (uint64_t)-1)
 		return 0;
 
-	return __atomic_load_n(&mm_state.page_refcounts[idx], __ATOMIC_ACQUIRE);
+	return __atomic_load_n(&PAGE_REFS[idx], __ATOMIC_ACQUIRE);
 }

@@ -171,7 +171,7 @@ src/%.bin.o: src/%.c
 # Build libcurl.so.4
 # ---------------------------------------------------------------------------
 $(TARGET_SO): $(LIBCURL_OBJS) | $(ABS_BUILD)
-	$(LD) -shared -nostdlib -Bsymbolic-functions --hash-style=gnu \
+	$(LD) -shared -nostdlib -Bsymbolic-functions --build-id=sha1 --hash-style=gnu \
 	    -soname $(SONAME) \
 	    -o $@ \
 	    $(LIBCURL_OBJS) \
@@ -188,7 +188,7 @@ $(TARGET_SO): $(LIBCURL_OBJS) | $(ABS_BUILD)
 # Build curl binary (PIE)
 # ---------------------------------------------------------------------------
 $(TARGET_CURL): $(CURL_BIN_OBJS) $(TARGET_SO) | $(ABS_BUILD)
-	$(LD) -pie --no-dynamic-linker -nostdlib --hash-style=gnu \
+	$(LD) -pie --no-dynamic-linker -nostdlib --build-id=sha1 --hash-style=gnu \
 	    -T $(ABS_LDS) \
 	    -e _start \
 	    -dynamic-linker /lib/ld-likeos.so \

@@ -8,6 +8,8 @@
 #include <kernel/mm/rwsem.h>
 #include <kernel/ke/smp.h>
 #include <kernel/fs/icache.h>
+#include <kernel/mm/layout.h>
+#include <kernel/mm/regions.h>
 #include <kernel/mm/reserve.h>
 
 static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
@@ -31,13 +33,13 @@ static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
 	 * its maximum). */
 	if (len == 0)
 		return 0;
-	/* Round up length to page boundary; a range that wraps past the top
-	 * of the address space describes nothing. */
-	if (len > ~0ULL - (PAGE_SIZE - 1))
+	/* Nothing is mapped past the end of the program's part of the address
+	 * space. */
+	if (addr >= TASK_SIZE || len > TASK_SIZE - addr)
 		return -ENOMEM;
+	/* Round up length to page boundary. */
 	uint64_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
-	if (addr + pages * PAGE_SIZE <= addr)
-		return -ENOMEM;
+	mmap_region_t *first = mm_region_from(task_mm_owner(cur), addr);
 
 	/* A shared mapping of a descriptor not open for writing stays
 	 * unwritable (mmap: no_write).  Decided over the whole range before
@@ -46,11 +48,9 @@ static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
 		task_t *mm = task_mm_owner(cur);
 		uint64_t end = addr + pages * PAGE_SIZE;
 
-		for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
-			mmap_region_t *r = &mm->mmap_regions[i];
-
-			if (r->in_use && r->no_write && end > r->start &&
-			    addr < r->start + r->length)
+		for (mmap_region_t *r = first; r && r->start < end;
+		     r = mm_region_next(mm, r)) {
+			if (r->no_write)
 				return -EACCES;
 		}
 	}
@@ -64,11 +64,8 @@ static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
 		uint64_t end = addr + pages * PAGE_SIZE;
 		uint64_t opening = 0;
 
-		for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
-			mmap_region_t *r = &mm->mmap_regions[i];
-
-			if (!r->in_use)
-				continue;
+		for (mmap_region_t *r = first; r && r->start < end;
+		     r = mm_region_next(mm, r)) {
 			opening += mm_reserve_opening(r->start, r->length,
 						      r->prot, r->flags,
 						      !r->file && !r->device,
@@ -98,11 +95,9 @@ static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
 		task_t *mm = task_mm_owner(cur);
 		uint64_t end = addr + pages * PAGE_SIZE;
 
-		for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
-			mmap_region_t *r = &mm->mmap_regions[i];
-
-			if (mm_region_writes_back(r) && end > r->start &&
-			    addr < r->start + r->length) {
+		for (mmap_region_t *r = first; r && r->start < end;
+		     r = mm_region_next(mm, r)) {
+			if (mm_region_writes_back(r)) {
 				keep_dirty = true;
 				break;
 			}
@@ -131,81 +126,26 @@ static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
 	 *
 	 * Split into up to three: the part before the range keeps the old
 	 * protection, the covered part takes the new one, and any tail keeps
-	 * the old.  Out of slots, the region is left whole with its protection
-	 * unchanged -- the page tables below are still updated, which is the
-	 * same partial state as before, but it is now the rare failure case
-	 * rather than the normal path. */
+	 * the old.  Both cuts are made before anything changes: without the
+	 * memory for them the call fails and has done nothing. */
 	{
 		task_t *mm = task_mm_owner(cur);
 		uint64_t end = addr + pages * PAGE_SIZE;
 
-		for (uint32_t i = 0; i < mm->mmap_capacity; i++) {
-			mmap_region_t *r = &mm->mmap_regions[i];
-			uint64_t r_end;
-
-			if (!r->in_use)
-				continue;
-			r_end = r->start + r->length;
-			if (end <= r->start || addr >= r_end)
-				continue; /* no overlap */
-
-			if (addr <= r->start && end >= r_end) {
-				/* The tracker counts writable records, and
-				 * this one may just have become one or
-				 * stopped being one. */
-				mm_region_census(r, 0);
-				r->prot = prot; /* whole region */
-				mm_region_census(r, 1);
-				continue;
-			}
-
-			/* Carve the tail off first, so `r' can then be trimmed
-			 * to the head and the middle handled by the next loop
-			 * iteration or by this one's own adjustment. */
-			if (end < r_end) {
-				size_t ridx = (size_t)(r - mm->mmap_regions);
-				mmap_region_t *tail =
-					mm_alloc_mmap_region(mm);
-
-				/* Claiming a slot can grow -- and move -- the
-				 * table, so the pointer is rebuilt. */
-				r = &mm->mmap_regions[ridx];
-				if (!tail)
-					continue;
-				*tail = *r;
-				tail->start = end;
-				tail->length = r_end - end;
-				tail->offset = r->offset + (end - r->start);
-				mm_region_ref_hold(tail);
-				tail->in_use = true;
-				r->length = end - r->start;
-				r_end = end;
-			}
-
-			if (addr > r->start) {
-				size_t ridx = (size_t)(r - mm->mmap_regions);
-				mmap_region_t *mid =
-					mm_alloc_mmap_region(mm);
-
-				r = &mm->mmap_regions[ridx];
-				if (!mid)
-					continue;
-				*mid = *r;
-				mid->start = addr;
-				mid->length = r_end - addr;
-				mid->offset = r->offset + (addr - r->start);
-				mid->prot = prot;
-				/* Counted by the hold below, which sees the
-				 * protection just assigned. */
-				mm_region_ref_hold(mid);
-				mid->in_use = true;
-				r->length = addr - r->start;
-			} else {
-				mm_region_census(r, 0);
-				r->prot = prot;
-				mm_region_census(r, 1);
-			}
+		if (!mm_region_split(mm, addr) || !mm_region_split(mm, end)) {
+			mm_merge_regions_in(mm, addr, end);
+			return -ENOMEM;
 		}
+		for (mmap_region_t *r = mm_region_from(mm, addr);
+		     r && r->start < end; r = mm_region_next(mm, r)) {
+			/* The tracker counts writable records, and this one
+			 * may just have become one or stopped being one. */
+			mm_region_census(r, 0);
+			r->prot = prot;
+			mm_region_census(r, 1);
+		}
+		/* What is alike again is one record again. */
+		mm_merge_regions_in(mm, addr, end);
 	}
 
 	/* Every resident page of the range takes the new protection.  Pages
@@ -305,18 +245,12 @@ static int64_t sys_mprotect_locked(uint64_t addr, uint64_t len, uint64_t prot)
 				continue;
 			}
 		}
-		mm_map_page_in_address_space(pml4, vaddr, phys, page_flags);
+		mm_set_page_in_address_space(pml4, vaddr, phys, page_flags);
 	}
 
-	// Flush TLB for modified pages on local CPU
-	// Use virt_to_phys() for the PML4 pointer itself (not mm_get_physical_address)
-	// "memory": the entry updates above must be in the tables before the
-	// reload, not merely before it in the source.
-	__asm__ volatile("mov %0, %%cr3" : : "r"(virt_to_phys(pml4)) : "memory");
-
-	// TLB shootdown: threads sharing this address space (CLONE_VM) may be running
-	// on other CPUs with stale TLB entries.  Only those CPUs can be: wait
-	// for them, not for every CPU of the machine.
+	// TLB shootdown, this CPU included: threads sharing this address space
+	// (CLONE_VM) may be running on other CPUs with stale TLB entries.  Only
+	// those CPUs can be: wait for them, not for every CPU of the machine.
 	smp_tlb_shootdown_mm_sync(virt_to_phys(pml4));
 
 	return 0;

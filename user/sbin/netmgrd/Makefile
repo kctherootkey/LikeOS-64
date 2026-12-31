@@ -16,14 +16,14 @@ NETMGR_LIB = ../../lib/libnetmgr
 
 DEPFLAGS = -MMD -MP
 
-CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror -O2 -nostdlib \
+CFLAGS = $(DEPFLAGS) -Wall -Wextra -Werror -O2 -g -nostdlib \
 	-fno-builtin -fstack-protector-strong \
 	-mno-red-zone -ffreestanding -fPIE -I$(LIBC_DIR)/include \
 	-I$(NETMGR_LIB)/include -fno-tree-vectorize -fno-strict-aliasing
 
 LDSCRIPT = $(BIN_DIR)/user_dyn.lds
 
-LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --hash-style=gnu \
+LDFLAGS = -pie -nostdlib -T $(LDSCRIPT) --build-id=sha1 --hash-style=gnu \
 	-z now -z relro --eh-frame-hdr \
 	-rpath /lib -dynamic-linker /lib/ld-likeos.so \
 	-L$(LIBC_DIR) -L$(RTLD_DIR)
@@ -41,10 +41,10 @@ all: netmgrd
 netmgrd: $(CRT1) $(OBJS) $(LDSCRIPT)
 	$(LD) $(LDFLAGS) $(CRT1) $(OBJS) $(LIBS) -o $@
 
-%.o: %.c
+%.o: %.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
-nmproto.o: $(NETMGR_LIB)/src/nmproto.c
+nmproto.o: $(NETMGR_LIB)/src/nmproto.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Host unit tests (sanitizers; run on the build machine, touch nothing of

@@ -627,6 +627,7 @@ void hsw_wm_update(struct i915_device *i915, const struct intel_wm_pipe_cfg *cfg
 	if (!g_hsw.ready)
 		return;
 	mm_memset(optimal, 0, sizeof(optimal));
+	mm_memset(inter, 0, sizeof(inter));
 	for (int pipe = 0; pipe < n; pipe++) {
 		if (cfg[pipe].active) {
 			if (ilk_compute_pipe_wm(&cfg[pipe], &optimal[pipe]))

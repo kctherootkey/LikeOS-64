@@ -15,14 +15,17 @@ mkdir -p "$TMP"
 	sed -n '/^#define SHM_MAX_OBJECTS/,/^} shm_object_t;/p' kernel/mm/shm.h
 	grep -E '^#define F_SEAL_' kernel/uapi/anonfd.h
 } > "$TMP/defs.h"
-# The table: from its declaration to the end of shm_set_size().
-sed -n '/^static shm_object_t \*g_shm_chunks/,/^uint64_t shm_page_phys/p' \
+# The table: from its declaration to the end of shm_fault_page().
+sed -n '/^static shm_object_t \*g_shm_chunks/,/^int shm_enumerate/p' \
 	kernel/mm/shm.c | sed '$d' > "$TMP/table.inc"
 sed -n '/^static int devfs_shm_status/,/^}$/p' kernel/fs/devfs.c \
 	> "$TMP/truncate.inc"
 awk '/^static int devfs_truncate\(.*\)$/ { on = 1 } on { print } on && /^}/ { exit }' \
 	kernel/fs/devfs.c >> "$TMP/truncate.inc"
+awk '/^long devfs_shm_rw\(.*\)$/ { on = 1 } on { print } on && /^}/ { exit }' \
+	kernel/fs/devfs.c >> "$TMP/truncate.inc"
 grep -q '^int shm_set_size' "$TMP/table.inc" &&
+	grep -q '^long devfs_shm_rw' "$TMP/truncate.inc" &&
 	grep -q 'F_SEAL_GROW' "$TMP/truncate.inc" || {
 	echo "test-shm: could not cut the functions out of the kernel sources" >&2
 	exit 1

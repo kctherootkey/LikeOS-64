@@ -46,6 +46,7 @@
 #include <kernel/hal/acpi.h>
 #include <kernel/ke/irq.h>
 #include <kernel/ke/hrtimer.h>
+#include <kernel/ke/preempt.h>
 
 #define HDA_MAX_CTRLS 8
 #define HDA_DRV "hda"
@@ -171,7 +172,7 @@ static uint32_t tmo(struct hda_controller *c, uint32_t us)
 
 static int hda_can_sleep(void)
 {
-	return g_hda_sched_ready && irqs_enabled() && preempt_count_get() == 0;
+	return g_hda_sched_ready && preemptible();
 }
 
 /* ---- register access ---------------------------------------------------------- */

@@ -87,6 +87,10 @@ conclusions about it, because the kernel forces them:
     path out of, and neither the process name (a basename) nor argv[0] (which
     for a login shell is "-bash") names a file that can be opened.
 
+  - A program is started without address randomization unless the debugger
+    asks for it (QDisableRandomization), and that packet is offered only where
+    the kernel has personality(2).
+
 Deliberately not implemented: fork and vfork events, which would oblige this
 module to detach the parked child and which nothing here needs to follow;
 syscall catching; tracepoints and the in-process agent; and
@@ -113,13 +117,14 @@ diff -urN a/gdbserver/Makefile.in b/gdbserver/Makefile.in
 diff -urN a/gdbserver/configure.srv b/gdbserver/configure.srv
 --- a/gdbserver/configure.srv
 +++ b/gdbserver/configure.srv
-@@ -409,6 +409,13 @@
+@@ -409,6 +409,14 @@
  			srv_tgtobj="${srv_tgtobj} nat/windows-nat.o"
  			srv_tgtobj="${srv_tgtobj} arch/amd64.o arch/i386.o"
  			;;
 +  x86_64-*-likeos*)	srv_regobj=""
 +			srv_tgtobj="likeos-low.o fork-child.o"
 +			srv_tgtobj="${srv_tgtobj} nat/fork-inferior.o"
++			srv_tgtobj="${srv_tgtobj} nat/linux-personality.o"
 +			srv_tgtobj="${srv_tgtobj} x86-low.o nat/x86-dregs.o"
 +			srv_tgtobj="${srv_tgtobj} i387-fp.o"
 +			srv_tgtobj="${srv_tgtobj} arch/amd64.o"
@@ -130,7 +135,7 @@ diff -urN a/gdbserver/configure.srv b/gdbserver/configure.srv
 diff -urN a/gdbserver/likeos-low.cc b/gdbserver/likeos-low.cc
 --- a/gdbserver/likeos-low.cc
 +++ b/gdbserver/likeos-low.cc
-@@ -0,0 +1,1449 @@
+@@ -0,0 +1,1464 @@
 +/* Native support for LikeOS-64 in gdbserver.
 +
 +   Copyright (C) 2025-2026 Free Software Foundation, Inc.
@@ -183,6 +188,7 @@ diff -urN a/gdbserver/likeos-low.cc b/gdbserver/likeos-low.cc
 +
 +#include "arch/amd64.h"
 +#include "nat/fork-inferior.h"
++#include "nat/linux-personality.h"
 +#include "nat/x86-dregs.h"
 +#include "gdbsupport/x86-xstate.h"
 +#include "gdbsupport/osabi.h"
@@ -192,6 +198,7 @@ diff -urN a/gdbserver/likeos-low.cc b/gdbserver/likeos-low.cc
 +
 +#include <sys/types.h>
 +#include <sys/ptrace.h>
++#include <sys/syscall.h>
 +#include <fcntl.h>
 +#include <limits.h>
 +#include <signal.h>
@@ -752,10 +759,23 @@ diff -urN a/gdbserver/likeos-low.cc b/gdbserver/likeos-low.cc
 +    }
 +}
 +
++/* Whether the kernel can start a program without randomizing its addresses.
++   Asked of the kernel itself: the C library's personality() answers on one
++   without the call as well.  */
++static bool
++likeos_have_personality ()
++{
++  return syscall (SYS_personality, 0xffffffffUL) != -1;
++}
++
 +int
 +likeos_process_target::create_inferior (const char *program,
 +					const std::string &program_args)
 +{
++  client_state &cs = get_client_state ();
++  maybe_disable_address_space_randomization restore_personality
++    (cs.disable_randomization && likeos_have_personality ());
++
 +  pid_t pid = fork_inferior (program, program_args.c_str (),
 +			     get_environ ()->envp (), likeos_ptrace_fun,
 +			     nullptr, nullptr, nullptr, nullptr);
@@ -1537,7 +1557,7 @@ diff -urN a/gdbserver/likeos-low.cc b/gdbserver/likeos-low.cc
 +bool
 +likeos_process_target::supports_disable_randomization ()
 +{
-+  return false;
++  return likeos_have_personality ();
 +}
 +
 +bool

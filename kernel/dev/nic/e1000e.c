@@ -2393,7 +2393,7 @@ static void e1000e_make_dma_pages_uncached(uint64_t phys_base,
 	}
 
 	if (smp_is_enabled()) {
-		smp_tlb_shootdown_sync();
+		smp_tlb_shootdown_kernel_sync();
 	}
 
 	/*e1000e_dbg("E1000E: DMA region %s remapped UC (%llx..%llx)\n",

@@ -1148,6 +1148,8 @@ fi
 # --strip-debug, not a full strip, for the reason ../stage.sh gives: it never
 # touches .dynsym, which is what the loader resolves against.  Set NO_STRIP=1
 # to keep it, matching the kernel build.
+#
+# ../stage.sh has kept the debug information of the whole sysroot before.
 # ---------------------------------------------------------------------------
 if [ "${NO_STRIP:-0}" != "1" ] && [ "$staged" -gt 0 ]; then
 	find "$DEST/lib" "$DEST/usr/bin" "$DEST/usr/local/bin" \
