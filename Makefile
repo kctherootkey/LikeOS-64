@@ -166,6 +166,22 @@ MTOOLS = mcopy
 BUILD_DIR = build
 
 # ---------------------------------------------------------------------------
+# `make packages' builds the packages that are not on the image and `make
+# packages clean' removes them; the ones on the image belong to `make' and
+# `make distclean' (packages/packages.mk).  The two words of the second are one
+# command: `clean' then means those packages and not build/.  Any other mix of
+# the two is refused, for it could be meant either way.
+# ---------------------------------------------------------------------------
+PACKAGES_ONLY :=
+ifeq ($(strip $(MAKECMDGOALS)),packages)
+  PACKAGES_ONLY := build
+else ifeq ($(strip $(MAKECMDGOALS)),packages clean)
+  PACKAGES_ONLY := clean
+else ifneq ($(and $(filter packages,$(MAKECMDGOALS)),$(filter clean distclean,$(MAKECMDGOALS))),)
+  $(error "make packages clean" removes packages, "make clean" the build files: run the others by themselves)
+endif
+
+# ---------------------------------------------------------------------------
 # Build-mode stamp: a kernel must be linked from objects that were ALL
 # compiled with the same DEBUG/CRASH_VERBOSE flags.  Nothing here tracks
 # header or flag dependencies, so switching modes (or two people building in
@@ -175,11 +191,14 @@ BUILD_DIR = build
 # poisons freed pages where non-DEBUG code assumes the allocator zeroes
 # them, and the resulting kernels failed in ways no single-mode build does.
 # The stamp records the mode of the objects in $(BUILD_DIR); when the
-# requested mode differs, every kernel object is removed first.
+# requested mode differs, every kernel object is removed first.  Not when only
+# packages are built or removed: no kernel comes of that.
 # ---------------------------------------------------------------------------
 BUILD_MODE := DEBUG=$(DEBUG)/CRASH_VERBOSE=$(CRASH_VERBOSE)
 MODE_STAMP := $(BUILD_DIR)/.build-mode
+ifeq ($(PACKAGES_ONLY),)
 $(shell mkdir -p $(BUILD_DIR);   if [ ! -f $(MODE_STAMP) ] || [ "$$(cat $(MODE_STAMP) 2>/dev/null)" != "$(BUILD_MODE)" ]; then     if ls $(BUILD_DIR)/*.o >/dev/null 2>&1; then       echo "build mode changed to $(BUILD_MODE): cleaning kernel objects" >&2;       rm -f $(BUILD_DIR)/*.o; rm -rf $(BUILD_DIR)/acpica; rm -rf $(BUILD_DIR)/fs; rm -rf $(BUILD_DIR)/w;     fi;     printf '%s' "$(BUILD_MODE)" > $(MODE_STAMP);   fi)
+endif
 
 KERNEL_DIR = kernel
 BOOT_DIR = boot
@@ -5291,6 +5310,7 @@ usb-write: $(GPT_DISK)
 	@echo "The USB drive boots on UEFI systems: ESP bootloader -> ext4 /boot/kernel.elf."
 
 # Clean build files
+ifneq ($(PACKAGES_ONLY),clean)
 clean:
 	@# Everything in build/ EXCEPT the X.Org sysroot.
 	@#
@@ -5326,6 +5346,7 @@ clean:
 	$(PACKAGES_CLEAN)
 	@# The shell's meson build directories (SHELL_MESON_PROGS).
 	rm -rf $(addsuffix /.likeos-build,$(addprefix $(SHELL_MESON_DIR)/,$(SHELL_MESON_PROGS)))
+endif
 
 distclean: clean
 	@# The LLVM math objects, which `clean' keeps -- see user/lib/libc/Makefile.
@@ -5368,7 +5389,7 @@ distclean: clean
 	# would make `make distclean && make` need a network connection.
 	# ports/xorg/clean.sh -a removes those too.
 	ports/xorg/clean.sh
-	# The packages, and the ports only they are made from.
+	# The packages that are on the image.  The others stay.
 	$(PACKAGES_DISTCLEAN)
 
 # Regenerate res/man/bash.1 from the port's troff source.  man(1) reads
@@ -5848,9 +5869,10 @@ help:
 	@echo "  usb-write  - dd the ext4 GPT USB disk to a real device (requires USB_DEVICE=/dev/sdX)"
 	@echo "  bash-manpage - Re-render res/man/bash.1 from the bash port's troff source (needs groff)"
 	@echo "  clean      - Clean build files (ports and packages are preserved for fast incremental rebuild)"
-	@echo "  distclean  - Clean everything including ports and packages (full rebuild next time)"
+	@echo "  distclean  - Clean everything including ports and the packages on the image, Chromium's build too (full rebuild next time); the other packages are preserved"
 	@echo "  ports-chromium - Build Chromium if anything it is built from changed (clean keeps the build, distclean removes it)"
-	@echo "  packages   - Build the missing packages (packages/NAME) and the repository index into $(PACKAGES_OUT), which is what gets uploaded; the image build does this too"
+	@echo "  packages   - Build the missing packages that are not on the image (packages/NAME), one by one, and the repository index into $(PACKAGES_OUT), which is what gets uploaded; the image build makes the packages on the image"
+	@echo "  packages clean - Remove the packages that are not on the image and what they were built from (downloads are preserved)"
 	@echo "  deps       - Install build dependencies"
 	@echo ""
 	@echo "Environment/Options:"
@@ -5861,7 +5883,7 @@ help:
 	@echo "  MAX_SCREEN_SIZE=WxH - Ceiling on the size the machine starts in on its own, e.g. MAX_SCREEN_SIZE=1920x1080 picks 1920x1080 instead of 1920x1200; a saved Display setting is not held to it (default: no ceiling)"
 	@echo "  ADD_USER=<name>     - The live medium ships an ordinary account <name> (password likeos), made as adduser makes one; not in likeos-rootfs.tar.zst (the installer makes the accounts)"
 	@echo "  NO_DISKINSTALLER=1  - Faster live medium: do not pack likeos-rootfs.tar.zst and leave /install empty (the installer then has nothing to install), e.g. make usb-write NO_DISKINSTALLER=1 USB_DEVICE=/dev/sdX"
-	@echo "  BUILD_PACKAGES=1    - Build all packages again, FileZilla and its libraries from source; without it only missing ones are built (delete $(PACKAGES_OUT)/NAME.lpkg to build one again)"
+	@echo "  BUILD_PACKAGES=1    - Build again all packages on the image or, with 'make packages', all others, those from source; without it only missing ones are built (delete $(PACKAGES_OUT)/NAME.lpkg to build one again)"
 	@echo "  ROOTFS_ZSTD_LEVEL=N - zstd level of likeos-rootfs.tar.zst (default: 19; lower packs faster, e.g. 3 for a quick test build)"
 	@echo "  ROOTFS_ZSTD_THREADS=N - zstd threads for likeos-rootfs.tar.zst (default: 0 = one per CPU; the archive is the same for any count)"
 	@echo "  SOURCE_DATE_EPOCH=N - Latest time stamp in likeos-rootfs.tar.zst and its build date (default: the time of the last commit)"

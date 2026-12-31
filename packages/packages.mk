@@ -11,12 +11,17 @@
 #                               uploaded, as the repository's directory of
 #                               the same name
 #
-# A package is built once.  `make' builds the ones that are missing and leaves
-# the others alone, whatever changed in their sources: users get a new package
-# when its version says so, not with every image.  `make clean' keeps them.
-# To build one again, delete its file; `make BUILD_PACKAGES=1' builds all of
-# them again, FileZilla and its libraries from their sources, the others from
-# what their ports installed.
+# The packages on the image from the start are part of the system's build:
+# `make' builds them and `make distclean' removes them.  The others, which are
+# only in the repository, are built by `make packages', one after the other,
+# and removed by `make packages clean', and by nothing else.
+#
+# A package is built once.  Both build the ones that are missing and leave the
+# rest alone, whatever changed in their sources: users get a new package when
+# its version says so, not with every image.  `make clean' keeps them all.
+# To build one again, delete its file; with BUILD_PACKAGES=1 `make' builds all
+# of the image's again, from what their ports installed, and `make packages'
+# all of the others, from their sources.
 #
 # They are signed with a key that is not in this tree; the first build makes
 # it (host/lpkg-build.py keygen says where, and to keep a backup).
@@ -47,8 +52,8 @@ PACKAGES_FROM_PORTS = filezilla lib-filezilla lib-fzssh lib-wxwidgets-3.2 \
 	photocraft filmcraft soundcraft vectorcraft gimp libreoffice \
 	thunderbird
 
-PACKAGES = $(PACKAGES_PREINSTALLED) $(PACKAGES_PREINSTALLED_LIBS) \
-	$(PACKAGES_FROM_PORTS)
+PACKAGES_ON_IMAGE = $(PACKAGES_PREINSTALLED) $(PACKAGES_PREINSTALLED_LIBS)
+PACKAGES = $(PACKAGES_ON_IMAGE) $(PACKAGES_FROM_PORTS)
 
 # Manual pages in res/man that belong to them, left out of the system's.
 PACKAGES_MAN1 = claws-mail.1 galculator.1 hexchat.1 mousepad.1 \
@@ -63,10 +68,27 @@ packages_files = $(patsubst %,$(PACKAGES_OUT)/%.lpkg,$(1))
 packages_due = $(if $(BUILD_PACKAGES),$(1),$(foreach p,$(1),$(if \
 	$(wildcard $(PACKAGES_OUT)/$(p).lpkg),,$(p))))
 
-PACKAGES_DUE := $(call packages_due,$(PACKAGES))
+# The packages this run is about: the image's, with `make packages' the others,
+# with both both, and any that is asked for by its file.
+PACKAGES_WANTED := $(if $(PACKAGES_ONLY),,$(PACKAGES_ON_IMAGE)) \
+	$(if $(filter packages,$(MAKECMDGOALS)),$(PACKAGES_FROM_PORTS)) \
+	$(patsubst $(PACKAGES_OUT)/%.lpkg,%,$(filter \
+		$(PACKAGES_OUT)/%.lpkg,$(MAKECMDGOALS)))
+PACKAGES_DUE := $(call packages_due,$(PACKAGES_WANTED))
 
 .PHONY: packages packages-ports packages-stale
+ifeq ($(PACKAGES_ONLY),clean)
+packages:
+	@:
+clean:
+	$(PACKAGES_REPOSITORY_CLEAN)
+else
 packages: $(PACKAGES_OUT)/index.json.sig packages-stale
+	@for p in $(PACKAGES_ON_IMAGE); do \
+		[ -f $(PACKAGES_OUT)/$$p.lpkg ] || \
+			echo "note: $$p is not in the index: it is on the image, and make builds it"; \
+	done
+endif
 
 # The key packages are signed with, once.  If the tree has the public key and
 # this machine has no private key, the tool says what to do.
@@ -86,14 +108,24 @@ $(call packages_files,$(filter openssh,$(PACKAGES_DUE))): \
 # none is made while the ports of some are being installed.
 $(if $(filter $(PACKAGES_FROM_PORTS),$(PACKAGES_DUE)),$(call \
 	packages_files,$(PACKAGES_DUE)): | packages-ports)
+# `make packages' builds one by one, with -j too: each waits for the one before.
+define packages_after
+$(call packages_files,$(1)): | $(packages_before)
+packages_before := $(call packages_files,$(1))
+endef
+packages_before :=
+$(foreach p,$(filter $(PACKAGES_FROM_PORTS),$(PACKAGES_DUE)),$(eval \
+	$(call packages_after,$(p))))
 
 # WordCraft, GridCraft, PdfCraft, DeckCraft, LightCraft, PhotoCraft, FilmCraft,
 # SoundCraft, EffectCraft, VectorCraft, the SVG library of GIMP and Thunderbird
 # are compiled with the Rust compiler of Chromium's tree.
 # Only a tree without one needs that port first: a Chromium that is merely
-# older than its sources has it, and is not compiled for their sake.
-packages-ports: | $(GTK3_SENTINEL) $(if $(wildcard \
-	ports/xorg/chromium/chromium-*/third_party/rust-toolchain/bin/cargo),,$(CHROMIUM_STAMP))
+# older than its sources has it, and is not compiled for their sake.  When it is
+# compiled for its own package, then before these and not beside them.
+packages-ports: | $(GTK3_SENTINEL) $(if $(and $(wildcard \
+	ports/xorg/chromium/chromium-*/third_party/rust-toolchain/bin/cargo),$(if \
+	$(filter chromium,$(PACKAGES_DUE)),,yes)),,$(CHROMIUM_STAMP))
 	$(if $(BUILD_PACKAGES),$(PACKAGES_PORTS_DIR)/clean.sh)
 	$(PACKAGES_PORTS_DIR)/fetch.sh
 	$(PACKAGES_PORTS_DIR)/unpack.sh
@@ -102,8 +134,8 @@ packages-ports: | $(GTK3_SENTINEL) $(if $(wildcard \
 # The system's libraries are the shared sysroot's and the ones in build/ (the C
 # library, the loader, libz ...): the check that a package names everything
 # it needs reads them.  A tree without Chromium gives an image without it.
-$(call packages_files,$(PACKAGES)): $(if $(BUILD_PACKAGES),FORCE) \
-		| $(PACKAGES_PUBKEY)
+$(if $(BUILD_PACKAGES),$(call packages_files,$(PACKAGES_WANTED)): FORCE)
+$(call packages_files,$(PACKAGES)): | $(PACKAGES_PUBKEY)
 	@if [ $(@F) = chromium.lpkg ] && [ ! -x $(CHROMIUM_OUT)/chrome ]; then \
 		echo "Chromium is not built ($(CHROMIUM_OUT)): no package of it"; \
 	else \
@@ -115,10 +147,13 @@ $(call packages_files,$(PACKAGES)): $(if $(BUILD_PACKAGES),FORCE) \
 			--system-libs $(XORG_SYSROOT)/usr/lib $(BUILD_DIR); \
 	fi
 
+# The index has every package that is there: the ones of this run and those of
+# the other kind that were built before.
 # The signature is written last, so it is what says that the index is done.
 # Not with SOURCE_DATE_EPOCH: the serial number is the time, and an index with
 # a smaller one than the last is refused by the systems that saw that.
-$(PACKAGES_OUT)/index.json.sig: $(call packages_files,$(PACKAGES))
+$(PACKAGES_OUT)/index.json.sig: $(call packages_files,$(PACKAGES_WANTED)) \
+		$(wildcard $(call packages_files,$(PACKAGES)))
 	$(PACKAGES_TOOL) sources $(PACKAGES_OUT) --recipes $(PACKAGES_DIR)
 	env -u SOURCE_DATE_EPOCH $(PACKAGES_TOOL) index $(PACKAGES_OUT) \
 		--public-key $(PACKAGES_PUBKEY)
@@ -246,7 +281,7 @@ endef
 # is OpenSSH's build, for the live medium's host keys: its target counts as
 # new every time.
 $(EXT4_STAGING_STAMP): \
-	$(call packages_files,$(PACKAGES_PREINSTALLED) $(PACKAGES_PREINSTALLED_LIBS)) \
+	$(call packages_files,$(PACKAGES_ON_IMAGE)) \
 	$(addprefix $(BUILD_DIR)/,$(LIKEPKG_PROGS) update-mime-database) \
 	$(PACKAGES_DIR)/system-provides.json host/stage-packages.sh \
 	res/etc/likeos/packages/repositories.conf \
@@ -271,10 +306,26 @@ $(MAKE) -C $(LIKEPKG_DIR) clean
 $(MAKE) -C $(LIKEPKGD_DIR) clean
 endef
 
-# The packages of this release, and the trees of the ports only they need.  The
-# tarballs, the packages of other releases, the public key and, outside this
-# tree, the signing key stay.
+# Removes the packages $(1) of this release with their source code.  The
+# signature goes with them, and the next build writes the index anew; the rest
+# goes with the last package.
+define packages_remove
+rm -f $(call packages_files,$(1)) $(PACKAGES_OUT)/index.json.sig
+rm -f $(foreach p,$(1),$(PACKAGES_OUT)/sources/$(p)-[0-9]*.tar)
+ls $(PACKAGES_OUT)/*.lpkg > /dev/null 2>&1 || rm -rf $(PACKAGES_OUT)
+rm -rf $(PACKAGES_WORK)
+endef
+
+# The image's packages.  Their ports are the system's, which `make distclean'
+# has cleaned already, Chromium with them.
 define PACKAGES_DISTCLEAN
-rm -rf $(PACKAGES_OUT) $(PACKAGES_WORK)
+$(call packages_remove,$(PACKAGES_ON_IMAGE))
+endef
+
+# `make packages clean': the others, and the trees of the ports only they need.
+# The tarballs, the packages of other releases, the public key and, outside
+# this tree, the signing key stay.
+define PACKAGES_REPOSITORY_CLEAN
+$(call packages_remove,$(PACKAGES_FROM_PORTS))
 $(PACKAGES_PORTS_DIR)/clean.sh
 endef

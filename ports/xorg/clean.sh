@@ -12,6 +12,9 @@
 # forty-seven of them to rebuild would make `make distclean && make` need a
 # network connection.  Pass -a to remove those too.
 #
+# packages/ is left alone: what is built there is not on the image, and `make
+# packages clean' runs its own clean.sh.
+#
 # Usage:
 #   clean.sh      remove unpacked trees, stamps, logs, sysroot and host tools
 #   clean.sh -a   also remove the downloaded tarballs
@@ -44,6 +47,7 @@ fi
 if [ "$sub" = 0 ]; then
 	for c in "$here"/*/clean.sh; do
 		[ -x "$c" ] || continue
+		case $c in */packages/clean.sh) continue ;; esac
 		"$c" $aflag
 	done
 fi
@@ -80,8 +84,18 @@ for d in "$port"/*/; do
 	# rust/ (Chromium) holds the Rust target definition for LikeOS and its
 	# linker wrapper: checked in, written here, in no tarball.
 	rust) continue ;;
+	# The archives LibreOffice's build downloads (packages/): sources like
+	# the tarballs.
+	libreoffice-externals) continue ;;
 	esac
 	[ -f "$d/packages.list" ] && continue
+	# A directory with the name of a package and no version is what the port
+	# has of its own for it (packages/gimp): checked in, in no tarball.
+	if [ -f "$port/packages.list" ] &&
+		awk -v d="$(basename "$d")" '$1 !~ /^#/ && $2 == d { f = 1 }
+			END { exit !f }' "$port/packages.list"; then
+		continue
+	fi
 	# In-tree packages ("in-tree" as the source in packages.list) are
 	# checked-in source: keep the tree, remove only the build directories
 	# build.sh made inside it.

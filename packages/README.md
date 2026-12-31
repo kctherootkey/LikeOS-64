@@ -61,14 +61,16 @@ the port manifests, so they cannot be forgotten.  LikeOS's own version is
 
 `packages/packages.mk`, a part of the top-level Makefile, runs all of this:
 
-- `make` (or only `make packages`) builds the packages that are missing in
-  `packages/out/<codename>` (`packages/out/potato` for LikeOS 0.2.10) and leaves the others alone, whatever changed in their
-  sources; it says which ones are older than what they are made from.
-  `make clean` keeps them, `make distclean` deletes them; those of other
-  releases stay.
-- To build one again, delete its file and run `make`.
-- `make BUILD_PACKAGES=1` builds all of them again, FileZilla and its
-  libraries from source.
+- `make` builds the packages that are on the image and `make packages` the
+  others, one after the other.  Both build the ones that are missing in
+  `packages/out/<codename>` (`packages/out/potato` for LikeOS 0.2.10) and leave the rest alone, whatever changed in their
+  sources; they say which ones are older than what they are made from.
+- `make distclean` deletes the ones on the image, `make packages clean` the
+  others and what they were built from; `make clean` keeps all of them.  Those
+  of other releases and the downloads stay.
+- To build one again, delete its file and run the command that builds it.
+- `make BUILD_PACKAGES=1` builds all of the image's again, `make packages
+  BUILD_PACKAGES=1` all of the others, those from source.
 - The first build makes the signing key.  On a second computer, bring the
   key's directory along: the public key in the tree and it belong together.
 
@@ -79,7 +81,8 @@ system by `ports/xorg/packaged.sh`.  `host/test-packages.sh` checks all of it
 on a copy of the staged image.
 
 **A new version**: raise `version` in the recipe (the part after `-` when only
-the package changes), delete the old file, run `make packages`, upload
+the package changes), delete the old file, run `make packages` (`make` for one
+on the image), upload
 `packages/out/<codename>` as the repository's directory of the same name.
 
 **A new release of LikeOS**: `LIKEOS_VERSION` and `CODENAME` in the top-level
