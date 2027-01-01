@@ -10,7 +10,7 @@
 //! Copyright (C) 2026 The LikeOS Project
 
 use craft_ui::runtime::windows::{ResizeEdge, WindowAction, act};
-use egui::{Area, Context, Id, Order, Rect, ResizeDirection, Sense, ViewportCommand, pos2};
+use egui::{Area, Context, CursorIcon, Id, Order, Rect, ResizeDirection, Sense, ViewportCommand, pos2};
 
 /// Sends a command to the window that is being drawn.
 pub fn send(ctx: &Context, command: ViewportCommand) {
@@ -54,6 +54,24 @@ pub fn edges(ctx: &Context, band: f32, controls: Rect) {
     }
 }
 
+/// Shows at an edge or a corner which way the window can be resized there.
+/// A button that is held belongs to what it was pressed on.
+pub fn pointer(ctx: &Context, direction: ResizeDirection) {
+    if ctx.input(|i| i.pointer.any_down() && !i.pointer.primary_pressed()) {
+        return;
+    }
+    ctx.set_cursor_icon(match direction {
+        ResizeDirection::North => CursorIcon::ResizeNorth,
+        ResizeDirection::South => CursorIcon::ResizeSouth,
+        ResizeDirection::East => CursorIcon::ResizeEast,
+        ResizeDirection::West => CursorIcon::ResizeWest,
+        ResizeDirection::NorthEast => CursorIcon::ResizeNorthEast,
+        ResizeDirection::NorthWest => CursorIcon::ResizeNorthWest,
+        ResizeDirection::SouthEast => CursorIcon::ResizeSouthEast,
+        ResizeDirection::SouthWest => CursorIcon::ResizeSouthWest,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, ViewportBuilder, ViewportId, vec2};
@@ -81,6 +99,16 @@ mod tests {
 
     /// One picture; the commands it sends the window.
     fn picture(ctx: &Context, app: &mut SheetApp, events: Vec<Event>) -> Vec<ViewportCommand> {
+        output(ctx, app, events).viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default()
+    }
+
+    /// The pointer that is shown when the mouse has moved to `pos`.
+    fn shown(ctx: &Context, app: &mut SheetApp, pos: Pos2) -> CursorIcon {
+        picture(ctx, app, vec![Event::PointerMoved(pos)]);
+        output(ctx, app, vec![]).platform_output.cursor_icon
+    }
+
+    fn output(ctx: &Context, app: &mut SheetApp, events: Vec<Event>) -> egui::FullOutput {
         let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE)), events, ..Default::default() };
         app.before_input(ctx);
         let mut out = ctx.run_ui(raw, |ui| {
@@ -88,7 +116,7 @@ mod tests {
             app.ui(ui);
         });
         out.textures_delta.clear();
-        out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default()
+        out
     }
 
     fn press(pos: Pos2) -> Event {
@@ -139,6 +167,57 @@ mod tests {
             assert!(!sent.contains(&ViewportCommand::StartDrag), "{sent:?}");
             assert!(!ctx.input(|i| i.pointer.any_down()));
             assert_eq!(before, selected(&app), "the sheet took the press at {from:?}");
+        }
+    }
+
+    #[test]
+    fn every_edge_shows_how_it_resizes_the_window() {
+        let (ctx, mut app) = app();
+        let edges = [
+            (pos2(2.0, 400.0), CursorIcon::ResizeWest),
+            (pos2(1198.0, 400.0), CursorIcon::ResizeEast),
+            (pos2(500.0, 2.0), CursorIcon::ResizeNorth),
+            (pos2(500.0, 798.0), CursorIcon::ResizeSouth),
+            (pos2(2.0, 2.0), CursorIcon::ResizeNorthWest),
+            (pos2(2.0, 798.0), CursorIcon::ResizeSouthWest),
+            (pos2(1198.0, 798.0), CursorIcon::ResizeSouthEast),
+        ];
+        let inside = pos2(500.0, 400.0);
+        for (at, icon) in edges {
+            assert_eq!(shown(&ctx, &mut app, at), icon, "at {at:?}");
+            assert_eq!(shown(&ctx, &mut app, inside), CursorIcon::Cell);
+        }
+        // The buttons of the window lie in the fourth corner.
+        assert_eq!(shown(&ctx, &mut app, pos2(1198.0, 2.0)), CursorIcon::Default);
+        // Cells that are being selected do not become an edge.
+        picture(&ctx, &mut app, vec![press(inside)]);
+        for (at, icon) in edges {
+            assert_ne!(shown(&ctx, &mut app, at), icon, "at {at:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_fills_the_screen_has_no_edges() {
+        let (ctx, mut app) = app();
+        for (at, icon) in [(pos2(2.0, 400.0), CursorIcon::ResizeWest), (pos2(1198.0, 798.0), CursorIcon::ResizeSouthEast)] {
+            for maximized in [false, true] {
+                let mut last = None;
+                for _ in 0..2 {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE)),
+                        events: vec![Event::PointerMoved(at)],
+                        ..Default::default()
+                    };
+                    raw.viewports.entry(ViewportId::ROOT).or_default().maximized = Some(maximized);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        app.logic(&ui.ctx().clone());
+                        app.ui(ui);
+                    });
+                    out.textures_delta.clear();
+                    last = Some(out.platform_output.cursor_icon);
+                }
+                assert_eq!(last == Some(icon), !maximized, "{last:?} at {at:?}");
+            }
         }
     }
 

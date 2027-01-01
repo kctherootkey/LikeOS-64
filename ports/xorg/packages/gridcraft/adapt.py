@@ -93,6 +93,10 @@ TREE = [
      r'(    let Some\(pos\) = ctx\.input\(\|i\| i\.pointer\.hover_pos\(\)\) else \{\s*return;\s*\};\s*'
      r'let l = pos\.x <= screen\.min\.x \+ RESIZE_BAND;)',
      r'    crate::likeos_window::edges(ctx, RESIZE_BAND, controls);\n\1', 1),
+    (UI + "ribbon/title_bar.rs", "the pointer at its edges",
+     r'(\n    if let Some\(dir\) = dir\s*&& ctx\.input\(\|i\| i\.pointer\.primary_pressed\(\)\))',
+     r'\n    if let Some(dir) = dir\n        && !controls.contains(pos)\n    {'
+     r'\n        crate::likeos_window::pointer(ctx, dir);\n    }\1', 1),
     (UI + "app.rs", "resizing it",
      r'(for command in self\.viewport_commands\.drain\(\.\.\) \{\s*)'
      r'ctx\.send_viewport_cmd\(command\);',
